@@ -34,6 +34,11 @@ pub struct Creature {
     pub health: u32
     pub max_health: u32
     pub mana: u32
+    pub max_mana: u32
+    /// Running speed in yards a second, and the look others see now.
+    pub run: f32
+    pub shown: u32
+    pub magic: Magic
     pub armor: u32
     pub min: f32
     pub max: f32
@@ -98,7 +103,7 @@ pub fn Creature.new(i: u32, data: content.Content, mut rng: engine.Rng, now_ms: 
     .Some(Creature {
         guid: CREATURE_ID | k.entry.to_u64() << 24 | (s.id & 0xFF_FFFF).to_u64(), spawn: i, kind: k.entry, level: level, display: look.0
         size: look.1, gender: model.gender, radius: model.radius, reach: model.reach, x: s.place.x, y: s.place.y, z: s.place.z, o: s.place.o, home: s.place
-        health: health, max_health: health, mana: ceil(b.mana.to_f32() * k.mana), armor: ceil(b.armor.to_f32() * k.armor)
+        health: health, max_health: health, mana: ceil(b.mana.to_f32() * k.mana), max_mana: ceil(b.mana.to_f32() * k.mana), run: 7.0 * k.run, shown: look.0, magic: Magic.new(), armor: ceil(b.armor.to_f32() * k.armor)
         min: (base + power) * k.damage * swing, max: (base * 1.5 + power) * k.damage * swing
         weapons: if s.equipment == 255 { [0u32; 3] } else { data.equipment.lookup(k.entry << 8 | set) ?? [0u32; 3] }
         target: 0, cell: content.cell(s.place.map, s.place.x, s.place.y), mode: .Rest, path: .None, foes: [], owner: 0, sharers: [], turn: 0, loot: Loot { money: 0, lots: [] }
@@ -115,7 +120,7 @@ pub const IN_COMBAT: u32 = 0x8_0000
 
 pub fn Creature.unit_flags(c: Creature, k: content.Kind, s: content.Spawn) -> u32 {
     let f = if s.unit_flags != 0 { s.unit_flags } else { k.unit_flags }
-    if c.mode == .Fight { f | IN_COMBAT } else { f & ~IN_COMBAT }
+    (if c.mode == .Fight { f | IN_COMBAT } else { f & ~IN_COMBAT }) | c.magic.flags
 }
 pub fn Creature.npc_flags(_c: Creature, k: content.Kind, s: content.Spawn) -> u32 { if s.npc_flags != 0 { s.npc_flags } else { k.npc_flags } }
 
@@ -134,10 +139,17 @@ pub fn Creature.marks(c: Creature, k: content.Kind, viewer: u64) -> u32 {
 }
 
 pub fn Creature.fighter(c: Creature, k: content.Kind) -> Fighter {
+    let a = c.magic.auras
+    let ms = std.num.max((k.attack_ms.to_f32() * a.swing_time(false)).to_u32(), 500)
+    // What attack power it gained or lost, and other changes to its blows.
+    let more = a.total(content.AURA_MOD_ATTACK_POWER).to_f32() / 14.0 * k.attack_ms.to_f32() / 1000.0 + a.total_in(content.AURA_MOD_DAMAGE_DONE, 1).to_f32()
+    let times = a.times_in(content.AURA_MOD_DAMAGE_PERCENT_DONE, 1)
+    let armor = std.num.max(a.resistance(1, c.armor.to_f32(), 0.0), 0).to_u32()
+    let helpless = c.magic.flags != 0
     Fighter {
-        is_player: false, level: c.level, skill: c.level * 5, defense: c.level * 5, armor: c.armor, crit: 5.0, dodge: 5.0
-        parry: if k.flags_extra & 0x4 != 0 || k.kind != HUMANOID { 0.0 } else { 5.0 }
-        block: if k.flags_extra & 0x10 != 0 { 0.0 } else { 5.0 }, blocks: c.level / 2, min: c.min, max: c.max, swing_ms: std.num.max(k.attack_ms, 500)
+        is_player: false, level: c.level, skill: c.level * 5, defense: c.level * 5, armor: armor, crit: 5.0, dodge: if helpless { 0.0 } else { 5.0 }
+        parry: if k.flags_extra & 0x4 != 0 || k.kind != HUMANOID || helpless { 0.0 } else { 5.0 }
+        block: if k.flags_extra & 0x10 != 0 || helpless { 0.0 } else { 5.0 }, blocks: c.level / 2, min: std.num.max((c.min + more) * times, 0.0), max: std.num.max((c.max + more) * times, 0.0), swing_ms: ms
     }
 }
 
@@ -151,14 +163,14 @@ pub fn Creature.fields(c: Creature, data: content.Content) -> Vec<u32> {
     f[U_TARGET] = (c.target & 0xFFFF_FFFF).to_u32(); f[U_TARGET + 1] = (c.target >> 32).to_u32()
     f[U_BYTES_0] = k.unit_class << 8 | c.gender.to_u32() << 16
     f[U_HEALTH] = c.health; f[U_MAXHEALTH] = c.max_health
-    f[U_POWER1] = c.mana; f[U_MAXPOWER1] = c.mana
+    f[U_POWER1] = c.mana; f[U_MAXPOWER1] = c.max_mana
     f[U_LEVEL] = c.level; f[U_FACTIONTEMPLATE] = k.faction
     for i in 0..3u64 { f[U_VIRTUAL_ITEM_SLOT_ID + i] = c.weapons[i] }
     f[U_FLAGS] = c.unit_flags(k, s)
     f[U_FLAGS_2] = k.unit_flags2
     f[U_BASEATTACKTIME] = k.attack_ms; f[U_BASEATTACKTIME + 1] = k.attack_ms; f[U_RANGEDATTACKTIME] = 2000
     f[U_BOUNDINGRADIUS] = (c.radius * c.size).to_bits(); f[U_COMBATREACH] = (c.reach * c.size).to_bits()
-    f[U_DISPLAYID] = c.display; f[U_NATIVEDISPLAYID] = c.display; f[U_MOUNTDISPLAYID] = if s.mount != 0 { s.mount } else { k.mount }
+    f[U_DISPLAYID] = c.shown; f[U_NATIVEDISPLAYID] = c.display; f[U_MOUNTDISPLAYID] = if s.mount != 0 { s.mount } else { k.mount }
     f[U_BYTES_1] = if s.bytes1 != 0 { s.bytes1 } else { k.bytes1 }
     f[U_BYTES_2] = if s.bytes2 != 0xFFFF_FFFF { s.bytes2 } else { k.bytes2 }
     f[U_DYNAMIC_FLAGS] = k.dynamic_flags
@@ -172,7 +184,7 @@ pub fn Creature.movement(c: Creature, k: content.Kind, now_ms: u64) -> std.bytes
     let m = Movement.at(content.Place { map: 0, x: c.x, y: c.y, z: c.z, o: c.o })
     m.time = (now_ms & 0xFFFF_FFFF).to_u32()
     let s = SPEEDS
-    s[0] = 2.5 * k.walk; s[1] = 7.0 * k.run
+    s[0] = 2.5 * k.walk; s[1] = 7.0 * k.run * c.magic.speed
     if c.path is .Some(p) && !p.is_over(now_ms) {
         m.flags = FORWARD | SPLINE | if c.mode == .Rest { WALKING } else { 0 }
         let b = m.block(s)

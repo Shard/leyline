@@ -64,6 +64,11 @@ pub struct World {
     pub groups: Vec<Group>
     pub next_group: u64
     pub stats_ms: u64
+    /// What was thrown and hasn't landed, and how deep spells set each other off now.
+    pub flights: Vec<Flight>
+    pub depth: u32
+    /// Auras that wait before they answer again: whose, which, until when.
+    pub rests: Vec<(u64, u32, u64)>
     pub out: Vec<Out>
     /// Messages this world doesn't answer yet, by number, and how often each came.
     pub unanswered: Map<u16, u64>
@@ -76,7 +81,7 @@ pub struct World {
 pub fn World.new(seed: u64, epoch_s: u64, motd: str) -> World {
     World {
         now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), zone_s: 0, commands: false, rng: engine.Rng.new(seed), sessions: [], players: [], creatures: [], by_guid: Map.new(), grid: Map.new()
-        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, news: [], listened: false, xp_rate: 1.0, quest_rate: 1.0, scarce: [], groups: [], next_group: 0, stats_ms: 0, out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
+        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, news: [], listened: false, xp_rate: 1.0, quest_rate: 1.0, flights: [], depth: 0, rests: [], scarce: [], groups: [], next_group: 0, stats_ms: 0, out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
     }
 }
 
@@ -158,8 +163,8 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
         return
     }
     let .Some(i) = w.player_of(sid) else { return }
-    if is_movement(op) { w.moved(i, op, mut r)?; return }
-    if w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? { return }
+    if is_movement(op) { w.moved(i, op, mut r)?; w.moves(i, data); return }
+    if w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? { return }
     match op {
         CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
         CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
@@ -176,6 +181,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
             if state > 8 { return }
             let bytes = w.players[i].fields[U_BYTES_1]
             w.players[i].set(U_BYTES_1, bytes & 0xFFFF_FF00 | state)
+            if state == 0 { w.wear(.One(i), BY_STANDING, 0, data) }
             let p = wire.Packet.new(SMSG_STANDSTATE_UPDATE)
             p.u8(state.to_u8())
             w.send(sid, p)
@@ -240,7 +246,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
             p.u32(t); p.u32(t); p.u8(show)
             w.send(sid, p)
         }
-        CMSG_WHO => w.who(sid)
+        CMSG_WHO => w.who_list(sid)
         CMSG_CONTACT_LIST => { let p = wire.Packet.new(SMSG_CONTACT_LIST); p.u32(7); p.u32(0); w.send(sid, p) }
         _ => w.handle_anywhere(sid, op, mut r)?
     }
@@ -494,6 +500,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     w.players.push(q)
     let i = w.players.len() - 1
     w.show_professions(i, data)
+    w.wake_spells(i, data)
     w.count_quests(i, data)
     w.players[i].givers_stale = true
     w.group_presence(guid)
@@ -602,11 +609,18 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
                 u.create_unit(g, TYPE_UNIT, false, c.movement(kind, w.now_ms), f)
             } }
         } else if w.player(g) is .Some(k) {
-            u.create_unit(g, TYPE_PLAYER, false, w.players[k].move_.block(SPEEDS), w.players[k].fields)
+            u.create_unit(g, TYPE_PLAYER, false, w.players[k].move_.block(w.players[k].speeds()), w.players[k].fields)
         }
     }
     w.players[i].seen = now
     if !u.is_empty() { let sid = w.players[i].sid; w.send(sid, u.packet()) }
+    for g in new {
+        let .Some(v) = w.who(g) else { continue }
+        let a = w.auras_of(v)
+        if a.list.is_empty() { continue }
+        let sid = w.players[i].sid
+        w.send(sid, aura_update_all(g, a, w.now_ms))
+    }
     for k in close {
         w.stir(k)
         if w.notices(k, i, data) { w.rouse(k, i, 0.0, data) }
@@ -694,7 +708,7 @@ pub fn World.text_emote(mut w: World, i: u64, data: content.Content, mut r: wire
     w.around(guid, p, true)
 }
 
-pub fn World.who(mut w: World, sid: u64) {
+pub fn World.who_list(mut w: World, sid: u64) {
     let p = wire.Packet.new(SMSG_WHO)
     let n = std.num.min(w.players.len(), 49)
     p.u32(n.to_u32()); p.u32(w.players.len().to_u32())
@@ -739,9 +753,12 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
             w.look(data, i)
         }
         w.live_player(i, data)
+        w.tend_magic(.One(i), data)
         if w.players[i].givers_stale { w.players[i].givers_stale = false; w.show_givers(i, data) }
     }
     w.live(data)
+    w.tend_flights(data)
+    if w.rests.len() > 0 { let now = w.now_ms; w.rests.retain { x => x.2 > now } }
     w.tend_things(data)
     w.tend_groups()
     for sid in leaving {
