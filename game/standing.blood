@@ -1,0 +1,279 @@
+/// What factions think of a player: earned by deeds, shared among kin, and told by who is hostile,
+/// who trades, and at whom the player is at war.
+///
+/// Ported from AzerothCore's `ReputationMgr.cpp`, `Player.cpp` and `Unit.cpp` (GPL-2.0-or-later).
+/// Not ported: championing a faction in dungeons, and rates of a server's own.
+namespace game
+
+priv const SMSG_SET_FACTION_VISIBLE: u16 = 0x123
+priv const SMSG_SET_FACTION_STANDING: u16 = 0x124
+priv const CMSG_SET_FACTION_ATWAR: u16 = 0x125
+priv const CMSG_SET_FACTION_INACTIVE: u16 = 0x317
+
+priv const LEAST_STANDING: i32 = -42000
+priv const MOST_STANDING: i32 = 42999
+/// How far each rank reaches, from hated to exalted.
+priv const REACH_OF: [i32; 8] = [36000, 3000, 3000, 3000, 6000, 12000, 21000, 1000]
+
+pub const HOSTILE: u32 = 1
+pub const UNFRIENDLY: u32 = 2
+pub const NEUTRAL: u32 = 3
+pub const FRIENDLY: u32 = 4
+
+/// Marks of a faction in the list.
+priv const SEEN: u32 = 0x1
+priv const AT_WAR: u32 = 0x2
+priv const HIDDEN: u32 = 0x4
+priv const NEVER_SEEN: u32 = 0x8
+priv const NO_WAR: u32 = 0x10
+priv const ASIDE: u32 = 0x20
+priv const SPECIAL: u32 = 0x80
+/// Marks not chosen yet: as the faction's own table has them.
+priv const AS_BORN: u32 = 0xFFFF_FFFF
+/// A template whose creatures go for anyone who fought a player.
+priv const AFTER_FIGHTERS: u32 = 0x1000
+priv const NO_RANK: u8 = 0xFF
+priv const FORCED: u32 = 139
+
+/// What was earned with a faction, on top of what its race and class start with, its marks in the
+/// list, and whether the next odd half goes up.
+@derive(Copy, std.Json)
+pub struct Earned { pub faction: u32, pub points: i32, pub marks: u32 = 0xFFFF_FFFF, pub up: bool = false }
+
+/// What standing comes from; each faction has its own rate for each.
+@derive(Copy)
+pub enum Repute { Quest, Daily, Weekly, Monthly, Again, Kill, Spell }
+
+/// Which of a faction's four beginnings is this character's.
+priv fn Character.birth(c: Character, r: content.Reputation) -> Option<u64> {
+    let race = 1u32 << (c.race - 1)
+    let class = 1u32 << (c.class - 1)
+    for i in 0..4u64 { if (r.races[i] & race != 0 || r.races[i] == 0 && r.classes[i] != 0) && (r.classes[i] & class != 0 || r.classes[i] == 0) { return .Some(i) } }
+    .None
+}
+/// A character's standing with a faction it is born into, or zero.
+pub fn born_with(c: Character, r: content.Reputation) -> i32 { if c.birth(r) is .Some(i) { signed(r.base[i]) } else { 0 } }
+
+pub fn Character.earned(c: Character, faction: u32) -> i32 { for e in c.standing { if e.faction == faction { return e.points } }; 0 }
+pub fn Character.stands(c: Character, r: content.Reputation) -> i32 { born_with(c, r) + c.earned(r.faction) }
+
+/// The marks a faction has in this character's list.
+pub fn Character.marks_of(c: Character, r: content.Reputation) -> u32 {
+    let own = if c.birth(r) is .Some(i) { r.flags[i] & 255 } else { 0 }
+    for e in c.standing {
+        if e.faction != r.faction { continue }
+        if e.marks != AS_BORN { return e.marks & 255 }
+        // Kept before marks were: something was earned, so it shows.
+        if e.points != 0 && (own & (HIDDEN | NEVER_SEEN) == 0 || own & SPECIAL != 0) { own |= SEEN }
+        if standing_rank(born_with(c, r) + e.points) <= HOSTILE { own |= AT_WAR }
+    }
+    own
+}
+
+priv fn Character.set_standing(mut c: Character, r: content.Reputation, points: i32, marks: u32, up: bool) {
+    let e = Earned { faction: r.faction, points: points, marks: marks, up: up }
+    if c.standing.find_index({ x => x.faction == r.faction }) is .Some(n) { c.standing[n] = e } else { c.standing.push(e) }
+}
+
+/// Everything the list needs to know when a player enters.
+pub fn reputations(c: Character, data: content.Content) -> wire.Packet {
+    let flags: Vec<u8> = Vec.filled(128, 0)
+    let earned: Vec<u32> = Vec.filled(128, 0)
+    for f in data.reputations { if f.list < 128 { flags[f.list.to_u64()] = c.marks_of(f).to_u8(); earned[f.list.to_u64()] = unsigned(c.earned(f.faction)) } }
+    let p = wire.Packet.new(SMSG_INITIALIZE_FACTIONS)
+    p.u32(128)
+    for n in 0..128u64 { p.u8(flags[n]); p.u32(earned[n]) }
+    p
+}
+
+// ---- How it shows in what creatures do
+
+/// Notes a player's rank with every faction that keeps one, and at which it is at war.
+pub fn Player.note_regards(mut p: Player, data: content.Content) {
+    let top: u32 = 0
+    for r in data.reputations { top = std.num.max(top, std.num.min(r.faction, 0xFFFF)) }
+    p.regards = Vec.filled(top.to_u64() + 1, NO_RANK)
+    for r in data.reputations { p.note_regard(r) }
+}
+priv fn Player.note_regard(mut p: Player, r: content.Reputation) {
+    if r.faction.to_u64() < p.regards.len() { p.regards[r.faction.to_u64()] = (standing_rank(p.c.stands(r)) | if p.c.marks_of(r) & AT_WAR != 0 { 8 } else { 0 }).to_u8() }
+}
+
+/// A rank that an aura forces on what a faction thinks.
+priv fn Player.forced(p: Player, faction: u32) -> Option<u32> {
+    if !p.magic.auras.has(FORCED) { return .None }
+    for x in p.magic.auras.list { for q in x.parts { if q.kind == FORCED && q.misc.to_u32() == faction { return .Some(std.num.clamp(q.amount, 0, 7).to_u32()) } } }
+    .None
+}
+
+/// What those of a faction think of a player, from hated to exalted.
+pub fn World.regard(w: World, i: u64, faction: u32, data: content.Content) -> u32 {
+    let .Some(theirs) = data.factions.lookup(faction) else { return NEUTRAL }
+    let p = w.players[i]
+    if theirs.flags & AFTER_FIGHTERS != 0 && p.fields[P_FLAGS] & CONTESTED != 0 { return HOSTILE }
+    if p.forced(theirs.faction) is .Some(r) { return r }
+    let n = theirs.faction.to_u64()
+    if n < p.regards.len() && p.regards[n] != NO_RANK { let v = p.regards[n].to_u32(); return if v & 8 != 0 { std.num.min(v & 7, NEUTRAL) } else { v & 7 } }
+    let .Some(mine) = data.factions.lookup(p.fields[U_FACTIONTEMPLATE]) else { return NEUTRAL }
+    if theirs.hates(mine) { HOSTILE } else if theirs.likes(mine) || mine.likes(theirs) { FRIENDLY } else if theirs.flags & HATES_THE_REST != 0 { HOSTILE } else { NEUTRAL }
+}
+priv const HATES_THE_REST: u32 = 0x2000
+
+/// What a player thinks of a faction: with one that keeps a standing, only whether they are at war counts.
+pub fn World.thinks_of(w: World, i: u64, faction: u32, data: content.Content) -> u32 {
+    let .Some(theirs) = data.factions.lookup(faction) else { return NEUTRAL }
+    let p = w.players[i]
+    if p.forced(theirs.faction) is .Some(r) { return r }
+    if theirs.flags & AFTER_FIGHTERS != 0 && p.fields[P_FLAGS] & CONTESTED != 0 { return HOSTILE }
+    let n = theirs.faction.to_u64()
+    if n < p.regards.len() && p.regards[n] != NO_RANK { return if p.regards[n] & 8 != 0 { HOSTILE } else { FRIENDLY } }
+    let .Some(mine) = data.factions.lookup(p.fields[U_FACTIONTEMPLATE]) else { return NEUTRAL }
+    if mine.hates(theirs) { HOSTILE } else if mine.likes(theirs) || theirs.likes(mine) { FRIENDLY } else { NEUTRAL }
+}
+/// Player flags: fought players on contested ground, for which guards come after one.
+pub const CONTESTED: u32 = 0x100
+
+/// Shows factions what was forced on them, when an aura that does so came or went.
+pub fn World.show_forced(mut w: World, i: u64) {
+    let v: Vec<(u32, u32)> = []
+    if w.players[i].magic.auras.has(FORCED) { for x in w.players[i].magic.auras.list { for q in x.parts { if q.kind == FORCED && !v.any({ y => y.0 == q.misc.to_u32() }) { v.push((q.misc.to_u32(), std.num.clamp(q.amount, 0, 7).to_u32())) } } } }
+    if v == w.players[i].forced_on { return }
+    let p = wire.Packet.new(SMSG_SET_FORCED_REACTIONS)
+    p.u32(v.len().to_u32())
+    for x in v { p.u32(x.0); p.u32(x.1) }
+    w.players[i].forced_on = move v
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- Earning it
+
+/// How much of what a deed is worth reaches one faction: more or less by auras and by its own rate.
+pub fn World.worth_of(w: World, i: u64, faction: u32, points: f32, from: Repute, data: content.Content) -> f32 {
+    let a = w.players[i].magic.auras
+    let more = a.total(156)
+    if from is .Kill { more += a.total_of(190, faction.to_i32()) }
+    let percent = 100.0 + if points > 0.0 { more.to_f32() } else { 0.0 - more.to_f32() }
+    if percent <= 0.0 { return 0.0 }
+    let rate: f32 = if data.odds.fame_rates.lookup(faction) is .Some(r) { match from { .Quest => r.quest[0], .Daily => r.quest[1], .Weekly => r.quest[2], .Monthly => r.quest[3], .Again => r.quest[4], .Kill => r.kill, .Spell => r.spell } } else { 1.0 }
+    if rate <= 0.0 { 0.0 } else { points * percent * rate / 100.0 }
+}
+
+/// Changes a player's standing with a faction and its kin for a deed. `most` is the last rank a kill
+/// of that kind still helps with.
+pub fn World.earn(mut w: World, i: u64, faction: u32, points: f32, from: Repute, most: Option<u32>, data: content.Content) {
+    let n = w.worth_of(i, faction, points, from, data)
+    if n != 0.0 { w.spread(i, faction, n, most, true, data) }
+}
+
+priv fn World.rank_of(w: World, i: u64, faction: u32, data: content.Content) -> u32 { if data.reputations.find_index({ r => r.faction == faction }) is .Some(n) { standing_rank(w.players[i].c.stands(data.reputations[n])) } else { NEUTRAL } }
+
+/// Adds to a standing, and with `kin` to those that share in it, and says so.
+pub fn World.spread(mut w: World, i: u64, faction: u32, points: f32, most: Option<u32>, kin: bool, data: content.Content) {
+    // Which others hear of it, and how much of it.
+    let others: Vec<(u32, f32)> = []
+    if !kin { () } else if data.odds.spills.get_view(faction) is .Some(list) {
+        for s in list { if w.rank_of(i, s.faction, data) <= s.most { others.push((s.faction, s.share * points)) } }
+    } else if data.odds.kin.lookup(faction) is .Some(k) {
+        let out = points
+        let whose = if data.odds.family.contains(faction) { faction } else { 0 }
+        if whose == 0 && k.parent != 0 && k.gives != 0.0 {
+            out *= k.gives
+            let own = if data.reputations.find_index({ r => r.faction == k.parent }) is .Some(n) { w.players[i].c.marks_of(data.reputations[n]) & SPECIAL != 0 } else { false }
+            if own { others.push((k.parent, out)) } else { whose = k.parent }
+        }
+        if whose != 0 && data.odds.family.get_view(whose) is .Some(list) {
+            for f in list {
+                let .Some(x) = data.odds.kin.lookup(f) else { continue }
+                if f != faction && w.rank_of(i, f, data) <= x.most && out * x.takes != 0.0 { others.push((f, out * x.takes)) }
+            }
+        }
+    }
+    let told: Vec<(u32, u32)> = []
+    let rose = false
+    for o in others { if w.add_standing(i, o.0, o.1, .None, data) is .Some(t) { told.push((t.0, t.1)); rose = rose || t.2 } }
+    let .Some(n) = data.reputations.find_index { r => r.faction == faction } else { return }
+    let r = data.reputations[n]
+    let over = if most is .Some(m) { standing_rank(w.players[i].c.stands(r)) > m } else { false }
+    if !over { if w.add_standing(i, faction, points, most, data) is .Some(t) { rose = rose || t.2 } }
+    let p = wire.Packet.new(SMSG_SET_FACTION_STANDING)
+    p.f32(0.0); p.u8(if rose { 1 } else { 0 }); p.u32(told.len().to_u32() + 1); p.u32(r.list); p.u32(unsigned(w.players[i].c.earned(faction)))
+    for t in told { p.u32(t.0); p.u32(t.1) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    w.players[i].givers_stale = true
+    w.count_quests(i, data)
+}
+
+/// Adds to one standing: its place in the list, what was earned now, and whether the rank rose.
+priv fn World.add_standing(mut w: World, i: u64, faction: u32, points: f32, most: Option<u32>, data: content.Content) -> Option<(u32, u32, bool)> {
+    let .Some(n) = data.reputations.find_index { r => r.faction == faction } else { return .None }
+    let r = data.reputations[n]
+    let c = w.players[i].c
+    let up = if c.standing.find_index({ e => e.faction == faction }) is .Some(k) { c.standing[k].up } else { false }
+    let base = born_with(c, r)
+    let had = base + c.earned(faction)
+    let marks = c.marks_of(r)
+    // Halves go up every other time.
+    let big = std.num.clamp(points, -100000.0, 100000.0)
+    let whole = if up { std.f32.ceil(big).to_i32() } else { big.to_i32() }
+    let now = std.num.clamp(had + whole, LEAST_STANDING, MOST_STANDING)
+    let old = standing_rank(had)
+    if most is .Some(m) && standing_rank(now) > m { now = top_of(m) }
+    let new = standing_rank(now)
+    let sid = w.players[i].sid
+    if marks & SEEN == 0 && (marks & (HIDDEN | NEVER_SEEN) == 0 || marks & SPECIAL != 0) { marks |= SEEN; let p = wire.Packet.new(SMSG_SET_FACTION_VISIBLE); p.u32(r.list); w.send(sid, p) }
+    if new <= HOSTILE && marks & NO_WAR == 0 { marks |= AT_WAR }
+    if old <= HOSTILE && new >= UNFRIENDLY && r.races[0] == 1791 { marks &= ~AT_WAR }
+    w.players[i].c.set_standing(r, now - base, marks, !up)
+    w.players[i].note_regard(r)
+    if new != old { w.report("standing", w.players[i].guid, [.Num(faction.to_f64()), .Num(new.to_f64())]) }
+    .Some((r.list, unsigned(now - base), new > old))
+}
+/// The last point of a rank.
+priv fn top_of(rank: u32) -> i32 { let v = LEAST_STANDING; for n in 0..std.num.min(rank, 7) + 1 { v += REACH_OF[n.to_u64()] }; v - 1 }
+
+// ---- What the client asks
+
+/// Whoever a player looks at closely enough to pick out shows up in the list.
+pub fn World.meet(mut w: World, i: u64, guid: u64, data: content.Content) {
+    let .Some(k) = w.by_guid.lookup(guid) else { return }
+    let .Some(f) = data.factions.lookup(w.creatures[k].faction) else { return }
+    let .Some(n) = data.reputations.find_index { r => r.faction == f.faction } else { return }
+    let r = data.reputations[n]
+    let marks = w.players[i].c.marks_of(r)
+    // Those of the other side never do.
+    if r.races[1] & 1u32 << (w.players[i].c.race - 1) != 0 && signed(r.base[1]) == LEAST_STANDING { return }
+    if marks & SEEN != 0 || marks & (HIDDEN | NEVER_SEEN) != 0 && marks & SPECIAL == 0 { return }
+    w.players[i].mark_faction(r, marks | SEEN)
+    let p = wire.Packet.new(SMSG_SET_FACTION_VISIBLE)
+    p.u32(r.list)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn Player.mark_faction(mut p: Player, r: content.Reputation, marks: u32) {
+    let up = if p.c.standing.find_index({ e => e.faction == r.faction }) is .Some(k) { p.c.standing[k].up } else { false }
+    let n = p.c.earned(r.faction)
+    p.c.set_standing(r, n, marks, up)
+    p.note_regard(r)
+}
+
+/// Messages about factions. False when it is about something else.
+pub fn World.handle_standing(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op != CMSG_SET_FACTION_ATWAR && op != CMSG_SET_FACTION_INACTIVE { return false }
+    let at = r.u32()?
+    let on = r.u8()? != 0
+    let .Some(n) = data.reputations.find_index { f => f.list == at } else { return true }
+    let f = data.reputations[n]
+    let marks = w.players[i].c.marks_of(f)
+    if op == CMSG_SET_FACTION_ATWAR {
+        if marks & (HIDDEN | NEVER_SEEN) != 0 || on && marks & NO_WAR != 0 { return true }
+        w.players[i].mark_faction(f, marks & ~AT_WAR | if on { AT_WAR } else { 0 })
+        w.players[i].givers_stale = true
+    } else {
+        if on && (marks & (HIDDEN | NEVER_SEEN) != 0 || marks & SEEN == 0) { return true }
+        w.players[i].mark_faction(f, marks & ~ASIDE | if on { ASIDE } else { 0 })
+    }
+    true
+}
