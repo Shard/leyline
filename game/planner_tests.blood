@@ -1,0 +1,111 @@
+namespace game
+
+priv const SAYS_NO: u16 = 0x43D
+/// An event as a client writes it, a day from now, with those asked.
+priv fn written(w: World, flags: u32, asked: [(u64, u8, u8)]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Raid"); b.push_byte(0); b.push_str("Bring food."); b.push_byte(0)
+    b.push_byte(0); b.push_byte(0); b.push_u32_le(100); b.push_u32_le(0xFFFF_FFFF)
+    b.push_u32_le(packed_time(w.clock_s() + 86_400)); b.push_u32_le(packed_time(w.clock_s())); b.push_u32_le(flags); b.push_u32_le(asked.len().to_u32())
+    for a in asked { b.push_byte(1); b.push_byte((a.0 & 255).to_u8()); b.push_byte(a.1); b.push_byte(a.2) }
+    b.into_vec()
+}
+priv fn why_not(w: World) -> u32 fails { wire.Short } { let r = last_of(w, SAYS_NO); let _ = r.u32()?; let _ = r.u8()?; let _ = r.text()?; r.u32()? }
+/// Numbers of eight bytes, then any others.
+priv fn wide(ids: [u64], rest: [u8]) -> Vec<u8> { let b = std.bytes.Bytes.new(); for v in ids { b.push_u64_le(v) }; for v in rest { b.push_byte(v) }; b.into_vec() }
+/// To take someone off, whose packed number comes first.
+priv fn off(who: u8, ids: [u64]) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_byte(1); b.push_byte(who); for v in ids { b.push_u64_le(v) }; b.into_vec() }
+
+test "packed dates come back as they went" {
+    for s in [946_684_800u64, 1_798_761_600, 1_798_848_059, 1_709_164_800] { assert unpacked_time(packed_time(s)) == .Some(s - s % 60) }
+    assert unpacked_time(0xFFFF_FFFF).is_none()
+}
+
+test "a player plans something, another is asked, answers, and gets a letter when it is off" {
+    provide { nav.Ways.None } {
+        let c = plain(5000.0)
+        let w = entered(c, 5)
+        joined(mut w, c)
+        w.epoch_s = 1_798_761_600
+        // The other's answer is not the maker's to give, and nobody is asked who isn't there.
+        w.receive(c, 1, 0x42D, written(w, 0, [(2, 1, 2), (9, 0, 0)]))
+        assert w.plans.len() == 1 && w.plans[0].asked.len() == 2 && w.plans[0].asked[1].rank == MAKER && w.plans[0].asked[0].status == ASKED && w.plans[0].asked[0].rank == TRUSTED
+        assert times_sent(w, 0x437) == 1 && times_sent(w, 0x440) == 2 && w.plans[0].at_s == w.clock_s() + 86_400 - w.clock_s() % 60
+        w.receive(c, 2, 0x447, [])
+        let r = last_of(w, 0x448)
+        assert r.u32()? == 1
+        // Not a second one at once.
+        w.receive(c, 1, 0x42D, written(w, 0, []))
+        assert why_not(w)? == NOT_NOW_EITHER && w.plans.len() == 1
+        let asked = w.plans[0].asked[0].id
+        // One answers for oneself only.
+        w.receive(c, 1, 0x432, wide([1, asked], [1, 0, 0, 0]))
+        assert why_not(w)? == NOT_ASKED && w.plans[0].asked[0].status == ASKED
+        w.receive(c, 2, 0x432, wide([1, asked], [1, 0, 0, 0]))
+        assert w.plans[0].asked[0].status == COMES && times_sent(w, 0x43C) == 2 && times_sent(w, 0x4BB) == 1
+        let kept = std.json.encode(w.plans[0])
+        w.receive(c, 1, 0x42F, wide([1, 0], [0, 0, 0, 0]))
+        assert w.plans.is_empty()
+        let .Some(k) = w.player(2) else { assert false; return }
+        assert w.players[k].c.mail.len() == 1 && w.players[k].c.mail[0].subject == "1:Raid" && w.players[k].c.mail[0].kind == FROM_CALENDAR
+        w.restore_plans([std.json.decode<Gathering>(kept)?])
+        assert w.plans.len() == 1 && w.next_plan == 1 && w.next_asked == asked + 1
+        w.delete_character(1, 1)
+        assert w.plans.is_empty()
+    }
+}
+
+test "who isn't trusted with an event changes nothing of it, and who isn't asked sees nothing" {
+    provide { nav.Ways.None } {
+        let c = plain(5000.0)
+        let w = entered(c, 5)
+        joined(mut w, c)
+        w.epoch_s = 1_798_761_600
+        w.receive(c, 1, 0x42D, written(w, 0, [(1, 1, 2)]))
+        assert w.plans.len() == 1
+        w.receive(c, 2, 0x42A, wide([1], []))
+        assert why_not(w)? == NO_SUCH_EVENT
+        w.receive(c, 2, 0x42F, wide([1, 0], [0, 0, 0, 0]))
+        assert why_not(w)? == MAY_NOT && w.plans.len() == 1
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(1); b.push_u64_le(0); b.push_str(w.players[1].c.name); b.push_byte(0); b.push_byte(0); b.push_byte(0)
+        w.receive(c, 1, 0x431, b.clone().into_vec())
+        assert w.plans[0].asked.len() == 2 && times_sent(w, 0x43A) == 2
+        w.receive(c, 1, 0x431, b.into_vec())
+        assert why_not(w)? == ALREADY_ASKED
+        // The maker stays on it; the other may go.
+        let ids = [a.id for a in w.plans[0].asked]
+        w.receive(c, 1, 0x433, off(1, [ids[0], ids[0], 1]))
+        assert why_not(w)? == MAKER_STAYS
+        w.receive(c, 2, 0x433, off(2, [ids[1], ids[1], 1]))
+        assert w.plans[0].asked.len() == 1 && times_sent(w, 0x441) == 1
+        // A guild's needs a guild.
+        w.now_ms += 6000
+        w.receive(c, 1, 0x42D, written(w, FOR_GUILD, []))
+        assert why_not(w)? == IN_NO_GUILD
+    }
+}
+
+test "a guild's event is for all of it, who sign up, and goes when its maker leaves" {
+    provide { nav.Ways.None } {
+        let c = plain(5000.0)
+        let w = entered(c, 5)
+        joined(mut w, c)
+        w.epoch_s = 1_798_761_600
+        assert w.found_guild(0, "Oddities")
+        let g = w.guilds[0].id
+        w.guilds[0].mates.push(Mate { id: 2, rank: 3 })
+        w.players[1].set(P_GUILD, g)
+        w.receive(c, 1, 0x42D, written(w, FOR_GUILD, [(1, 1, 2)]))
+        assert w.plans[0].guild == g && times_sent(w, 0x440) == 2
+        w.receive(c, 2, 0x4BA, wide([1], [0]))
+        assert w.plans[0].asked.len() == 2 && w.plans[0].asked[1].status == SIGNED_UP
+        w.receive(c, 1, 0x42B, body([1, 80, 9]))
+        let r = last_of(w, 0x438)
+        assert r.u32()? == 1 && r.packed()? == 2
+        w.forget_planner(2, .Some(g))
+        assert w.plans[0].asked.len() == 1
+        w.forget_planner(1, .Some(g))
+        assert w.plans.is_empty()
+    }
+}
