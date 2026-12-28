@@ -1,0 +1,450 @@
+/// Walking as a client does it: along a way over the navmesh, one movement message at a time, with
+/// turns, swimming, ledges, jumps and the places that do something when walked into.
+///
+/// Statuses, limits and what a ledge is follow wrath-mcp's `WbManager.cpp` (MIT) and its
+/// `PROTOCOL.md`. Not covered: flying, doors that are shut, ships, vehicles and way round steep hills.
+namespace door
+
+priv const FORWARD: u32 = 1
+priv const FALLING: u32 = 0x1000
+priv const SWIMMING: u32 = 0x20_0000
+priv const BEAT_MS: u64 = 500
+priv const TOLD_MS: u64 = 1000
+/// One walk goes no farther than this.
+priv const FARTHEST: f32 = 250.0
+/// A step higher than this and steeper than the next is a ledge, not a slope.
+priv const LEDGE: f32 = 2.0
+priv const STEEP: f32 = 1.2
+/// Water deeper than this is swum, the body held a little under the surface.
+priv const DEEP: f32 = 1.52
+priv const HOLD: f32 = 1.6
+priv const GRAVITY: f32 = 19.29110527
+priv const TERMINAL: f32 = 60.148003
+priv const LEAP: f32 = 7.955547
+
+/// The air between a ledge and its foot, or a jump: where it began and will end.
+@derive(Copy)
+priv struct Arc { from: engine.Vec3, to: engine.Vec3, began_ms: u64, took_ms: u64, up: f32, speed: f32, jump: bool }
+
+pub struct Walk {
+    pub active: bool = false
+    /// The client was told it can't move.
+    pub rooted: bool = false
+    id: u64 = 0
+    points: Vec<engine.Vec3> = []
+    /// The point it is on its way to.
+    leg: u64 = 1
+    at: engine.Vec3 = engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Its height as sent, which over water isn't the way's.
+    z: f32 = 0.0
+    o: f32 = 0.0
+    swims: bool = false
+    /// Straight lines under water: up to this point and from that one on.
+    rise: u64 = 0
+    dive: u64 = 0xFFFF_FFFF
+    length: f32 = 0.0
+    eta_ms: u64 = 0
+    last_ms: u64 = 0
+    beat_ms: u64 = 0
+    told_ms: u64 = 0
+    want: engine.Vec3 = engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Places near the way that do something, and which of them it is in.
+    near: Vec<u32> = []
+    inside: Vec<u32> = []
+    arc: Option<Arc> = .None
+}
+
+priv fn turn(a: engine.Vec3, b: engine.Vec3) -> f32 { let o = std.f32.atan2(b.y - a.y, b.x - a.x); if o < 0.0 { o + 6.2831855 } else { o } }
+priv fn flat(a: engine.Vec3, b: engine.Vec3) -> f32 { let x = a.x - b.x; let y = a.y - b.y; std.f32.sqrt(x * x + y * y) }
+priv fn between(a: engine.Vec3, b: engine.Vec3, f: f32) -> engine.Vec3 { engine.Vec3 { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f } }
+/// The middle of a body that stands there.
+priv fn above(p: engine.Vec3) -> engine.Vec3 { engine.Vec3 { x: p.x, y: p.y, z: p.z + 1.0 } }
+priv fn is_ledge(a: engine.Vec3, b: engine.Vec3) -> bool { let up = std.f32.abs(b.z - a.z); up > LEDGE && up > STEEP * flat(a, b) }
+priv fn point(mut j: std.json.Writer, name: str, p: engine.Vec3) { place(mut j, name, p.x, p.y, p.z, .None) }
+
+/// The surface over a point where one has to swim.
+priv fn deep(g: ground.Ground, map: u32, p: engine.Vec3) -> Option<f32> {
+    let .Some(level) = g.water(map, p.x, p.y) else { return .None }
+    // On a pier or a bridge over it.
+    if p.z > level + 1.0 { return .None }
+    let bed = g.height(map, p.x, p.y) ?? level - 100.0
+    // In a cave under the bed.
+    if p.z < bed - 3.0 || level - bed <= DEEP { return .None }
+    .Some(level)
+}
+
+/// How long a fall of `down` yards takes.
+priv fn fall_ms(down: f32) -> u64 {
+    let quick = TERMINAL * TERMINAL / (2.0 * GRAVITY)
+    let s = if down <= quick { std.f32.sqrt(2.0 * std.num.max(down, 0.0) / GRAVITY) } else { TERMINAL / GRAVITY + (down - quick) / TERMINAL }
+    (s * 1000.0).to_u64()
+}
+
+/// Sends one movement message as this player's client.
+priv fn Door.send_move(mut d: Door, k: u64, mut w: game.World, data: content.Content, op: u32, flags: u32, at: engine.Vec3, o: f32, air: Option<(u32, f32, f32)>) {
+    let p = wire.Packet.new(op.to_u16())
+    p.packed(d.agents[k].guid)
+    let m = game.Movement.at(content.Place { map: 0, x: at.x, y: at.y, z: at.z, o: o })
+    m.flags = flags; m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+    if air is .Some(a) { m.fall_ms = a.0; m.jump = [-a.1, std.f32.sin(o), std.f32.cos(o), a.2] }
+    m.write(mut p.body)
+    w.receive(data, d.agents[k].sid, op, p.body.view_of().to_vec())
+}
+
+/// Ends a walk with its verdict, and says nothing to the world.
+pub fn Door.end_walk(mut d: Door, k: u64, status: str, w: game.World) { d.finish(k, status, w, { _j => () }) }
+
+priv fn Door.finish(mut d: Door, k: u64, status: str, w: game.World, more: (mut std.json.Writer) -> ()) {
+    d.agents[k].walk.arc = .None
+    if !d.agents[k].walk.active { return }
+    d.agents[k].walk.active = false
+    let j = opening(d.agents[k].seq, "WB_MOVE_RESULT", 0xFF01, wall_ms(w))
+    let a = d.agents[k].walk
+    j.field_u64("moveId", a.id); j.field_str("status", status)
+    let gone = status == "transferred" || status == "teleported"
+    let spot = engine.Vec3 { x: a.at.x, y: a.at.y, z: a.z }
+    let o = a.o
+    if !gone && w.player_of(d.agents[k].sid) is .Some(i) { spot = w.players[i].at(); o = w.players[i].move_.o }
+    place(mut j, "pos", spot.x, spot.y, spot.z, .Some(o))
+    number(mut j, "pathLength", a.length); j.field_u64("etaMs", a.eta_ms)
+    if !gone { j.field_bool("swimming", a.swims) }
+    more(mut j)
+    d.post(k, move j)
+}
+
+/// Refuses a walk that never began.
+priv fn Door.refuse(mut d: Door, k: u64, i: u64, status: str, w: game.World, more: (mut std.json.Writer) -> ()) -> Reply {
+    let id = d.agents[k].walk.id
+    let j = opening(d.agents[k].seq, "WB_MOVE_RESULT", 0xFF01, wall_ms(w))
+    let m = w.players[i].move_
+    j.field_u64("moveId", id); j.field_str("status", status); place(mut j, "pos", m.x, m.y, m.z, .Some(m.o)); j.field_bool("swimming", m.flags & SWIMMING != 0)
+    more(mut j)
+    d.post(k, move j)
+    let r = good()
+    r.field_str("action", "move_to"); r.field_u64("moveId", id)
+    done(move r)
+}
+
+/// Why this player can't move by itself, if it can't.
+priv fn held_by(w: game.World, i: u64, rooted: bool) -> Option<str> {
+    if w.players[i].fields[59] & 0x4_0000 != 0 { return .Some("stunned") }
+    if rooted { .Some("rooted") } else { .None }
+}
+
+/// Stops a walk where it is.
+priv fn Door.halt(mut d: Door, k: u64, mut w: game.World, data: content.Content, status: str) {
+    if !d.agents[k].walk.active { return }
+    let a = d.agents[k].walk
+    let spot = engine.Vec3 { x: a.at.x, y: a.at.y, z: a.z }
+    let flags = if a.swims { SWIMMING } else { 0u32 }
+    let o = a.o
+    d.send_move(k, mut w, data, 0x0B7, flags, spot, o, .None)
+    d.end_walk(k, status, w)
+}
+
+priv fn bad_axis(f: Fact, names: [str]) -> Option<str> { for n in names { if !f.has(n) { continue }; let v = f.num(n); if !(v >= -100000.0 && v <= 100000.0) || f.doc.root().get(n) is .Some(x) && x.as_f64().is_none() { return .Some(n.clone()) } }; .None }
+
+pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, data: content.Content) -> Reply needs { nav.Ways } {
+    for n in ["x", "y", "z"] { if !f.has(n) { return lacks("move_to", "missing_position", n) } }
+    if bad_axis(f, ["x", "y", "z"]) is .Some(n) { return lacks("move_to", "invalid_position", n) }
+    let want = engine.Vec3 { x: f.num("x").to_f32(), y: f.num("y").to_f32(), z: f.num("z").to_f32() }
+    let force = f.yes("force")
+    let map = w.players[i].c.map
+    let held = held_by(w, i, d.agents[k].walk.rooted)
+    // One that starts anew ends the one before.
+    if d.agents[k].walk.active { d.halt(k, mut w, data, if held is .Some(h) { h } else { "superseded" }) }
+    d.next_move += 1
+    d.agents[k].walk.id = d.next_move
+    if held is .Some(h) { return d.refuse(k, i, h, w, { _j => () }) }
+    if d.agents[k].walk.arc.is_some() { return d.refuse(k, i, "falling", w, { _j => () }) }
+    if f.yes("fly") { return d.refuse(k, i, "cannot_fly", w, { _j => () }) }
+    if w.players[i].ride.is_some() { return d.refuse(k, i, "interrupted", w, { _j => () }) }
+    let from = w.players[i].at()
+    if flat(from, want) > FARTHEST { return d.refuse(k, i, "too_far", w, { _j => () }) }
+    if !w.ground.has_mesh(map) && !w.ground.has_mesh(ground.land(map)) { return d.refuse(k, i, "no_mesh", w, { _j => () }) }
+
+    let goal = want
+    if !f.text("guid").is_empty() && deep(w.ground, map, want).is_none() && w.ground.floor(map, want) is .Some(h) && std.f32.abs(h - want.z) < 50.0 { goal.z = h }
+    let swims = w.players[i].move_.flags & SWIMMING != 0
+    let here = deep(w.ground, map, from)
+    let there = deep(w.ground, map, want)
+    let under = there is .Some(level) && want.z < level - HOLD - 1.0
+    let low = here is .Some(level) && from.z < level - HOLD - 1.0
+    let points: Vec<engine.Vec3> = []
+    let rise: u64 = 0
+    let dive: u64 = 0xFFFF_FFFF
+    let whole = true
+    if (under || low) && here.is_some() && there.is_some() && w.ground.sees(map, above(from), above(want)) {
+        // Through open water, straight there.
+        if there is .Some(level) && want.z > level - HOLD { goal.z = level - HOLD }
+        points = [from, goal]
+        dive = 1
+    } else {
+        let start = from
+        if low && here is .Some(level) { start.z = level; rise = 1 }
+        let end = goal
+        if under && there is .Some(level) { end.z = level }
+        let p = w.ground.plan(map, start, end)
+        if p.points.is_empty() {
+            // Which of the two ends is it that lies nowhere?
+            if w.ground.plan(map, start, start).points.is_empty() { return d.refuse(k, i, "start_off_mesh", w, { _j => () }) }
+            return d.refuse(k, i, "target_off_mesh", w, { j => j.field_null("nearest") })
+        }
+        whole = p.whole
+        if rise == 1 { points.push(from) }
+        for q in p.points { points.push(q) }
+        if under { dive = points.len(); points.push(goal) }
+    }
+    let last = points[points.len() - 1]
+    // As near as the mesh comes will do when that is near enough.
+    if !whole && ground.apart(last, goal) > 4.0 { return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", last) }) }
+    let length: f32 = 0.0
+    let ms: f32 = 0.0
+    let run = w.players[i].speeds()[1]
+    for n in 1..points.len() {
+        let a = points[n - 1]
+        let b = points[n]
+        let wet = deep(w.ground, map, between(a, b, 0.5)).is_some()
+        let far = ground.apart(a, b)
+        length += far
+        if !wet && n > rise && n < dive && is_ledge(a, b) && deep(w.ground, map, a).is_none() {
+            let up = b.z - a.z
+            if up > 0.0 { return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", a); number(mut j, "dz", up); point(mut j, "target", want) }) }
+            if !force { return d.refuse(k, i, "drop", w, { j => point(mut j, "reachedPos", a); number(mut j, "dz", up); point(mut j, "target", want) }) }
+            ms += std.num.max(fall_ms(-up).to_f32(), flat(a, b) / run * 1000.0)
+        } else { ms += far / (if wet { game.SPEEDS[3] } else { run }) * 1000.0 }
+    }
+    let near: Vec<u32> = []
+    let inside: Vec<u32> = []
+    for t in data.places.triggers.keys_view() {
+        let .Some(g) = data.places.triggers.get_view(t) else { continue }
+        if g.place.map != ground.land(map) || !points.any({ p => game.near(p.x, p.y, g.place.x, g.place.y, 40.0 + g.radius + g.size[0] + g.size[1]) }) { continue }
+        near.push(t)
+        if g.holds(ground.land(map), from.x, from.y, from.z, 0.0) { inside.push(t) }
+    }
+    let o = turn(from, points[1])
+    if flat(from, points[1]) < 0.01 { o = w.players[i].move_.o }
+    let a = Walk {
+        active: true, rooted: false, id: d.next_move, at: from, z: from.z, o: o, swims: swims, rise: rise, dive: dive, length: length, eta_ms: ms.to_u64(), last_ms: w.now_ms, beat_ms: w.now_ms, told_ms: w.now_ms
+        want: want, near: move near, inside: move inside, points: move points
+    }
+    d.agents[k].walk = a
+    if w.players[i].c.ghost || w.players[i].fields[74] & 255 != 0 { w.receive(data, d.agents[k].sid, 0x101, [0, 0, 0, 0]) }
+    // It stands with its feet in deep water already, or no longer does.
+    let wet = here.is_some()
+    if wet != swims { d.agents[k].walk.swims = wet; d.send_move(k, mut w, data, if wet { 0x0CA } else { 0x0CB }, if wet { SWIMMING } else { 0 }, from, o, .None) }
+    d.send_move(k, mut w, data, 0x0B5, FORWARD | if wet { SWIMMING } else { 0 }, from, o, .None)
+    let r = good()
+    r.field_str("action", "move_to"); r.field_u64("moveId", d.next_move); number(mut r, "pathLength", length); r.field_u64("etaMs", ms.to_u64())
+    done(move r)
+}
+
+/// Takes a walk or a jump as far as the time since the last step allows.
+pub fn Door.step_walk(mut d: Door, k: u64, mut w: game.World, data: content.Content) {
+    let sid = d.agents[k].sid
+    if d.agents[k].walk.arc is .Some(arc) && arc.jump { d.step_jump(k, arc, mut w, data); return }
+    if !d.agents[k].walk.active { return }
+    let .Some(i) = w.player_of(sid) else { return }
+    if held_by(w, i, d.agents[k].walk.rooted) is .Some(h) { d.halt(k, mut w, data, h); return }
+    if !w.players[i].is_alive() && !w.players[i].c.ghost || w.players[i].ride.is_some() { d.halt(k, mut w, data, "interrupted"); return }
+    let map = w.players[i].c.map
+    let run = w.players[i].speeds()[1]
+    let now = w.now_ms
+    let left_ms = std.num.min(now - d.agents[k].walk.last_ms, 250)
+    d.agents[k].walk.last_ms = now
+    if d.agents[k].walk.arc is .Some(arc) {
+        if now < arc.began_ms + arc.took_ms { return }
+        // Down it comes, into water or onto the ground.
+        d.agents[k].walk.arc = .None
+        d.agents[k].walk.at = arc.to; d.agents[k].walk.z = arc.to.z; d.agents[k].walk.leg += 1; d.agents[k].walk.beat_ms = now
+        let o = d.agents[k].walk.o
+        if deep(w.ground, map, arc.to) is .Some(level) {
+            d.agents[k].walk.swims = true; d.agents[k].walk.z = level - HOLD
+            d.send_move(k, mut w, data, 0x0CA, FORWARD | SWIMMING, engine.Vec3 { x: arc.to.x, y: arc.to.y, z: level - HOLD }, o, .None)
+        } else { d.send_move(k, mut w, data, 0x0C9, FORWARD, arc.to, o, .Some((arc.took_ms.to_u32(), 0.0, run))) }
+        if !w.players[i].is_alive() && !w.players[i].c.ghost { d.halt(k, mut w, data, "interrupted"); return }
+        left_ms = 0
+    }
+    let s = left_ms.to_f32() / 1000.0
+    let over = false
+    while !over {
+        let n = d.agents[k].walk.leg
+        if n >= d.agents[k].walk.points.len() { over = true; break }
+        let at = d.agents[k].walk.at
+        let to = d.agents[k].walk.points[n]
+        let line = n <= d.agents[k].walk.rise || n >= d.agents[k].walk.dive
+        let speed = if d.agents[k].walk.swims { game.SPEEDS[3] } else { run }
+        if !line && !d.agents[k].walk.swims && is_ledge(d.agents[k].walk.points[n - 1], to) && to.z < at.z && deep(w.ground, map, at).is_none() {
+            // Off the edge: one last message there, then nothing until the foot.
+            let o = turn(at, to)
+            d.agents[k].walk.o = o
+            d.send_move(k, mut w, data, 0x0EE, FORWARD, at, o, .None)
+            let took = std.num.max(fall_ms(at.z - to.z), (flat(at, to) / run * 1000.0).to_u64())
+            d.agents[k].walk.arc = .Some(Arc { from: at, to: to, began_ms: now, took_ms: took, up: 0.0, speed: run, jump: false })
+            return
+        }
+        let far = ground.apart(at, to)
+        let step = speed * s
+        if step < far { d.agents[k].walk.at = between(at, to, step / far); s = 0.0 } else { d.agents[k].walk.at = to; s -= far / speed; d.agents[k].walk.leg = n + 1 }
+        // How high the body is: held in deep water, else on the ground.
+        let p = d.agents[k].walk.at
+        let level = deep(w.ground, map, p)
+        let wet = level.is_some()
+        if line { d.agents[k].walk.z = p.z } else if level is .Some(l) { d.agents[k].walk.z = l - HOLD } else {
+            d.agents[k].walk.z = if w.ground.height(map, p.x, p.y) is .Some(h) && std.f32.abs(h - p.z) < 1.0 { h } else { p.z }
+        }
+        let body = engine.Vec3 { x: p.x, y: p.y, z: d.agents[k].walk.z }
+        if wet != d.agents[k].walk.swims {
+            d.agents[k].walk.swims = wet; d.agents[k].walk.beat_ms = now
+            let o = d.agents[k].walk.o
+            d.send_move(k, mut w, data, if wet { 0x0CA } else { 0x0CB }, FORWARD | if wet { SWIMMING } else { 0 }, body, o, .None)
+        }
+        let next = d.agents[k].walk.leg
+        if step >= far && next < d.agents[k].walk.points.len() {
+            let on = d.agents[k].walk.points[next]
+            let o = turn(p, on)
+            let off = std.f32.abs(o - d.agents[k].walk.o)
+            if flat(p, on) > 0.01 && off > 0.05 && off < 6.2331855 {
+                d.agents[k].walk.o = o; d.agents[k].walk.beat_ms = now
+                d.send_move(k, mut w, data, 0x0DA, FORWARD | if d.agents[k].walk.swims { SWIMMING } else { 0 }, body, o, .None)
+            }
+        }
+        if d.touch(k, body, mut w, data) { return }
+        if s <= 0.0 { break }
+    }
+    let body = engine.Vec3 { x: d.agents[k].walk.at.x, y: d.agents[k].walk.at.y, z: d.agents[k].walk.z }
+    if over || d.agents[k].walk.leg >= d.agents[k].walk.points.len() {
+        let flags = if d.agents[k].walk.swims { SWIMMING } else { 0u32 }
+        let o = d.agents[k].walk.o
+        d.send_move(k, mut w, data, 0x0B7, flags, body, o, .None)
+        let off = flags == 0 && std.f32.abs(body.z - d.agents[k].walk.want.z) > 1.0
+        d.finish(k, "arrived", w, { j => if off { number(mut j, "meshZ", body.z) } })
+        return
+    }
+    if now >= d.agents[k].walk.beat_ms + BEAT_MS {
+        d.agents[k].walk.beat_ms = now
+        let o = d.agents[k].walk.o
+        d.send_move(k, mut w, data, 0x0EE, FORWARD | if d.agents[k].walk.swims { SWIMMING } else { 0 }, body, o, .None)
+    }
+    if now >= d.agents[k].walk.told_ms + TOLD_MS {
+        d.agents[k].walk.told_ms = now
+        let a = d.agents[k].walk
+        let id = a.id
+        let o = a.o
+        let length = a.length
+        let eta = a.eta_ms
+        d.emit(k, "WB_MOVE_PROGRESS", 0xFF02, wall_ms(w), { j => j.field_u64("moveId", id); place(mut j, "pos", body.x, body.y, body.z, .Some(o)); number(mut j, "pathLength", length); j.field_u64("etaMs", eta) })
+    }
+}
+
+/// Tells the world of places it walked into. True when that took it away.
+priv fn Door.touch(mut d: Door, k: u64, at: engine.Vec3, mut w: game.World, data: content.Content) -> bool {
+    let sid = d.agents[k].sid
+    let .Some(i) = w.player_of(sid) else { return true }
+    let map = ground.land(w.players[i].c.map)
+    let near = d.agents[k].walk.near.clone()
+    for t in near {
+        let .Some(g) = data.places.triggers.get_view(t) else { continue }
+        let there = g.holds(map, at.x, at.y, at.z, 0.0)
+        let was = d.agents[k].walk.inside.contains(t)
+        if was && !there { d.agents[k].walk.inside.retain { x => x != t } }
+        if !there || was { continue }
+        d.agents[k].walk.inside.push(t)
+        let o = d.agents[k].walk.o
+        let id = d.agents[k].walk.id
+        d.send_move(k, mut w, data, 0x0EE, FORWARD | if d.agents[k].walk.swims { SWIMMING } else { 0 }, at, o, .None)
+        d.agents[k].walk.beat_ms = w.now_ms
+        d.emit(k, "WB_AREATRIGGER", 0xFF04, wall_ms(w), { j => j.field_u64("triggerId", t.to_u64()); j.field_u64("moveId", id); place(mut j, "pos", at.x, at.y, at.z, .Some(o)) })
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(t)
+        w.receive(data, sid, 0x0B4, b.into_vec())
+        d.drain(mut w, data)
+        if !d.agents[k].walk.active { return true }
+        let .Some(now) = w.player_of(sid) else { return true }
+        if ground.land(w.players[now].c.map) != map { d.end_walk(k, "transferred", w); return true }
+    }
+    false
+}
+
+// ---- Standing, turning and jumping
+
+pub fn Door.stop(mut d: Door, k: u64, i: u64, mut w: game.World, data: content.Content) -> Reply {
+    if d.agents[k].walk.arc.is_some() { return fine("stop") }
+    if d.agents[k].walk.active { d.halt(k, mut w, data, if held_by(w, i, d.agents[k].walk.rooted) is .Some(h) { h } else { "stopped" }) } else {
+        let m = w.players[i].move_
+        d.send_move(k, mut w, data, 0x0B7, m.flags & SWIMMING, w.players[i].at(), m.o, .None)
+    }
+    fine("stop")
+}
+
+pub fn Door.face(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, data: content.Content) -> Reply {
+    let to = f.has("x") && f.has("y")
+    if !f.has("orientation") && !to { return lacks("face", "missing_face_target", "orientation or x,y") }
+    if bad_axis(f, ["orientation", "x", "y"]) is .Some(n) { return lacks("face", "invalid_position", n) }
+    if w.players[i].fields[59] & 0x4_0000 != 0 { return no(409, "stunned") }
+    if d.agents[k].walk.arc.is_some() { return no(409, "falling") }
+    if d.agents[k].walk.active { return no(409, "moving") }
+    let at = w.players[i].at()
+    let o = if f.has("orientation") { let v = f.num("orientation"); (v - std.f64.floor(v / 6.283185307179586) * 6.283185307179586).to_f32() } else { turn(at, engine.Vec3 { x: f.num("x").to_f32(), y: f.num("y").to_f32(), z: 0.0 }) }
+    let flags = w.players[i].move_.flags & SWIMMING
+    d.send_move(k, mut w, data, 0x0DA, flags, at, o, .None)
+    let j = good()
+    j.field_str("action", "face"); number(mut j, "orientation", o)
+    done(move j)
+}
+
+pub fn Door.jump(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, data: content.Content) -> Reply {
+    if d.agents[k].walk.arc.is_some() { return no(409, "falling") }
+    if w.players[i].ride.is_some() { return no(409, "in_flight") }
+    if held_by(w, i, d.agents[k].walk.rooted) is .Some(h) { return no(409, h) }
+    if d.agents[k].walk.active { return no(409, "moving") }
+    let map = w.players[i].c.map
+    let at = w.players[i].at()
+    if w.players[i].move_.flags & SWIMMING != 0 || deep(w.ground, map, at).is_some() { return no(409, "swimming") }
+    let o = w.players[i].move_.o
+    let speed = if f.yes("forward") { w.players[i].speeds()[1] } else { 0.0f32 }
+    // Follow it through the air until it is on or under something.
+    let to = at
+    let took: u64 = 0
+    let last = at
+    for n in 1..80u64 {
+        let t = n.to_f32() * 0.05
+        let p = engine.Vec3 { x: at.x + std.f32.cos(o) * speed * t, y: at.y + std.f32.sin(o) * speed * t, z: at.z + LEAP * t - GRAVITY * t * t / 2.0 }
+        // A wall takes the speed away, but not the fall.
+        if speed > 0.0 && !w.ground.sees(map, above(last), above(p)) { p.x = last.x; p.y = last.y }
+        last = p
+        let floor = w.ground.floor(map, engine.Vec3 { x: p.x, y: p.y, z: std.num.max(p.z, at.z) }) ?? at.z
+        took = n * 50
+        to = p
+        if t > LEAP / GRAVITY && p.z <= floor { to.z = floor; break }
+    }
+    d.agents[k].walk.arc = .Some(Arc { from: at, to: to, began_ms: w.now_ms, took_ms: took, up: LEAP, speed: speed, jump: true })
+    d.agents[k].walk.o = o; d.agents[k].walk.beat_ms = w.now_ms
+    d.send_move(k, mut w, data, 0x0BB, FALLING | if speed > 0.0 { FORWARD } else { 0 }, at, o, .Some((0, LEAP, speed)))
+    let j = good()
+    j.field_str("action", "jump"); j.field_u64("etaMs", took)
+    done(move j)
+}
+
+priv fn Door.step_jump(mut d: Door, k: u64, a: Arc, mut w: game.World, data: content.Content) {
+    let .Some(i) = w.player_of(d.agents[k].sid) else { return }
+    let t = w.now_ms - a.began_ms
+    let o = d.agents[k].walk.o
+    let forward = if a.speed > 0.0 { FORWARD } else { 0u32 }
+    if t < a.took_ms {
+        if w.now_ms < d.agents[k].walk.beat_ms + BEAT_MS { return }
+        d.agents[k].walk.beat_ms = w.now_ms
+        let s = t.to_f32() / 1000.0
+        let p = between(a.from, a.to, t.to_f32() / a.took_ms.to_f32())
+        p.z = a.from.z + a.up * s - GRAVITY * s * s / 2.0
+        d.send_move(k, mut w, data, 0x0EE, FALLING | forward, p, o, .Some((t.to_u32(), a.up, a.speed)))
+        return
+    }
+    d.agents[k].walk.arc = .None
+    let wet = deep(w.ground, w.players[i].c.map, a.to)
+    let to = a.to
+    if wet is .Some(level) { to.z = level - HOLD }
+    d.send_move(k, mut w, data, if wet.is_some() { 0x0CA } else { 0x0C9 }, if wet.is_some() { SWIMMING } else { 0 }, to, o, .Some((a.took_ms.to_u32(), 0.0, 0.0)))
+    let op = if wet.is_some() { "MSG_MOVE_START_SWIM" } else { "MSG_MOVE_FALL_LAND" }
+    d.emit(k, "WB_SELF_MOVE", 0xFF09, wall_ms(w), { j => j.field_str("opcode", op); j.field_str("cause", "jump"); place(mut j, "pos", to.x, to.y, to.z, .Some(o)); number(mut j, "fromZ", a.from.z) })
+}
