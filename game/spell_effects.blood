@@ -162,7 +162,7 @@ pub fn deeds(spells: content.Spells, sp: content.Spell, effects: u32, jump: u32,
         match e.kind {
             content.EFFECT_SCHOOL_DAMAGE | content.EFFECT_HEALTH_LEECH => {
                 if !v.alive { continue }
-                if e.kind == content.EFFECT_HEALTH_LEECH { leech = .Some(e.multiplier) } else { amount = std.num.max(value + from_attack_power(sp, value, c), 0).to_u32() }
+                if e.kind == content.EFFECT_HEALTH_LEECH { leech = .Some(e.multiplier) } else { amount = std.num.max(value + school_extra(spells, sp, i, value, c, ca, v, va, mut rng), 0).to_u32() }
                 let d = damage_taken(spells, sp, damage_done(spells, sp, i, amount, c, ca, v, va, .Blow), c, va, .Blow, 1)
                 damage += (d.to_f32() * fades).to_u32()
                 hurts = true
@@ -178,8 +178,8 @@ pub fn deeds(spells: content.Spells, sp: content.Spell, effects: u32, jump: u32,
             },
             content.EFFECT_HEAL | content.EFFECT_HEAL_PCT | content.EFFECT_HEAL_MECHANICAL => {
                 if !v.alive || value < 0 { continue }
-                let whole = if e.kind == content.EFFECT_HEAL_PCT { (v.max_health.to_u64() * amount.to_u64() / 100).to_u32() } else { amount }
-                let h = healing_taken(spells, sp, healing_done(spells, sp, i, whole, c, ca, .Blow), c, va, .Blow, 1)
+                let whole = if e.kind == content.EFFECT_HEAL_PCT { (v.max_health.to_u64() * amount.to_u64() / 100).to_u32() } else { std.num.max(heal_worth(spells, sp, value, c, v), 0).to_u32() }
+                let h = (healing_taken(spells, sp, healing_done(spells, sp, i, whole, c, ca, .Blow), c, va, .Blow, 1).to_f32() * class_heals(spells, sp, c, ca, v, va)).to_u32()
                 healing += (h.to_f32() * fades).to_u32()
                 heals = true
             },
@@ -187,7 +187,7 @@ pub fn deeds(spells: content.Spells, sp: content.Spell, effects: u32, jump: u32,
             content.EFFECT_ENERGIZE | content.EFFECT_ENERGIZE_PCT => {
                 let p = e.misc.to_u32()
                 if !v.alive || value < 0 || p > POWER_RUNIC || v.max_power[p.to_u64()] == 0 || v.is_player && v.uses != p { continue }
-                list.push(.Energize(p, if e.kind == content.EFFECT_ENERGIZE_PCT { (v.max_power[p.to_u64()].to_u64() * amount.to_u64() / 100).to_u32() } else { amount }))
+                list.push(.Energize(p, if e.kind == content.EFFECT_ENERGIZE_PCT { (v.max_power[p.to_u64()].to_u64() * amount.to_u64() / 100).to_u32() } else { energy_worth(sp, amount, v, v.level) }))
             },
             content.EFFECT_POWER_DRAIN | content.EFFECT_POWER_BURN => {
                 let p = e.misc.to_u32()
@@ -217,11 +217,11 @@ pub fn deeds(spells: content.Spells, sp: content.Spell, effects: u32, jump: u32,
         }
     }
     if hurts {
-        let h = harm(sp, which, damage, c, ca, v, va, .Blow, mut rng)
+        let h = harm(spells, sp, which, damage, c, ca, v, va, .Blow, mut rng)
         list.push(if leech is .Some(rate) { .Leech(h, rate) } else { .Harm(h) })
     }
     if heals {
-        let crit = is_crit(crit_chance(sp, c, ca, v, va), mut rng)
+        let crit = is_crit(crit_chance(spells, sp, c, ca, v, va), mut rng)
         list.push(.Heal(if crit { crit_healing(sp, healing, ca, v) } else { healing }, crit))
     }
     list
@@ -237,18 +237,8 @@ priv fn jumped(sp: content.Spell, i: u64, jump: u32, ca: Auras) -> f32 {
     f
 }
 
-/// Attack power in abilities whose share of it no table holds: a rogue's first finisher, a warrior's
-/// blow after a kill.
-priv fn from_attack_power(sp: content.Spell, value: i32, c: Actor) -> i32 {
-    let ap = c.main.attack_power.to_f32()
-    if sp.family == content.FAMILY_ROGUE && sp.family_flags[1] & 8 == 0 && sp.family_flags[0] & 0x2_0000 != 0 && c.is_player { return (ap * c.combo.to_f32() * 0.07).to_i32() }
-    // Its value is the share in percent, not an amount.
-    if sp.family == content.FAMILY_WARRIOR && sp.family_flags[1] & 0x100 != 0 { return (ap * value.to_f32() / 100.0).to_i32() - value }
-    0
-}
-
 /// Damage for power that was burnt.
-pub fn burnt(sp: content.Spell, points: u32, rate: f32, c: Actor, ca: Auras, v: Actor, va: Auras, mut rng: engine.Rng) -> Harm { harm(sp, 0, (points.to_f32() * rate).to_u32(), c, ca, v, va, .Blow, mut rng) }
+pub fn burnt(spells: content.Spells, sp: content.Spell, points: u32, rate: f32, c: Actor, ca: Auras, v: Actor, va: Auras, mut rng: engine.Rng) -> Harm { harm(spells, sp, 0, (points.to_f32() * rate).to_u32(), c, ca, v, va, .Blow, mut rng) }
 
 /// Health the caster gets back for damage it dealt through a leech.
 pub fn leeched(spells: content.Spells, sp: content.Spell, i: u64, dealt: u32, rate: f32, c: Actor, ca: Auras, pace: Pace) -> u32 {
@@ -263,10 +253,11 @@ pub fn aura_plan(spells: content.Spells, sp: content.Spell, effects: u32, c: Act
         let e = sp.effects[i]
         if effects >> i.to_u32() & 1 == 0 || !e.is_aura() { continue }
         let n = effect_value(spells, sp, i, c, ca, mut rng)
+        n += aura_extra(spells, sp, i, n, c, ca, v)
         let up = std.num.max(n, 0).to_u32()
         amounts[i] = match e.aura {
             content.AURA_MOD_CONFUSE | content.AURA_MOD_FEAR | content.AURA_MOD_STUN | content.AURA_MOD_ROOT | content.AURA_TRANSFORM => if breaks { (c.crowd_health.to_f32() / 4.75).to_i32() } else { n }
-            content.AURA_PERIODIC_DAMAGE | content.AURA_PERIODIC_LEECH => damage_done(spells, sp, i, up + bled(sp, i, c, ca), c, ca, v, va, .Tick).to_i32()
+            content.AURA_PERIODIC_DAMAGE | content.AURA_PERIODIC_LEECH => damage_done(spells, sp, i, up, c, ca, v, va, .Tick).to_i32()
             content.AURA_PERIODIC_HEAL => healing_done(spells, sp, i, up, c, ca, .Tick).to_i32()
             content.AURA_DAMAGE_SHIELD => damage_done(spells, sp, i, up, c, ca, v, va, .Blow).to_i32()
             _ => n
@@ -278,11 +269,6 @@ pub fn aura_plan(spells: content.Spells, sp: content.Spell, effects: u32, c: Act
         amounts: amounts, effects: effects, max_ms: max, charges: std.num.max(ca.tuned_int(sp, content.SPELLMOD_CHARGES, sp.charges.to_i32()), 0).to_u32(), haste: if quick { ca.cast_time() } else { 1.0 }
         caster: c.guid, caster_level: c.level, item: item, by_friend: !hostile && c.guid != v.guid
     }
-}
-/// A warrior's bleeding wound takes a fifth of a weapon's blow each tick.
-priv fn bled(sp: content.Spell, i: u64, c: Actor, ca: Auras) -> u32 {
-    if sp.family != content.FAMILY_WARRIOR || sp.family_flags[0] & 0x20 == 0 || i != 0 { return 0 }
-    ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, (c.main.min + c.main.max) / 2.0 * 0.2).to_u32()
 }
 
 /// What one tick of an aura on `v` does; `k` is the part, from `AuraEvent.Tick`. `c` is whoever cast
@@ -298,13 +284,13 @@ pub fn tick(spells: content.Spells, x: Aura, k: u64, c: Actor, ca: Auras, v: Act
         content.AURA_PERIODIC_DAMAGE | content.AURA_PERIODIC_DAMAGE_PERCENT | content.AURA_PERIODIC_LEECH => {
             if is_immune_to_school(sp, va, v) { return [] }
             let d = if p.kind == content.AURA_PERIODIC_DAMAGE_PERCENT { std.f32.ceil(v.max_health.to_f32() * up.to_f32() / 100.0).to_u32() } else { damage_taken(spells, sp, up, c, va, .Tick, stacks) }
-            let h = harm(sp, k, d, c, ca, v, va, .Tick, mut rng)
+            let h = harm(spells, sp, k, d, c, ca, v, va, .Tick, mut rng)
             [if p.kind == content.AURA_PERIODIC_LEECH { .Leech(h, p.rate) } else { .Harm(h) }]
         },
         content.AURA_PERIODIC_HEAL | content.AURA_OBS_MOD_HEALTH => {
             if x.max_ms < 0 && v.health >= v.max_health { return [] }
             let h = if p.kind == content.AURA_OBS_MOD_HEALTH { share(v.max_health, up) } else { healing_taken(spells, sp, (up.to_f32() * ca.times(content.AURA_MOD_HEALING_DONE_PERCENT)).to_u32(), c, va, .Tick, stacks) }
-            let crit = p.kind == content.AURA_PERIODIC_HEAL && ca.sum(content.AURA_ABILITY_PERIODIC_CRIT, { y, q => y.touches(q, sp) }) != 0 && is_crit(crit_chance(sp, c, ca, v, va), mut rng)
+            let crit = p.kind == content.AURA_PERIODIC_HEAL && ca.sum(content.AURA_ABILITY_PERIODIC_CRIT, { y, q => y.touches(q, sp) }) != 0 && is_crit(crit_chance(spells, sp, c, ca, v, va), mut rng)
             [.Heal(if crit { crit_healing(sp, h, ca, v) } else { h }, crit)]
         },
         content.AURA_PERIODIC_ENERGIZE | content.AURA_OBS_MOD_POWER => {

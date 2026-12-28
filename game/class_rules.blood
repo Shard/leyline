@@ -1,0 +1,305 @@
+/// Numbers in single classes' abilities that no table holds: what attack power, shields, poisons and
+/// the like add to a blow, and to what an aura is worth.
+///
+/// Everything here only reckons; what an ability does to the world besides is in the class's own file.
+///
+/// Ported from the class cases of AzerothCore's `Spell::EffectSchoolDMG`, `Spell::EffectWeaponDmg`,
+/// `Spell::EffectHeal` and `Spell::EffectEnergize` in `SpellEffects.cpp`, and from what the scripts in
+/// `spell_*.cpp` reckon (GPL-2.0-or-later).
+namespace game
+
+/// What the last weapon's numbers come to a second.
+priv fn a_second(w: Weapon) -> f32 { (w.min + w.max) / 2.0 / (std.num.max(w.swing_ms, 100).to_f32() / 1000.0) }
+priv fn shot_worth(rng_: u64, least: f32, most: f32) -> i32 { let a = least.to_i32(); let b = std.num.max(most.to_i32(), a); a + (rng_ % (b - a + 1).to_u64()).to_i32() }
+
+/// A shield's worth, which counts for less once there is much of it.
+pub fn shield_worth(blocks: u32, soft: f32, hard: f32) -> u32 {
+    let s = soft.to_u32()
+    let h = hard.to_u32()
+    if blocks >= h { (s + h) / 2 } else if blocks > s { s + (blocks - s) / 2 } else { blocks }
+}
+
+/// Whether an aura of a family with a bit of its mask is on, of `caster`'s or, for zero, anyone's.
+pub fn Auras.of_family(a: Auras, spells: content.Spells, family: u32, word: u64, mask: u32, caster: u64) -> Option<Aura> {
+    for x in a.list { if x.family == family && (caster == 0 || x.caster == caster) && spells.get(x.spell) is .Some(s) && s.family_flags[word] & mask != 0 { return .Some(x) } }
+    .None
+}
+/// The part of a talent's aura that a rule asks for, by the talent's first rank.
+pub fn Auras.part_of(a: Auras, first: u32, k: u64) -> i32 { for x in a.list { if x.first == first { return x.parts[k].amount } }; 0 }
+pub fn Auras.has_first(a: Auras, first: u32) -> bool { a.list.any({ x => x.first == first }) }
+
+/// What is added to a school damage effect worth `value`, before spell power.
+pub fn school_extra(spells: content.Spells, sp: content.Spell, i: u64, value: i32, c: Actor, ca: Auras, _v: Actor, va: Auras, mut rng: engine.Rng) -> i32 {
+    let ap = c.main.attack_power.to_f32()
+    let f = sp.family_flags
+    match sp.family {
+        content.FAMILY_WARRIOR => {
+            if f[1] & 0x200 != 0 && sp.category == 1209 {
+                let l = c.level.to_f32() * if ca.has_spell(2565) { 2.0 } else { 1.0 }
+                return ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, shield_worth(c.blocks, l * 24.5, l * 34.5).to_f32()).to_i32()
+            }
+            // Of these the value is the share in percent, not an amount: after a kill, and out of thirst.
+            if f[1] & 0x100 != 0 || sp.id == 23881 { return percent_of(ap, value.to_f32()).to_i32() - value }
+            if sp.id == 12809 { return percent_of(ap, effect_value(spells, sp, 2, c, ca, mut rng).to_f32()).to_i32() - value }
+            if sp.id == 46968 { return percent_of(ap, effect_value(spells, sp, 2, c, ca, mut rng).to_f32()).to_i32() }
+        }
+        content.FAMILY_ROGUE => if c.is_player && c.combo > 0 {
+            if f[1] & 8 != 0 {
+                if va.of_family(spells, content.FAMILY_ROGUE, 0, 0x1_0000, c.guid) is .Some(x) { return value * (std.num.min(x.stacks.to_u32(), c.combo).to_i32() - 1) + (ap * 0.09 * c.combo.to_f32()).to_i32() }
+            } else if f[0] & 0x2_0000 != 0 { return (ap * c.combo.to_f32() * 0.07).to_i32() }
+        }
+        content.FAMILY_WARLOCK => {
+            if f[1] & 0x40 != 0 && va.of_family(spells, content.FAMILY_WARLOCK, 0, 4, 0).is_some() { return value / 4 }
+            if sp.target_state == content.STATE_CONFLAGRATE { if burning(spells, va, c.guid) is .Some(x) { return (whole_burn(x) * effect_value(spells, sp, i + 1, c, ca, mut rng).to_f32() / 100.0).to_i32() } }
+        }
+        content.FAMILY_DRUID => {
+            // The energy that is left counts too, up to thirty.
+            if c.is_player && f[0] & 0x80_0000 != 0 && sp.has_effect(content.EFFECT_SCHOOL_DAMAGE) && sp.is_finisher() {
+                let more = std.num.min(c.power[POWER_ENERGY.to_u64()], 30).to_f32()
+                return (more * (ap / 410.0 + sp.effects[i].chain_multiplier)).to_i32() + (c.combo.to_f32() * ap * 0.07).to_i32()
+            }
+            if f[0] & 1 != 0 { let n = ca.part_of(57849, 0); if n > 0 && va.of_family(spells, content.FAMILY_DRUID, 0, 0x20_0000, 0).is_some() { return value * n / 100 } }
+        }
+        content.FAMILY_HUNTER => if f[1] & 1 != 0 && c.is_player {
+            let more = shot_worth(rng.next(), c.ranged.min, c.ranged.max)
+            return more + if is_dazed(spells, va) { sp.effects[1].least() } else { 0 }
+        }
+        content.FAMILY_PALADIN => {
+            if f[1] & 0x4_0000 != 0 { return (effect_value(spells, sp, 2, c, ca, mut rng).to_f32() * a_second(c.main)).to_i32() }
+            if f[1] & 0x10_0000 != 0 { let l = c.level.to_f32(); return shield_worth(c.blocks, l * 29.5, l * 34.5).to_i32() * sp.effects[1].least() / 100 }
+        }
+        _ => ()
+    }
+    0
+}
+
+/// Immolate, or else Shadowflame, as Conflagrate burns it up.
+pub fn burning(spells: content.Spells, va: Auras, caster: u64) -> Option<Aura> { if va.of_family(spells, content.FAMILY_WARLOCK, 0, 4, caster) is .Some(x) { .Some(x) } else { va.of_family(spells, content.FAMILY_WARLOCK, 2, 2, caster) } }
+/// All that a burn does from its first tick to its last.
+priv fn whole_burn(x: Aura) -> f32 { for p in x.parts { if p.kind == content.AURA_PERIODIC_DAMAGE && p.period_ms > 0 { return p.amount.to_f32() * (std.num.max(x.max_ms, 0).to_u32() / p.period_ms).to_f32() } }; 0.0 }
+pub fn is_dazed(spells: content.Spells, va: Auras) -> bool { va.list.any({ x => x.parts.any({ p => p.kind == content.AURA_MOD_DECREASE_SPEED }) && spells.get(x.spell) is .Some(s) && s.icon == 15 && s.dispel == 0 }) }
+
+/// Dazed or as good as, for a warrior's heavier strikes.
+priv fn is_slowed(spells: content.Spells, va: Auras) -> bool {
+    is_dazed(spells, va) || va.list.any({ x => x.parts.any({ p => p.kind == content.AURA_MOD_DECREASE_SPEED }) && spells.get(x.spell) is .Some(s) && (s.id == 18118 || s.family == content.FAMILY_WARRIOR && s.family_flags[1] & 0x20_0020 != 0 || s.family == content.FAMILY_MAGE && s.family_flags[1] & 0x40 != 0 || s.family == content.FAMILY_PALADIN && s.family_flags[2] & 0x4000 != 0) })
+}
+
+/// What is added to a weapon's blow, and what the whole is then multiplied by. `dagger` is what the
+/// hand that strikes holds.
+pub fn weapon_extra(spells: content.Spells, sp: content.Spell, c: Actor, ca: Auras, va: Auras, mut rng: engine.Rng) -> (i32, f32) {
+    let f = sp.family_flags
+    let ap = c.main.attack_power.to_f32()
+    match sp.family {
+        // Each Sunder but the first makes Devastate worse.
+        content.FAMILY_WARRIOR => {
+            if sp.first == 78 && sp.rank >= 10 && is_slowed(spells, va) { return (0, 1.35) }
+            if f[1] & 0x40 != 0 { let n = if va.list.find_index({ x => x.first == 7386 }) is .Some(k) { std.num.min(va.list[k].stacks.to_i32() + 1, 5) } else { 1 }; return ((n - 1) * effect_value(spells, sp, 2, c, ca, mut rng), 1.0) }
+        }
+        content.FAMILY_ROGUE => {
+            if (f[1] & 0x4_0000 != 0 || f[0] & 0x600_0000 != 0) && c.is_player && weapon_of(sp, c).even == 1.7 { return (0, 1.5) }
+            if f[1] & 6 != 0 && va.list.any({ x => x.dispel == POISON }) { return (0, 1.2) }
+        }
+        content.FAMILY_PALADIN => if sp.id == 20467 { return ((0.08 * ap + 0.13 * (c.spell_power + ca.total_in(content.AURA_MOD_DAMAGE_DONE, sp.school)).to_f32()).to_i32(), 1.0) }
+        // Fire on the weapon feeds a lash of lava.
+        content.FAMILY_SHAMAN => if f[2] & 4 != 0 && ca.list.any({ x => spells.get(x.spell) is .Some(s) && s.family == content.FAMILY_SHAMAN && s.icon == 688 }) { return (0, 1.25) }
+        content.FAMILY_DRUID => if f[0] & 0x8800 != 0 && va.list.any({ x => x.mechanics >> content.MECHANIC_BLEED & 1 != 0 }) { return (0, 1.0 + ca.part_of(48432, 0).to_f32() / 100.0) }
+        content.FAMILY_HUNTER => if f[1] & 0x80_0000 != 0 { return ((c.ranged.attack_power.to_f32() * 0.4).to_i32(), 1.0) }
+        content.FAMILY_DEATHKNIGHT => {
+            let sick = diseases(spells, va, c.guid).to_f32()
+            if f[0] & 0x40_0000 != 0 || f[1] & 0x2_0000 != 0 { return (0, 1.0 + sp.effects[2].least().to_f32() * sick / 200.0) }
+            if f[0] & 0x100_0000 != 0 { return (0, 1.0 + sp.effects[2].least().to_f32() * sick / 100.0) }
+            if sp.icon == 1736 { return (0, 1.0 + sick * 0.5) }
+            if f[1] & 0x2000_0000 != 0 { return ((0.15 * ap).to_i32(), 1.0) }
+        }
+        _ => ()
+    }
+    (0, 1.0)
+}
+pub const POISON: u32 = 4
+
+/// How many sicknesses of a death knight's someone has.
+pub fn diseases(spells: content.Spells, va: Auras, caster: u64) -> u32 {
+    let n = 0u32
+    for x in va.list { if x.caster == caster && x.parts.any({ p => p.kind == content.AURA_PERIODIC_DAMAGE }) && spells.get(x.spell) is .Some(s) && s.dispel == 3 { n += 1 } }
+    n
+}
+
+/// Healing that an effect takes from what already heals: Swiftmend is worth four ticks of Rejuvenation
+/// or six of Regrowth. None for any other.
+pub fn swift_mending(spells: content.Spells, va: Auras, caster: u64) -> Option<Aura> {
+    let best: Option<Aura> = .None
+    for x in va.list {
+        if x.family != content.FAMILY_DRUID || !x.parts.any({ p => p.kind == content.AURA_PERIODIC_HEAL }) { continue }
+        let .Some(s) = spells.get(x.spell) else { continue }
+        if s.family_flags[0] & 0x50 == 0 { continue }
+        // One's own first, and then the one that ends soonest.
+        if best is .Some(b) { if b.caster == caster && x.caster != caster || (b.caster == caster) == (x.caster == caster) && b.ends_ms <= x.ends_ms { continue } }
+        best = .Some(x)
+    }
+    best
+}
+pub fn swift_worth(spells: content.Spells, x: Aura) -> u32 {
+    let ticks = if spells.get(x.spell) is .Some(s) && s.family_flags[0] & 0x10 != 0 { 4 } else { 6 }
+    for p in x.parts { if p.kind == content.AURA_PERIODIC_HEAL { return (std.num.max(p.amount, 0) * ticks).to_u32() } }
+    0
+}
+
+priv fn magic_of(c: Actor, ca: Auras, school: u32) -> f32 { (c.spell_power + ca.total_in(content.AURA_MOD_DAMAGE_DONE, school)).to_f32() }
+
+/// Auras that stand between a blow and their bearer by a rule; see `World.crown_saves`.
+pub fn saves_life(first: u32) -> bool { match first { 31228 | 31130 | 31850 | 47788 => true, _ => false } }
+
+/// What an aura is worth over what its tables say; `n` is that.
+pub fn aura_extra(spells: content.Spells, sp: content.Spell, i: u64, n: i32, c: Actor, ca: Auras, v: Actor) -> i32 {
+    let f = sp.family_flags
+    let e = sp.effects[i]
+    // These take part of a blow in their own way, and are no shields that wear down.
+    if e.aura == content.AURA_SCHOOL_ABSORB && saves_life(sp.first) { return 0 - n }
+    let ap = c.main.attack_power.to_f32()
+    let healing = (c.healing_power + ca.sum(content.AURA_MOD_HEALING_DONE, { _, p => p.misc == 0 || p.misc.to_u32() & sp.school != 0 })).to_f32()
+    let penalty = level_penalty(sp, c)
+    match sp.family {
+        // A bleeding wound takes a fifth of a weapon's blow each tick, and more of one still hale.
+        content.FAMILY_WARRIOR => if f[0] & 0x20 != 0 && i == 0 {
+            let cut = ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, (c.main.min + c.main.max) / 2.0 * 0.2).to_i32()
+            return cut + if sp.rank >= 9 && v.health.to_u64() * 4 > v.max_health.to_u64() * 3 { (n + cut) * sp.effects[2].least() / 100 } else { 0 }
+        }
+        content.FAMILY_ROGUE => if e.aura == content.AURA_PERIODIC_DAMAGE && f[0] & 0x10_0000 != 0 && c.is_player { return (ap * RUPTURE[std.num.min(c.combo, 5).to_u64()]).to_i32() }
+        content.FAMILY_PRIEST => if e.aura == content.AURA_SCHOOL_ABSORB && f[0] & 1 != 0 {
+            let v = n + (ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, healing * (0.8068 + ca.part_of(52795, 1).to_f32() / 100.0)) * penalty).to_i32()
+            for x in ca.list { for p in x.parts { if x.first == 47586 && p.kind == content.AURA_ADD_PCT_MODIFIER && p.mask[0] & 0x40_0000 != 0 { v += v * p.amount / 100; break } } }
+            v += v * ca.most(content.AURA_MOD_HEALING_DONE_PERCENT) / 100
+            return v - n
+        }
+        content.FAMILY_PALADIN => if sp.id == 58597 && e.aura == content.AURA_SCHOOL_ABSORB { return (ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, healing * 0.75) * penalty).to_i32() }
+        content.FAMILY_MAGE => {
+            if e.aura == content.AURA_SCHOOL_ABSORB && f[1] & 1 != 0 { return (ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, magic_of(c, ca, 16) * 0.8053) * penalty).to_i32() }
+            if e.aura == content.AURA_SCHOOL_ABSORB && f[0] & 0x108 != 0 { return (ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, magic_of(c, ca, sp.school) * 0.8053) * penalty).to_i32() }
+            if e.aura == content.AURA_MANA_SHIELD { return (ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, magic_of(c, ca, sp.school) * 0.8053) * penalty).to_i32() }
+        }
+        content.FAMILY_WARLOCK => if e.aura == content.AURA_SCHOOL_ABSORB && f[2] & 0x40 != 0 { return (ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, magic_of(c, ca, sp.school) * 0.8053) * penalty).to_i32() }
+        content.FAMILY_DRUID => {
+            if e.aura == content.AURA_PERIODIC_DAMAGE && f[0] & 0x80_0000 != 0 && c.is_player { return (0.01 * std.num.min(c.combo, 5).to_f32() * ap).to_i32() }
+            if e.aura == content.AURA_PERIODIC_DAMAGE && f[0] & 0x1000 != 0 { return (0.06 * ap).to_i32() }
+        }
+        _ => ()
+    }
+    0
+}
+priv const RUPTURE: [f32; 6] = [0.0, 0.015, 0.024, 0.03, 0.03428571, 0.0375]
+
+/// Some draughts and trinkets are worth less from a level on.
+priv fn less_past(n: u32, level: u32, from: u32, each: u32) -> u32 { n - std.num.min(n, each * (std.num.max(level, from) - from)) }
+
+/// Healing that isn't what the table says.
+pub fn heal_worth(spells: content.Spells, sp: content.Spell, value: i32, c: Actor, _v: Actor) -> i32 {
+    match sp.id {
+        // Blood given back for each blow after a Bloodthirst: a share of all health, which the thirst's own row holds.
+        23880 => if spells.get(23881) is .Some(s) { (c.max_health.to_u64() * std.num.max(s.effects[1].least(), 0).to_u64() / 100).to_i32() } else { value }
+        _ => value
+    }
+}
+
+/// Mana or the like that comes as a share: `amount` is then in percent.
+pub fn energy_worth(sp: content.Spell, amount: u32, v: Actor, level: u32) -> u32 {
+    match sp.id {
+        9512 => less_past(amount, level, 40, 2)
+        24571 => less_past(amount, level, 60, 10)
+        24532 => less_past(amount, level, 60, 4)
+        31930 | 63375 | 68082 => (v.base_mana.to_u64() * amount.to_u64() / 100).to_u32()
+        48542 => (v.max_power[std.num.min(sp.effects[0].misc.to_u32(), 6).to_u64()].to_u64() * amount.to_u64() / 100).to_u32()
+        71132 => v.base_mana / 100
+        _ => amount
+    }
+}
+
+/// Whether someone is in a state for this spell, or its caster may take them as if.
+priv fn as_if(sp: content.Spell, ca: Auras, there: bool) -> bool { there || ca.list.any({ x => x.parts.any({ p => p.kind == content.AURA_ABILITY_IGNORE_AURASTATE && x.touches(p, sp) }) }) }
+priv fn below(v: Actor, percent: u64) -> bool { v.health.to_u64() * 100 < v.max_health.to_u64() * percent }
+priv fn sum_scripts(ca: Auras, sp: content.Spell, misc: i32) -> i32 { ca.sum(CLASS_SCRIPTS, { x, p => p.misc == misc && x.touches(p, sp) }) }
+priv fn more_by(percent: i32) -> f32 { 1.0 + percent.to_f32() / 100.0 }
+/// A dummy of a family's talent, by the icon it is known by.
+priv fn by_icon(spells: content.Spells, a: Auras, family: u32, icon: u32, k: u64) -> i32 { for x in a.list { if x.family == family && x.parts[k].kind == content.AURA_DUMMY && spells.get(x.spell) is .Some(s) && s.icon == icon { return x.parts[k].amount } }; 0 }
+
+/// What talents and single spells multiply damage by, for reasons that only code knows.
+pub fn class_times(spells: content.Spells, sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras) -> f32 {
+    let t: f32 = 1.0
+    let f = sp.family_flags
+    if ca.has(CLASS_SCRIPTS) {
+        let low = as_if(sp, ca, below(v, 35))
+        for x in ca.list { for k in 0..3u64 {
+            let p = x.parts[k]
+            if p.kind != CLASS_SCRIPTS { continue }
+            // This one works for whatever its owner casts.
+            if p.misc == 4919 || p.misc == 4920 { if low { t *= more_by(p.amount) }; continue }
+            if !x.touches(p, sp) { continue }
+            match p.misc {
+                6917 | 6926 | 6928 => if low { t *= more_by(p.amount) }
+                4992 | 4993 => {
+                    let n = 0
+                    for y in va.list { if y.family == content.FAMILY_WARLOCK && spells.get(y.spell) is .Some(s) && (s.family_flags[1] & 0x4071B != 0 || s.family_flags[0] & 0x8044_C402 != 0) { n += x.parts[0].amount * std.num.max(y.stacks, 1).to_i32() } }
+                    t *= more_by(std.num.min(n, p.amount))
+                }
+                6916 | 6925 | 6927 => if as_if(sp, ca, below(c, 20)) { t *= more_by(p.amount) }
+                5481 => if va.of_family(spells, content.FAMILY_DRUID, 0, 0x20_0002, 0).is_some() { t *= more_by(p.amount) }
+                7277 => if spells.get(x.spell) is .Some(s) { if s.icon == 2656 { if below(v, 36) && (sp.defense == 2 || f[0] & 2 != 0 || f[1] & 2 != 0) { t *= more_by(p.amount) } } else if va.has_spell(55095) { t *= more_by(p.amount) } }
+                7293 => if va.of_family(spells, content.FAMILY_DEATHKNIGHT, 1, 0x200_0000, 0).is_some() { t *= more_by(spells.rank(x.spell).to_i32() * 2) }
+                7377 => if va.of_family(spells, content.FAMILY_PRIEST, 0, 0x8000, c.guid).is_some() { t *= more_by(p.amount) }
+                7598 | 7599 | 7600 | 7601 | 7602 => if va.of_family(spells, content.FAMILY_HUNTER, 0, 0x400, 0).is_some() { t *= more_by(p.amount) }
+                6427 | 6428 | 6579 | 6580 => if low { t *= more_by(0 - x.parts[0].amount) }
+                _ => ()
+            }
+        } }
+    }
+    match sp.family {
+        content.FAMILY_MAGE => {
+            if sp.icon == 186 && as_if(sp, ca, va.in_state(content.STATE_FROZEN.to_u32(), c.guid)) { t *= if ca.has_spell(56377) && v.level > c.level { 4.0 } else { 3.0 } }
+            if (f[0] & 0x2060_0021 != 0 || f[1] & 0x9000 != 0) && va.list.any({ x => x.mechanics & (1 << 11 | 1 << 8) != 0 }) { t *= more_by(by_icon(spells, ca, content.FAMILY_GENERIC, 3263, 0)) }
+        }
+        content.FAMILY_PRIEST => if f[0] & 0x80_0000 != 0 && va.of_family(spells, content.FAMILY_PRIEST, 0, 0x8000, c.guid).is_some() {
+            for x in ca.list { if x.parts[1].kind == CLASS_SCRIPTS && spells.get(x.spell) is .Some(s) && s.family == content.FAMILY_PRIEST && s.icon == 2848 { t *= more_by(x.parts[1].amount) } }
+        }
+        content.FAMILY_PALADIN => if f[1] & 0x40_0000 != 0 && sp.icon == 2292 { for x in va.list { if (x.spell == 31803 || x.spell == 53742) && x.caster == c.guid { t *= more_by(10 * std.num.max(x.stacks, 1).to_i32()) } } }
+        content.FAMILY_DRUID => if f[0] & 0x100 != 0 { t *= more_by(ca.part_of(16836, 0)) }
+        content.FAMILY_WARLOCK => if f[1] & 0x2_0040 != 0 && burning(spells, va, 0).is_some() { t *= more_by(by_icon(spells, ca, content.FAMILY_WARLOCK, 3173, 0)) }
+        content.FAMILY_DEATHKNIGHT => {
+            if f[0] & 2 != 0 { t *= more_by(by_icon(spells, ca, content.FAMILY_DEATHKNIGHT, 2721, 0)) }
+            if (f[0] & 2 != 0 || f[1] & 6 != 0) && diseases(spells, va, c.guid) > 0 { t *= more_by(by_icon(spells, ca, content.FAMILY_DEATHKNIGHT, 196, 0)) }
+        }
+        _ => ()
+    }
+    t
+}
+
+/// What they add to the chance of a critical strike, in percent.
+pub fn class_crit(spells: content.Spells, sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras) -> f32 {
+    let n = 0i32
+    let f = sp.family_flags
+    if sp.defense == 1 && ca.has(CLASS_SCRIPTS) {
+        if as_if(sp, ca, va.in_state(content.STATE_FROZEN.to_u32(), c.guid)) { for p in [(849i32, 17i32), (910, 34), (911, 50)] { if ca.list.any({ x => x.parts.any({ q => q.kind == CLASS_SCRIPTS && q.misc == p.0 && x.touches(q, sp) }) }) { n += p.1 } } }
+        if va.has_spell(6788) { n += sum_scripts(ca, sp, 7997) + sum_scripts(ca, sp, 7998) }
+    }
+    match sp.family {
+        content.FAMILY_DRUID => if sp.defense == 1 {
+            if va.in_state(content.STATE_FAERIE_FIRE.to_u32(), c.guid) { n += by_icon(spells, ca, content.FAMILY_DRUID, 109, 0) }
+            if f[0] & 4 != 0 && sp.icon == 1485 && va.of_family(spells, content.FAMILY_DRUID, 0, 2, 0).is_some() { n += ca.part_of(57849, 0) }
+        } else if f[0] & 0x80_0000 != 0 && sp.icon == 1680 && va.list.any({ x => x.mechanics >> content.MECHANIC_BLEED & 1 != 0 }) { n += ca.part_of(48432, 1) }
+        content.FAMILY_PALADIN => if sp.defense == 1 {
+            if f[0] & 0x4000_0000 != 0 { for x in va.list { if x.spell == 58597 && x.caster == v.guid { n += x.parts[1].amount } } }
+            // Nothing undead or of the pit is spared by an exorcism.
+            else if sp.category == 19 && v.kind & (1 << 2 | 1 << 5) != 0 { return 100.0 }
+        }
+        content.FAMILY_SHAMAN => if sp.defense == 1 && f[1] & 0x1000 != 0 && va.of_family(spells, content.FAMILY_SHAMAN, 0, 0x1000_0000, c.guid).is_some() { return 100.0 }
+        _ => ()
+    }
+    n.to_f32()
+}
+
+/// The same for healing.
+pub fn class_heals(spells: content.Spells, sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras) -> f32 {
+    let t: f32 = 1.0
+    if below(v, 50) { t *= more_by(sum_scripts(ca, sp, 21)) * more_by(sum_scripts(ca, sp, 6935)) * more_by(sum_scripts(ca, sp, 6918)) }
+    if sp.family == content.FAMILY_DRUID && sp.family_flags[1] & 0x200_0000 != 0 && va.list.any({ x => x.caster == c.guid && x.family == content.FAMILY_DRUID && x.parts.any({ p => p.kind == content.AURA_PERIODIC_HEAL }) && spells.get(x.spell) is .Some(s) && (s.family_flags[0] & 0x50 != 0 || s.family_flags[1] & 0x400_0010 != 0) }) { t *= 1.2 }
+    if sp.id == 52042 { t *= more_by(by_icon(spells, ca, content.FAMILY_SHAMAN, 338, 1)) }
+    t
+}

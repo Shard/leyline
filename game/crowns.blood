@@ -33,14 +33,19 @@ pub fn World.crown_command(mut w: World, i: u64, word: Vec<str>, n: u32, data: c
             let z = w.ground.floor(map, to) ?? m.z
             let _ = w.summon(n, content.Place { map: map, x: to.x, y: to.y, z: z, o: if word.len() > 2 { m.o } else { m.o + 3.1415927 } }, 0, TIMED_OR_DEAD, 300_000, data)
         }
-        // Nothing waits any more.
-        ".cool" => { w.refresh(i, { _ => true }, data); w.players[i].magic.waits = Cooldowns.new() }
+        // Nothing waits any more, and there is power for anything.
+        ".cool" => { w.refresh(i, { _ => true }, data); w.players[i].magic.waits = Cooldowns.new(); let most = w.players[i].stats.max_power(); w.players[i].set_power(most) }
         // Weapons and defense as well practised as they can be.
         ".max" => {
             let top = w.players[i].c.level * 5
             for k in mut w.players[i].c.skills { if k.step == 0 && k.max > 1 && k.max < 451 && k.value < top { k.max = std.num.max(k.max, top); k.value = top } }
             w.players[i].show_skills()
             w.reckon(.One(i), data)
+        }
+        // What is on them by the world's own account: spell, stacks, what its parts are worth, and seconds left.
+        ".auras" => {
+            let sid = w.players[i].sid
+            for x in w.players[i].magic.auras.list.clone() { if !x.passive { let left = if x.max_ms < 0 { "for good" } else { "${(std.num.max(x.ends_ms, w.now_ms) - w.now_ms) / 1000} s" }; w.tell(sid, "${x.spell} x${x.stacks}: ${x.parts[0].amount} ${x.parts[1].amount} ${x.parts[2].amount}, $left") } }
         }
         _ => return false
     }
@@ -55,3 +60,127 @@ pub fn World.school_of(w: World, u: Who, sp: content.Spell, data: content.Conten
     let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return sp.school }
     1u32 << std.num.min(data.item_u32(it, "dmg_type1"), 6)
 }
+
+// ---- Where the classes' own files are asked
+
+/// A dummy or scripted effect landed, or a dummy ticked. False when no class knows it.
+pub fn World.crown_lands(mut w: World, u: Who, v: Who, sp: content.Spell, n: u64, data: content.Content) -> bool {
+    w.warrior_lands(u, v, sp, n, data) || w.rogue_lands(u, v, sp, n, data) || w.shaman_lands(u, v, sp, n, data)
+}
+/// Whether an aura answers in a way of its own.
+pub fn crown_answers(x: Aura) -> bool { warrior_answers(x) || rogue_answers(x) }
+/// Whether it lets something pass that its numbers would answer, before any dice or charges.
+pub fn World.crown_declines(w: World, v: Who, other: Option<Who>, x: Aura, e: Event, by: Option<content.Spell>, _data: content.Content) -> bool {
+    let o = other ?? v
+    w.warrior_declines(v, o, x, e, by) || w.rogue_declines(v, o, x, e, by)
+}
+/// It answers. False when what its numbers say is to happen after all.
+pub fn World.crown_answer(mut w: World, v: Who, other: Who, x: Aura, sp: content.Spell, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
+    if warrior_answers(x) { return w.warrior_answer(v, other, x, sp, e, by, data) }
+    if rogue_answers(x) { return w.rogue_answer(v, other, x, sp, e, by, data) }
+    false
+}
+/// An aura was put on, or came off.
+pub fn World.crown_on(mut w: World, v: Who, by: Who, sp: content.Spell, plan: AuraPlan, data: content.Content) {
+    w.warrior_on(v, by, sp, plan, data)
+    w.rogue_on(v, sp, data)
+}
+pub fn World.crown_off(mut w: World, v: Who, x: Aura, data: content.Content) {
+    w.warrior_off(v, x, data)
+    w.rogue_off(v, x, data)
+}
+/// Someone's magic took it off: `by` who did.
+pub fn World.crown_dispelled(mut w: World, _v: Who, _by: Option<Who>, _x: Aura, _data: content.Content) { let _ = w.now_ms }
+/// A cast went off.
+pub fn World.crown_cast(mut w: World, u: Who, v: Option<Who>, sp: content.Spell, c: Cast, data: content.Content) {
+    // Behind whoever it was aimed at.
+    for e in sp.effects { if e.kind == content.EFFECT_TELEPORT_UNITS && e.target_b == BEHIND_THEM && u is .One(i) && w.who(c.targets.thing) is .Some(t) && t != u { w.step_behind(i, t) } }
+    w.warrior_cast(u, v, sp, data)
+    w.rogue_cast(u, sp, data)
+}
+/// A spell reached `v`; `item` is what cast it.
+pub fn World.crown_struck(mut w: World, u: Who, v: Who, sp: content.Spell, item: u64, _harmed: bool, _crit: bool, data: content.Content) {
+    w.rogue_struck(u, v, sp, item, data)
+}
+/// What is left of a blow once shields took theirs: some auras stand between their bearer and death.
+pub fn World.crown_saves(mut w: World, v: Who, a: Absorbed, school: u32, data: content.Content) -> Absorbed {
+    if a.left == 0 { return a }
+    let r = a
+    for x in w.auras_of(v).list {
+        if !saves_life(x.first) || r.left == 0 { continue }
+        let much = std.num.min(w.rogue_saves(v, x, r.left, data), r.left)
+        r.absorbed += much
+        r.left -= much
+    }
+    let _ = school
+    r
+}
+pub const BEHIND_THEM: u32 = 65
+
+// ---- What several of them need
+
+/// What of an aura already on someone hasn't ticked yet, to go on top of the same aura put on anew.
+pub fn World.still_due(w: World, v: Who, spell: u32, caster: u64) -> i32 {
+    for x in w.auras_of(v).list {
+        if x.spell != spell || x.caster != caster { continue }
+        for p in x.parts {
+            if p.period_ms == 0 || x.max_ms <= 0 { continue }
+            let all = std.num.max(x.max_ms.to_u32() / p.period_ms, 1)
+            return (p.amount.to_i64() * (all - std.num.min(p.ticks, all)).to_i64() / all.to_i64()).to_i32()
+        }
+    }
+    0
+}
+/// Another enemy of `u` close to `other`, by chance.
+pub fn World.another_near(mut w: World, u: Who, other: Who, reach: f32, data: content.Content) -> Option<Who> {
+    let at = w.place_of(u)
+    let found: Vec<Who> = []
+    for t in w.nearby(at.0, at.1, reach) {
+        if t == u || t == other || !w.lives(t) || !w.feelings(u, t, data).0 { continue }
+        if t is .Beast(k) { if w.creatures[k].mode == .Home || is_totem(w, k) { continue } }
+        found.push(t)
+    }
+    if found.is_empty() { .None } else { .Some(found[w.rng.next() % found.len()]) }
+}
+priv fn is_totem(w: World, k: u64) -> bool { w.master_of(.Beast(k)) is .One(i) && [1u32, 2, 3, 4].any({ s => w.totem(i, s) == Option.Some(k) }) }
+/// A share in percent, of a number that may be large.
+pub fn part_of(n: u32, percent: i32) -> i32 { (n.to_i64() * percent.to_i64() / 100).to_i32() }
+
+/// Part of the enmity `u` makes is `to`'s from now on.
+pub fn World.blame(mut w: World, u: Who, spell: u32, to: Who, percent: i32) {
+    let me = w.guid_of(u)
+    let them = w.guid_of(to)
+    w.turn_back(u, spell)
+    if me != them && percent > 0 { w.turned.push((me, spell, them, percent)) }
+}
+pub fn World.turn_back(mut w: World, u: Who, spell: u32) { let me = w.guid_of(u); w.turned.retain { t => t.0 != me || t.1 != spell } }
+/// What share of someone's enmity goes to whom.
+pub fn World.turned_to(w: World, u: Who) -> (f32, Option<Who>) {
+    if w.turned.is_empty() { return (0.0, .None) }
+    let me = w.guid_of(u)
+    for t in w.turned { if t.0 == me && w.who(t.2) is .Some(o) && w.lives(o) { return (std.num.min(t.3, 100).to_f32() / 100.0, .Some(o)) } }
+    (0.0, .None)
+}
+
+/// Puts a player at someone's back, facing them.
+pub fn World.step_behind(mut w: World, i: u64, v: Who) {
+    let p = w.place_of(v)
+    if p.0 != w.players[i].c.map { return }
+    let o = match v { .One(k) => w.players[k].move_.o, .Beast(k) => w.creatures[k].o }
+    let to = engine.Vec3 { x: p.1.x - std.f32.cos(o) * 2.0, y: p.1.y - std.f32.sin(o) * 2.0, z: p.1.z + 1.0 }
+    let z = w.ground.floor(p.0, to) ?? p.1.z
+    // Never through a wall or over an edge; then where they stand themselves.
+    let at = if std.f32.abs(z - p.1.z) > 3.0 || !w.ground.sees(p.0, eyes(p.1), eyes(engine.Vec3 { x: to.x, y: to.y, z: z })) { p.1 } else { engine.Vec3 { x: to.x, y: to.y, z: z } }
+    w.teleport(i, content.Place { map: p.0, x: at.x, y: at.y, z: at.z, o: o })
+}
+
+/// Has an aura last `ms` from now, and tells of it.
+pub fn World.renew(mut w: World, v: Who, spell: u32, caster: u64, ms: i32) {
+    let a = w.lift_auras(v)
+    let now = a.relight(spell, caster, ms, w.now_ms)
+    w.put_auras(v, a)
+    let guid = w.guid_of(v)
+    if now is .Some(x) { if x.slot != NO_SLOT { w.around(guid, aura_update(guid, x, w.now_ms), true) } }
+}
+/// Whether someone still has to wait before a talent of theirs does its part again.
+pub fn World.waits_for(w: World, guid: u64, spell: u32) -> bool { w.rests.any({ r => r.0 == guid && r.1 == spell && r.2 > w.now_ms }) }
