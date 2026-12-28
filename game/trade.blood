@@ -1,0 +1,219 @@
+/// Two players handing each other things and money.
+///
+/// Ported from AzerothCore's `TradeHandler.cpp` (GPL-2.0-or-later). Not ported: the seventh slot,
+/// which is only there to be enchanted, and wrapped gifts.
+namespace game
+
+priv const CMSG_INITIATE_TRADE: u16 = 0x116
+priv const CMSG_BEGIN_TRADE: u16 = 0x117
+priv const CMSG_BUSY_TRADE: u16 = 0x118
+priv const CMSG_IGNORE_TRADE: u16 = 0x119
+priv const CMSG_ACCEPT_TRADE: u16 = 0x11A
+priv const CMSG_UNACCEPT_TRADE: u16 = 0x11B
+priv const CMSG_CANCEL_TRADE: u16 = 0x11C
+priv const CMSG_SET_TRADE_ITEM: u16 = 0x11D
+priv const CMSG_CLEAR_TRADE_ITEM: u16 = 0x11E
+priv const CMSG_SET_TRADE_GOLD: u16 = 0x11F
+priv const SMSG_TRADE_STATUS: u16 = 0x120
+priv const SMSG_TRADE_STATUS_EXTENDED: u16 = 0x121
+
+priv const BUSY: u32 = 0
+priv const BEGIN: u32 = 1
+priv const OPEN: u32 = 2
+priv const CANCELLED: u32 = 3
+priv const ACCEPTED: u32 = 4
+priv const NO_TARGET: u32 = 6
+priv const BACK: u32 = 7
+priv const COMPLETE: u32 = 8
+priv const TOO_FAR: u32 = 10
+priv const WRONG_FACTION: u32 = 11
+priv const CLOSE: u32 = 12
+priv const YOU_DEAD: u32 = 17
+priv const THEY_DEAD: u32 = 18
+priv const BOUND: u32 = 23
+priv const TRADE_REACH: f32 = 11.11
+/// Why the window closes: no room in the bags, or not that much money.
+priv const NO_ROOM: u32 = 50
+priv const TOO_POOR: u32 = 29
+priv const SLOTS: u64 = 7
+
+/// One side of a trade: who the other is, and what is on offer, as the ids of carried items.
+pub struct Offer { pub with: u64, pub open: bool, pub items: Vec<u32>, pub money: u32, pub accepted: bool }
+
+priv fn trade_status(what: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_TRADE_STATUS); p.u32(what); p }
+priv fn trade_closes(why: u32, theirs: bool) -> wire.Packet { let p = trade_status(CLOSE); p.u32(why); p.u8(if theirs { 1 } else { 0 }); p.u32(0); p }
+
+/// Whom a player is trading with, while both are at it.
+priv fn World.partner(w: World, i: u64) -> Option<u64> {
+    let .Some(k) = w.player(w.players[i].offer.with) else { return .None }
+    if w.players[k].offer.with == w.players[i].guid { .Some(k) } else { .None }
+}
+
+/// Ends a trade for both.
+pub fn World.end_trade(mut w: World, i: u64, what: u32) {
+    let other = w.partner(i)
+    if w.players[i].offer.with == 0 { return }
+    for k in [Option.Some(i), other] {
+        let .Some(n) = k else { continue }
+        w.players[n].offer = Offer { with: 0, open: false, items: [], money: 0, accepted: false }
+        let sid = w.players[n].sid
+        w.send(sid, trade_status(what))
+    }
+}
+
+/// When someone leaves, dies or walks away.
+pub fn World.mind_trade(mut w: World, i: u64) {
+    if w.players[i].offer.with == 0 { return }
+    let ok = if w.partner(i) is .Some(k) { w.players[i].is_alive() && w.players[k].is_alive() && w.players[i].c.map == w.players[k].c.map && ground.apart(w.players[i].at(), w.players[k].at()) <= TRADE_REACH * 1.5 } else { false }
+    if !ok { w.end_trade(i, CANCELLED) }
+}
+
+priv fn World.ask_trade(mut w: World, i: u64, guid: u64, data: content.Content) {
+    let sid = w.players[i].sid
+    let why = if w.players[i].offer.with != 0 { return } else if !w.players[i].is_alive() { YOU_DEAD } else if w.player(guid) is .Some(k) {
+        if k == i { NO_TARGET }
+        else if w.players[k].offer.with != 0 { BUSY }
+        else if !w.players[k].is_alive() { THEY_DEAD }
+        else if team_of(w.players[i], data) != team_of(w.players[k], data) { WRONG_FACTION }
+        else if w.players[k].c.map != w.players[i].c.map || ground.apart(w.players[i].at(), w.players[k].at()) > TRADE_REACH { TOO_FAR }
+        else { BEGIN }
+    } else { NO_TARGET }
+    if why != BEGIN { w.send(sid, trade_status(why)); return }
+    let .Some(k) = w.player(guid) else { return }
+    let me = w.players[i].guid
+    w.players[i].offer = Offer { with: guid, open: false, items: Vec.filled(SLOTS, 0u32), money: 0, accepted: false }
+    w.players[k].offer = Offer { with: me, open: false, items: Vec.filled(SLOTS, 0u32), money: 0, accepted: false }
+    let p = trade_status(BEGIN)
+    p.u64(me)
+    let their = w.players[k].sid
+    w.send(their, p)
+}
+
+/// Shows one side's offer to its owner and to the other.
+priv fn World.show_offer(mut w: World, i: u64, data: content.Content) {
+    let .Some(k) = w.partner(i) else { return }
+    for theirs in [false, true] {
+        let p = wire.Packet.new(SMSG_TRADE_STATUS_EXTENDED)
+        p.u8(if theirs { 1 } else { 0 }); p.u32(0); p.u32(SLOTS.to_u32()); p.u32(SLOTS.to_u32()); p.u32(w.players[i].offer.money); p.u32(0)
+        for n in 0..SLOTS {
+            p.u8(n.to_u8())
+            let id = w.players[i].offer.items[n]
+            let at = w.players[i].c.items.find_index { h => id != 0 && h.id == id }
+            if at is .Some(x) && data.items.lookup(w.players[i].c.items[x].entry) is .Some(it) {
+                p.u32(it.entry); p.u32(it.display); p.u32(w.players[i].c.items[x].count); p.zeros(48); p.u32(it.durability); p.u32(it.durability)
+            } else { p.zeros(72) }
+        }
+        let sid = w.players[if theirs { k } else { i }].sid
+        w.send(sid, p)
+    }
+}
+
+/// A change to an offer takes back what either side agreed to.
+priv fn World.unaccept(mut w: World, i: u64) {
+    let .Some(k) = w.partner(i) else { return }
+    for n in [i, k] {
+        if !w.players[n].offer.accepted { continue }
+        w.players[n].offer.accepted = false
+        let sid = w.players[if n == i { k } else { i }].sid
+        w.send(sid, trade_status(BACK))
+    }
+}
+
+/// Whether what `from` offers fits in the bags of `to`, once what `to` offers has left them.
+priv fn World.trade_fits(w: World, from: u64, to: u64, data: content.Content) -> bool {
+    let c = w.players[to].c.clone()
+    c.items.retain { h => !w.players[to].offer.items.contains(h.id) }
+    let next: u32 = 0
+    for h in w.players[from].c.items {
+        if !w.players[from].offer.items.contains(h.id) { continue }
+        let .Some(it) = data.items.lookup(h.entry) else { return false }
+        if !c.store(it, h.count, data, mut next) { return false }
+    }
+    true
+}
+
+priv fn World.accept_trade(mut w: World, i: u64, data: content.Content) {
+    let .Some(k) = w.partner(i) else { return }
+    let sid = w.players[i].sid
+    let their = w.players[k].sid
+    if ground.apart(w.players[i].at(), w.players[k].at()) > TRADE_REACH || w.players[i].c.map != w.players[k].c.map { w.send(sid, trade_status(TOO_FAR)); return }
+    for n in [i, k] { if w.players[n].offer.money > w.players[n].c.money { let s = w.players[n].sid; w.send(s, trade_closes(TOO_POOR, false)); w.unaccept(i); return } }
+    w.players[i].offer.accepted = true
+    w.send(their, trade_status(ACCEPTED))
+    if !w.players[k].offer.accepted { return }
+    for x in [(i, k), (k, i)] {
+        if w.trade_fits(x.0, x.1, data) { continue }
+        // Told to both, each from where they stand.
+        let full = w.players[x.1].sid
+        let other = w.players[x.0].sid
+        w.send(full, trade_closes(NO_ROOM, false)); w.send(other, trade_closes(NO_ROOM, true))
+        w.players[i].offer.accepted = false; w.players[k].offer.accepted = false
+        return
+    }
+    let given: Vec<Vec<Held>> = []
+    for n in [i, k] {
+        let ids = w.players[n].offer.items.clone()
+        given.push([h.clone() for h in w.players[n].c.items if ids.contains(h.id)])
+        w.players[n].c.items.retain { h => !ids.contains(h.id) }
+    }
+    for x in [(0u64, k), (1u64, i)] {
+        for h in given[x.0] { if data.items.lookup(h.entry) is .Some(it) { let _ = w.players[x.1].c.store(it, h.count, data, mut w.next_item) } }
+    }
+    let mine = w.players[i].offer.money
+    let yours = w.players[k].offer.money
+    if w.pay(i, mine) { w.give_money(k, mine) }
+    if w.pay(k, yours) { w.give_money(i, yours) }
+    w.show_things(i, data)
+    w.show_things(k, data)
+    w.unsaved = true
+    w.end_trade(i, COMPLETE)
+}
+
+/// Messages about trading. False when it is about something else.
+pub fn World.handle_trade(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let sid = w.players[i].sid
+    match op {
+        CMSG_INITIATE_TRADE => w.ask_trade(i, r.u64()?, data)
+        CMSG_BEGIN_TRADE => if w.partner(i) is .Some(k) {
+            for n in [i, k] { w.players[n].offer.open = true; let s = w.players[n].sid; let p = trade_status(OPEN); p.u32(0); w.send(s, p) }
+        }
+        CMSG_BUSY_TRADE | CMSG_IGNORE_TRADE => if w.partner(i) is .Some(k) {
+            let from = w.players[k].sid
+            w.players[i].offer.with = 0
+            w.players[k].offer.with = 0
+            w.send(from, trade_status(if op == CMSG_BUSY_TRADE { BUSY } else { 14 }))
+        }
+        CMSG_ACCEPT_TRADE => if w.players[i].offer.open { w.accept_trade(i, data) }
+        CMSG_UNACCEPT_TRADE => if w.players[i].offer.accepted && w.partner(i) is .Some(k) { w.players[i].offer.accepted = false; let s = w.players[k].sid; w.send(s, trade_status(BACK)) }
+        CMSG_CANCEL_TRADE => w.end_trade(i, CANCELLED)
+        CMSG_SET_TRADE_ITEM => {
+            let slot = r.u8()?.to_u64()
+            let bag = r.u8()?
+            let at = place(bag, r.u8()?)
+            if w.partner(i).is_none() || !w.players[i].offer.open { return true }
+            let .Some(n) = w.players[i].c.item_at(at) else { w.send(sid, trade_status(CANCELLED)); return true }
+            let h = w.players[i].c.items[n]
+            let full = false
+            for x in w.players[i].c.items { if h.slot < 255 && x.slot >> 8 == h.slot { full = true } }
+            if slot >= SLOTS - 1 || full || w.players[i].offer.items.contains(h.id) { w.send(sid, trade_status(CANCELLED)); return true }
+            if h.bound { let p = trade_status(BOUND); p.u8(slot.to_u8()); w.send(sid, p); return true }
+            w.unaccept(i)
+            w.players[i].offer.items[slot] = w.players[i].c.items[n].id
+            w.show_offer(i, data)
+        }
+        CMSG_CLEAR_TRADE_ITEM => {
+            let slot = r.u8()?.to_u64()
+            if slot < SLOTS && w.players[i].offer.open && w.partner(i).is_some() { w.unaccept(i); w.players[i].offer.items[slot] = 0; w.show_offer(i, data) }
+        }
+        CMSG_SET_TRADE_GOLD => {
+            let n = r.u32()?
+            if w.partner(i).is_none() || !w.players[i].offer.open { return true }
+            if n > w.players[i].c.money { w.send(sid, trade_closes(TOO_POOR, false)); return true }
+            w.unaccept(i)
+            w.players[i].offer.money = n
+            w.show_offer(i, data)
+        }
+        _ => return false
+    }
+    true
+}
