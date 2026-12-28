@@ -301,7 +301,7 @@ async function held() {
   let now = before.nowMs as number;
   check("the clock is held", before.held === true);
   const ends: any[] = [];
-  c.events.on("WB_MOVE_RESULT", (e: any) => { ends.push(e.data); });
+  c.events.on("WB_MOVE_RESULT", (e: any) => { ends.push({ ...e.data, ts: e.ts }); });
   const m = await act({ action: "move_to", x: -8913.2, y: -137.6, z: 80.9 });
   check("the first walk is planned at once", m.pathLength > 30, m);
   await Bun.sleep(300);
@@ -311,7 +311,7 @@ async function held() {
   r = await step(60_000, true);
   check("and stops for an event", r.reason === "event" && r.nowMs < before.nowMs + 62_000, r);
   while (ends.length === 0 && now < before.nowMs + 60_000) await step(500);
-  check("the walk took the time it takes", ends[0]?.status === "arrived" && Math.abs(now - before.nowMs - m.etaMs) < 700, { ms: now - before.nowMs, etaMs: m.etaMs });
+  check("the walk took the time it takes", ends[0]?.status === "arrived" && Math.abs(ends[0].ts - before.nowMs - m.etaMs) < 200, { ms: ends[0]?.ts - before.nowMs, etaMs: m.etaMs });
   await c.say(".go -9465 62 56");
   const n = await act({ action: "move_to", x: -9440, y: 60, z: 56 });
   check("and so is one after going elsewhere", n.pathLength > 20, n);
@@ -347,8 +347,9 @@ async function ways() {
   await c.stop();
   check("stops", (await stopped)?.status === "stopped");
   const wolf = await c.waitForNearby((o: any) => o.name?.value?.includes?.("Wolf") || o.entry?.value === 299, { timeout: 8000 }).then(() => c.state.closest(alive(299)));
-  const after = await c.moveTo(wolf, { timeout: 60_000 });
-  const now = c.state.units().find((u: any) => u.guid === wolf.guid);
+  // A walk goes to where the other was; one that walks on is walked after.
+  let after: any, now: any;
+  for (let i = 0; i < 5 && !(now?.distance < 8); i++) { after = await c.moveTo(wolf, { timeout: 60_000 }); now = c.state.units().find((u: any) => u.guid === wolf.guid); }
   check("comes up to one that wanders", after.ok && now?.distance < 8, { status: after.status, yards: now?.distance });
   // Crystal Lake, south of Goldshire: out to its middle, down, and across.
   await c.order(".go -9381.4 -447.6 64", 1500);
@@ -413,7 +414,7 @@ async function pace(seconds: number) {
       const way = await c.moveTo(k, { timeout: 60_000 }); if (way.ok) walked++;
       fights++;
       const f = await c.killTarget(k).catch((e: any) => ({ ok: false, status: String(e) }));
-      if (!f.ok) { lost[f.status] = (lost[f.status] ?? 0) + 1; if (process.env.WHY) console.log(now, c.state.self.position.value, c.events.buffered?.length, way.status, way.ok, JSON.stringify(f).slice(0, 400)); await Bun.sleep(500); continue; }
+      if (!f.ok) { lost[f.status] = (lost[f.status] ?? 0) + 1; if (process.env.WHY) console.log(JSON.stringify(point(c.state.self.position.value)), "to", JSON.stringify(point(c.state.units().find((u: any) => u.guid === k.guid) ?? k)), way.status, JSON.stringify(way.reachedPos ?? way.hint ?? ""), way.ok, JSON.stringify(f).slice(0, 400)); await Bun.sleep(500); continue; }
       kills++;
       const l = await c.lootCorpse(k).catch(() => ({}));
       copper += l.gold ?? 0;
