@@ -14,8 +14,11 @@ priv const BEHIND: u64 = 16_000_000
 priv const LOGIN_DOOR: u64 = 1 << 40
 priv const WORLD_DOOR: u64 = 1 << 41
 priv const STOP: u64 = 1 << 42
+priv const AGENT_DOOR: u64 = 1 << 43
+/// The most that one request may move a held clock.
+priv const ADVANCE_MOST: u64 = 3_600_000
 
-priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, pvp: bool, mods: str, seasons: bool, seed: Option<u64> }
+priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, pvp: bool, mods: str, seasons: bool, field_min: u64, field_ready: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, held: bool, epoch: Option<u64> }
 
 priv fn setting(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? other.clone() }
 priv fn number(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -44,12 +47,23 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         mods: setting("LEYLINE_MODS", "mods.d")
         // Holidays and other events of the calendar.
         seasons: setting("LEYLINE_SEASONS", "1") != "0"
+        // How many a side a match needs at most, for a small server, and the seconds to get ready; zero
+        // is as the tables say. And the arenas that are played, by their numbers, or none for all.
+        field_min: number("LEYLINE_FIELD_MIN") ?? 0, field_ready: number("LEYLINE_FIELD_READY") ?? 0, arenas: setting("LEYLINE_ARENAS", "")
+        // "sqlite" keeps characters in the state folder's world.db; "none" forgets them with the process.
+        keeps: setting("LEYLINE_SAVE", "sqlite") != "none"
         // The same dice every time, for a run that is to be repeated.
         seed: number("LEYLINE_SEED")
+        // The door for agents, shut without a port and a secret of 32 characters.
+        agent_port: port("LEYLINE_MODULE_PORT", 0), agent_secret: setting("LEYLINE_MODULE_SECRET", "")
+        // Held, the world's time stands still until somebody at that door moves it on.
+        held: setting("LEYLINE_CLOCK", "") == "held"
+        // Seconds since 1970 when the world begins, for a run that is to be repeated.
+        epoch: number("LEYLINE_EPOCH")
     }
 }
 
-priv enum Talk { Login { login: auth.Login }, World { gate: auth.Gate, sid: u64 } }
+priv enum Talk { Login { login: auth.Login }, World { gate: auth.Gate, sid: u64 }, Agent }
 
 priv struct Conn { talk: Talk, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, closing: bool }
 
@@ -72,7 +86,12 @@ priv struct Host {
     /// The files each mod runs with, and what mods kept from before.
     mod_files: Map<str, Vec<(str, str)>>
     mod_states: Map<str, str>
+    /// What accounts keep, as it was saved last.
+    desks: Vec<store.Row> = []
     mods_at_ms: u64
+    door: door.Door
+    /// Where a held clock's time went, in nanoseconds: the world, the door, the sockets.
+    spent: [u64; 3]
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
@@ -124,16 +143,25 @@ priv fn Host.read_mods(mut h: Host) needs { std.sys.Fs, std.sys.Stdio, script.Lu
     }
 }
 
-priv fn Host.save(mut h: Host) needs { std.sys.Fs, std.sys.Stdio, script.Lua } {
+/// Everything worth keeping, a row each.
+priv fn Host.rows(mut h: Host) -> Vec<store.Row> needs { script.Lua } {
+    let rows: Vec<store.Row> = []
+    for c in h.world.keep() { rows.push(store.Row { table: "characters", key: "${c.id}", body: std.json.encode(c) }) }
+    for t in h.world.war.teams { rows.push(store.Row { table: "arena_teams", key: "${t.id}", body: std.json.encode(t) }) }
+    for g in h.world.guilds { rows.push(store.Row { table: "guilds", key: "${g.id}", body: std.json.encode(g) }) }
+    for a in h.world.auctions { rows.push(store.Row { table: "auctions", key: "${a.id}", body: std.json.encode(a) }) }
     for s in h.mods.save() { h.mod_states.insert(s.0.clone(), s.1.clone()) }
-    let kept: Vec<Kept> = []
-    for name in h.mod_states.keys() { if h.mod_states.get_cloned(name) is .Some(s) { kept.push(Kept { name: name.clone(), state: s }) } }
-    if !kept.is_empty() { try { std.sys.Fs.write_atomic("${h.set.state}/mods.json", std.json.encode(kept))? } catch { std.sys.IoError { path, .. } => say("could not save $path") } }
-    if h.world.desks_changed { try { std.sys.Fs.write_atomic("${h.set.state}/desks.json", std.json.encode(h.world.keep_desks()))? } catch { std.sys.IoError { path, .. } => say("could not save $path") } }
-    let all = h.world.keep()
-    // Even when empty, or what was sold would be there again.
-    if h.world.next_auction > 0 { try { std.sys.Fs.write_atomic("${h.set.state}/auctions.json", std.json.encode(h.world.auctions))? } catch { std.sys.IoError { path, .. } => say("could not save $path") } }
-    try { std.sys.Fs.write_atomic("${h.set.state}/characters.json", std.json.encode(all))? } catch { std.sys.IoError { path, .. } => say("could not save $path") }
+    // What accounts keep is large and seldom changes.
+    if h.world.desks_changed { h.desks = [store.Row { table: "desks", key: d.account.clone(), body: std.json.encode(d) } for d in h.world.keep_desks()] }
+    for d in h.desks { rows.push(d.clone()) }
+    // Also of mods that are not there now, which may come back.
+    for name in h.mod_states.keys() { if h.mod_states.get_cloned(name) is .Some(s) { rows.push(store.Row { table: "mods", key: name.clone(), body: std.json.encode(Kept { name: name.clone(), state: s }) }) } }
+    rows
+}
+
+priv fn Host.save(mut h: Host, mut kept: store.Store) needs { std.sys.Fs, std.sys.Stdio, script.Lua } {
+    let rows = h.rows()
+    if (try kept.save(rows)) is .Err(e) { say("could not save: $e; trying again in a while") }
 }
 
 priv fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, new: bool, write: bool) -> bool needs { std.sys.Poll } {
@@ -169,9 +197,9 @@ priv fn fill(fd: i32, mut c: Conn) -> bool needs { std.sys.Net } {
     ok
 }
 
-priv fn Host.accept(mut h: Host, mut poll: std.sys.Poller, door: i32, world: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+priv fn Host.accept(mut h: Host, mut poll: std.sys.Poller, listener: i32, kind: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     loop {
-        let l = std.os.from_raw(door)
+        let l = std.os.from_raw(listener)
         let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
         let _ = std.os.into_raw(move l)
         let .Some(f) = next else { break }
@@ -179,7 +207,7 @@ priv fn Host.accept(mut h: Host, mut poll: std.sys.Poller, door: i32, world: boo
         let c = Conn { talk: .Login(auth.Login.new()), inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), closing: false }
         let seed: Option<[u8; 32]> = try random32()
         let .Some(r) = seed else { close(fd); continue }
-        if world {
+        if kind == AGENT_DOOR { c.talk = .Agent; h.door.open(fd.to_u64()) } else if kind == WORLD_DOOR {
             h.next_sid += 1
             c.talk = .World { gate: auth.Gate.open(r, mut c.outbox), sid: h.next_sid }
         } else { h.read_accounts() }
@@ -192,15 +220,16 @@ priv fn Host.hang_up(mut h: Host, mut poll: std.sys.Poller, fd: i32, move c: Con
     match move c.talk {
         .World { gate, sid } => {
             let _ = h.sockets.remove(sid)
-            if !gate.account.is_empty() { h.world.disconnect(sid); h.save(); say("${gate.account} left") }
+            if !gate.account.is_empty() { h.world.disconnect(sid); h.save_at_ms = 0; say("${gate.account} left") }
         }
         .Login(_) => ()
+        .Agent => h.door.shut(fd.to_u64())
     }
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     close(fd)
 }
 
-priv fn Host.hear(mut h: Host, fd: i32, mut c: Conn) needs { std.sys.Random, std.sys.Stdio } {
+priv fn Host.hear(mut h: Host, fd: i32, mut c: Conn) needs { nav.Ways, std.sys.Random, std.sys.Stdio } {
     let seed: Option<[u8; 32]> = try random32()
     let .Some(r) = seed else { c.closing = true; return }
     let talk = std.mem.replace(mut c.talk, .Login(auth.Login.new()))
@@ -231,6 +260,7 @@ priv fn Host.hear(mut h: Host, fd: i32, mut c: Conn) needs { std.sys.Random, std
             }
             c.talk = .World { gate: move g, sid: sid }
         }
+        .Agent => { c.talk = .Agent; h.door.hear(fd.to_u64(), mut c.inbox, mut h.world, h.data, r) }
     }
 }
 
@@ -247,6 +277,7 @@ priv fn Host.hand(mut h: Host, sid: u64, p: wire.Packet, mut touched: Set<i32>) 
         match move talk {
             .World { gate, sid } => { let g = move gate; g.send(p, mut c.outbox); c.talk = .World { gate: move g, sid: sid } }
             .Login(l) => c.talk = .Login(move l)
+            .Agent => c.talk = .Agent
         }
     }
 }
@@ -255,6 +286,14 @@ priv fn Host.hand(mut h: Host, sid: u64, p: wire.Packet, mut touched: Set<i32>) 
 priv fn Host.deliver(mut h: Host, mut poll: std.sys.Poller) needs { script.Lua, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
     let out = std.mem.take(mut h.world.out)
     let touched: Set<i32> = Set.new()
+    for x in move std.mem.take(mut h.door.out) {
+        let fd = x.0.to_i32()
+        let .Some(i) = h.conns.index_of_opt(fd) else { continue }
+        h.conns.with_value_mut(i) { c => c.outbox.push_bytes(x.1) }
+        let _ = touched.insert(fd)
+    }
+    for fd in std.mem.take(mut h.door.ending) { h.drop_later(fd.to_i32()); let _ = touched.insert(fd.to_i32()) }
+    for sid in std.mem.take(mut h.door.evicted) { if h.sockets.lookup(sid) is .Some(fd) { h.drop_later(fd); let _ = touched.insert(fd) } }
     for o in move out {
         if o.to.is_empty() { h.hand(o.sid, o.packet, mut touched) }
         for sid in o.to { h.hand(sid, o.packet, mut touched) }
@@ -268,13 +307,42 @@ priv fn Host.settle(mut h: Host, mut poll: std.sys.Poller, fd: i32) needs { scri
     if flush(mut poll, fd, mut c) { h.conns.insert(fd, c) } else { h.hang_up(mut poll, fd, move c) }
 }
 
-priv fn Host.event(mut h: Host, mut poll: std.sys.Poller, ev: std.sys.PollEvent) needs { script.Lua, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+priv fn Host.event(mut h: Host, mut poll: std.sys.Poller, ev: std.sys.PollEvent) needs { script.Lua, nav.Ways, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     let fd = (ev.token.raw - 1).to_i32()
     let .Some(c) = h.conns.remove(fd) else { return }
     let open = !ev.error
     if open && (ev.readable || ev.hangup) { open = fill(fd, mut c); if !c.closing { h.hear(fd, mut c) } }
     if open { open = flush(mut poll, fd, mut c) }
     if open { h.conns.insert(fd, c) } else { h.hang_up(mut poll, fd, move c) }
+}
+
+/// Moves the world on to a time, with all that hangs on it.
+priv fn Host.move_on(mut h: Host, to_ms: u64) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs, std.sys.Clock } {
+    let a = std.sys.Clock.now()
+    h.world.step(h.data, to_ms)
+    loader.load(mut h.world.ground, h.set.data)
+    let b = std.sys.Clock.now()
+    h.door.tick(mut h.world, h.data)
+    h.mods.hear(mut h.world, h.data)
+    h.door.drain(mut h.world, h.data)
+    h.spent[0] += b - a
+    h.spent[1] += std.sys.Clock.now() - b
+}
+
+/// Moves a held clock on as far as an agent asked, or until something happens to it.
+priv fn Host.advance(mut h: Host, mut poll: std.sys.Poller, x: door.Wish) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let begun = h.world.epoch_s * 1000
+    let goal = std.num.min(if x.until_ms > begun { x.until_ms - begun } else { 0 }, h.world.now_ms + ADVANCE_MOST)
+    while h.world.now_ms < goal && !h.door.stirred(x) { h.move_on(std.num.min(h.world.now_ms + STEP_MS, goal)); let a = std.sys.Clock.now(); h.deliver(mut poll); h.spent[2] += std.sys.Clock.now() - a }
+    h.door.granted(x, h.world)
+    h.deliver(mut poll)
+}
+
+/// The names that agents are told, from the client's own tables.
+priv fn lore(dbc: str) -> door.Lore needs { std.sys.Fs } fails { std.sys.IoError, content.BadContent } {
+    let t: Map<str, content.Dbc> = Map.new()
+    for n in door.TABLES { t.insert(n.clone(), content.Dbc.new(std.sys.Fs.read("$dbc/$n.dbc")?)?) }
+    door.Lore.new(mut t)
 }
 
 priv fn listen(address: str, port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
@@ -287,45 +355,62 @@ priv fn listen(address: str, port: u16) -> i32 needs { std.sys.Net } fails { std
     raw
 }
 
-priv fn load_characters(path: str) -> Vec<game.Character> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if !std.sys.Fs.exists(path)? { return [] }
-    std.json.decode<Vec<game.Character>>(std.sys.Fs.read_text(path)?)?
+/// What servers before this one kept in files of their own: a list, or nothing.
+priv fn old_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "[]" } }
+
+/// Takes in what was kept. The first time with a new file, that is what the old ones hold.
+priv fn Host.restore(mut h: Host, mut s: store.Store, new: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let characters: Vec<game.Character> = []
+    let auctions: Vec<game.Auction> = []
+    for t in s.read("characters")? { characters.push(std.json.decode<game.Character>(t)?) }
+    for t in s.read("auctions")? { auctions.push(std.json.decode<game.Auction>(t)?) }
+    for t in s.read("mods")? { let k = std.json.decode<Kept>(t)?; h.mod_states.insert(k.name.clone(), k.state.clone()) }
+    let guilds: Vec<game.Guild> = []
+    for t in s.read("guilds")? { guilds.push(std.json.decode<game.Guild>(t)?) }
+    let teams: Vec<game.ArenaTeam> = []
+    for t in s.read("arena_teams")? { teams.push(std.json.decode<game.ArenaTeam>(t)?) }
+    h.world.restore_teams(move teams)
+    if new {
+        guilds = std.json.decode<Vec<game.Guild>>(old_text("${h.set.state}/guilds.json")?)?
+        characters = std.json.decode<Vec<game.Character>>(old_text("${h.set.state}/characters.json")?)?
+        auctions = std.json.decode<Vec<game.Auction>>(old_text("${h.set.state}/auctions.json")?)?
+        for k in std.json.decode<Vec<Kept>>(old_text("${h.set.state}/mods.json")?)? { h.mod_states.insert(k.name.clone(), k.state.clone()) }
+        if !characters.is_empty() { say("leyline: carried over ${characters.len()} characters from characters.json") }
+    }
+    h.world.restore_characters(move characters)
+    h.world.restore_auctions(move auctions)
+    h.world.restore_guilds(move guilds)
+    let desks: Vec<game.Desk> = []
+    for t in s.read("desks")? { desks.push(std.json.decode<game.Desk>(t)?) }
+    h.world.restore_desks(move desks)
+    h.world.desks_changed = true
 }
 
-priv fn load_auctions(path: str) -> Vec<game.Auction> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if !std.sys.Fs.exists(path)? { return [] }
-    std.json.decode<Vec<game.Auction>>(std.sys.Fs.read_text(path)?)?
-}
-
-priv fn load_desks(path: str) -> Vec<game.Desk> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if !std.sys.Fs.exists(path)? { return [] }
-    std.json.decode<Vec<game.Desk>>(std.sys.Fs.read_text(path)?)?
-}
-
-priv fn load_kept(path: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let m: Map<str, str> = Map.new()
-    if !std.sys.Fs.exists(path)? { return m }
-    for k in std.json.decode<Vec<Kept>>(std.sys.Fs.read_text(path)?)? { m.insert(k.name.clone(), k.state.clone()) }
-    m
-}
-
-priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno } {
+priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
     let began = std.sys.Clock.now()
     std.sys.Fs.make_dir_all(set.state)?
     let data = content.load(set.content, "${set.data}/dbc")?
-    let wall = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let wall = set.epoch ?? (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     let seed = set.seed ?? std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
+    let agents = set.agent_port != 0 && door.is_strong(set.agent_secret)
+    if set.agent_port != 0 && !agents { say("leyline: LEYLINE_MODULE_SECRET needs 32 characters or more; the door for agents stays shut") }
     let h = Host {
         set: set.clone(), data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
-        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: load_kept("${set.state}/mods.json")?, mods_at_ms: 0
+        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0
+        door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) }), spent: [0u64; 3]
     }
     h.world.commands = set.commands
     h.world.pvp = set.pvp
     h.world.keeps_seasons = set.seasons
+    h.world.war.least = std.num.min(set.field_min, 80).to_u32()
+    h.world.war.ready_ms = std.num.min(set.field_ready, 3600) * 1000
+    h.world.war.arenas = [(std.num.parse_u64(a.trim()) ?? 0).to_u32() & 0xFF for a in set.arenas.split(",") if !a.trim().is_empty()]
     h.world.zone_s = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
-    h.world.restore_characters(load_characters("${set.state}/characters.json")?)
-    h.world.restore_auctions(load_auctions("${set.state}/auctions.json")?)
-    h.world.restore_desks(load_desks("${set.state}/desks.json")?)
+    let file = "${set.state}/world.db"
+    let new = !std.sys.Fs.exists(file)?
+    let kept = if set.keeps { store.Store.open(file)? } else { store.Store.forgetful()? }
+    defer { store.Store.close(move kept) }
+    if set.keeps { h.restore(mut kept, new)? } else { say("leyline: keeps no characters (LEYLINE_SAVE=none)") }
     h.read_accounts()
     h.read_mods()
     let login = listen(set.listen, set.login_port)?
@@ -333,6 +418,8 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     let poll = std.sys.Poll.open()?
     let _ = watch(mut poll, login, LOGIN_DOOR, true, false)
     let _ = watch(mut poll, world, WORLD_DOOR, true, false)
+    let agent = if agents { listen(set.listen, set.agent_port)? } else { -1 }
+    if agents { let _ = watch(mut poll, agent, AGENT_DOOR, true, false) }
     // Told to stop, it keeps everyone's characters first.
     let stop = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move stop) ?? () }
@@ -344,29 +431,44 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         if !now.is_empty() { let t = ""; for n in now { if !t.is_empty() { t.push("; ") }; t.push(n) }; say("leyline: on today: $t") }
     }
     say("leyline: login on ${set.listen}:${set.login_port}, world on ${set.address}:${set.world_port}")
+    if agents { say("leyline: agents on ${set.listen}:${set.agent_port}${if set.held { ", the clock held" } else { "" }}") }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     let next: u64 = 0
     loop {
         let now = h.now_ms()
         // With nobody connected there is nothing to move, so the thread sleeps until someone knocks.
-        let wait: Option<u64> = if h.world.sessions.is_empty() { .None } else if next > now { .Some((next - now) * 1_000_000) } else { .Some(0) }
+        let asleep = h.world.sessions.is_empty() || set.held
+        // What isn't saved yet still has to be, whoever is on.
+        let wait: Option<u64> = if asleep && h.world.unsaved { .Some((std.num.max(h.save_at_ms, now + 20) - now) * 1_000_000) } else if asleep { .None } else if next > now { .Some((next - now) * 1_000_000) } else { .Some(0) }
         let _ = std.sys.Poll.wait(mut poll, mut ready, wait)?
         for i in 0..ready.len() {
             let ev = ready[i]
-            if ev.token.raw == STOP { h.save(); let odd: Vec<(u16, u64)> = []
+            if ev.token.raw == STOP { h.save(mut kept); let odd: Vec<(u16, u64)> = []
     for op in h.world.unanswered.keys_view() { odd.push((op, h.world.unanswered.lookup(op) ?? 0)) }
     odd.sort_by_key { x => x.0 }
     for x in odd { say("leyline: clients sent message ${x.0} ${x.1} times, which nothing here answers") }
+    if set.held { say("leyline: held for ${h.world.now_ms / 1000} s of game: ${h.spent[0] / 1_000_000} ms in the world, ${h.spent[1] / 1_000_000} ms at the door, ${h.spent[2] / 1_000_000} ms on sockets") }
     say("leyline: stopped"); return }
-            if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, false) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, true) } else { h.event(mut poll, ev) }
+            if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, LOGIN_DOOR) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, WORLD_DOOR) } else if ev.token.raw == AGENT_DOOR { h.accept(mut poll, agent, AGENT_DOOR) } else { h.event(mut poll, ev) }
         }
         let t = h.now_ms()
         if t >= h.mods_at_ms { h.mods_at_ms = t + 1000; h.read_mods() }
-        if t >= next { h.world.step(h.data, t); loader.load(mut h.world.ground, h.set.data); next = t + STEP_MS }
-        h.mods.hear(mut h.world, h.data)
+        // Walks that wait for their ground get it now, whatever the clock does.
+        if h.door.waits() { loader.load(mut h.world.ground, h.set.data); h.door.resume(mut h.world, h.data) }
+        if set.held {
+            // No time passes, but what was done shows, and one who just came sees the place.
+            if h.door.is_new() { let same = h.world.now_ms; h.move_on(same); h.move_on(same) } else { h.world.tell_changes(); h.mods.hear(mut h.world, h.data) }
+            for x in move std.mem.take(mut h.door.wishes) { h.deliver(mut poll); h.advance(mut poll, x) }
+        } else {
+            if t >= next { h.move_on(t); next = t + STEP_MS } else { h.mods.hear(mut h.world, h.data) }
+        }
+        h.door.retell(mut h.world, h.data)
+        h.door.drain(mut h.world, h.data)
         for line in h.mods.said() { say(line) }
         h.deliver(mut poll)
-        if t >= h.save_at_ms { h.save_at_ms = t + SAVE_MS; if h.world.unsaved || !h.world.players.is_empty() { h.save() } }
+        // What a player would miss, such as a new character, waits a second at most.
+        if h.world.unsaved { h.save_at_ms = std.num.min(h.save_at_ms, t + 1000) }
+        if t >= h.save_at_ms { h.save_at_ms = t + SAVE_MS; if h.world.unsaved || !h.world.players.is_empty() { h.save(mut kept) } }
         continue
     }
 }
@@ -404,8 +506,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Cloc
         std.sys.IoError { path, kind } => { say("leyline: $path: $kind"); 1 }
         content.BadContent.Dbc => { say("leyline: a client table is damaged"); 1 }
         content.BadContent.NoColumn(name) => { say("leyline: the content has no column $name; run tools/content again"); 1 }
-        std.json.Bad { .. } => { say("leyline: ${set.state}/characters.json is damaged"); 1 }
+        std.json.Bad { .. } => { say("leyline: a character, guild or auction kept in ${set.state} can't be read"); 1 }
         std.Malformed { .. } => { say("leyline: a setting or saved file is malformed"); 1 }
         std.os.Errno { .. } => { say("leyline: the system refused"); 1 }
+        e => { say("leyline: ${set.state}/world.db: $e"); 1 }
     }
 }

@@ -1,0 +1,79 @@
+/// Keeps the world in a SQLite file, which any SQLite tool can read. What is kept of a character, an
+/// auction or a mod is one row, as JSON. A save writes the rows that changed, all of them or none.
+namespace store
+
+/// The kinds of thing kept, each a table of its own.
+pub const TABLES: [str; 6] = ["characters", "guilds", "arena_teams", "auctions", "mods", "desks"]
+
+/// Something to keep.
+pub struct Row { pub table: str, pub key: str, pub body: str }
+
+pub linear struct Store {
+    priv db: bsqlite.Database
+    /// False for one that forgets everything.
+    pub keeps: bool
+    /// What each row held when it was last written, as a number.
+    priv known: Map<(str, str), u64>
+}
+
+priv fn mark(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+priv fn name_of(table: str, key: str) -> (str, str) { (table.clone(), key.clone()) }
+
+/// Opens the file, or makes one with the first save.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer { bsqlite.Database.close(move db) }
+    // A crash of the server loses nothing that was saved; one of the machine at most the last saves.
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("PRAGMA synchronous = NORMAL")?
+    for t in TABLES { let _ = db.exec("CREATE TABLE IF NOT EXISTS $t (key TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID")? }
+    Store { db: move db, keeps: true, known: Map.new() }
+}
+
+/// One that keeps nothing.
+pub fn Store.forgetful() -> Store needs { std.sys.Fs } fails { bsqlite.Error } { Store { db: bsqlite.Database.open_memory_rw()?, keeps: false, known: Map.new() } }
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } { let Store { db, .. } = move s; bsqlite.Database.close(move db) }
+
+/// Everything of one table.
+pub fn Store.read(mut s: Store, table: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !s.keeps { return [] }
+    let rows = s.db.query("SELECT key, body FROM $table ORDER BY key")?
+    let all: Vec<str> = []
+    for n in 0..rows.len() {
+        if rows.cell(n, 0) is .Some(k) && k.as_str() is .Some(key) && rows.cell(n, 1) is .Some(b) && b.as_str() is .Some(body) {
+            s.known.insert(name_of(table, key), mark(body))
+            all.push(body.clone())
+        }
+    }
+    all
+}
+
+/// Keeps exactly these rows, and answers how many had to be written or removed.
+pub fn Store.save(mut s: Store, rows: Vec<Row>) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !s.keeps { return 0 }
+    let now: Map<(str, str), u64> = Map.new()
+    let changed: Vec<u64> = []
+    for n in 0..rows.len() {
+        let name = name_of(rows[n].table, rows[n].key)
+        let m = mark(rows[n].body)
+        if s.known.lookup(name) != .Some(m) { changed.push(n) }
+        now.insert(name, m)
+    }
+    let gone = [k.clone() for k in s.known.keys_view() if !now.contains(k)]
+    if changed.is_empty() && gone.is_empty() { return 0 }
+    let _ = s.db.exec("BEGIN IMMEDIATE")?
+    try {
+        for n in changed {
+            let _ = s.db.exec_params("INSERT INTO ${rows[n].table} (key, body) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET body = excluded.body", [.text(rows[n].key), .text(rows[n].body)])?
+        }
+        for k in gone { let _ = s.db.exec_params("DELETE FROM ${k.0} WHERE key = ?", [.text(k.1)])? }
+        let _ = s.db.exec("COMMIT")?
+    } catch { e => { let _ = try s.db.exec("ROLLBACK"); fail e } }
+    s.known = move now
+    changed.len() + gone.len()
+}
