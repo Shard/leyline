@@ -1,0 +1,472 @@
+/// Waiting for a match: battlemasters, who may join alone or as a group, who is put against whom,
+/// and being asked in.
+///
+/// Ported from AzerothCore's `BattleGroundHandler.cpp`, `BattlegroundQueue.cpp`, `BattlegroundMgr.cpp`
+/// and `Group.cpp` (GPL-2.0-or-later). Not ported: announcing queues to the world, and playing
+/// across the two sides in battlegrounds.
+namespace game
+
+priv const CMSG_BATTLEFIELD_LIST: u16 = 0x23C
+priv const SMSG_BATTLEFIELD_LIST: u16 = 0x23D
+priv const CMSG_BATTLEFIELD_PORT: u16 = 0x2D5
+priv const CMSG_BATTLEMASTER_HELLO: u16 = 0x2D7
+priv const SMSG_GROUP_JOINED_BATTLEGROUND: u16 = 0x2E8
+priv const CMSG_BATTLEMASTER_JOIN: u16 = 0x2EE
+priv const CMSG_BATTLEMASTER_JOIN_ARENA: u16 = 0x358
+priv const CMSG_BATTLEFIELD_ASKS: u16 = 0x2D3
+
+pub const NPC_BATTLEMASTER: u32 = 0x10_0000
+/// How long one has to come once asked, and how often one is reminded.
+priv const ASKED_MS: u64 = 60_000
+priv const REMIND_MS: u64 = 20_000
+/// A group large enough to be a side of its own waits this long for another such.
+priv const PREMADE_MS: u64 = 1_800_000
+/// How far apart two arena teams' matchmaker ratings may be, for how long, and how long a team isn't
+/// put against its last opponents.
+priv const APART: u32 = 150
+priv const APART_MS: u64 = 600_000
+priv const AGAIN_MS: u64 = 120_000
+priv const QUEUES: u8 = 2
+
+/// Why a group or a player can't join.
+priv const DESERTED: i32 = -2
+priv const WRONG_SIZE: i32 = -3
+priv const TWO_ALREADY: i32 = -4
+priv const NOT_WITH_ARENA: i32 = -5
+priv const WAITS_FOR_ARENA: i32 = -6
+priv const ON_A_FIELD: i32 = -8
+priv const WRONG_LEVEL: i32 = -10
+priv const NOT_ALLOWED: i32 = -11
+priv const CANT_JOIN: i32 = -12
+priv const WAITS_FOR_ANY: i32 = -14
+priv const WAITS_FOR_ONE: i32 = -15
+
+/// Those who joined together, one or more.
+pub struct Party {
+    pub id: u32
+    /// The field they asked for, and how many a side has when that is an arena.
+    pub asked: u32
+    pub size: u32
+    pub bracket: content.Bracket
+    pub rated: bool
+    pub premade: bool
+    pub side: u64
+    /// Each of them, and which of their two queues this is.
+    pub who: Vec<(u64, u8)>
+    pub joined_ms: u64
+    /// The match they are asked into, by its map, and until when.
+    pub map: u32 = 0
+    pub until_ms: u64 = 0
+    pub remind_ms: u64 = 0
+    /// For a rated match: the team, what it stands at, and whom it played last.
+    pub team: u32 = 0
+    pub rating: u32 = 0
+    pub foe: u32 = 0
+}
+priv fn Party.key(q: Party) -> u64 { q.asked.to_u64() << 32 | q.size.to_u64() << 16 | q.bracket.id.to_u64() << 1 | if q.rated { 1 } else { 0 } }
+priv fn Party.is_for(q: Party, asked: u32, size: u32) -> bool { q.size == size && (size > 0 || q.asked == asked) }
+
+pub fn World.queues_of(w: World, guid: u64) -> Vec<u64> { [n for n in 0..w.war.queue.len() if w.war.queue[n].who.any({ x => x.0 == guid })] }
+/// The first of a player's two queues that is free.
+priv fn World.free_slot(w: World, guid: u64) -> Option<u8> {
+    for s in 0..QUEUES { if !w.war.queue.any({ q => q.who.any({ x => x.0 == guid && x.1 == s }) }) { return .Some(s) } }
+    .None
+}
+
+// ---- Battlemasters
+
+/// The battlemaster someone names, when they stand by one: the field it takes to.
+pub fn World.battlemaster(w: World, i: u64, guid: u64, data: content.Content) -> Option<u32> {
+    let .Some(g) = w.giver(i, guid, NPC_BATTLEMASTER, data) else { return .None }
+    data.battles.masters.lookup(g.entry)
+}
+
+/// The window from which one joins.
+pub fn World.show_field(mut w: World, i: u64, guid: u64, kind: u32, from: u8, data: content.Content) {
+    let .Some(f) = data.battles.fields.get_view(kind) else { return }
+    let level = w.players[i].c.level
+    let sid = w.players[i].sid
+    if level < f.min_level { w.tell(sid, "You must be at least level ${f.min_level} to enter."); return }
+    let p = wire.Packet.new(SMSG_BATTLEFIELD_LIST)
+    let any = kind == content.ANY_FIELD
+    p.u64(guid); p.u8(from); p.u32(kind); p.u8(0); p.u8(0)
+    for k in 0..if any { 2u32 } else { 1 } { p.u8(0); p.u32(30 * honor_at(level)); p.u32(25); p.u32(5 * honor_at(level)); if k == 0 { p.u8(if any { 1 } else { 0 }) } }
+    if f.arena { p.u32(0) } else {
+        let b = data.battles.bracket(f, level)
+        let open = [m.number for m in w.war.matches if m.asked == kind && b is .Some(x) && m.bracket.id == x.id]
+        p.u32(open.len().to_u32())
+        for x in open { p.u32(x) }
+    }
+    w.send(sid, p)
+}
+
+priv fn World.say_joined(mut w: World, i: u64, why: i32) {
+    let p = wire.Packet.new(SMSG_GROUP_JOINED_BATTLEGROUND)
+    p.u32(unsigned(why))
+    if why == NOT_ALLOWED || why == CANT_JOIN { p.u64(0) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- Joining
+
+/// Why one player can't wait for a field, or zero.
+priv fn World.cant_wait(w: World, i: u64, f: content.Field, size: u32, bracket: content.Bracket, data: content.Content) -> i32 {
+    let me = w.players[i].guid
+    if w.match_of(me).is_some() { return ON_A_FIELD }
+    let .Some(b) = data.battles.bracket(f, w.players[i].c.level) else { return NOT_ALLOWED }
+    if b.id != bracket.id { return WRONG_LEVEL }
+    let mine = w.queues_of(me)
+    if size > 0 { return if mine.is_empty() { 0 } else { NOT_WITH_ARENA } }
+    if w.auras_of(.One(i)).has_spell(DESERTER) { return DESERTED }
+    for n in mine {
+        let q = w.war.queue[n]
+        if q.size > 0 { return WAITS_FOR_ARENA }
+        if q.asked == content.ANY_FIELD { return WAITS_FOR_ANY }
+        if q.asked == f.id { return CANT_JOIN }
+    }
+    if f.id == content.ANY_FIELD && mine.len() > 0 { return WAITS_FOR_ONE }
+    if w.free_slot(me).is_none() { return TWO_ALREADY }
+    0
+}
+
+/// A player, or the group they lead, asks to play.
+pub fn World.wait_for(mut w: World, i: u64, kind: u32, size: u32, grouped: bool, rated: bool, data: content.Content) {
+    let me = w.players[i].guid
+    if w.match_of(me).is_some() || w.players[i].away { return }
+    let .Some(f) = data.battles.fields.get_view(kind) else { return }
+    let .Some(b) = data.battles.bracket(f, w.players[i].c.level) else { return }
+    let who: Vec<u64> = [i]
+    let team = 0u32
+    let q = Party { id: 0, asked: kind, size: size, bracket: b, rated: rated, premade: false, side: if team_of(w.players[i], data) == 1 { GREEN } else { GOLD }, who: [], joined_ms: w.now_ms }
+    if grouped {
+        let .Some(g) = w.group_of(me) else { return }
+        if w.groups[g].leader != me { return }
+        if rated {
+            let .Some(t) = w.team_of_size(me, size) else { w.no_team(i, size); return }
+            team = w.war.teams[t].id
+            q.team = team
+            q.foe = w.war.teams[t].last_foe
+        }
+        who = w.party(i)
+        let why = if who.len() < w.groups[g].members.len() { CANT_JOIN } else if size > 0 && who.len() != size.to_u64() { WRONG_SIZE } else { 0 }
+        // A group that is larger than a side, or than the field lets in as one.
+        if size == 0 && who.len() > std.num.min(f.most, f.group).to_u64() { why = CANT_JOIN }
+        for k in who {
+            if why != 0 { break }
+            why = w.cant_wait(k, f, size, b, data)
+            if why == 0 && size == 0 && team_of(w.players[k], data) != team_of(w.players[i], data) { why = NOT_ALLOWED }
+            if why == 0 && rated && !(w.team_of_size(w.players[k].guid, size) is .Some(t) && w.war.teams[t].id == team) { why = CANT_JOIN }
+        }
+        if why != 0 { for k in who { w.say_joined(k, why) }; return }
+        if rated { q.rating = w.matchmaker_of(team, [w.players[k].guid for k in who]) }
+        q.premade = size == 0 && kind != content.ANY_FIELD && w.war.least == 0 && who.len() >= f.least.to_u64()
+    } else {
+        if rated { return }
+        let why = w.cant_wait(i, f, size, b, data)
+        if why != 0 { w.say_joined(i, why); return }
+    }
+    w.war.next_party += 1
+    q.id = w.war.next_party
+    for k in who { let g = w.players[k].guid; q.who.push((g, w.free_slot(g) ?? 0)) }
+    let key = q.key()
+    w.war.queue.push(q)
+    let n = w.war.queue.len() - 1
+    for k in who {
+        w.tell_waiting(k, n)
+        if grouped { w.say_joined(k, kind.to_i32()) }
+        w.report("field_queued", w.players[k].guid, [.Num(kind.to_f64()), .Num(size.to_f64())])
+    }
+    let _ = key
+    w.war.stale = true
+}
+
+/// How a player's wait stands, or that they are asked in.
+priv fn World.tell_waiting(mut w: World, i: u64, n: u64) {
+    let me = w.players[i].guid
+    let q = w.war.queue[n]
+    let .Some(k) = q.who.find_index { x => x.0 == me } else { return }
+    let slot = q.who[k].1
+    let p = if q.map == 0 {
+        let p = status_head(slot, q.size, q.asked, q.bracket, 0, q.rated, 1)
+        p.u32(w.usual_wait(q.key())); p.u32(((w.now_ms - q.joined_ms) & 0xFFFF_FFFF).to_u32())
+        p
+    } else {
+        let number = if w.match_on(q.map) is .Some(m) { w.war.matches[m].number } else { 0 }
+        let p = status_head(slot, q.size, q.asked, q.bracket, number, q.rated, 2)
+        p.u32(ground.land(q.map)); p.u64(0); p.u32((std.num.max(q.until_ms, w.now_ms + 1) - w.now_ms).to_u32())
+        p
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.usual_wait(w: World, key: u64) -> u32 {
+    let sum = 0u64
+    let many = 0u64
+    for x in w.war.waits { if x.0 == key { sum += x.1.to_u64(); many += 1 } }
+    if many < 3 { 0 } else { (sum / many).to_u32() }
+}
+
+/// Takes a party out of the queue; `except` hears nothing of it.
+pub fn World.unqueue(mut w: World, n: u64) {
+    let .Ok(q) = try w.war.queue.remove(n) else { return }
+    for x in q.who { w.tell_no_wait(x.0, x.1) }
+    w.war.stale = true
+}
+priv fn World.tell_no_wait(mut w: World, guid: u64, slot: u8) {
+    let .Some(k) = w.player(guid) else { return }
+    let p = wire.Packet.new(0x2D4)
+    p.u32(slot.to_u32()); p.u64(0)
+    let sid = w.players[k].sid
+    w.send(sid, p)
+}
+/// Takes one player out of every queue: they left the world, or play now.
+pub fn World.stop_waiting(mut w: World, guid: u64) {
+    if w.war.queue.is_empty() { return }
+    for q in mut w.war.queue { q.who.retain { x => x.0 != guid } }
+    w.war.queue.retain { q => q.who.len() > 0 }
+    w.war.stale = true
+}
+
+/// The answer to being asked in, or a wish to wait no longer.
+priv fn World.answer_call(mut w: World, i: u64, kind: u32, size: u32, comes: bool, data: content.Content) {
+    let me = w.players[i].guid
+    let .Some(n) = w.war.queue.find_index { q => q.is_for(kind, size) && q.who.any({ x => x.0 == me }) } else { return }
+    let q = w.war.queue[n].clone()
+    if !comes {
+        // A rated team that was asked and doesn't come has lost.
+        if q.map != 0 && q.rated && w.match_on(q.map) is .Some(m) { w.forfeit(m, q.side, me) }
+        w.unqueue(n)
+        return
+    }
+    let .Some(m) = w.match_on(q.map) else { return }
+    if w.players[i].away || w.match_of(me).is_some() { return }
+    if size == 0 && w.auras_of(.One(i)).has_spell(DESERTER) { w.say_joined(i, DESERTED); w.unqueue(n); return }
+    let slot = 0u8
+    for x in q.who { if x.0 == me { slot = x.1 } }
+    // Whatever else they waited for is over.
+    for o in w.queues_of(me) { for x in w.war.queue[o].who.clone() { if x.0 == me && w.war.queue[o].id != q.id { w.tell_no_wait(me, x.1) } } }
+    w.stop_waiting(me)
+    w.enter_match(i, m, q.side, slot, data)
+}
+
+// ---- Who plays whom
+
+priv fn World.ask_in(mut w: World, n: u64, m: u64, side: u64) {
+    let map = w.war.matches[m].map
+    w.war.queue[n].map = map
+    w.war.queue[n].side = side
+    w.war.queue[n].until_ms = w.now_ms + ASKED_MS
+    w.war.queue[n].remind_ms = w.now_ms + REMIND_MS
+    let waited = std.num.min(w.now_ms - w.war.queue[n].joined_ms, 0xFFFF_FFFF).to_u32()
+    let key = w.war.queue[n].key()
+    if w.war.waits.count({ x => x.0 == key }) >= 10 { if w.war.waits.find_index({ x => x.0 == key }) is .Some(k) { let _ = try w.war.waits.remove(k) } }
+    w.war.waits.push((key, waited))
+    for x in w.war.queue[n].who.clone() { if w.player(x.0) is .Some(k) { w.tell_waiting(k, n) } }
+}
+
+/// Picks parties in the order they came until a side is full, passing over those that don't fit.
+priv fn World.gather(w: World, room: u64, fits: Party -> bool) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let many: u64 = 0
+    for n in 0..w.war.queue.len() {
+        let q = w.war.queue[n]
+        if many >= room { break }
+        if q.map != 0 || !fits(q) || many + q.who.len() > room { continue }
+        v.push(n)
+        many += q.who.len()
+    }
+    v
+}
+priv fn World.heads(w: World, list: Vec<u64>) -> u64 { let n: u64 = 0; for k in list { n += w.war.queue[k].who.len() }; n }
+
+/// Which field it will be: for one that stands for several, one of those by their weights.
+priv fn World.pick_field(mut w: World, f: content.Field, level: u32, data: content.Content) -> Option<content.Field> {
+    if f.maps.len() < 2 { return .Some(f.clone()) }
+    let some: Vec<content.Field> = []
+    for m in f.maps { if data.battles.on(m) is .Some(x) { if x.min_level <= level && (!x.arena || w.war.arenas.is_empty() || w.war.arenas.contains(x.id)) && is_playable(x.id) { some.push(x) } } }
+    let sum = 0u32
+    for x in some { sum += x.weight }
+    if sum == 0 { return .None }
+    let at = (w.rng.next() % sum.to_u64()).to_u32()
+    for x in some { if at < x.weight { return .Some(x.clone()) }; at -= x.weight }
+    .None
+}
+/// The fields that have their rules here.
+pub fn is_playable(kind: u32) -> bool { match kind { WARSONG | ARATHI | STORM | 4 | 5 | 8 | 10 | 11 => true, _ => false } }
+
+/// The people on a field and those on their way there, of one side.
+priv fn World.bound_for(w: World, m: u64, side: u64) -> u64 {
+    let map = w.war.matches[m].map
+    let n = w.war.matches[m].count(side)
+    for q in w.war.queue { if q.map == map && q.side == side { n += q.who.len() } }
+    n
+}
+
+/// Puts together what can be from those who wait.
+priv fn World.pair_off(mut w: World, data: content.Content) {
+    // Room on fields already open comes first.
+    for m in 0..w.war.matches.len() {
+        let x = w.war.matches[m]
+        if x.size > 0 || x.phase == .Over { continue }
+        let asked = x.asked
+        let bracket = x.bracket.id
+        let most = x.most.to_u64()
+        for side in [GOLD, GREEN] {
+            let there = w.bound_for(m, side)
+            if there >= most { continue }
+            for n in w.gather(most - there, { q => q.asked == asked && q.size == 0 && q.bracket.id == bracket && q.side == side }) { w.ask_in(n, m, side) }
+        }
+    }
+    // Then new ones, for the ones who came first.
+    let tried: Vec<u64> = []
+    let n: u64 = 0
+    while n < w.war.queue.len() {
+        let q = w.war.queue[n].clone()
+        n += 1
+        if q.map != 0 || tried.contains(q.key()) { continue }
+        tried.push(q.key())
+        let begun = if q.size == 0 { w.pair_sides(q, data) } else if q.rated { w.pair_teams(q, data) } else { w.pair_skirmish(q, data) }
+        // There may be enough left for another.
+        if begun { tried.clear(); n = 0 }
+    }
+}
+
+priv fn World.begin_with(mut w: World, q: Party, sides: (Vec<u64>, Vec<u64>), rated: bool, data: content.Content) -> bool {
+    let .Some(f) = data.battles.fields.get_view(q.asked) else { return false }
+    let .Some(x) = w.pick_field(f, q.bracket.low, data) else { return false }
+    let .Some(m) = w.open_match(x, q.asked, q.size, rated, q.bracket, data) else { return false }
+    for n in sides.0 { w.ask_in(n, m, GOLD) }
+    for n in sides.1 { w.ask_in(n, m, GREEN) }
+    true
+}
+
+priv fn World.pair_sides(mut w: World, q: Party, data: content.Content) -> bool {
+    let .Some(f) = data.battles.fields.get_view(q.asked) else { return false }
+    if !is_playable(q.asked) && f.maps.len() < 2 { return false }
+    let least = std.num.max(if w.war.least > 0 { std.num.min(f.least, w.war.least) } else { f.least }, 1).to_u64()
+    let most = f.most.to_u64()
+    let key = q.key()
+    // Two groups that are sides by themselves meet each other.
+    let a = w.gather(most, { x => x.key() == key && x.premade && x.side == GOLD })
+    let b = w.gather(most, { x => x.key() == key && x.premade && x.side == GREEN })
+    if a.len() > 0 && b.len() > 0 {
+        let one: Vec<u64> = [a[0]]
+        let two: Vec<u64> = [b[0]]
+        return w.begin_with(q, (one, two), false, data)
+    }
+    let now = w.now_ms
+    let a = w.gather(most, { x => x.key() == key && x.side == GOLD && (!x.premade || now >= x.joined_ms + PREMADE_MS) })
+    let b = w.gather(most, { x => x.key() == key && x.side == GREEN && (!x.premade || now >= x.joined_ms + PREMADE_MS) })
+    if w.heads(a) < least || w.heads(b) < least { return false }
+    w.begin_with(q, (a, b), false, data)
+}
+
+/// Two full sides, each of one people when that can be; otherwise two of the same.
+priv fn World.pair_skirmish(mut w: World, q: Party, data: content.Content) -> bool {
+    let key = q.key()
+    let need = if w.war.least > 0 { std.num.min(q.size, w.war.least) } else { q.size }.to_u64()
+    let room = q.size.to_u64()
+    let a = w.gather(room, { x => x.key() == key && x.side == GOLD })
+    let b = w.gather(room, { x => x.key() == key && x.side == GREEN })
+    let full = (w.heads(a) >= need, w.heads(b) >= need)
+    if full.0 && full.1 { return w.begin_with(q, (a, b), false, data) }
+    if !full.0 && !full.1 { return false }
+    // Of the same people: those who came first keep their colour.
+    let side = if full.0 { GOLD } else { GREEN }
+    let first = if full.0 { a } else { b }
+    // Too many for one side may still be enough for two when a side needs fewer than it holds.
+    if need < room { first = w.gather(need, { x => x.key() == key && x.side == side }) }
+    let rest = w.gather(room, { x => x.key() == key && x.side == side && !first.any({ k => w.war.queue[k].id == x.id }) })
+    if w.heads(first) < need || w.heads(rest) < need { return false }
+    w.begin_with(q, if side == GOLD { (first, rest) } else { (rest, first) }, false, data)
+}
+
+/// Two arena teams whose matchmaker ratings are close, or who waited long.
+priv fn World.pair_teams(mut w: World, q: Party, data: content.Content) -> bool {
+    let key = q.key()
+    let some = [n for n in 0..w.war.queue.len() if w.war.queue[n].map == 0 && w.war.queue[n].key() == key]
+    for a in 0..some.len() {
+        for b in a + 1..some.len() {
+            let x = w.war.queue[some[a]]
+            let y = w.war.queue[some[b]]
+            if x.team == y.team { continue }
+            let near_ = std.num.max(x.rating, y.rating) - std.num.min(x.rating, y.rating) <= APART
+            let long = w.now_ms >= x.joined_ms + APART_MS || w.now_ms >= y.joined_ms + APART_MS
+            let again = x.foe == y.team && w.now_ms < x.joined_ms + AGAIN_MS || y.foe == x.team && w.now_ms < y.joined_ms + AGAIN_MS
+            if !near_ && !long || again { continue }
+            let teams = (x.team, y.team)
+            let stand = (x.rating, y.rating)
+            let one: Vec<u64> = [some[a]]
+            let two: Vec<u64> = [some[b]]
+            // Whoever came first is gold.
+            if !w.begin_with(q, (one, two), true, data) { return false }
+            let m = w.war.matches.len() - 1
+            w.war.matches[m].teams = [teams.0, teams.1]
+            w.war.matches[m].ratings = [stand.0, stand.1]
+            return true
+        }
+    }
+    false
+}
+
+/// Follows those who wait: who is asked in, reminded, or too late.
+pub fn World.tend_queue(mut w: World, data: content.Content) {
+    if w.war.queue.is_empty() || w.now_ms < w.war.queue_ms && !w.war.stale { return }
+    let whole = w.now_ms >= w.war.queue_ms
+    if whole { w.war.queue_ms = w.now_ms + 1000 }
+    w.war.stale = false
+    let n: u64 = 0
+    while n < w.war.queue.len() {
+        let q = w.war.queue[n]
+        let map = q.map
+        if map == 0 { n += 1; continue }
+        let gone = if w.match_on(map) is .Some(m) { w.war.matches[m].phase == .Over } else { true }
+        if gone || w.now_ms >= q.until_ms {
+            if !gone && q.rated && w.match_on(map) is .Some(m) { let side = q.side; for x in q.who.clone() { w.forfeit(m, side, x.0) } }
+            w.unqueue(n)
+            continue
+        }
+        if w.now_ms >= q.remind_ms { w.war.queue[n].remind_ms = w.now_ms + REMIND_MS; for x in w.war.queue[n].who.clone() { if w.player(x.0) is .Some(k) { w.tell_waiting(k, n) } } }
+        n += 1
+    }
+    w.pair_off(data)
+}
+
+/// Messages about waiting for a match. False when it is about something else.
+pub fn World.handle_queues(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let me = w.players[i].guid
+    match op {
+        CMSG_BATTLEMASTER_HELLO => { let guid = r.u64()?; if w.battlemaster(i, guid, data) is .Some(kind) { w.show_field(i, guid, kind, 0, data) } }
+        CMSG_BATTLEFIELD_LIST => { let kind = r.u32()?; let from = r.u8()?; w.show_field(i, 0, kind, from, data) }
+        CMSG_BATTLEMASTER_JOIN => {
+            let _ = r.u64()?
+            let kind = r.u32()?
+            let _ = r.u32()?
+            let grouped = r.u8()? != 0
+            // Battlegrounds are joined from anywhere; arenas by their own message.
+            if data.battles.fields.get_view(kind) is .Some(f) { if !f.arena { w.wait_for(i, kind, 0, grouped, false, data) } }
+        }
+        CMSG_BATTLEMASTER_JOIN_ARENA => {
+            let guid = r.u64()?
+            let slot = r.u8()?
+            let grouped = r.u8()? != 0
+            let rated = r.u8()? != 0
+            if slot > 2 || w.battlemaster(i, guid, data).is_none() { return true }
+            w.wait_for(i, content.ALL_ARENAS, [2u32, 3, 5][slot.to_u64()], grouped, rated, data)
+        }
+        CMSG_BATTLEFIELD_PORT => {
+            let size = r.u8()?.to_u32()
+            let _ = r.u8()?
+            let kind = r.u32()?
+            let _ = r.u16()?
+            w.answer_call(i, kind, size, r.u8()? == 1, data)
+        }
+        CMSG_BATTLEFIELD_ASKS => {
+            if w.match_of(me) is .Some(n) { if w.war.matches[n].at(me) is .Some(k) { if w.war.matches[n].mates[k].here { let sid = w.players[i].sid; w.send(sid, w.status_in(n, me)) } } }
+            for n in w.queues_of(me) { w.tell_waiting(i, n) }
+        }
+        _ => return false
+    }
+    true
+}
