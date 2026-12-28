@@ -2,25 +2,59 @@
 
 A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory. It aims to stand in for AzerothCore one proven piece at a time: for evals and training, for WrathPlus and mods, and later for servers that link together.
 
-It is at the start. Today it has:
+You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, and change the rules with Lua while it runs. Most of the game is still missing: see [what it can't do yet](#what-it-cant-do-yet).
 
-- `engine/`: a deterministic world with a virtual clock, snapshots, forks and replays. Units walk routes; nothing else lives in it yet.
-- `terrain/`: heights, areas, liquid levels and holes from AzerothCore's extracted `.map` tiles.
-- `nav/`: pathfinding over AzerothCore's navmesh, through Detour itself.
-- `oracle/`: AzerothCore's own code, compiled here to compare against.
-- `lab/`: a command-line workbench for comparisons and demos.
+## Playing
+
+You need Docker, AzerothCore's extracted data (`dbc`, `maps`, `mmaps`, `vmaps`), its source tree for the world tables, and a client. Name them in `.env`, which git ignores:
+
+```sh
+LEYLINE_DATA=/path/to/azerothcore/data
+LEYLINE_AC=/path/to/azerothcore-wotlk
+LEYLINE_CLIENT=/path/to/wrathplus                  # the program
+LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"
+```
+
+```sh
+tools/play account mark        # asks for a password
+tools/play server              # leave it running; Ctrl-C saves everyone and stops
+tools/play                     # in another terminal: opens the game
+tools/play agent claude 17990  # an account without a window, for an agent to play through that port
+```
+
+The first `server` takes a minute or two to prepare the world tables. Characters are kept in `state/`. The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
+
+## Mods
+
+Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has two to copy, and `script/README.md` explains the language's limits. `mods/mods.blood` lists what mods hear, may ask and may do.
+
+## The parts
+
+| | |
+|---|---|
+| `game/` | The rules. A world takes messages and time and gives packets: no files, sockets or clock, so the same input always gives the same world. |
+| `content/` | AzerothCore's tables and the client's, in memory. `tools/content` exports them to `out/`. |
+| `server/` | The one thread that owns the sockets, the files and the clock. |
+| `ground/`, `terrain/`, `nav/`, `sight/`, `loader/` | Heights, routes over AzerothCore's navmesh through Detour, line of sight and floors; and the loading of all that. |
+| `wire/`, `auth/` | Packets, ciphers and the login server. |
+| `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
+| `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
+| `crowd/` | Fills a world with hunting players and measures what that costs. |
+| `oracle/`, `lab/` | AzerothCore's own code compiled to compare against, and our side of the comparison. |
+
+## What it can't do yet
+
+Spells and talents, groups, guilds, mail, auctions, banks, flights, mounts, professions, dungeons, battlegrounds, pets, world events, wear on gear, falling and drowning damage. Creatures only walk about and hit; none cast or follow a script. Each ported file says at its top what was left out.
 
 ## Working on it
 
-Docker is the only requirement; `tools/dev` runs anything in the pinned toolchain.
+`tools/dev` runs anything in the pinned toolchain.
 
 ```sh
 tools/dev blood test     # the unit tests, no game data needed
 tools/check              # everything, with the comparisons if .env names the data
 ```
 
-`.env` (ignored by git) names two read-only folders: `LEYLINE_DATA`, an AzerothCore data directory, and `LEYLINE_AC`, its source tree.
-
 ## Licence
 
-GPL-3.0-or-later (`LICENSE`), because parts are ported from AzerothCore. `third_party/detour` is AzerothCore's copy of Detour, under its zlib licence. No game data, or anything made from it, belongs in this repository.
+GPL-3.0-or-later (`LICENSE`), because parts are ported from AzerothCore. `third_party/` holds Detour (zlib licence) and Lua (MIT). No game data, or anything made from it, belongs in this repository.
