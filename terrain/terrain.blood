@@ -1,0 +1,204 @@
+/// AzerothCore's extracted `.map` tiles: ground height, area id, liquid level and holes.
+///
+/// Ported from AzerothCore's `src/server/game/Grids/GridTerrainData.cpp` (GPL-2.0-or-later).
+/// Not ported yet: `getMinHeight` and `GetLiquidData` (needs the LiquidType and AreaTable DBCs).
+namespace terrain
+
+pub const GRID: f32 = 533.3333
+pub const INVALID_HEIGHT: f32 = -100000.0
+
+@derive(Copy, Eq)
+pub enum BadTile { Magic, Area, Height, Liquid, Holes }
+
+@derive(Copy)
+priv enum Heights { Missing, Flat, Float, Int }
+
+priv struct Liquid { off_x: i32, off_y: i32, width: i32, height: i32, level: f32, map: Vec<f32> }
+
+pub struct Tile {
+    priv has_area: bool
+    priv grid_area: u16
+    priv areas: Vec<u16>
+    priv kind: Heights
+    priv base: f32
+    priv mul: f32
+    priv f9: Vec<f32>
+    priv f8: Vec<f32>
+    /// 8-bit tiles are widened to 16; the arithmetic is the same.
+    priv i9: Vec<u16>
+    priv i8s: Vec<u16>
+    priv holes: Vec<u16>
+    priv has_liquid: bool
+    priv liquid: Liquid
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+priv fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+priv fn fits(b: [u8], at: u64, n: u64) -> bool { at <= b.len() && b.len() - at >= n }
+
+priv fn floats(b: [u8], at: u64, n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { v.push(f32_at(b, at + i * 4)) }
+    v
+}
+
+priv fn shorts(b: [u8], at: u64, n: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { v.push(std.bytes.load_u16_le(b, at + i * 2)) }
+    v
+}
+
+priv fn bytes(b: [u8], at: u64, n: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { v.push(b[at + i].to_u16()) }
+    v
+}
+
+priv const V9: u64 = 129 * 129
+priv const V8: u64 = 128 * 128
+
+pub fn Tile.parse(b: [u8]) -> Tile fails { BadTile } {
+    if !fits(b, 0, 44) || u32_at(b, 0) != 0x5350414D || u32_at(b, 4) != 9 { fail .Magic }
+    let t = Tile {
+        has_area: false, grid_area: 0, areas: [], kind: .Missing, base: 0.0, mul: 0.0
+        f9: [], f8: [], i9: [], i8s: [], holes: [], has_liquid: false
+        liquid: Liquid { off_x: 0, off_y: 0, width: 0, height: 0, level: 0.0, map: [] }
+    }
+    let area = u32_at(b, 12).to_u64()
+    if area != 0 {
+        if !fits(b, area, 8) || u32_at(b, area) != 0x41455241 { fail .Area }
+        t.has_area = true
+        t.grid_area = std.bytes.load_u16_le(b, area + 6)
+        if std.bytes.load_u16_le(b, area + 4) & 1 == 0 {
+            if !fits(b, area + 8, 512) { fail .Area }
+            t.areas = shorts(b, area + 8, 256)
+        }
+    }
+    let h = u32_at(b, 20).to_u64()
+    if h != 0 {
+        if !fits(b, h, 16) || u32_at(b, h) != 0x5447484D { fail .Height }
+        let flags = u32_at(b, h + 4)
+        let max = f32_at(b, h + 12)
+        let data = h + 16
+        t.base = f32_at(b, h + 8)
+        if flags & 1 != 0 {
+            t.kind = .Flat
+        } else if flags & 2 != 0 {
+            if !fits(b, data, (V9 + V8) * 2) { fail .Height }
+            t.kind = .Int
+            t.i9 = shorts(b, data, V9)
+            t.i8s = shorts(b, data + V9 * 2, V8)
+            t.mul = (max - t.base) / 65535.0
+        } else if flags & 4 != 0 {
+            if !fits(b, data, V9 + V8) { fail .Height }
+            t.kind = .Int
+            t.i9 = bytes(b, data, V9)
+            t.i8s = bytes(b, data + V9, V8)
+            t.mul = (max - t.base) / 255.0
+        } else {
+            if !fits(b, data, (V9 + V8) * 4) { fail .Height }
+            t.kind = .Float
+            t.f9 = floats(b, data, V9)
+            t.f8 = floats(b, data + V9 * 4, V8)
+        }
+    }
+    let l = u32_at(b, 28).to_u64()
+    if l != 0 {
+        if !fits(b, l, 16) || u32_at(b, l) != 0x51494C4D { fail .Liquid }
+        let flags = b[l + 4]
+        let w = b[l + 10].to_u64()
+        let n = b[l + 11].to_u64()
+        let data = l + 16
+        // Per-cell liquid types: 16 x 16 entries, then 16 x 16 flags. Read when GetLiquidData lands.
+        if flags & 1 == 0 {
+            if !fits(b, data, 768) { fail .Liquid }
+            data += 768
+        }
+        let map: Vec<f32> = []
+        if flags & 2 == 0 {
+            if !fits(b, data, w * n * 4) { fail .Liquid }
+            map = floats(b, data, w * n)
+        }
+        t.has_liquid = true
+        t.liquid = Liquid {
+            off_x: b[l + 8].to_i32(), off_y: b[l + 9].to_i32(), width: w.to_i32(), height: n.to_i32()
+            level: f32_at(b, l + 12), map: move map
+        }
+    }
+    if u32_at(b, 40) != 0 {
+        let at = u32_at(b, 36).to_u64()
+        if !fits(b, at, 512) { fail .Holes }
+        t.holes = shorts(b, at, 256)
+    }
+    t
+}
+
+pub fn Tile.area(t: Tile, x: f32, y: f32) -> u16 {
+    if !t.has_area { return 0 }
+    if t.areas.is_empty() { return t.grid_area }
+    let lx = (16.0 * (32.0 - x / GRID)).to_i32() & 15
+    let ly = (16.0 * (32.0 - y / GRID)).to_i32() & 15
+    t.areas[(lx * 16 + ly).to_u64()]
+}
+
+priv const HOLE_H: [u16; 4] = [0x1111, 0x2222, 0x4444, 0x8888]
+priv const HOLE_V: [u16; 4] = [0x000F, 0x00F0, 0x0F00, 0xF000]
+
+priv fn Tile.is_hole(t: Tile, row: u64, col: u64) -> bool {
+    if t.holes.is_empty() { return false }
+    let hole = t.holes[row / 8 * 16 + col / 8]
+    hole & HOLE_H[col % 8 / 2] & HOLE_V[row % 8 / 2] != 0
+}
+
+/// Ground height of the terrain mesh, `INVALID_HEIGHT` over a hole. Buildings are not in it.
+pub fn Tile.height(t: Tile, wx: f32, wy: f32) -> f32 {
+    if t.kind is .Missing { return INVALID_HEIGHT }
+    if t.kind is .Flat { return t.base }
+    let x = 128.0 * (32.0 - wx / GRID)
+    let y = 128.0 * (32.0 - wy / GRID)
+    let xi = x.to_i32()
+    let yi = y.to_i32()
+    x -= xi.to_f32()
+    y -= yi.to_f32()
+    let r = (xi & 127).to_u64()
+    let c = (yi & 127).to_u64()
+    if t.is_hole(r, c) { return INVALID_HEIGHT }
+    // A cell is four triangles around its centre (h5); solve the plane of the one we're in.
+    let i = r * 129 + c
+    let j = r * 128 + c
+    if t.kind is .Float {
+        let h5 = 2.0 * t.f8[j]
+        let (a, b, k) = plane_f(x, y, t.f9[i], t.f9[i + 129], t.f9[i + 1], t.f9[i + 130], h5)
+        return a * x + b * y + k
+    }
+    let h5 = 2 * t.i8s[j].to_i32()
+    let (a, b, k) = plane_i(x, y, t.i9[i].to_i32(), t.i9[i + 129].to_i32(), t.i9[i + 1].to_i32(), t.i9[i + 130].to_i32(), h5)
+    (a.to_f32() * x + b.to_f32() * y + k.to_f32()) * t.mul + t.base
+}
+
+priv fn plane_f(x: f32, y: f32, h1: f32, h2: f32, h3: f32, h4: f32, h5: f32) -> (f32, f32, f32) {
+    if x + y < 1.0 {
+        if x > y { (h2 - h1, h5 - h1 - h2, h1) } else { (h5 - h1 - h3, h3 - h1, h1) }
+    } else {
+        if x > y { (h2 + h4 - h5, h4 - h2, h5 - h4) } else { (h4 - h3, h3 + h4 - h5, h5 - h4) }
+    }
+}
+
+/// The same planes in integers, as the packed tiles are solved.
+priv fn plane_i(x: f32, y: f32, h1: i32, h2: i32, h3: i32, h4: i32, h5: i32) -> (i32, i32, i32) {
+    if x + y < 1.0 {
+        if x > y { (h2 - h1, h5 - h1 - h2, h1) } else { (h5 - h1 - h3, h3 - h1, h1) }
+    } else {
+        if x > y { (h2 + h4 - h5, h4 - h2, h5 - h4) } else { (h4 - h3, h3 + h4 - h5, h5 - h4) }
+    }
+}
+
+pub fn Tile.liquid_level(t: Tile, x: f32, y: f32) -> f32 {
+    if !t.has_liquid { return INVALID_HEIGHT }
+    if t.liquid.map.is_empty() { return t.liquid.level }
+    let r = ((128.0 * (32.0 - x / GRID)).to_i32() & 127) - t.liquid.off_y
+    let c = ((128.0 * (32.0 - y / GRID)).to_i32() & 127) - t.liquid.off_x
+    if r < 0 || r >= t.liquid.height || c < 0 || c >= t.liquid.width { return INVALID_HEIGHT }
+    t.liquid.map[(r * t.liquid.width + c).to_u64()]
+}

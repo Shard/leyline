@@ -1,0 +1,145 @@
+/// The deterministic core. A world is plain data stepped by one thread: no clock, no I/O, no
+/// globals. The same seed and the same inputs at the same game times give the same bytes.
+namespace engine
+
+/// AzerothCore updates a map's creatures about every 10 ms (MapUpdateInterval).
+pub const TICK_MS: u64 = 10
+
+@derive(Copy, bind.Pack)
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+/// SplitMix64. Each world owns its stream, so worlds never disturb each other's dice.
+@derive(bind.Pack)
+pub struct Rng { state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+@derive(bind.Pack)
+pub struct Unit {
+    pub pos: Vec3
+    /// Yards per second.
+    pub speed: f32
+    pub path: Vec<Vec3>
+    /// Index in `path` of the point being walked to; at `path.len()` the unit stands.
+    pub next: u64
+}
+
+pub fn Unit.moving(u: Unit) -> bool { u.next < u.path.len() }
+
+/// Everything that can change a world from outside.
+@derive(bind.Pack)
+pub enum Input {
+    Spawn { pos: Vec3, speed: f32 }
+    Walk { unit: u64, path: Vec<Vec3> }
+    Stop { unit: u64 }
+}
+
+@derive(bind.Pack)
+pub struct Logged { pub at_ms: u64, pub input: Input }
+
+@derive(bind.Pack)
+pub struct World {
+    pub now_ms: u64
+    pub rng: Rng
+    pub units: Vec<Unit>
+}
+
+pub fn World.new(seed: u64) -> World { World { now_ms: 0, rng: Rng.new(seed), units: [] } }
+
+/// Applies one input now. An input naming a unit that isn't there does nothing.
+pub fn World.apply(mut w: World, input: Input) {
+    match input {
+        .Spawn { pos, speed } => w.units.push(Unit { pos, speed, path: [], next: 0 }),
+        .Walk { unit, path } => {
+            if unit < w.units.len() {
+                w.units[unit].path = path.clone()
+                w.units[unit].next = 0
+            }
+        },
+        .Stop { unit } => {
+            if unit < w.units.len() {
+                w.units[unit].path = []
+                w.units[unit].next = 0
+            }
+        },
+    }
+}
+
+priv fn Unit.step(mut u: Unit) {
+    let left = u.speed * (TICK_MS.to_f32() / 1000.0)
+    while u.next < u.path.len() && left > 0.0 {
+        let to = u.path[u.next]
+        let dx = to.x - u.pos.x
+        let dy = to.y - u.pos.y
+        let dz = to.z - u.pos.z
+        let d = (dx * dx + dy * dy + dz * dz).sqrt()
+        if d <= left {
+            u.pos = to
+            u.next += 1
+            left -= d
+        } else {
+            let k = left / d
+            u.pos = Vec3 { x: u.pos.x + dx * k, y: u.pos.y + dy * k, z: u.pos.z + dz * k }
+            left = 0.0
+        }
+    }
+}
+
+/// One tick of game time.
+pub fn World.step(mut w: World) {
+    for i in 0..w.units.len() {
+        if w.units[i].moving() { Unit.step(mut w.units[i]) }
+    }
+    w.now_ms += TICK_MS
+}
+
+/// Steps until `now_ms` reaches `until_ms`.
+pub fn World.run_until(mut w: World, until_ms: u64) {
+    while w.now_ms < until_ms { w.step() }
+}
+
+pub fn World.snapshot(w: World) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new<u8>()
+    bind.Pack.pack(w, mut out)
+    Vec { items: move out }
+}
+
+@derive(Copy)
+pub struct BadSnapshot {}
+
+pub fn World.restore(bytes: [u8]) -> World fails { BadSnapshot } {
+    try {
+        let r = bind.reader(bytes)?
+        let w: World = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        w
+    } catch { _ => fail BadSnapshot {} }
+}
+
+/// FNV-1a over the snapshot: equal hashes mean equal worlds, for tests and replays.
+@overflow(wrap)
+pub fn World.hash(w: World) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in w.snapshot() { h = (h ^ b.to_u64()) * 1099511628211 }
+    h
+}
+
+/// Rebuilds a world from its seed and input log. `log` is in game-time order.
+pub fn World.replay(seed: u64, log: [Logged], until_ms: u64) -> World {
+    let w = World.new(seed)
+    for l in log {
+        w.run_until(l.at_ms)
+        w.apply(l.input)
+    }
+    w.run_until(until_ms)
+    w
+}
