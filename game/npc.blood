@@ -1,0 +1,327 @@
+/// Talking to people: the menu someone opens, what a vendor shows and asks, what a trainer teaches.
+///
+/// Ported from AzerothCore's `PlayerGossip.cpp`, `PlayerQuest.cpp`, `ItemHandler.cpp`, `Player.cpp`
+/// and `ObjectMgr.cpp` (GPL-2.0-or-later). Trainers are written from what a client is shown.
+/// Not ported: scripts, menu lines for battlemasters, outdoor battles, talent and pet resets and
+/// a second set of talents (all left out of the menu), refunds, and wear taken off a sale.
+namespace game
+
+/// Someone or something in the world that can be spoken to. `flags` is the creature's roles as they are now.
+@derive(Copy)
+pub struct Giver { pub guid: u64, pub entry: u32, pub flags: u32, pub is_object: bool = false }
+
+pub const NPC_GOSSIP: u32 = 0x1
+pub const NPC_QUESTS: u32 = 0x2
+pub const NPC_TRAINER: u32 = 0x10
+pub const NPC_VENDOR: u32 = 0x80
+
+/// What a menu's line does.
+pub const PICK_TALK: u32 = 1
+pub const PICK_QUESTS: u32 = 2
+pub const PICK_VENDOR: u32 = 3
+pub const PICK_TAXI: u32 = 4
+pub const PICK_TRAINER: u32 = 5
+pub const PICK_SPIRIT_HEALER: u32 = 6
+pub const PICK_SPIRIT_GUIDE: u32 = 7
+pub const PICK_INN: u32 = 8
+pub const PICK_BANK: u32 = 9
+pub const PICK_PETITION: u32 = 10
+pub const PICK_TABARD: u32 = 11
+pub const PICK_AUCTION: u32 = 13
+pub const PICK_STABLE: u32 = 14
+pub const PICK_REPAIR: u32 = 15
+
+priv const NO_TEXT: u32 = 0xFFFFFF
+
+priv fn quests_from(g: Giver, all: content.Quests) -> Vec<u32> { (if g.is_object { all.object_starts.lookup(g.entry) } else { all.starts.lookup(g.entry) }) ?? [] }
+priv fn quests_to(g: Giver, all: content.Quests) -> Vec<u32> { (if g.is_object { all.object_ends.lookup(g.entry) } else { all.ends.lookup(g.entry) }) ?? [] }
+
+pub fn gives(g: Giver, quest: u32, all: content.Quests) -> bool { quests_from(g, all).contains(quest) }
+pub fn takes_back(g: Giver, quest: u32, all: content.Quests) -> bool { quests_to(g, all).contains(quest) }
+
+/// The mark over a giver's head.
+pub fn giver_mark(g: Giver, l: QuestLog, s: Seeker, all: content.Quests) -> u32 { quest_mark(quests_from(g, all), quests_to(g, all), l, s, all) }
+
+/// The quests a giver lists: first those that can be handed in or are under way, then those to take.
+pub fn quests_of(g: Giver, l: QuestLog, s: Seeker, all: content.Quests) -> Vec<QuestRow> {
+    let v: Vec<QuestRow> = []
+    for id in quests_to(g, all) {
+        let .Some(i) = l.find(id) else { continue }
+        if l.taken[i].state == .Ready || l.taken[i].state == .Open { v.push(QuestRow { quest: id, icon: 4 }) }
+    }
+    for id in quests_from(g, all) {
+        let .Some(q) = all.all.get_view(id) else { continue }
+        if !can_take(q, l, s, all) { continue }
+        let once = !q.is_repeatable() || q.is_daily() || q.is_weekly() || q.is_monthly()
+        v.push(QuestRow { quest: id, icon: if q.flags & content.QUEST_AUTO_COMPLETE == 0 { 2 } else if once { 0 } else { 4 } })
+    }
+    v
+}
+
+/// What to say to the client, and what follows from it.
+pub struct Said {
+    pub packet: wire.Packet
+    /// The menu now open, for checking what is picked from it.
+    pub menu: u32 = 0
+    /// A quest taken by being read, or zero. Accept it before sending the packet.
+    pub accepts: u32 = 0
+}
+
+/// Shows one quest to somebody who may take it: its offer, or straight away what it asks for. Asked for by
+/// CMSG_QUESTGIVER_QUERY_QUEST, AzerothCore lights the button even while goods are missing; we don't.
+pub fn show_quest(q: content.Quest, npc: u64, l: QuestLog, s: Seeker, all: content.Quests, looks: Map<u32, content.Item>) -> Said {
+    let auto = if q.is_auto_accepted() && l.status(q) == .None && can_take(q, l, s, all) { q.id } else { 0 }
+    if q.is_instant() { return Said { packet: ask_or_offer(q, npc, can_reward(q, l, s, all), true, s, all, looks), accepts: auto } }
+    Said { packet: quest_details(q, npc, s, all, looks), accepts: auto }
+}
+
+/// Asks for the goods, or goes on to the reward when there are none to ask for.
+priv fn ask_or_offer(q: content.Quest, npc: u64, complete: bool, closes: bool, s: Seeker, all: content.Quests, looks: Map<u32, content.Item>) -> wire.Packet {
+    if complete && !q.has_items() { quest_offer(q, npc, s, all, looks) } else { quest_request(q, npc, complete, closes, looks) }
+}
+
+/// The answer to CMSG_QUESTGIVER_COMPLETE_QUEST, or nothing if they have no business with it.
+/// Call `refresh` on the log first.
+pub fn progress_window(q: content.Quest, npc: u64, l: QuestLog, s: Seeker, all: content.Quests, looks: Map<u32, content.Item>) -> Option<wire.Packet> {
+    if l.status(q) == .None && !can_see(q, l, s, all) { return .None }
+    .Some(ask_or_offer(q, npc, can_reward(q, l, s, all), false, s, all, looks))
+}
+
+/// The answer to CMSG_QUESTGIVER_REQUEST_REWARD, or nothing if the quest isn't ready.
+pub fn reward_window(q: content.Quest, npc: u64, l: QuestLog, s: Seeker, all: content.Quests, looks: Map<u32, content.Item>) -> Option<wire.Packet> {
+    if l.status(q) != .Ready && !(q.is_instant() && can_take(q, l, s, all)) { return .None }
+    .Some(quest_offer(q, npc, s, all, looks))
+}
+
+/// The quest a giver offers right after one is handed in, if it can be taken.
+pub fn next_quest(q: content.Quest, g: Giver, l: QuestLog, s: Seeker, all: content.Quests) -> Option<u32> {
+    if q.next_offered == 0 || !gives(g, q.next_offered, all) { return .None }
+    if all.all.get_view(q.next_offered) is .Some(n) { if can_take(n, l, s, all) { return .Some(n.id) } }
+    .None
+}
+
+priv fn own_menu(g: Giver, npcs: content.Npcs) -> u32 { (if g.is_object { npcs.object_menu_of.lookup(g.entry) } else { npcs.menu_of.lookup(g.entry) }) ?? 0 }
+
+/// The text a menu opens with: the last whose conditions hold.
+priv fn menu_text(menu: u32, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs) -> u32 {
+    let text = NO_TEXT
+    if menu != 0 && npcs.menus.get_view(menu) is .Some(m) { for t in m.texts { if meets(t.1, s, l, all) { text = t.0 } } }
+    text
+}
+
+/// The lines of a menu this player is shown.
+pub fn choices_of(g: Giver, menu: u32, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs) -> Vec<content.Choice> {
+    let v: Vec<content.Choice> = []
+    let has = if npcs.menus.get_view(menu) is .Some(m) { !m.choices.is_empty() } else { false }
+    // Someone whose own menu has no lines gets those everyone in their role has.
+    let from = if !has && menu == own_menu(g, npcs) { 0 } else { menu }
+    let .Some(m) = npcs.menus.get_view(from) else { return v }
+    for c in m.choices {
+        if !meets(c.needs, s, l, all) { continue }
+        let shown = if g.is_object { c.kind == PICK_TALK } else {
+            c.flags & g.flags != 0 && match c.kind {
+                PICK_VENDOR => npcs.wares.contains(if c.menu != 0 { c.menu } else { g.entry })
+                PICK_TRAINER => trainer_id(g.entry, s, npcs).is_some()
+                PICK_SPIRIT_HEALER => s.ghost
+                PICK_STABLE => s.class == 3
+                PICK_TALK | PICK_TAXI | PICK_SPIRIT_GUIDE | PICK_INN | PICK_BANK | PICK_PETITION | PICK_TABARD | PICK_AUCTION => true
+                _ => false
+            }
+        }
+        if shown { v.push(c.clone()) }
+    }
+    v
+}
+
+priv fn quest_greeting(g: Giver, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs) -> content.Greeting {
+    let own = if g.is_object { npcs.object_greetings.lookup(g.entry) } else { npcs.greetings.lookup(g.entry) }
+    if own is .Some(x) { return x.clone() }
+    if !g.is_object && npcs.texts.get_view(menu_text(own_menu(g, npcs), l, s, all, npcs)) is .Some(t) {
+        if t.len() > 0 { return content.Greeting { delay_ms: t[0].emotes[0].0, emote: t[0].emotes[0].1, text: if t[0].male.is_empty() { t[0].female.clone() } else { t[0].male.clone() } } }
+    }
+    content.Greeting { delay_ms: 0, emote: 0, text: "" }
+}
+
+/// A giver's quests as their own window: the quest itself when there is only one.
+pub fn show_quests(g: Giver, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs, looks: Map<u32, content.Item>) -> Option<Said> {
+    let rows = quests_of(g, l, s, all)
+    if rows.is_empty() { return .None }
+    if rows.len() == 1 && all.all.get_view(rows[0].quest) is .Some(q) {
+        if rows[0].icon == 4 { return .Some(Said { packet: ask_or_offer(q, g.guid, can_reward(q, l, s, all), true, s, all, looks) }) }
+        return .Some(show_quest(q, g.guid, l, s, all, looks))
+    }
+    .Some(Said { packet: quest_list(g.guid, quest_greeting(g, l, s, all, npcs), rows, all) })
+}
+
+/// Opens a menu. Quests are only listed in the first one.
+priv fn open_menu(g: Giver, menu: u32, first: bool, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs, looks: Map<u32, content.Item>) -> Said {
+    let rows: Vec<QuestRow> = if first && (g.is_object || g.flags & NPC_QUESTS != 0) { quests_of(g, l, s, all) } else { [] }
+    // Without a menu of their own, a giver goes straight to the quests.
+    if !rows.is_empty() && (if g.is_object { menu == 0 } else { g.flags & NPC_GOSSIP == 0 }) {
+        if show_quests(g, l, s, all, npcs, looks) is .Some(x) { x.menu = menu; return x }
+    }
+    let text = menu_text(if menu != 0 { menu } else { own_menu(g, npcs) }, l, s, all, npcs)
+    Said { packet: gossip_message(g.guid, menu, text, choices_of(g, menu, l, s, all, npcs), rows, s.gender == 1, all), menu: menu }
+}
+
+/// The answer to CMSG_GOSSIP_HELLO and CMSG_QUESTGIVER_HELLO, and to using an object with quests.
+pub fn hello(g: Giver, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs, looks: Map<u32, content.Item>) -> Said {
+    open_menu(g, own_menu(g, npcs), true, l, s, all, npcs, looks)
+}
+
+/// What came of picking a line.
+pub struct Picked {
+    /// One of the `PICK` numbers, for what the packets don't already do; zero when it couldn't be picked.
+    pub kind: u32 = 0
+    /// Money to take.
+    pub cost: u32 = 0
+    /// For a vendor, the stock to show when it isn't their own.
+    pub stock: u32 = 0
+    pub packets: Vec<wire.Packet> = []
+    /// The menu now open, and a quest taken by being read, or zero.
+    pub menu: u32 = 0
+    pub accepts: u32 = 0
+}
+
+/// The answer to CMSG_GOSSIP_SELECT_OPTION. `open` is the menu last sent to this player for this giver.
+pub fn pick(g: Giver, open: u32, choice: u32, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs, looks: Map<u32, content.Item>) -> Picked {
+    let nothing = Picked { menu: open }
+    let list = choices_of(g, open, l, s, all, npcs)
+    let .Some(i) = list.find_index { c => c.id == choice } else { return nothing }
+    let c = list[i]
+    if c.cost > s.money { nothing.packets.push(buy_failed(0, 0, BUY_NO_MONEY)); nothing.packets.push(gossip_complete()); return nothing }
+    let r = Picked { kind: c.kind, cost: c.cost, menu: open }
+    match c.kind {
+        PICK_TALK => {
+            if c.spot != 0 && npcs.spots.get_view(c.spot) is .Some(x) { r.packets.push(gossip_spot(x)) }
+            if c.menu != 0 { let n = open_menu(g, c.menu, false, l, s, all, npcs, looks); r.menu = n.menu; r.packets.push(n.packet) }
+        }
+        PICK_QUESTS => if show_quests(g, l, s, all, npcs, looks) is .Some(x) { r.accepts = x.accepts; r.packets.push(x.packet) }
+        PICK_VENDOR => r.stock = c.menu
+        PICK_INN | PICK_PETITION | PICK_TABARD => r.packets.push(gossip_complete())
+        _ => ()
+    }
+    r
+}
+
+/// Whether an item is for this player at all: a bound one for another class or side isn't even shown.
+priv fn is_for(i: content.Goods, s: Seeker) -> bool {
+    if i.binds && !in_mask(i.classes, s.class) { return false }
+    !(i.side & 1 != 0 && !s.is_horde() || i.side & 2 != 0 && s.is_horde())
+}
+
+/// What a vendor shows. `stock` names the list, usually the vendor's own entry; `left` says how many are left
+/// of a line that runs out, counting lines from zero; `share` is the part of the price a well-liked player pays.
+pub fn wares_for(stock: u32, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs, left: (u64) -> u32, share: f32) -> Vec<ShownWare> {
+    let v: Vec<ShownWare> = []
+    let .Some(list) = npcs.wares.get_view(stock) else { return v }
+    for i in 0..std.num.min(list.len(), 255) {
+        let w = list[i]
+        let .Some(it) = npcs.goods.lookup(w.item) else { continue }
+        if !is_for(it, s) || !meets(w.needs, s, l, all) { continue }
+        let n = if w.stock == 0 { 0xFFFF_FFFFu32 } else { left(i) }
+        if n == 0 { continue }
+        let price = if w.cost == 0 || it.money_too { (it.price.to_f32() * share).to_u32() } else { 0 }
+        v.push(ShownWare { line: i.to_u32() + 1, item: w.item, display: it.display, left: n, price: price, durability: it.durability, pack: it.pack, cost: w.cost })
+        // The client shows no more.
+        if v.len() == 150 { break }
+    }
+    v
+}
+
+/// What a purchase takes and brings.
+@derive(Copy)
+pub struct Purchase {
+    pub item: u32
+    /// Items that arrive, which come out of a limited stock.
+    pub count: u32
+    pub money: u32
+    pub limited: bool
+    /// Honor, arena points and items to take besides; the count is already in it.
+    pub cost: content.Cost
+}
+
+/// Why a purchase fails: a `BUY` number, or that something other than money is missing.
+@derive(Copy, Eq)
+pub enum NoSale { Because(u8), CostsMore }
+
+/// Checks a purchase of `ask.count` packs. Honor, arena points and rating are the caller's to check, and room for it.
+pub fn purchase(ask: BuyAsk, stock: u32, l: QuestLog, s: Seeker, all: content.Quests, npcs: content.Npcs, left: (u64) -> u32, share: f32) -> Result<Purchase, NoSale> {
+    let .Some(list) = npcs.wares.get_view(stock) else { return .Err(.Because(BUY_NOT_FOUND)) }
+    if ask.line == 0 || ask.line.to_u64() > list.len() { return .Err(.Because(BUY_NOT_FOUND)) }
+    let at = ask.line.to_u64() - 1
+    let w = list[at]
+    let .Some(it) = npcs.goods.lookup(w.item) else { return .Err(.Because(BUY_NOT_FOUND)) }
+    if w.item != ask.item || !is_for(it, s) || !meets(w.needs, s, l, all) { return .Err(.Because(BUY_NOT_FOUND)) }
+    if w.stock != 0 && left(at) < it.pack * ask.count { return .Err(.Because(BUY_SOLD)) }
+    if it.standing.0 != 0 && standing_rank(s.stands(it.standing.0)) < it.standing.1 { return .Err(.Because(BUY_NO_STANDING)) }
+    let cost = content.Cost { honor: 0, arena: 0, bracket: 0, rating: 0, items: [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)] }
+    if w.cost != 0 {
+        let .Some(c) = npcs.costs.lookup(w.cost) else { return .Err(.CostsMore) }
+        cost = c
+        cost.honor *= ask.count
+        cost.arena *= ask.count
+        for i in 0..5u64 {
+            cost.items[i] = (c.items[i].0, c.items[i].1 * ask.count)
+            if c.items[i].0 != 0 && s.carries(c.items[i].0) < cost.items[i].1 { return .Err(.CostsMore) }
+        }
+    }
+    let money = if w.cost == 0 || it.money_too { ((it.price.to_u64() * ask.count.to_u64()).to_f32() * share).to_u64() } else { 0 }
+    if money > s.money.to_u64() { return .Err(.Because(BUY_NO_MONEY)) }
+    .Ok(Purchase { item: w.item, count: it.pack * ask.count, money: money.to_u32(), limited: w.stock != 0, cost: cost })
+}
+
+/// The part of the price somebody pays by their standing with the vendor's faction.
+pub fn price_share(standing: i32) -> f32 { let r = standing_rank(standing); if r <= 3 { 1.0 } else { 1.0 - 0.05 * (r - 3).to_f32() } }
+
+/// The trainer a creature is for this player, or nothing if it won't teach them.
+pub fn trainer_id(creature: u32, s: Seeker, npcs: content.Npcs) -> Option<u32> {
+    let .Some(id) = npcs.trainer_of.lookup(creature) else { return .None }
+    let .Some(t) = npcs.trainers.get_view(id) else { return .None }
+    let ok = t.wants == 0 || match t.kind { 0 | 3 => s.class == t.wants, 1 => s.race == t.wants, _ => s.spells.contains(t.wants) }
+    if ok { .Some(id) } else { .None }
+}
+
+/// Whether a lesson is open, shut or already known.
+pub fn lesson_state(t: content.Lesson, s: Seeker, npcs: content.Npcs) -> u8 {
+    if t.teaches.all({ x => s.spells.contains(x) }) { return LESSON_KNOWN }
+    if s.level < t.level || t.skill.0 != 0 && s.skill(t.skill.0) < std.num.max(t.skill.1, 1) { return LESSON_SHUT }
+    for a in t.after { if a != 0 && !s.spells.contains(a) { return LESSON_SHUT } }
+    if t.rank_below != 0 && !s.spells.contains(t.rank_below) { return LESSON_SHUT }
+    // A player has two professions at most.
+    if t.profession && free_professions(s, npcs) == 0 { return LESSON_SHUT }
+    LESSON_OPEN
+}
+
+/// How many more professions may be learned; the client reads it from `P_CHARACTER_POINTS2`.
+pub fn free_professions(s: Seeker, npcs: content.Npcs) -> u32 {
+    let n: u32 = 0
+    for k in s.skills { if npcs.professions.contains(k.id) { n += 1 } }
+    if n < 2 { 2 - n } else { 0 }
+}
+
+priv fn suits(t: content.Lesson, s: Seeker) -> bool { t.fits.is_empty() || !t.fits.all({ f => !in_mask(f.0, s.race) || !in_mask(f.1, s.class) }) }
+
+/// The answer to CMSG_TRAINER_LIST and to a menu's trainer line, or nothing if it isn't their trainer.
+pub fn lessons_for(g: Giver, s: Seeker, npcs: content.Npcs, share: f32) -> Option<wire.Packet> {
+    let .Some(id) = trainer_id(g.entry, s, npcs) else { return .None }
+    let .Some(t) = npcs.trainers.get_view(id) else { return .None }
+    let v: Vec<(content.Lesson, u8, u32)> = []
+    for x in t.lessons { if suits(x, s) { v.push((x.clone(), lesson_state(x, s, npcs), (x.cost.to_f32() * share).to_u32())) } }
+    .Some(trainer_list(g.guid, t.kind, t.greeting, v))
+}
+
+/// What a lesson costs and leaves behind.
+pub struct Learned { pub money: u32, pub spells: Vec<u32>, pub tier: (u32, u32) }
+
+/// Checks one lesson bought from a trainer: what follows, or the reason for `train_failed`.
+pub fn learn(g: Giver, spell: u32, s: Seeker, npcs: content.Npcs, share: f32) -> Result<Learned, u32> {
+    let .Some(id) = trainer_id(g.entry, s, npcs) else { return .Err(TRAIN_UNAVAILABLE) }
+    let .Some(t) = npcs.trainers.get_view(id) else { return .Err(TRAIN_UNAVAILABLE) }
+    let .Some(i) = t.lessons.find_index { x => x.spell == spell } else { return .Err(TRAIN_UNAVAILABLE) }
+    let x = t.lessons[i]
+    if !suits(x, s) || lesson_state(x, s, npcs) != LESSON_OPEN { return .Err(TRAIN_UNAVAILABLE) }
+    let money = (x.cost.to_f32() * share).to_u32()
+    if money > s.money { return .Err(TRAIN_NO_MONEY) }
+    .Ok(Learned { money: money, spells: x.teaches.clone(), tier: x.tier })
+}

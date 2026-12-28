@@ -1,0 +1,122 @@
+namespace game
+
+priv fn keyed<V>(move list: Vec<(u32, V)>) -> Map<u32, V> { let m: Map<u32, V> = Map.new(); for x in move list { m.insert(x.0, x.1) }; m }
+priv fn visitor(level: u32) -> Seeker { Seeker { level: level, race: 1, class: 1, money: 1000 } }
+priv fn line(id: u32, kind: u32, menu: u32) -> content.Choice { content.Choice { id: id, icon: 0, kind: kind, flags: 0xFFFF_FFFF, menu: menu, text: ("l", "l"), box: ("", "") } }
+priv const NO_LOOKS: Map<u32, content.Item> = []
+
+test "a giver lists what can be handed in before what can be taken" {
+    let all = content.Quests.new([content.Quest { id: 1 }, content.Quest { id: 2, goals: [(9, 1), (0, 0), (0, 0), (0, 0)] }, content.Quest { id: 3, min_level: 50 }, content.Quest { id: 4, flags: content.QUEST_AUTO_COMPLETE, special: content.QUEST_REPEATABLE }])
+    all.starts.insert(20, [1, 2, 3, 4])
+    all.ends.insert(20, [2, 1])
+    let g = Giver { guid: 7, entry: 20, flags: NPC_QUESTS }
+    let l = QuestLog {}
+    assert quests_of(g, l, visitor(1), all) == [QuestRow { quest: 1, icon: 2 }, QuestRow { quest: 2, icon: 2 }, QuestRow { quest: 4, icon: 4 }]
+    if all.all.get_view(2) is .Some(q) { let _ = l.accept(q, visitor(1)) }
+    assert quests_of(g, l, visitor(1), all) == [QuestRow { quest: 2, icon: 4 }, QuestRow { quest: 1, icon: 2 }, QuestRow { quest: 4, icon: 4 }]
+    assert gives(g, 3, all) && !gives(Giver { is_object: true, ..g }, 3, all) && takes_back(g, 1, all) && !takes_back(g, 3, all)
+}
+
+test "one quest opens at once, several as a list, and a menu shows both" {
+    let all = content.Quests.new([content.Quest { id: 1 }, content.Quest { id: 2, flags: content.QUEST_AUTO_ACCEPT }])
+    all.starts.insert(20, [1])
+    all.starts.insert(21, [1, 2])
+    all.starts.insert(22, [2])
+    all.ends.insert(20, [1])
+    let n = content.Npcs {}
+    let l = QuestLog {}
+    let one = Giver { guid: 7, entry: 20, flags: NPC_QUESTS }
+    assert hello(one, l, visitor(1), all, n, NO_LOOKS).packet.op == SMSG_QUESTGIVER_QUEST_DETAILS
+    assert hello(Giver { entry: 21, ..one }, l, visitor(1), all, n, NO_LOOKS).packet.op == SMSG_QUESTGIVER_QUEST_LIST
+    assert hello(Giver { flags: NPC_QUESTS | NPC_GOSSIP, ..one }, l, visitor(1), all, n, NO_LOOKS).packet.op == SMSG_GOSSIP_MESSAGE
+    assert hello(Giver { entry: 22, ..one }, l, visitor(1), all, n, NO_LOOKS).accepts == 2
+    // Nothing is asked for, so it goes straight on to the reward.
+    if all.all.get_view(1) is .Some(q) {
+        let _ = l.accept(q, visitor(1))
+        assert hello(one, l, visitor(1), all, n, NO_LOOKS).packet.op == SMSG_QUESTGIVER_OFFER_REWARD
+        assert reward_window(q, 7, l, visitor(1), all, NO_LOOKS).is_some() && reward_window(q, 7, QuestLog {}, visitor(1), all, NO_LOOKS).is_none()
+    }
+}
+
+test "a menu shows the lines that are for you, and picking one leads on" {
+    let all = content.Quests.new([content.Quest { id: 1 }])
+    let need = content.Need { group: 0, kind: 15, a: 2, b: 0, c: 0, not: false, of_npc: false }
+    let n = content.Npcs {
+        menus: keyed([
+            (5, content.Menu { texts: [(100, []), (101, [need])], choices: [line(0, PICK_TALK, 6), line(1, PICK_VENDOR, 0), content.Choice { needs: [need], ..line(2, PICK_TALK, 6) }, line(3, PICK_SPIRIT_HEALER, 0), content.Choice { cost: 5000, ..line(4, PICK_INN, 0) }, content.Choice { flags: 0x2, ..line(5, PICK_BANK, 0) }] })
+            (6, content.Menu { texts: [(102, [])], choices: [content.Choice { spot: 3, ..line(0, PICK_TALK, 0) }] })
+            (0, content.Menu { texts: [], choices: [line(9, PICK_INN, 0)] })
+        ])
+        menu_of: keyed([(20, 5), (21, 8)]), spots: keyed([(3, content.Spot { x: 1.0, y: 2.0, icon: 1, flags: 1, weight: 1, name: "s" })])
+    }
+    let g = Giver { guid: 7, entry: 20, flags: NPC_GOSSIP }
+    let l = QuestLog {}
+    let s = visitor(1)
+    assert [c.id for c in choices_of(g, 5, l, s, all, n)] == [0u32, 4]
+    assert [c.id for c in choices_of(g, 5, l, Seeker { class: 2, ghost: true, ..s.clone() }, all, n)] == [0u32, 2, 3, 4]
+    // A menu without lines falls back to those everyone has, but only the first one.
+    assert [c.id for c in choices_of(Giver { entry: 21, ..g }, 8, l, s, all, n)] == [9u32] && choices_of(g, 8, l, s, all, n).is_empty()
+    let open = hello(g, l, s, all, n, NO_LOOKS)
+    assert open.menu == 5 && open.packet.body.byte(12) == 100 && hello(g, l, Seeker { class: 2, ..s.clone() }, all, n, NO_LOOKS).packet.body.byte(12) == 101
+    let on = pick(g, 5, 0, l, s, all, n, NO_LOOKS)
+    assert on.kind == PICK_TALK && on.menu == 6 && on.packets.len() == 1 && on.packets[0].body.byte(12) == 102
+    let end = pick(g, 6, 0, l, s, all, n, NO_LOOKS)
+    assert end.packets.len() == 1 && end.packets[0].op == SMSG_GOSSIP_POI
+    let dear = pick(g, 5, 4, l, s, all, n, NO_LOOKS)
+    assert dear.kind == 0 && dear.cost == 0 && [p.op for p in dear.packets] == [SMSG_BUY_FAILED, SMSG_GOSSIP_COMPLETE]
+    assert pick(g, 5, 2, l, s, all, n, NO_LOOKS).kind == 0
+}
+
+priv fn shop() -> content.Npcs {
+    let plain = content.Goods { display: 1, price: 100, durability: 0, pack: 5, classes: 0xFFFF_FFFF, binds: false, side: 0, money_too: false, standing: (0, 0) }
+    content.Npcs {
+        wares: keyed([(20, [content.Ware { item: 1, stock: 0, refill_s: 0, cost: 0, needs: [] }, content.Ware { item: 2, stock: 10, refill_s: 60, cost: 0, needs: [] }, content.Ware { item: 3, stock: 0, refill_s: 0, cost: 0, needs: [] }
+            content.Ware { item: 4, stock: 0, refill_s: 0, cost: 9, needs: [] }, content.Ware { item: 5, stock: 0, refill_s: 0, cost: 0, needs: [] }, content.Ware { item: 6, stock: 0, refill_s: 0, cost: 0, needs: [] }])])
+        goods: keyed([(1, plain), (2, plain), (3, content.Goods { classes: 2, binds: true, ..plain }), (4, plain), (5, content.Goods { side: 1, ..plain }), (6, content.Goods { standing: (70, 5), ..plain })])
+        costs: keyed([(9, content.Cost { honor: 10, arena: 0, bracket: 0, rating: 0, items: [(300, 2), (0, 0), (0, 0), (0, 0), (0, 0)] })])
+    }
+}
+
+test "a vendor shows what is for you, and sells it for what it costs" {
+    let all = content.Quests {}
+    let n = shop()
+    let l = QuestLog {}
+    let s = visitor(1)
+    let shown = wares_for(20, l, s, all, n, { _i => 7 }, 0.9)
+    assert [(w.line, w.item, w.left, w.price) for w in shown] == [(1u32, 1u32, 0xFFFF_FFFFu32, 90u32), (2, 2, 7, 90), (4, 4, 0xFFFF_FFFF, 0), (6, 6, 0xFFFF_FFFF, 90)]
+    assert wares_for(20, l, s, all, n, { _i => 0 }, 1.0).len() == 3 && wares_for(20, l, Seeker { race: 2, class: 2, ..s.clone() }, all, n, { _i => 1 }, 1.0).len() == 6
+    let ask = BuyAsk { vendor: 7, item: 1, line: 1, count: 2, bag: 0, slot: 255 }
+    let buy = purchase(ask, 20, l, s, all, n, { _i => 9 }, 0.9)
+    assert buy is .Ok(b) && b.count == 10 && b.money == 180 && !b.limited
+    assert purchase(BuyAsk { count: 11, ..ask }, 20, l, s, all, n, { _i => 9 }, 1.0) is .Err(.Because(BUY_NO_MONEY))
+    assert purchase(BuyAsk { item: 2, ..ask }, 20, l, s, all, n, { _i => 9 }, 1.0) is .Err(.Because(BUY_NOT_FOUND))
+    assert purchase(BuyAsk { item: 2, line: 2, ..ask }, 20, l, s, all, n, { _i => 9 }, 1.0) is .Err(.Because(BUY_SOLD))
+    assert purchase(BuyAsk { line: 0, ..ask }, 20, l, s, all, n, { _i => 9 }, 1.0) is .Err(.Because(BUY_NOT_FOUND)) && purchase(BuyAsk { line: 7, ..ask }, 20, l, s, all, n, { _i => 9 }, 1.0) is .Err(.Because(BUY_NOT_FOUND))
+    assert purchase(BuyAsk { item: 6, line: 6, ..ask }, 20, l, s, all, n, { _i => 9 }, 1.0) is .Err(.Because(BUY_NO_STANDING))
+    assert purchase(BuyAsk { item: 4, line: 4, ..ask }, 20, l, s, all, n, { _i => 9 }, 1.0) is .Err(.CostsMore)
+    let trade = purchase(BuyAsk { item: 4, line: 4, ..ask }, 20, l, Seeker { items: keyed([(300, 4)]), ..s.clone() }, all, n, { _i => 9 }, 1.0)
+    assert trade is .Ok(t) && t.money == 0 && t.cost.honor == 20 && t.cost.items[0] == (300u32, 4u32)
+    assert price_share(0) == 1.0 && price_share(3000) == 0.95 && price_share(42000) == 0.8
+}
+
+test "a lesson is shut until its level, skill, spells and slot are there" {
+    let base = content.Lesson { spell: 1, cost: 100, level: 5, skill: (0, 0), after: [0, 0, 0], rank_below: 0, teaches: [1], tier: (0, 0), profession: false, fits: [] }
+    let n = content.Npcs {
+        trainers: keyed([(3, content.Trainer { kind: 0, wants: 1, greeting: "g", lessons: [base.clone(), content.Lesson { spell: 2, teaches: [2], rank_below: 1, ..base.clone() }, content.Lesson { spell: 3, teaches: [30, 31], skill: (900, 10), ..base.clone() }
+            content.Lesson { spell: 4, teaches: [4], profession: true, ..base.clone() }, content.Lesson { spell: 5, teaches: [5], fits: [(0x2, 0xFFFF)], ..base.clone() }] })])
+        trainer_of: keyed([(20, 3)]), professions: [900, 901]
+    }
+    let g = Giver { guid: 7, entry: 20, flags: NPC_TRAINER }
+    let s = visitor(5)
+    let .Some(t) = n.trainers.get_view(3) else { assert false; return }
+    assert lesson_state(t.lessons[0], visitor(4), n) == LESSON_SHUT && lesson_state(t.lessons[0], s, n) == LESSON_OPEN
+    assert lesson_state(t.lessons[1], s, n) == LESSON_SHUT && lesson_state(t.lessons[2], s, n) == LESSON_SHUT && lesson_state(t.lessons[3], s, n) == LESSON_OPEN
+    let more = Seeker { spells: [1, 30], skills: [Known { id: 900, value: 10, max: 75, step: 1 }, Known { id: 901, value: 1, max: 75, step: 1 }], ..s.clone() }
+    assert lesson_state(t.lessons[0], more, n) == LESSON_KNOWN && lesson_state(t.lessons[1], more, n) == LESSON_OPEN && lesson_state(t.lessons[2], more, n) == LESSON_OPEN && lesson_state(t.lessons[3], more, n) == LESSON_SHUT
+    assert free_professions(s, n) == 2 && free_professions(more, n) == 0
+    // The fifth is for another race.
+    assert lessons_for(g, s, n, 1.0) is .Some(p) && p.body.byte(12) == 4
+    assert lessons_for(g, Seeker { class: 2, ..s.clone() }, n, 1.0).is_none()
+    assert learn(g, 1, s, n, 0.9) is .Ok(x) && x.money == 90 && x.spells == [1u32]
+    assert learn(g, 2, s, n, 1.0) is .Err(TRAIN_UNAVAILABLE) && learn(g, 5, s, n, 1.0) is .Err(TRAIN_UNAVAILABLE) && learn(g, 1, Seeker { money: 99, ..s.clone() }, n, 1.0) is .Err(TRAIN_NO_MONEY)
+}

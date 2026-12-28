@@ -1,0 +1,611 @@
+/// Quests as one character sees them: what may be taken, how far it is, and what it pays.
+///
+/// Ported from AzerothCore's `PlayerQuest.cpp`, `QuestDef.cpp`, `Player.h`, `ConditionMgr.cpp`
+/// and `ReputationMgr.cpp` (GPL-2.0-or-later), with its default settings. Not ported: raid groups (which stop
+/// most kills from counting), sharing, seasonal quests coming back every year, spells and auras
+/// tied to a quest, scripts, reward mails, rested or bonus experience, and most conditions
+/// about the world around the player (see `meets`).
+namespace game
+
+@derive(Copy, Eq, std.Json)
+pub enum QuestStatus { None, Open, Ready, Failed, Done }
+
+/// A quest in the log. The client knows it by its slot, so leaving one empties a slot.
+@derive(std.Json)
+pub struct Taken {
+    pub id: u32
+    pub slot: u32
+    pub state: QuestStatus = .Open
+    /// Creatures and objects, then items, in the quest's own order.
+    pub counts: Vec<u32> = [0, 0, 0, 0]
+    pub items: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    pub slain: u32 = 0
+    pub explored: bool = false
+    /// Unix time it fails at; zero is never.
+    pub ends_s: u32 = 0
+}
+
+@derive(std.Json)
+pub struct QuestLog {
+    pub taken: Vec<Taken> = []
+    /// Every quest ever handed in, sorted.
+    pub done: Vec<u32> = []
+    /// Handed in since the last daily, weekly and monthly reset; `new_day` and its like clear them.
+    pub today: Vec<u32> = []
+    pub this_week: Vec<u32> = []
+    pub this_month: Vec<u32> = []
+}
+
+pub const QUEST_LOG_SIZE: u32 = 25
+pub const TOP_LEVEL: u32 = 80
+
+/// What quests, menus and trainers ask of a character. A copy, so that a log can change under it.
+pub struct Seeker {
+    pub level: u32
+    pub race: u32
+    pub class: u32
+    pub gender: u32 = 0
+    pub money: u32 = 0
+    pub map: u32 = 0
+    pub zone: u32 = 0
+    pub ghost: bool = false
+    pub skills: Vec<Known> = []
+    pub spells: Vec<u32> = []
+    /// How many of each item is carried.
+    pub items: Map<u32, u32> = []
+    /// Standing with each faction; one that isn't here counts as zero.
+    pub standing: Map<u32, i32> = []
+    /// Unix time.
+    pub now_s: u32 = 0
+}
+
+pub fn seeker(c: Character, now_s: u32) -> Seeker {
+    let items: Map<u32, u32> = Map.new()
+    for h in c.items { items.insert(h.entry, (items.lookup(h.entry) ?? 0) + h.count) }
+    Seeker {
+        level: c.level, race: c.race, class: c.class, gender: c.gender, money: c.money, map: c.map, zone: c.zone, ghost: c.ghost
+        skills: c.skills.clone(), spells: c.spells.clone(), items: move items, now_s: now_s
+    }
+}
+
+pub fn Seeker.carries(s: Seeker, item: u32) -> u32 { s.items.lookup(item) ?? 0 }
+pub fn Seeker.skill(s: Seeker, id: u32) -> u32 { for k in s.skills { if k.id == id { return k.value } }; 0 }
+pub fn Seeker.stands(s: Seeker, faction: u32) -> i32 { s.standing.lookup(faction) ?? 0 }
+pub fn Seeker.is_horde(s: Seeker) -> bool { match s.race { 1 | 3 | 4 | 7 | 11 => false, _ => true } }
+
+/// 0 hated to 7 exalted.
+pub fn standing_rank(v: i32) -> u32 {
+    let rank: u32 = 0
+    for floor in [-6000i32, -3000, 0, 3000, 9000, 21000, 42000] { if v >= floor { rank += 1 } }
+    rank
+}
+
+priv fn in_mask(mask: u32, id: u32) -> bool { id > 0 && mask & (1 << (id - 1)) != 0 }
+
+pub fn QuestLog.find(l: QuestLog, id: u32) -> Option<u64> { l.taken.find_index { t => t.id == id } }
+pub fn QuestLog.at_slot(l: QuestLog, slot: u32) -> Option<u64> { l.taken.find_index { t => t.slot == slot } }
+/// Whether it was ever handed in, even if it can be done again.
+pub fn QuestLog.was_done(l: QuestLog, id: u32) -> bool { (try l.done.binary_search(id)).is_ok() }
+pub fn QuestLog.is_full(l: QuestLog) -> bool { l.taken.len() >= QUEST_LOG_SIZE.to_u64() }
+
+pub fn QuestLog.status(l: QuestLog, q: content.Quest) -> QuestStatus {
+    if l.find(q.id) is .Some(i) { return l.taken[i].state }
+    if !q.is_repeatable() && l.was_done(q.id) { .Done } else { .None }
+}
+
+pub fn QuestLog.status_of(l: QuestLog, id: u32, all: content.Quests) -> QuestStatus {
+    if all.all.get_view(id) is .Some(q) { l.status(q) } else { .None }
+}
+
+/// Why a quest can't be had, in the client's numbers for SMSG_QUESTGIVER_QUEST_INVALID.
+pub const REFUSED: u32 = 0
+pub const REFUSED_LEVEL: u32 = 1
+pub const REFUSED_RACE: u32 = 6
+pub const REFUSED_DONE: u32 = 7
+pub const REFUSED_TIMED: u32 = 12
+pub const REFUSED_HAVE: u32 = 13
+pub const REFUSED_DAILIES: u32 = 26
+pub const REFUSED_TODAY: u32 = 29
+
+/// Whether each of a day's, week's and month's quests is still to be had.
+priv fn too_soon(q: content.Quest, l: QuestLog) -> Option<u32> {
+    if q.special & content.QUEST_FINDER != 0 { if l.today.contains(q.id) { return .Some(REFUSED_TODAY) } }
+    else if q.is_daily() {
+        if l.today.contains(q.id) { return .Some(REFUSED_TODAY) }
+        if l.today.len() >= 25 { return .Some(REFUSED_DAILIES) }
+    }
+    if q.is_weekly() && l.this_week.contains(q.id) || q.is_monthly() && l.this_month.contains(q.id) { return .Some(REFUSED_DONE) }
+    .None
+}
+
+/// In a group above zero, any other quest begun or done rules this one out.
+priv fn group_allows(q: content.Quest, l: QuestLog, all: content.Quests) -> bool {
+    if q.group <= 0 { return true }
+    let .Some(others) = all.groups.get_view(q.group.to_u32()) else { return true }
+    for id in others {
+        if id == q.id { continue }
+        let .Some(o) = all.all.get_view(id) else { continue }
+        if too_soon(o, l).is_some() || l.status(o) != .None { return false }
+        if !(q.is_repeatable() && o.is_repeatable()) && l.was_done(id) { return false }
+    }
+    true
+}
+
+priv fn after_allows(q: content.Quest, l: QuestLog, all: content.Quests) -> bool {
+    if q.after.is_empty() { return true }
+    for p in q.after {
+        let id = std.num.max(p, -p).to_u32()
+        let .Some(before) = all.all.get_view(id) else { continue }
+        let counts = if p > 0 { l.was_done(id) } else { l.status(before) != .None }
+        if !counts { continue }
+        if before.group >= 0 { return true }
+        // Below zero, the whole group must be done. For one that must be under way AzerothCore
+        // wants the rest of its group not to be, and so do we.
+        let .Some(others) = all.groups.get_view(before.group.to_u32()) else { return true }
+        for o in others {
+            if o == id { continue }
+            if p > 0 && !l.was_done(o) || p < 0 && l.status_of(o, all) != .None { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn standing_allows(q: content.Quest, s: Seeker) -> bool {
+    if q.standing_min.0 != 0 && s.stands(q.standing_min.0) < q.standing_min.1 { return false }
+    if q.standing_max.0 != 0 && s.stands(q.standing_max.0) >= q.standing_max.1 { return false }
+    q.standing_below.0 == 0 || s.stands(q.standing_below.0) < q.standing_below.1
+}
+
+/// Neither the next quest it offers nor the one that offers it may be under way, and a quest that only
+/// leads to another is of no use once that one is begun.
+priv fn chain_allows(q: content.Quest, l: QuestLog, all: content.Quests) -> bool {
+    if q.next_offered != 0 && l.status_of(q.next_offered, all) != .None { return false }
+    for id in q.offered_by { if l.find(id).is_some() { return false } }
+    if q.leads_to != 0 && (l.status_of(q.leads_to, all) != .None || l.was_done(q.leads_to)) { return false }
+    for id in q.leads { if l.find(id).is_some() { return false } }
+    true
+}
+
+/// Why this character can't take the quest now, or nothing if they can.
+pub fn refusal(q: content.Quest, l: QuestLog, s: Seeker, all: content.Quests) -> Option<u32> {
+    match l.status(q) { .None => (), .Done => return .Some(REFUSED_DONE), _ => return .Some(REFUSED_HAVE) }
+    if !group_allows(q, l, all) { return .Some(REFUSED) }
+    if q.classes != 0 && !in_mask(q.classes, s.class) { return .Some(REFUSED) }
+    if q.races != 0 && !in_mask(q.races, s.race) { return .Some(REFUSED_RACE) }
+    if s.level < q.min_level { return .Some(REFUSED_LEVEL) }
+    if q.max_level > 0 && s.level > q.max_level { return .Some(REFUSED) }
+    if q.skill.0 != 0 && s.skill(q.skill.0) < q.skill.1 { return .Some(REFUSED) }
+    if !standing_allows(q, s) || !after_allows(q, l, all) { return .Some(REFUSED) }
+    if q.seconds != 0 { for t in l.taken { if t.ends_s != 0 { return .Some(REFUSED_TIMED) } } }
+    if !chain_allows(q, l, all) { return .Some(REFUSED) }
+    if too_soon(q, l) is .Some(why) { return .Some(why) }
+    if !meets(q.needs, s, l, all) { return .Some(REFUSED) }
+    .None
+}
+
+pub fn can_take(q: content.Quest, l: QuestLog, s: Seeker, all: content.Quests) -> bool { refusal(q, l, s, all).is_none() }
+
+/// Whether its giver shows it at all: up to seven levels early, and even while it is under way.
+pub fn can_see(q: content.Quest, l: QuestLog, s: Seeker, all: content.Quests) -> bool {
+    if q.classes != 0 && !in_mask(q.classes, s.class) || q.races != 0 && !in_mask(q.races, s.race) { return false }
+    if q.skill.0 != 0 && s.skill(q.skill.0) < q.skill.1 { return false }
+    if !group_allows(q, l, all) || !standing_allows(q, s) || !after_allows(q, l, all) || !chain_allows(q, l, all) { return false }
+    too_soon(q, l).is_none() && s.level + 7 >= q.min_level
+}
+
+/// Whether a list of conditions holds. Ones about auras, events, instances, achievements, what stands
+/// nearby and the creature itself count as not so, since none of those exist here yet.
+pub fn meets(needs: Vec<content.Need>, s: Seeker, l: QuestLog, all: content.Quests) -> bool {
+    if needs.is_empty() { return true }
+    let judged: Vec<u32> = []
+    for n in needs {
+        if judged.contains(n.group) { continue }
+        judged.push(n.group)
+        if needs.all({ m => m.group != n.group || holds(m, s, l, all) }) { return true }
+    }
+    false
+}
+
+priv fn holds(n: content.Need, s: Seeker, l: QuestLog, all: content.Quests) -> bool {
+    let yes = !n.of_npc && match n.kind {
+        0 => true
+        2 => s.carries(n.a) >= n.b
+        4 => s.zone == n.a
+        5 => n.b & (1 << standing_rank(s.stands(n.a))) != 0
+        6 => n.a == (if s.is_horde() { 67 } else { 469 })
+        7 => s.skill(n.a) > 0 && s.skill(n.a) >= n.b
+        8 => l.status_of(n.a, all) == .Done
+        9 => l.status_of(n.a, all) == .Open
+        14 => l.status_of(n.a, all) == .None
+        15 => in_mask(n.a, s.class)
+        16 => in_mask(n.a, s.race)
+        20 => s.gender == n.a
+        22 => s.map == n.a
+        25 => s.spells.contains(n.a)
+        27 => match n.b { 0 => s.level == n.a, 1 => s.level > n.a, 2 => s.level < n.a, 3 => s.level >= n.a, 4 => s.level <= n.a, _ => false }
+        28 => l.status_of(n.a, all) == .Ready
+        36 => !s.ghost
+        43 => l.today.contains(n.a)
+        47 => n.b & (match l.status_of(n.a, all) { .None => 1u32, .Ready => 2, .Open => 8, .Failed => 32, .Done => 64 }) != 0
+        101 => !l.was_done(n.a) && (if all.all.get_view(n.a) is .Some(q) { group_allows(q, l, all) } else { false })
+        _ => false
+    }
+    yes != n.not
+}
+
+/// The level a quest counts as for this character.
+pub fn quest_level(q: content.Quest, level: u32) -> u32 { if q.level > 0 { q.level.to_u32() } else { level } }
+
+/// The mark over a quest giver's head, as the client numbers them.
+pub const MARK_NONE: u32 = 0
+pub const MARK_SOON: u32 = 1
+pub const MARK_LOW_OFFER: u32 = 2
+pub const MARK_LOW_REPEAT: u32 = 3
+pub const MARK_LOW_DAILY: u32 = 4
+pub const MARK_OPEN: u32 = 5
+pub const MARK_REPEAT: u32 = 6
+pub const MARK_DAILY: u32 = 7
+pub const MARK_OFFER: u32 = 8
+pub const MARK_READY: u32 = 10
+
+/// The mark of someone who gives `starts` and takes back `ends`. An enemy has none; that is the caller's to see.
+pub fn quest_mark(starts: Vec<u32>, ends: Vec<u32>, l: QuestLog, s: Seeker, all: content.Quests) -> u32 {
+    let best = MARK_NONE
+    for id in ends {
+        let .Some(q) = all.all.get_view(id) else { continue }
+        if !meets(q.needs, s, l, all) { continue }
+        let mark = match l.status(q) { .Ready => MARK_READY, .Open => MARK_OPEN, _ => MARK_NONE }
+        if q.flags & content.QUEST_AUTO_COMPLETE != 0 && q.is_repeatable() && !q.is_daily() && !q.is_weekly() && can_take(q, l, s, all) { mark = MARK_REPEAT }
+        best = std.num.max(best, mark)
+    }
+    for id in starts {
+        let .Some(q) = all.all.get_view(id) else { continue }
+        if l.status(q) != .None || !meets(q.needs, s, l, all) || !can_see(q, l, s, all) { continue }
+        let mark = if s.level < q.min_level || q.max_level > 0 && s.level > q.max_level { MARK_SOON } else {
+            let low = s.level > quest_level(q, s.level) + 4
+            if q.is_daily() { if low { MARK_LOW_DAILY } else { MARK_DAILY } }
+            else if q.is_repeatable() && !q.is_weekly() && !q.is_monthly() { if low { MARK_LOW_REPEAT } else { MARK_REPEAT } }
+            else if low { MARK_LOW_OFFER } else { MARK_OFFER }
+        }
+        best = std.num.max(best, mark)
+    }
+    best
+}
+
+/// Whether everything the quest asks is there.
+priv fn is_fulfilled(q: content.Quest, t: Taken, s: Seeker) -> bool {
+    for i in 0..6u64 { if q.items[i].0 != 0 && t.items[i] < q.items[i].1 { return false } }
+    for i in 0..4u64 { if q.goals[i].0 != 0 && t.counts[i] < q.goals[i].1 { return false } }
+    if t.slain < q.slain || q.special & content.QUEST_EXPLORE != 0 && !t.explored { return false }
+    if q.seconds != 0 && t.ends_s <= s.now_s { return false }
+    if q.money < 0 && s.money.to_i64() < -q.money.to_i64() { return false }
+    q.standing.0 == 0 || s.stands(q.standing.0) >= q.standing.1
+}
+
+priv fn count_items(q: content.Quest, mut t: Taken, s: Seeker) {
+    for i in 0..6u64 { if q.items[i].0 != 0 { t.items[i] = std.num.min(s.carries(q.items[i].0), q.items[i].1) } }
+}
+
+/// Writes the quest into the first empty slot, ready at once if nothing is missing. Give the quest's
+/// `start_item` first, so that it counts. False when the log is full.
+pub fn QuestLog.accept(mut l: QuestLog, q: content.Quest, s: Seeker) -> bool {
+    if l.find(q.id).is_some() { return false }
+    for slot in 0..QUEST_LOG_SIZE {
+        if l.at_slot(slot).is_some() { continue }
+        let t = Taken { id: q.id, slot: slot, ends_s: if q.seconds != 0 { s.now_s + q.seconds } else { 0 } }
+        count_items(q, mut t, s)
+        if is_fulfilled(q, t, s) { t.state = .Ready }
+        l.taken.push(move t)
+        return true
+    }
+    false
+}
+
+/// One goal come nearer.
+@derive(Copy, Eq)
+pub struct Progress {
+    pub quest: u32
+    /// Which of the quest's four goals, and what it names: objects are negative.
+    pub goal: u32
+    pub entry: i32
+    pub have: u32
+    pub need: u32
+    /// Whether it was the creature itself that counted, not one it stands for.
+    pub itself: bool
+    /// The quest can now be handed in.
+    pub ready: bool
+}
+
+/// Counts one more of `entry` wherever it is wanted.
+priv fn tally(mut l: QuestLog, entry: i32, itself: bool, s: Seeker, all: content.Quests, mut out: Vec<Progress>) {
+    if entry == 0 { return }
+    for t in mut l.taken {
+        if t.state != .Open { continue }
+        let .Some(q) = all.all.get_view(t.id) else { continue }
+        for i in 0..4u64 {
+            if q.goals[i].0 != entry { continue }
+            let more = t.counts[i] < q.goals[i].1
+            if more { t.counts[i] += 1 }
+            if is_fulfilled(q, t, s) { t.state = .Ready }
+            if more { out.push(Progress { quest: t.id, goal: i.to_u32(), entry: entry, have: t.counts[i], need: q.goals[i].1, itself: itself, ready: t.state == .Ready }) }
+            break
+        }
+    }
+}
+
+/// A creature died to the player. `credits` are the other kinds its death counts for.
+pub fn QuestLog.kill(mut l: QuestLog, entry: u32, credits: (u32, u32), s: Seeker, all: content.Quests) -> Vec<Progress> {
+    let out: Vec<Progress> = []
+    tally(mut l, entry.to_i32(), true, s, all, mut out)
+    tally(mut l, credits.0.to_i32(), false, s, all, mut out)
+    tally(mut l, credits.1.to_i32(), false, s, all, mut out)
+    out
+}
+
+/// Talked to a creature, or did to it what the quest asks without killing it.
+pub fn QuestLog.talk(mut l: QuestLog, entry: u32, s: Seeker, all: content.Quests) -> Vec<Progress> {
+    let out: Vec<Progress> = []
+    tally(mut l, entry.to_i32(), true, s, all, mut out)
+    out
+}
+
+/// Used an object some quest asks for.
+pub fn QuestLog.use_object(mut l: QuestLog, entry: u32, s: Seeker, all: content.Quests) -> Vec<Progress> {
+    let out: Vec<Progress> = []
+    tally(mut l, -entry.to_i32(), true, s, all, mut out)
+    out
+}
+
+/// Killed another player in a zone. Gives the quest, its count and what it wants.
+pub fn QuestLog.slay(mut l: QuestLog, s: Seeker, all: content.Quests) -> Option<(u32, u32, u32)> {
+    for t in mut l.taken {
+        let .Some(q) = all.all.get_view(t.id) else { continue }
+        if t.state != .Open || q.slain == 0 || q.sort < 0 || q.sort.to_u32() != s.zone { continue }
+        if t.slain < q.slain { t.slain += 1 }
+        if is_fulfilled(q, t, s) { t.state = .Ready }
+        return .Some((t.id, t.slain, q.slain))
+    }
+    .None
+}
+
+/// Reached the place, or saw the event, a quest was waiting for. True if that is news to the client.
+pub fn QuestLog.explore(mut l: QuestLog, quest: u32, s: Seeker, all: content.Quests) -> bool {
+    let .Some(i) = l.find(quest) else { return false }
+    let .Some(q) = all.all.get_view(quest) else { return false }
+    if l.taken[i].state != .Open || l.taken[i].explored { return false }
+    l.taken[i].explored = true
+    if is_fulfilled(q, l.taken[i], s) { l.taken[i].state = .Ready }
+    true
+}
+
+/// Counts items, money and standing again after any of them changed. Gives the quests that became
+/// ready, or no longer are.
+pub fn QuestLog.refresh(mut l: QuestLog, s: Seeker, all: content.Quests) -> Vec<u32> {
+    let changed: Vec<u32> = []
+    for t in mut l.taken {
+        if t.state != .Open && t.state != .Ready { continue }
+        let .Some(q) = all.all.get_view(t.id) else { continue }
+        count_items(q, mut t, s)
+        // Time stops counting once everything is there.
+        let ready = is_fulfilled(q, t, s) || t.state == .Ready && q.seconds != 0 && is_fulfilled(q, t, Seeker { now_s: 0, ..s.clone() })
+        if ready != (t.state == .Ready) { t.state = if ready { .Ready } else { .Open }; changed.push(t.id) }
+    }
+    changed
+}
+
+/// Quests whose time ran out. They have failed.
+pub fn QuestLog.expire(mut l: QuestLog, now_s: u32) -> Vec<u32> {
+    let late: Vec<u32> = []
+    for t in mut l.taken { if t.state == .Open && t.ends_s != 0 && t.ends_s <= now_s { t.state = .Failed; t.ends_s = 0; late.push(t.id) } }
+    late
+}
+
+/// Fails one quest; false if it was no longer open, which only some quests ignore.
+pub fn QuestLog.fail_quest(mut l: QuestLog, q: content.Quest) -> bool {
+    let .Some(i) = l.find(q.id) else { return false }
+    if l.taken[i].state != .Open && q.special & content.QUEST_FAILS_ALWAYS == 0 { return false }
+    l.taken[i].state = .Failed
+    l.taken[i].ends_s = 0
+    true
+}
+
+/// Fails the quests that had to be done without dying.
+pub fn QuestLog.died(mut l: QuestLog, all: content.Quests) -> Vec<u32> {
+    let lost: Vec<u32> = []
+    for t in mut l.taken {
+        let .Some(q) = all.all.get_view(t.id) else { continue }
+        if t.state == .Open && q.flags & content.QUEST_STAY_ALIVE != 0 { t.state = .Failed; t.ends_s = 0; lost.push(t.id) }
+    }
+    lost
+}
+
+/// Whether some quest still wants this item from a corpse or a chest.
+pub fn QuestLog.wants(l: QuestLog, item: u32, s: Seeker, all: content.Quests) -> bool { wanted(l, item, 0, s, all) }
+
+priv fn wanted(l: QuestLog, item: u32, except: u32, s: Seeker, all: content.Quests) -> bool {
+    for t in l.taken {
+        if t.state != .Open || t.id == except { continue }
+        let .Some(q) = all.all.get_view(t.id) else { continue }
+        for i in 0..6u64 { if q.items[i].0 == item && t.items[i] < q.items[i].1 { return true } }
+        for x in q.sources {
+            if x.0 != item { continue }
+            let .Some(it) = all.items.lookup(item) else { continue }
+            let have = s.carries(item)
+            if it.unique > 0 && have < it.unique || have < (if x.1 != 0 { x.1 } else { it.stack }) { return true }
+        }
+    }
+    false
+}
+
+/// Quest items that go when the quest is given up or failed.
+priv fn belongings(q: content.Quest, all: content.Quests) -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = []
+    for i in q.items { if i.1 > 0 && all.items.lookup(i.0) is .Some(it) { if it.bound { v.push(i) } } }
+    for i in q.sources { if i.1 > 0 && all.items.lookup(i.0) is .Some(it) { if it.bound { v.push(i) } } }
+    v
+}
+
+/// What to take from the bags of someone who failed the quest.
+pub fn items_of_failed(q: content.Quest, all: content.Quests) -> Vec<(u32, u32)> { belongings(q, all) }
+
+/// Drops the quest in a slot. Gives its number and what to take from the bags, as far as it is there.
+pub fn QuestLog.abandon(mut l: QuestLog, slot: u32, all: content.Quests) -> Option<(u32, Vec<(u32, u32)>)> {
+    let .Some(i) = l.at_slot(slot) else { return .None }
+    let id = l.taken[i].id
+    l.taken.retain { t => t.slot != slot }
+    let .Some(q) = all.all.get_view(id) else { return .Some((id, [])) }
+    let take = belongings(q, all)
+    if q.start_item != 0 {
+        // An item that began the quest and is also what it asks for stays.
+        let kept = false
+        for x in q.items { if x.0 == q.start_item && (if all.items.lookup(x.0) is .Some(it) { it.starts == id } else { false }) { kept = true } }
+        if !kept { take.push((q.start_item, q.start_count)) }
+    }
+    .Some((id, move take))
+}
+
+pub fn QuestLog.swap_slots(mut l: QuestLog, a: u32, b: u32) {
+    if a >= QUEST_LOG_SIZE || b >= QUEST_LOG_SIZE { return }
+    for t in mut l.taken { if t.slot == a { t.slot = b } else if t.slot == b { t.slot = a } }
+}
+
+/// Experience for a quest at a level: full up to five levels above it, then less for each.
+pub fn quest_xp(q: content.Quest, level: u32, all: content.Quests) -> u32 {
+    // Only -1 follows the player; a level of zero has no row, and pays nothing.
+    let of = if q.level == -1 { level.to_i64() } else { q.level.to_i64() }
+    if of < 0 { return 0 }
+    let .Some(row) = all.xp.lookup(of.to_u32()) else { return 0 }
+    let share = std.num.min(std.num.max(2 * (of - level.to_i64()) + 20, 1), 10).to_u32()
+    let xp = share * row[q.xp_class.to_u64()] / 10
+    if xp <= 100 { 5 * ((xp + 2) / 5) } else if xp <= 500 { 10 * ((xp + 5) / 10) } else if xp <= 1000 { 25 * ((xp + 12) / 25) } else { 50 * ((xp + 25) / 50) }
+}
+
+/// Money for the quest itself; below zero, what the player pays.
+pub fn quest_money(q: content.Quest, level: u32, all: content.Quests) -> i32 {
+    if q.money >= 0 && q.money_class > 0 && q.money_class < 10 && all.money.lookup(level) is .Some(row) {
+        if row[q.money_class.to_u64()] != 0 { return row[q.money_class.to_u64()].to_i32() }
+    }
+    q.money
+}
+
+/// Money in place of experience at the top level.
+pub fn money_for_xp(q: content.Quest, all: content.Quests) -> u32 {
+    if q.flags & content.QUEST_NO_MONEY_FOR_XP != 0 { 0 } else { quest_xp(q, TOP_LEVEL, all) * 6 }
+}
+
+pub fn quest_honor(q: content.Quest, level: u32, all: content.Quests) -> u32 {
+    if q.honor == 0 && q.honor_kills <= 0.0 || level == 0 { return 0 }
+    let .Some(kill) = all.honor.get_view(std.num.min(level, 100).to_u64() - 1) else { return 0 }
+    ((kill * q.honor_kills).to_f64() * 0.1000000014901161).to_u32() + q.honor
+}
+
+/// What the client is told a quest pays, before and after it is done.
+@derive(Copy)
+pub struct Pay { pub money: i32, pub xp: u32, pub honor: u32 }
+
+/// `xp` is as if the quest is done for the first time; the client shows none at the top level by itself.
+pub fn quest_pay(q: content.Quest, s: Seeker, all: content.Quests) -> Pay {
+    let more = if s.level >= TOP_LEVEL { money_for_xp(q, all).to_i32() } else { 0 }
+    Pay { money: quest_money(q, s.level, all) + more, xp: quest_xp(q, s.level, all), honor: 10 * quest_honor(q, quest_level(q, s.level), all) }
+}
+
+/// Whether the quest can be handed in now. Room for the rewards is the caller's to see.
+pub fn can_reward(q: content.Quest, l: QuestLog, s: Seeker, all: content.Quests) -> bool {
+    let status = l.status(q)
+    if status == .None && (!q.is_instant() || !can_see(q, l, s, all)) || status == .Done { return false }
+    if q.special & content.QUEST_FINDER == 0 && !q.is_instant() && status != .Ready { return false }
+    if too_soon(q, l).is_some() || !q.is_repeatable() && l.was_done(q.id) { return false }
+    for i in q.items { if i.1 != 0 && s.carries(i.0) < i.1 { return false } }
+    q.money >= 0 || s.money.to_i64() >= -q.money.to_i64()
+}
+
+/// Everything handing in a quest changes, for the caller to carry out.
+pub struct Reward {
+    pub xp: u32 = 0
+    /// Below zero, what the player pays.
+    pub money: i32 = 0
+    pub honor: u32 = 0
+    pub arena: u32 = 0
+    pub talents: u32 = 0
+    pub char_title: u32 = 0
+    /// Cast on the player, or zero.
+    pub spell: u32 = 0
+    /// Items with their counts: first what goes, then what comes.
+    pub take: Vec<(u32, u32)> = []
+    pub give: Vec<(u32, u32)> = []
+    /// Factions, and what their standing changes by.
+    pub standing: Vec<(u32, i32)> = []
+}
+
+/// What handing in pays. `choice` counts from zero. Ask before `finish`, which makes it done.
+pub fn quest_reward(q: content.Quest, choice: u32, l: QuestLog, s: Seeker, all: content.Quests) -> Reward {
+    let r = Reward { arena: q.arena, talents: q.talents, char_title: q.char_title, honor: quest_honor(q, s.level, all) }
+    // Doing it again pays no experience, unless it is a quest of the day, week or month.
+    let again = l.was_done(q.id) && q.special & content.QUEST_FINDER == 0 && !q.is_daily() && !q.is_weekly() && !q.is_monthly()
+    r.money = quest_money(q, s.level, all)
+    if s.level >= TOP_LEVEL { r.money += money_for_xp(q, all).to_i32() } else if !again { r.xp = quest_xp(q, s.level, all) }
+    r.spell = if q.spell_cast > 0 { q.spell_cast.to_u32() } else { q.spell_shown }
+
+    let other = false
+    for t in l.taken { if t.id != q.id && t.state != .Failed { other = true } }
+    for i in q.items {
+        let .Some(it) = all.items.lookup(i.0) else { continue }
+        // Spare quest items go too. AzerothCore keeps them while any other quest is in the log.
+        let n = if i.1 > 0 && it.bound && !q.is_repeatable() && !other { s.carries(i.0) } else { i.1 }
+        if n > 0 { r.take.push((i.0, n)) }
+    }
+    for i in q.sources {
+        let .Some(it) = all.items.lookup(i.0) else { continue }
+        let n = if i.1 > 0 && it.bound && !q.is_repeatable() && !wanted(l, i.0, q.id, s, all) { s.carries(i.0) } else { std.num.min(i.1, s.carries(i.0)) }
+        if n > 0 { r.take.push((i.0, n)) }
+    }
+    if choice < 6 && q.choices[choice.to_u64()].0 != 0 { r.give.push(q.choices[choice.to_u64()]) }
+    for g in q.gifts { if g.0 != 0 { r.give.push(g) } }
+    for f in q.factions {
+        if f.0 == 0 { continue }
+        let row = std.num.max(f.1, -f.1)
+        let n = if f.2 != 0 { f.2 / 100 } else if row < 10 { all.standing[if f.1 < 0 { 1 } else { 0 }][row.to_u64()] } else { 0 }
+        if n != 0 { r.standing.push((f.0, n)) }
+    }
+    r
+}
+
+/// Marks the quest as handed in and empties its slot.
+pub fn QuestLog.finish(mut l: QuestLog, q: content.Quest) {
+    let id = q.id
+    l.taken.retain { t => t.id != id }
+    if !l.was_done(id) { l.done.push(id); l.done.sort() }
+    if q.is_daily() || q.special & content.QUEST_FINDER != 0 { l.today.push(id) }
+    else if q.is_weekly() { l.this_week.push(id) }
+    else if q.is_monthly() { l.this_month.push(id) }
+}
+
+pub fn QuestLog.new_day(mut l: QuestLog) { l.today.clear() }
+pub fn QuestLog.new_week(mut l: QuestLog) { l.this_week.clear() }
+pub fn QuestLog.new_month(mut l: QuestLog) { l.this_month.clear() }
+
+/// Where the client looks for the dailies done today (`PLAYER_FIELD_DAILY_QUESTS_1`).
+priv const P_DAILY_QUESTS_1: u64 = 1280
+
+/// The player's fields that show the log: for each slot the quest, its state, four counts of
+/// sixteen bits and when it ends; then the dailies done. Items are counted by the client.
+pub fn QuestLog.fields(l: QuestLog) -> Vec<(u64, u32)> {
+    let v: Vec<(u64, u32)> = []
+    for slot in 0..QUEST_LOG_SIZE {
+        let at = P_QUEST_LOG_1_1 + slot.to_u64() * 5
+        let f: [u32; 5] = [0u32; 5]
+        if l.at_slot(slot) is .Some(i) {
+            let t = l.taken[i]
+            f[0] = t.id
+            f[1] = match t.state { .Ready => 1, .Failed => 2, _ => 0 }
+            // Slain players are counted in the first goal's place.
+            f[2] = (t.counts[0] + t.slain) & 0xFFFF | (t.counts[1] & 0xFFFF) << 16
+            f[3] = t.counts[2] & 0xFFFF | (t.counts[3] & 0xFFFF) << 16
+            f[4] = if t.state == .Failed { 1 } else { t.ends_s }
+        }
+        for k in 0..5u64 { v.push((at + k, f[k])) }
+    }
+    for i in 0..25u64 { v.push((P_DAILY_QUESTS_1 + i, if i < l.today.len() { l.today[i] } else { 0 })) }
+    v
+}
