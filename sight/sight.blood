@@ -1,0 +1,379 @@
+/// What stands between two points, and what stands under one: buildings, bridges and trees, from
+/// AzerothCore's extracted vmaps. The ground itself isn't here (see `terrain`), nor are doors and
+/// other game objects.
+///
+/// It never opens a file. What it lacks it names in `wanted`, and whoever owns the `vmaps` folder
+/// puts it in: a map's tree brings its tiles, tiles bring their models. Until then, or when a file
+/// doesn't exist, nothing stands there. Models are held once, for all maps.
+///
+/// Ported from AzerothCore's `src/common/Collision/Maps/MapTree.cpp`, `Models/ModelInstance.cpp`,
+/// `Management/VMapMgr2.cpp`, `Management/WorldModelStore.cpp`, the static half of
+/// `src/server/game/Maps/MapCollisionData.cpp`, and the parts of G3D they use (all
+/// GPL-2.0-or-later, G3D BSD). Not ported: `GetObjectHitPos`, unloading, the dynamic tree, the
+/// server's switches for turning checks off per map, and picking liquids by kind (needs a DBC).
+namespace sight
+
+/// A model standing in the world. AzerothCore's own coordinates, where x and y run the other way.
+@derive(Copy)
+priv struct Spawn {
+    box: Bounds
+    /// World to model: the inverse of its rotation, by rows.
+    turn: [f32; 9]
+    pos: [f32; 3]
+    scale: f32
+    shrink: f32
+    model: u32
+    id: u32
+    adt: u16
+    doodad: bool
+}
+
+priv struct Realm {
+    tiled: bool
+    box: Bounds
+    nodes: Vec<u32>
+    /// By tree leaf, the spawn there, `NONE` until its tile is in.
+    leaves: Vec<u32>
+    /// By the number tiles use, the leaf.
+    leaf_of: Vec<u32>
+    spawns: Vec<Spawn>
+}
+
+@derive(Copy)
+priv enum Want { Tree { map: u32 }, Tile { map: u32 }, Model { at: u32 } }
+
+pub struct Sight {
+    /// Files of the `vmaps` folder to `put`, oldest first. The caller empties it.
+    pub wanted: Vec<str>
+    priv asked: Map<str, Want>
+    priv realms: Map<u32, Realm>
+    /// Tiles asked for before their map's tree was there: map, x, y.
+    priv early: Vec<(u32, u32, u32)>
+    priv tiles: Set<u64>
+    priv models: Vec<Model>
+    priv named: Map<str, u32>
+}
+
+/// Where a point is, inside a building.
+@derive(Copy)
+pub struct Place {
+    pub floor: f32
+    /// The building's id and group in WMOAreaTable.dbc, with `adt` for its name set.
+    pub root: i32
+    pub group: i32
+    pub adt: i32
+    /// The group's flags: 0x8 outdoors, 0x2000 indoors.
+    pub flags: u32
+    pub spawn: u32
+    /// Kind (LiquidType.dbc) and level of the liquid there, above or below the point.
+    pub liquid: Option<(u32, f32)>
+}
+
+pub fn Sight.new() -> Sight { Sight { wanted: [], asked: Map.new(), realms: Map.new(), early: [], tiles: Set.new(), models: [], named: Map.new() } }
+
+priv const GRID: f32 = 533.3333
+priv const MIDDLE: f32 = 32.0 * GRID
+
+priv fn grid(v: f32) -> u32 { let g = (32.0 - v / GRID).to_i64(); if g < 0 { 0 } else if g > 63 { 63 } else { g.to_u32() } }
+
+priv fn Sight.want(mut s: Sight, move name: str, w: Want) {
+    s.wanted.push(name.clone())
+    s.asked.insert(name, w)
+}
+
+/// Asks for what stands within `reach` yards of a point.
+pub fn Sight.ask(mut s: Sight, map: u32, x: f32, y: f32, reach: f32) {
+    for gx in grid(x + reach)..grid(x - reach) + 1 { for gy in grid(y + reach)..grid(y - reach) + 1 {
+        if !s.tiles.insert(map.to_u64() << 16 | gx.to_u64() << 8 | gy.to_u64()) { continue }
+        if s.realms.contains(map) {
+            s.want_tile(map, gx, gy)
+        } else {
+            let tree = "${digits(map, 3)}.vmtree"
+            if !s.asked.contains(tree) { s.want(tree, Want.Tree { map }) }
+            s.early.push((map, gx, gy))
+        }
+    } }
+}
+
+priv fn Sight.want_tile(mut s: Sight, map: u32, gx: u32, gy: u32) {
+    if s.realms.get_view(map) is .Some(r) && r.tiled { s.want("${digits(map, 3)}_${digits(gy, 2)}_${digits(gx, 2)}.vmtile", Want.Tile { map }) }
+}
+
+priv fn digits(n: u32, width: u64) -> str {
+    let t = "$n"
+    while t.len() < width { t = "0$t" }
+    t
+}
+
+/// A wanted file. False when it is damaged, or nobody asked: then nothing changes.
+pub fn Sight.put(mut s: Sight, name: str, file: [u8]) -> bool {
+    let .Some(w) = s.asked.remove(name) else { return false }
+    (try {
+        match w {
+            .Tree { map } => s.put_tree(map, file)?,
+            .Tile { map } => s.put_tile(map, file)?,
+            .Model { at } => { s.models[at] = read_model(file)? },
+        }
+    }).is_ok()
+}
+
+priv fn Sight.put_tree(mut s: Sight, map: u32, b: [u8]) fails { BadFile } {
+    let at: u64 = 0
+    expect(b, mut at, "VMAP_4.8")?
+    if at >= b.len() { fail BadFile {} }
+    let r = Realm { tiled: b[at] != 0, box: NOWHERE, nodes: [], leaves: [], leaf_of: [], spawns: [] }
+    at += 1
+    expect(b, mut at, "NODE")?
+    let order: Vec<u32> = []
+    r.box = read_tree(b, mut at, mut r.nodes, mut order, 0)?
+    r.nodes = fitted(r.nodes)
+    r.leaves = Vec.filled(order.len(), NONE)
+    r.leaf_of = Vec.filled(order.len(), NONE)
+    for i in 0..order.len() {
+        if r.leaf_of[order[i]] != NONE { fail BadFile {} }
+        r.leaf_of[order[i]] = i.to_u32()
+    }
+    expect(b, mut at, "GOBJ")?
+    // A map without tiles is one building. Its file goes on with that building's doodads, which
+    // AzerothCore never reads.
+    if !r.tiled && at < b.len() {
+        let (sp, model) = read_spawn(b, mut at)?
+        if r.leaves.is_empty() { fail BadFile {} }
+        s.stand(mut r, 0, sp, model)
+    }
+    s.realms.insert(map, r)
+    let early = std.mem.replace(mut s.early, [])
+    for (m, gx, gy) in early { if m == map { s.want_tile(m, gx, gy) } else { s.early.push((m, gx, gy)) } }
+}
+
+priv fn Sight.put_tile(mut s: Sight, map: u32, b: [u8]) fails { BadFile } {
+    let at: u64 = 0
+    expect(b, mut at, "VMAP_4.8")?
+    let n = count(b, mut at, 46)?
+    let all: Vec<(Spawn, str, u32)> = Vec.with_capacity(n)
+    for _i in 0..n {
+        let (sp, model) = read_spawn(b, mut at)?
+        all.push((sp, model, word(b, mut at)?))
+    }
+    let .Some(r) = s.realms.remove(map) else { return }
+    for (sp, model, place) in move all { if place.to_u64() < r.leaf_of.len() { s.stand(mut r, place, sp, model) } }
+    s.realms.insert(map, r)
+}
+
+/// Neighbouring tiles name the same spawn; the first one counts.
+priv fn Sight.stand(mut s: Sight, mut r: Realm, place: u32, move sp: Spawn, move model: str) {
+    let leaf = r.leaf_of[place]
+    // One wheelbarrow in Northrend has no size. AzerothCore walks off its stack when a ray meets it.
+    if r.leaves[leaf] != NONE || !(sp.shrink < INF) { return }
+    if s.named.get_view(model) is .Some(m) { sp.model = m.to_owned() } else {
+        sp.model = s.models.len().to_u32()
+        s.models.push(no_model())
+        s.named.insert(model.clone(), sp.model)
+        s.want(model, Want.Model { at: sp.model })
+    }
+    r.leaves[leaf] = r.spawns.len().to_u32()
+    r.spawns.push(sp)
+}
+
+/// A spawn and the file its model is in.
+priv fn read_spawn(b: [u8], mut at: u64) -> (Spawn, str) fails { BadFile } {
+    let flags = word(b, mut at)?
+    if b.len() - at < 2 { fail BadFile {} }
+    let adt = std.bytes.load_u16_le(b, at)
+    at += 2
+    let id = word(b, mut at)?
+    let pos = vec3(b, mut at)?
+    let rot = vec3(b, mut at)?
+    let scale = real(b, mut at)?
+    // Without bounds AzerothCore's are NaN, and rays go straight on to the model.
+    if flags & 4 == 0 { fail BadFile {} }
+    let box = bounds(b, mut at)?
+    let n = count(b, mut at, 1)?
+    if n > 500 { fail BadFile {} }
+    let name = b[at..at + n]
+    at += n
+    // The extractor wrote doodads' names with their closing zero, and then their files without
+    // the ending that would have followed it.
+    let end: u64 = 0
+    while end < n && name[end] != 0 { end += 1 }
+    let .Ok(file) = try std.bytes.to_str(name[0..end]) else { fail BadFile {} }
+    // It names a file beside this one, never one elsewhere.
+    if file.contains("/") { fail BadFile {} }
+    if end == n { file.push(".vmo") }
+    (Spawn { box, turn: unturn(rot), pos, scale, shrink: 1.0 / scale, model: NONE, id, adt, doodad: flags & 1 != 0 }, file)
+}
+
+priv fn times(a: [f32; 9], b: [f32; 9]) -> [f32; 9] {
+    let o: [f32; 9] = [0.0; 9]
+    for r in 0..3u64 { for c in 0..3u64 { o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c] } }
+    o
+}
+
+/// The inverse of G3D's `Matrix3::fromEulerAnglesZYX`, from degrees.
+priv fn unturn(rot: [f32; 3]) -> [f32; 9] {
+    let (sz, cz) = turn((3.1415926535898 * rot[1].to_f64() / 180.0).to_f32())
+    let (sy, cy) = turn((3.1415926535898 * rot[0].to_f64() / 180.0).to_f32())
+    let (sx, cx) = turn((3.1415926535898 * rot[2].to_f64() / 180.0).to_f32())
+    let z: [f32; 9] = [cz, -sz, 0.0, sz, cz, 0.0, 0.0, 0.0, 1.0]
+    let y: [f32; 9] = [cy, 0.0, sy, 0.0, 1.0, 0.0, -sy, 0.0, cy]
+    let x: [f32; 9] = [1.0, 0.0, 0.0, 0.0, cx, -sx, 0.0, sx, cx]
+    let e = times(z, times(y, x))
+    let o: [f32; 9] = [
+        e[4] * e[8] - e[5] * e[7], e[2] * e[7] - e[1] * e[8], e[1] * e[5] - e[2] * e[4]
+        e[5] * e[6] - e[3] * e[8], e[0] * e[8] - e[2] * e[6], e[2] * e[3] - e[0] * e[5]
+        e[3] * e[7] - e[4] * e[6], e[1] * e[6] - e[0] * e[7], e[0] * e[4] - e[1] * e[3]
+    ]
+    let det = e[0] * o[0] + e[1] * o[3] + e[2] * o[6]
+    if std.f32.abs(det) <= 0.000001 { return o }
+    let f = 1.0 / det
+    for i in 0..9u64 { o[i] *= f }
+    o
+}
+
+@inline
+priv fn turned(t: [f32; 9], v: [f32; 3]) -> [f32; 3] {
+    [t[0] * v[0] + t[1] * v[1] + t[2] * v[2], t[3] * v[0] + t[4] * v[1] + t[5] * v[2], t[6] * v[0] + t[7] * v[1] + t[8] * v[2]]
+}
+
+/// G3D's `Ray::intersectionTime(AABox)`, as far as whether there is one.
+@inline
+priv fn met(b: Bounds, org: [f32; 3], dir: [f32; 3]) -> bool {
+    let t: [f32; 3] = [-1.0, -1.0, -1.0]
+    let inside = true
+    let wall: [f32; 3] = org
+    for i in 0..3u64 {
+        if org[i] < b.lo[i] {
+            wall[i] = b.lo[i]
+            inside = false
+            if dir[i].to_bits() != 0 { t[i] = (b.lo[i] - org[i]) / dir[i] }
+        } else if org[i] > b.hi[i] {
+            wall[i] = b.hi[i]
+            inside = false
+            if dir[i].to_bits() != 0 { t[i] = (b.hi[i] - org[i]) / dir[i] }
+        }
+    }
+    if inside { return true }
+    let k: u64 = 0
+    if t[1] > t[k] { k = 1 }
+    if t[2] > t[k] { k = 2 }
+    if t[k].to_bits() >> 31 != 0 { return false }
+    for i in 0..3u64 {
+        if i != k {
+            wall[i] = org[i] + t[k] * dir[i]
+            if wall[i] < b.lo[i] || wall[i] > b.hi[i] { return false }
+        }
+    }
+    // Too far off to measure is no meeting.
+    let d = sub(wall, org)
+    dot(d, d) != INF
+}
+
+priv fn Spawn.inward(sp: Spawn, p: [f32; 3]) -> [f32; 3] {
+    let v = turned(sp.turn, sub(p, sp.pos))
+    [v[0] * sp.shrink, v[1] * sp.shrink, v[2] * sp.shrink]
+}
+
+priv fn Sight.ray(s: Sight, r: Realm, org: [f32; 3], dir: [f32; 3], mut far: f32, any: bool, no_doodads: bool) -> bool {
+    let hit = false
+    along(r.nodes, 0, r.box, org, dir, mut far, any) { leaf, mut far =>
+        let one = false
+        let i = r.leaves[leaf]
+        if i != NONE {
+            let sp: view Spawn = r.spawns[i]
+            if !(no_doodads && sp.doodad) && met(sp.box, org, dir) {
+                let d = far * sp.shrink
+                if model_ray(s.models[sp.model], sp.inward(org), turned(sp.turn, dir), mut d, any) {
+                    far = d * sp.scale
+                    one = true
+                    hit = true
+                }
+            }
+        }
+        one
+    }
+    hit
+}
+
+priv fn inner(p: (f32, f32, f32)) -> [f32; 3] { [MIDDLE - p.0, MIDDLE - p.1, p.2] }
+
+/// Whether nothing stands between two points. `no_doodads` looks through trees and furniture
+/// (AzerothCore's `ModelIgnoreFlags::M2`).
+pub fn Sight.sees(s: Sight, map: u32, from: (f32, f32, f32), to: (f32, f32, f32), no_doodads: bool) -> bool {
+    let .Some(r) = s.realms.get_view(map) else { return true }
+    let a = inner(from)
+    let d = sub(inner(to), a)
+    let far = std.f32.sqrt(dot(d, d))
+    if !(far < 3.4028234663852886e38) { return false }
+    if far < 0.0000000001 { return true }
+    let f = 1.0 / far
+    !s.ray(r, a, [d[0] * f, d[1] * f, d[2] * f], mut far, true, no_doodads)
+}
+
+/// The highest floor, or roof, or table, at most `down` yards under a point.
+pub fn Sight.floor(s: Sight, map: u32, p: (f32, f32, f32), down: f32) -> Option<f32> {
+    let .Some(r) = s.realms.get_view(map) else { return .None }
+    let far = down
+    if !s.ray(r, inner(p), [0.0, 0.0, -1.0], mut far, false, false) { return .None }
+    let z = p.2 - far
+    if z >= INF { .None } else { .Some(z) }
+}
+
+/// Which building a point is in, if any.
+pub fn Sight.place(s: Sight, map: u32, p: (f32, f32, f32)) -> Option<Place> {
+    let .Some(r) = s.realms.get_view(map) else { return .None }
+    let at = inner(p)
+    let floor = -INF
+    // The spawn and its group.
+    let best: Option<(u32, u64)> = .None
+    around(r.nodes, 0, r.box, at) { leaf =>
+        let i = r.leaves[leaf]
+        if i != NONE {
+            let sp: view Spawn = r.spawns[i]
+            if !sp.doodad && holds(sp.box, at) {
+                let q = sp.inward(at)
+                let down = turned(sp.turn, [0.0, 0.0, -1.0])
+                if model_place(s.models[sp.model], q, down) is .Some(g) {
+                    let z = sp.outward([q[0] + down[0] * g.1, q[1] + down[1] * g.1, q[2] + down[2] * g.1])
+                    if floor < z { floor = z; best = .Some((i, g.0)) }
+                }
+            }
+        }
+    }
+    let .Some((i, k)) = best else { return .None }
+    let sp = r.spawns[i]
+    let m: view Model = s.models[sp.model]
+    let g = m.groups[k]
+    let liquid: Option<(u32, f32)> = .None
+    if g.liquid != NONE {
+        let l = m.liquids[g.liquid]
+        let q = sp.inward(at)
+        if liquid_level(m, l, q) is .Some(z) { liquid = .Some((l.kind, sp.outward([q[0], q[1], z]))) }
+    }
+    .Some(Place { floor, root: m.id.to_i32(), group: g.id.to_i32(), adt: sp.adt.to_i32(), flags: g.flags, spawn: sp.id, liquid })
+}
+
+/// The height in the world of a point of the model.
+priv fn Spawn.outward(sp: Spawn, q: [f32; 3]) -> f32 {
+    (q[0] * sp.turn[2] + q[1] * sp.turn[5] + q[2] * sp.turn[8]) * sp.scale + sp.pos[2]
+}
+
+/// Bytes held, by what for.
+@derive(Copy)
+pub struct Held { pub trees: u64, pub spawns: u64, pub nodes: u64, pub corners: u64, pub triangles: u64, pub groups: u64, pub liquids: u64, pub models: u64 }
+
+pub fn Sight.held(s: Sight) -> Held {
+    let h = Held { trees: 0, spawns: 0, nodes: 0, corners: 0, triangles: 0, groups: 0, liquids: 0, models: 0 }
+    s.realms.for_each { _m, r =>
+        h.trees += (r.nodes.cap() + r.leaves.cap() + r.leaf_of.cap()) * 4
+        h.spawns += r.spawns.cap() * std.mem.size_of<Spawn>()
+    }
+    h.models = s.models.cap() * std.mem.size_of<Model>()
+    for m in s.models {
+        h.nodes += m.nodes.cap() * 4
+        h.corners += m.corners.cap() * 4
+        h.triangles += m.triangles.cap() * 2
+        h.groups += m.groups.cap() * std.mem.size_of<Group>()
+        h.liquids += m.liquids.cap() * std.mem.size_of<Liquid>() + m.levels.cap() * 4 + m.tiles.cap()
+    }
+    h
+}

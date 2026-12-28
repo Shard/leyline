@@ -1,0 +1,262 @@
+/// One model of the world, a building (WMO) or a doodad (M2), in its own coordinates: the
+/// triangles that block, in groups, and any liquid inside.
+///
+/// Ported from AzerothCore's `src/common/Collision/Models/WorldModel.cpp` (GPL-2.0-or-later).
+/// Not ported: building and writing models.
+namespace sight
+
+@derive(Copy)
+priv struct Group {
+    box: Bounds
+    mesh: Bounds
+    root: u32
+    /// Where its vertices start, in floats.
+    corners: u32
+    solid: bool
+    flags: u32
+    id: u32
+    /// Its place in the model's `liquids`, or `NONE`.
+    liquid: u32
+}
+
+@derive(Copy)
+priv struct Liquid {
+    wide: u32
+    high: u32
+    corner: [f32; 3]
+    kind: u32
+    levels: u32
+    /// Where its tiles' flags start, `NONE` when the whole group has one level.
+    tiles: u32
+}
+
+priv const NONE: u32 = 0xffffffff
+
+/// Everything of a model lies in a few flat lists its groups point into. Groups and triangles are
+/// in the order their trees name them, which spares the trees' own lists.
+priv struct Model {
+    id: u32
+    root: u32
+    box: Bounds
+    groups: Vec<Group>
+    nodes: Vec<u32>
+    corners: Vec<f32>
+    /// Three corners each. The game's files count them in 16 bits, though these use 32.
+    triangles: Vec<u16>
+    liquids: Vec<Liquid>
+    levels: Vec<f32>
+    tiles: Vec<u8>
+}
+
+priv const NOWHERE: Bounds = Bounds { lo: [0.0, 0.0, 0.0], hi: [0.0, 0.0, 0.0] }
+
+/// A model that isn't there, or isn't there yet: nothing hits it.
+priv fn no_model() -> Model {
+    Model { id: 0, root: 0, box: NOWHERE, groups: [], nodes: [], corners: [], triangles: [], liquids: [], levels: [], tiles: [] }
+}
+
+priv fn read_model(b: [u8]) -> Model fails { BadFile } {
+    let m = no_model()
+    let at: u64 = 0
+    expect(b, mut at, "VMAP_4.8WMOD")?
+    let _ = word(b, mut at)?
+    m.id = word(b, mut at)?
+    if at == b.len() { return m }
+    expect(b, mut at, "GMOD")?
+    let n = count(b, mut at, 44)?
+    let order: Vec<u32> = []
+    let groups: Vec<Group> = Vec.with_capacity(n)
+    for _i in 0..n { groups.push(m.read_group(b, mut at, mut order)?) }
+    expect(b, mut at, "GBIH")?
+    m.root = m.nodes.len().to_u32()
+    m.box = read_tree(b, mut at, mut m.nodes, mut order, 0)?
+    if order.len() != n { fail BadFile {} }
+    for o in order { m.groups.push(groups[o]) }
+    Model {
+        id: m.id, root: m.root, box: m.box, groups: fitted(m.groups), nodes: fitted(m.nodes), corners: fitted(m.corners)
+        triangles: fitted(m.triangles), liquids: fitted(m.liquids), levels: fitted(m.levels), tiles: fitted(m.tiles)
+    }
+}
+
+priv fn Model.read_group(mut m: Model, b: [u8], mut at: u64, mut order: Vec<u32>) -> Group fails { BadFile } {
+    let box = bounds(b, mut at)?
+    let flags = word(b, mut at)?
+    let id = word(b, mut at)?
+    let g = Group { box, mesh: NOWHERE, root: 0, corners: m.corners.len().to_u32(), solid: false, flags, id, liquid: NONE }
+    expect(b, mut at, "VERT")?
+    let _ = word(b, mut at)?
+    let corners = count(b, mut at, 12)?
+    if corners == 0 { return g }
+    m.corners.reserve(corners * 3)
+    for i in 0..corners * 3 { m.corners.push(std.f32.from_bits(std.bytes.load_u32_le(b, at + i * 4))) }
+    at += corners * 12
+    expect(b, mut at, "TRIM")?
+    let _ = word(b, mut at)?
+    let n = count(b, mut at, 12)?
+    let list = at
+    at += n * 12
+    expect(b, mut at, "MBIH")?
+    g.root = m.nodes.len().to_u32()
+    g.solid = n > 0
+    g.mesh = read_tree(b, mut at, mut m.nodes, mut order, m.triangles.len() / 3)?
+    if order.len() != n { fail BadFile {} }
+    m.triangles.reserve(n * 3)
+    for o in order {
+        for k in 0..3u64 {
+            let c = std.bytes.load_u32_le(b, list + (o.to_u64() * 3 + k) * 4)
+            if c.to_u64() >= corners || c > 0xffff { fail BadFile {} }
+            m.triangles.push(c.to_u16())
+        }
+    }
+    expect(b, mut at, "LIQU")?
+    if word(b, mut at)? != 0 {
+        g.liquid = m.liquids.len().to_u32()
+        m.read_liquid(b, mut at)?
+    }
+    g
+}
+
+priv fn Model.read_liquid(mut m: Model, b: [u8], mut at: u64) fails { BadFile } {
+    let wide = word(b, mut at)?
+    let high = word(b, mut at)?
+    let corner = vec3(b, mut at)?
+    let kind = word(b, mut at)?
+    let l = Liquid { wide, high, corner, kind, levels: m.levels.len().to_u32(), tiles: NONE }
+    if wide == 0 || high == 0 {
+        m.levels.push(real(b, mut at)?)
+    } else {
+        if wide > 0xffff || high > 0xffff { fail BadFile {} }
+        for _i in 0..(wide.to_u64() + 1) * (high.to_u64() + 1) { m.levels.push(real(b, mut at)?) }
+        l.tiles = m.tiles.len().to_u32()
+        let n = wide.to_u64() * high.to_u64()
+        if b.len() - at < n { fail BadFile {} }
+        m.tiles.push_bytes(b[at..at + n])
+        at += n
+    }
+    m.liquids.push(l)
+}
+
+@inline
+priv fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+@inline
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+@inline
+priv fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+
+@inline
+priv fn corner(corners: [f32], i: u64) -> [f32; 3] {
+    // The last first: then the others need no checks of their own.
+    let z = corners[i + 2]
+    [corners[i], corners[i + 1], z]
+}
+
+/// Real-Time Rendering's triangle test. A hit closer than `far` becomes the new `far`.
+@inline(always)
+priv fn Model.triangle(m: Model, g: Group, t: u64, org: [f32; 3], dir: [f32; 3], mut far: f32) -> bool {
+    let i = t * 3
+    let base = g.corners.to_u64()
+    let e = m.triangles[i + 2].to_u64()
+    let a = corner(m.corners, base + m.triangles[i].to_u64() * 3)
+    let e1 = sub(corner(m.corners, base + m.triangles[i + 1].to_u64() * 3), a)
+    let e2 = sub(corner(m.corners, base + e * 3), a)
+    let p = cross(dir, e2)
+    let det = dot(e1, p)
+    if std.f32.abs(det) < 0.00001 { return false }
+    let f = 1.0 / det
+    let s = sub(org, a)
+    let u = f * dot(s, p)
+    if u < 0.0 || u > 1.0 { return false }
+    let q = cross(s, e1)
+    let v = f * dot(dir, q)
+    if v < 0.0 || u + v > 1.0 { return false }
+    let d = f * dot(e2, q)
+    if d > 0.0 && d < far { far = d; true } else { false }
+}
+
+priv fn Model.group_ray(m: Model, g: Group, org: [f32; 3], dir: [f32; 3], mut far: f32, any: bool) -> bool {
+    if !g.solid { return false }
+    let hit = false
+    along(m.nodes, g.root, g.mesh, org, dir, mut far, any) { t, mut far =>
+        if m.triangle(g, t, org, dir, mut far) { hit = true }
+        hit
+    }
+    hit
+}
+
+/// Whether the ray hits, and with `any` unset, how far off: `far` becomes the distance.
+priv fn model_ray(m: Model, org: [f32; 3], dir: [f32; 3], mut far: f32, any: bool) -> bool {
+    if m.groups.len() == 1 { return m.group_ray(m.groups[0], org, dir, mut far, any) }
+    if m.groups.is_empty() { return false }
+    let hit = false
+    along(m.nodes, m.root, m.box, org, dir, mut far, any) { g, mut far =>
+        if m.group_ray(m.groups[g], org, dir, mut far, any) { hit = true }
+        hit
+    }
+    hit
+}
+
+@derive(Copy)
+priv enum Within { Outside, Inside(f32), Maybe, Above(f32) }
+
+priv fn Model.within(m: Model, g: Group, org: [f32; 3], dir: [f32; 3]) -> Within {
+    let b = g.box
+    if !g.solid || !(org[0] >= b.lo[0] && org[1] >= b.lo[1] && org[2] >= b.lo[2] && org[0] <= b.hi[0] && org[1] <= b.hi[1]) { return .Outside }
+    let far = INF
+    if g.mesh.hi[2] >= org[2] {
+        if m.group_ray(g, org, dir, mut far, false) { return .Inside(far - 0.1) }
+        if holds(g.mesh, org) { .Maybe } else { .Outside }
+    } else {
+        // Some groups have no floor of their own; look on from their top, for one further down.
+        let up = org[2] - g.mesh.hi[2]
+        let from: [f32; 3] = [org[0] + dir[0] * up, org[1] + dir[1] * up, org[2] + dir[2] * up]
+        if m.group_ray(g, from, dir, mut far, false) { .Above(far - 0.1 + up) } else { .Outside }
+    }
+}
+
+/// The group a point is in and how far below it the floor is.
+priv fn model_place(m: Model, p: [f32; 3], down: [f32; 3]) -> Option<(u64, f32)> {
+    if m.groups.is_empty() { return .None }
+    let inside: Option<u64> = .None
+    let maybe: Option<u64> = .None
+    let above = false
+    let org: [f32; 3] = [p[0] - down[0] * 0.1, p[1] - down[1] * 0.1, p[2] - down[2] * 0.1]
+    let size = sub(m.box.hi, m.box.lo)
+    let far = std.f32.sqrt(dot(size, size))
+    along(m.nodes, m.root, m.box, org, down, mut far, false) { g, mut far =>
+        match m.within(m.groups[g], org, down) {
+            .Outside => (),
+            .Maybe => { maybe = .Some(g) },
+            .Inside(z) => { if z < far { far = z; inside = .Some(g) } },
+            .Above(z) => { if z < far { far = z; above = true } },
+        }
+        false
+    }
+    if inside is .Some(g) { return .Some((g, far)) }
+    if maybe is .Some(g) && above { return .Some((g, far)) }
+    .None
+}
+
+priv const LIQUID_TILE: f32 = 533.333 / 128.0
+
+/// The liquid of a group over a point, whether or not the point is under it.
+priv fn liquid_level(m: Model, l: Liquid, p: [f32; 3]) -> Option<f32> {
+    let base = l.levels.to_u64()
+    if l.tiles == NONE { return .Some(m.levels[base]) }
+    let fx = (p[0] - l.corner[0]) / LIQUID_TILE
+    let fy = (p[1] - l.corner[1]) / LIQUID_TILE
+    let x = fx.to_u32()
+    let y = fy.to_u32()
+    if !(fx >= 0.0) || x >= l.wide || !(fy >= 0.0) || y >= l.high { return .None }
+    if m.tiles[l.tiles.to_u64() + (x + y * l.wide).to_u64()] & 15 == 15 { return .None }
+    let dx = fx - x.to_f32()
+    let dy = fy - y.to_f32()
+    let row = l.wide.to_u64() + 1
+    let i = base + x.to_u64() + y.to_u64() * row
+    let h = m.levels
+    // A tile is two triangles.
+    if dx > dy {
+        .Some(h[i] + dx * (h[i + 1] - h[i]) + dy * (h[i + row + 1] - h[i + 1]))
+    } else {
+        .Some(h[i] + dx * (h[i + row + 1] - h[i + row]) + dy * (h[i + row] - h[i]))
+    }
+}

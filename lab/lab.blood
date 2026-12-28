@@ -36,6 +36,124 @@ fn terrain_lines(dir: str, points: u64) -> str needs { std.sys.Fs } fails { std.
     out
 }
 
+@derive(Copy)
+struct Question { a: (f32, f32, f32), b: (f32, f32, f32), down: f32 }
+struct Section { map: u32, gx: u32, gy: u32, all: Vec<Question> }
+
+/// The questions `oracle/sight.cpp` made up.
+fn questions(b: [u8]) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let s = Section { map: std.bytes.load_u32_le(b, at), gx: std.bytes.load_u32_le(b, at + 4), gy: std.bytes.load_u32_le(b, at + 8), all: [] }
+        let n = std.bytes.load_u32_le(b, at + 12)
+        at += 16
+        for _i in 0..n {
+            let v: [f32; 7] = [0.0; 7]
+            for k in 0..7u64 { v[k] = std.f32.from_bits(std.bytes.load_u32_le(b, at + k * 4)) }
+            at += 28
+            s.all.push(Question { a: (v[0], v[1], v[2]), b: (v[3], v[4], v[5]), down: v[6] })
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Puts in all files `s` wants, noting damaged ones. One that doesn't exist stays out.
+fn sight_files(mut s: sight.Sight, data: str, mut out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while !s.wanted.is_empty() {
+        let names = std.mem.replace(mut s.wanted, [])
+        for n in names {
+            let f = "$data/vmaps/$n"
+            if std.sys.Fs.exists(f)? && !s.put(n, std.sys.Fs.read(f)?) { out.push("$n bad\n") }
+        }
+    }
+}
+fn sight_load(mut s: sight.Sight, q: Section, data: str, mut out: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mid = (31.5f32 - q.gx.to_f32(), 31.5f32 - q.gy.to_f32())
+    s.ask(q.map, mid.0 * terrain.GRID, mid.1 * terrain.GRID, 0.0)
+    sight_files(mut s, data, mut out)?
+}
+
+/// The same lines as `oracle-sight answer`, from ours: one per tile, or with `each` per question.
+fn sight_lines(data: str, file: str, each: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = sight.Sight.new()
+    let out = ""
+    for q in questions(std.sys.Fs.read(file)?) {
+        sight_load(mut s, q, data, mut out)?
+        let h: u64 = 14695981039346656037
+        let blocked: u64 = 0
+        let floors: u64 = 0
+        let inside: u64 = 0
+        let wet: u64 = 0
+        for i in 0..q.all.len() {
+            let p = q.all[i]
+            let los = s.sees(q.map, p.a, p.b, false)
+            let los2 = s.sees(q.map, p.a, p.b, true)
+            let z = s.floor(q.map, p.a, p.down)
+            let v: [u32; 13] = [0; 13]
+            v[0] = if los { 1 } else { 0 }
+            v[1] = if los2 { 1 } else { 0 }
+            v[2] = (z ?? -200000.0).to_bits()
+            v[4] = (-100000.0f32).to_bits()
+            if s.place(q.map, p.a) is .Some(w) {
+                inside += 1
+                v[3] = 1
+                v[4] = w.floor.to_bits()
+                v[5] = w.group.to_u32()
+                v[6] = w.adt.to_u32()
+                v[7] = w.root.to_u32()
+                v[8] = w.flags
+                v[9] = w.spawn
+                if w.liquid is .Some(l) {
+                    wet += 1
+                    v[10] = 1
+                    v[11] = l.0
+                    v[12] = l.1.to_bits()
+                }
+            }
+            for x in v { h = mix(h, x.to_u64()) }
+            if !los { blocked += 1 }
+            if z.is_some() { floors += 1 }
+            if each {
+                out.push("${q.map} ${q.gx} ${q.gy} $i")
+                for x in v { out.push(" "); std.text.push_hex_u64(mut out, x.to_u64(), 1) }
+                out.push("\n")
+            }
+        }
+        if !each { out.push("${q.map} ${q.gx} ${q.gy} blocked $blocked floors $floors inside $inside wet $wet $h\n") }
+    }
+    out
+}
+
+/// What a question costs with everything loaded, and what is held for it.
+fn sight_time(data: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = sight.Sight.new()
+    let all = questions(std.sys.Fs.read(file)?)
+    let n: u64 = 0
+    let out = ""
+    let t = std.perf.now_ns()
+    for q in all { sight_load(mut s, q, data, mut out)?; n += q.all.len() }
+    let h = s.held()
+    let sum = h.trees + h.spawns + h.nodes + h.corners + h.triangles + h.groups + h.liquids + h.models
+    out.push("loaded in ${(std.perf.now_ns() - t) / 1000000} ms, $sum bytes held: map trees ${h.trees}, spawns ${h.spawns}, model trees ${h.nodes}, corners ${h.corners}, triangles ${h.triangles}, groups ${h.groups}, liquids ${h.liquids}, model list ${h.models}\n")
+    let hits: u64 = 0
+    // The best of the rounds, since other work on the machine only ever adds.
+    let best: [u64; 3] = [1 << 62, 1 << 62, 1 << 62]
+    for _r in 0..std.num.max(1, 1000000 / n) {
+        let t0 = std.perf.now_ns()
+        for q in all { for p in q.all { if s.sees(q.map, p.a, p.b, false) { hits += 1 } } }
+        let t1 = std.perf.now_ns()
+        for q in all { for p in q.all { if s.floor(q.map, p.a, 50.0).is_some() { hits += 1 } } }
+        let t2 = std.perf.now_ns()
+        for q in all { for p in q.all { if s.place(q.map, p.a).is_some() { hits += 1 } } }
+        let t3 = std.perf.now_ns()
+        best = [std.num.min(best[0], t1 - t0), std.num.min(best[1], t2 - t1), std.num.min(best[2], t3 - t2)]
+    }
+    out.push("sees ${best[0] / n} ns\nfloor ${best[1] / n} ns\nplace ${best[2] / n} ns\nsum $hits\n")
+    out
+}
+
 /// Eastern Kingdoms tiles around a point, `ring` tiles each way.
 fn mesh_around(data: str, x: f32, y: f32, ring: i64) -> nav.Mesh needs { std.sys.Fs, nav.Detour } fails { std.sys.IoError, nav.BadMesh } {
     let m = nav.Mesh.new(std.sys.Fs.read("$data/mmaps/000.mmap")?)?
@@ -82,11 +200,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
     let text = try {
         if a.len() == 3 && a[0] == "terrain" {
             terrain_lines(a[1], std.num.parse_u64(a[2]) ?? 500)?
+        } else if a.len() >= 3 && a[0] == "sight" {
+            sight_lines(a[1], a[2], a.len() > 3)?
+        } else if a.len() == 3 && a[0] == "sight-time" {
+            sight_time(a[1], a[2])?
         } else if a.len() == 2 && a[0] == "walk" {
             provide { nav.Detour } { walk(a[1])? }
         } else { fail Usage {} }
     } catch {
-        Usage {} => { std.sys.Stdio.eprintln("usage: lab terrain MAPS POINTS | lab walk DATA"); return 2 },
+        Usage {} => { std.sys.Stdio.eprintln("usage: lab terrain MAPS POINTS | lab sight DATA QUESTIONS [all] | lab sight-time DATA QUESTIONS | lab walk DATA"); return 2 },
         nav.BadMesh.Params | nav.BadMesh.Tile | nav.BadMesh.OutOfMemory => { std.sys.Stdio.eprintln("lab: the navmesh could not be loaded"); return 1 },
         engine.BadSnapshot {} => { std.sys.Stdio.eprintln("lab: a snapshot did not restore"); return 1 },
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("lab: cannot read $path"); return 1 },
