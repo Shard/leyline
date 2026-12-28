@@ -1,0 +1,76 @@
+/// Things wear out in fights and at death, and are mended for money.
+///
+/// Ported from AzerothCore's `Player.cpp`, `Unit.cpp` and `NPCHandler.cpp` (GPL-2.0-or-later).
+/// Not ported: paying from a guild's bank, and wear in the arena or battlegrounds. Every death by
+/// anything but another player costs, while there only a creature's or a fall's does.
+namespace game
+
+priv const SMSG_DURABILITY_DAMAGE_DEATH: u16 = 0x2BD
+priv const NPC_REPAIRS: u32 = 0x1000
+priv const AURA_NO_WEAR: u32 = 289
+/// Parts lost at death, and more when a spirit healer brings one back.
+priv const AT_DEATH: f32 = 0.10
+priv const AT_SPIRIT: f32 = 0.25
+
+/// A broken thing gives nothing until it is mended.
+pub fn Character.is_broken(c: Character, h: Held, data: content.Content) -> bool { h.wear > 0 && if data.items.lookup(h.entry) is .Some(it) { it.durability > 0 && h.wear >= it.durability } else { false } }
+
+priv fn Held.lose(mut h: Held, points: u32, data: content.Content) {
+    let .Some(it) = data.items.lookup(h.entry) else { return }
+    if it.durability > 0 { h.wear = std.num.min(std.num.min(h.wear, it.durability) + points, it.durability) }
+}
+
+/// A blow given or taken now and then takes a point off something worn.
+pub fn World.scuff(mut w: World, i: u64, data: content.Content) {
+    if w.rng.next() % 200 != 0 || w.players[i].magic.auras.has(AURA_NO_WEAR) { return }
+    let slot = (w.rng.next() % 18).to_u32()
+    let .Some(n) = w.players[i].c.item_at(slot) else { return }
+    let was = w.players[i].c.items[n].wear
+    w.players[i].c.items[n].lose(1, data)
+    if w.players[i].c.items[n].wear != was { w.show_things(i, data) }
+}
+
+/// Takes a part of everything worn, or of what is in the bags too.
+pub fn World.wear_down(mut w: World, i: u64, part: f32, bags: bool, data: content.Content) {
+    if w.players[i].magic.auras.has(AURA_NO_WEAR) { return }
+    for h in mut w.players[i].c.items {
+        if h.slot > 18 && !(bags && !is_banked(h.slot)) { continue }
+        let .Some(it) = data.items.lookup(h.entry) else { continue }
+        h.lose(std.num.max((it.durability.to_f32() * part).to_u32(), 1), data)
+    }
+    w.show_things(i, data)
+}
+pub fn World.worn_by_death(mut w: World, i: u64, data: content.Content) {
+    if w.players[i].killed_by_player { w.players[i].killed_by_player = false; return }
+    w.wear_down(i, AT_DEATH, false, data)
+    let sid = w.players[i].sid
+    w.send(sid, wire.Packet.new(SMSG_DURABILITY_DAMAGE_DEATH))
+}
+pub fn World.worn_by_spirit(mut w: World, i: u64, data: content.Content) { w.wear_down(i, AT_SPIRIT, true, data) }
+
+/// What mending an item costs, before any discount.
+pub fn Held.mending(h: Held, data: content.Content) -> u32 {
+    let .Some(it) = data.items.lookup(h.entry) else { return 0 }
+    let lost = std.num.min(h.wear, it.durability)
+    if lost == 0 { return 0 }
+    let .Some(costs) = data.trades.wear_costs.lookup(it.item_level) else { return 0 }
+    let .Some(times) = data.trades.wear_quality.lookup((it.quality.to_u32() + 1) * 2) else { return 0 }
+    let kind = if it.class == 2 { it.subclass.to_u64() } else if it.class == 4 { it.subclass.to_u64() + 21 } else { 0 }
+    if kind >= 29 { return 0 }
+    std.num.max((lost.to_f64() * costs[kind].to_f64() * times.to_f64()).to_u32(), 1)
+}
+
+/// Mends one thing, or with `item` zero all that is worn and carried, one after the other while money lasts.
+pub fn World.repair(mut w: World, i: u64, npc: u64, item: u64, by_guild: bool, data: content.Content) {
+    let .Some(g) = w.giver(i, npc, NPC_REPAIRS, data) else { return }
+    if by_guild { return }
+    let share = discount(g, w.seeker(i, data), data)
+    for n in 0..w.players[i].c.items.len() {
+        let h = w.players[i].c.items[n]
+        if h.wear == 0 || item != 0 && ITEM_ID | h.id.to_u64() != item || item == 0 && is_banked(h.slot) { continue }
+        let cost = std.num.max((h.mending(data).to_f32() * share).to_u32(), 1)
+        if h.mending(data) == 0 || !w.pay(i, cost) { continue }
+        w.players[i].c.items[n].wear = 0
+    }
+    w.show_things(i, data)
+}

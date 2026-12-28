@@ -7,7 +7,35 @@ namespace game
 /// One carried item. Slots 0 to 18 are worn, 19 to 22 are bags, 23 to 38 the backpack; inside a
 /// bag it is the bag's own slot times 256, plus the place in it.
 @derive(std.Json)
-pub struct Held { pub id: u32, pub entry: u32, pub count: u32, pub slot: u32, pub bound: bool = false }
+pub struct Held {
+    pub id: u32
+    pub entry: u32
+    pub count: u32
+    pub slot: u32
+    pub bound: bool = false
+    /// Points of durability lost.
+    pub wear: u32 = 0
+    /// Who made it, or zero.
+    pub maker: u32 = 0
+    /// Enchantments, gems and the like on it.
+    pub works: Vec<Work> = []
+    /// Random properties, or a suffix when below zero, and the suffix's points.
+    pub random: i32 = 0
+    pub seed: u32 = 0
+    /// Its lock was opened.
+    pub open: bool = false
+    /// What is inside, once it was looked into.
+    pub inside: Option<Loot> = .None
+    /// How many of it are used up as soon as nobody looks inside any more.
+    pub spent: u32 = 0
+    /// What is written on it, for a letter that was kept.
+    pub text: str = ""
+}
+
+/// An enchantment on an item: which of the item's twelve places it takes, and how long it still lasts,
+/// or zero for good.
+@derive(Copy, std.Json)
+pub struct Work { pub at: u32, pub id: u32, pub left_ms: u32 = 0, pub charges: u32 = 0 }
 
 /// A skill, how far it has come, and where it ends for now.
 @derive(Copy, std.Json)
@@ -65,6 +93,9 @@ pub struct Character {
     /// How hard the dungeons and the raids they enter are.
     pub rigor: u32 = 0
     pub raid_rigor: u32 = 0
+    /// Places for bags bought at the bank.
+    pub bank_bags: u32 = 0
+    pub mail: Vec<Letter> = []
 }
 
 pub fn Character.place_of(c: Character) -> content.Place {
@@ -173,14 +204,27 @@ pub fn stats(ch: Character, c: content.Content, a: Auras) -> Stats {
     let hit = (1.0f32, 2.0f32, 2000u32)
     let far = (0.0f32, 0.0f32, 2000u32)
     let dart = 0.0f32
+    // From enchantments: harm a blow and a shot do besides, and resistances.
+    let plus_hit = 0u32
+    let plus_far = 0u32
+    let guard: [u32; 7] = [0u32; 7]
     for h in ch.items {
-        // The better of what the quiver holds counts, wherever it is.
+        // Without a choice made, the better of what is carried counts.
         let .Some(it) = c.items.lookup(h.entry) else { continue }
-        if it.class == 6 { dart = std.num.max(dart, (it.min + it.max) / 2.0) }
-        if h.slot > 18 { continue }
+        if it.class == 6 && !is_banked(h.slot) && (ch.ammo == 0 || ch.ammo == h.entry) { dart = std.num.max(dart, (it.min + it.max) / 2.0) }
+        if h.slot > 18 || ch.is_broken(h, c) { continue }
         more.armor += it.armor
         more.block += it.block
-        for (kind, n) in bonuses(it, c) {
+        let gives = bonuses(it, c)
+        for b in h.boons(c) {
+            match b.kind {
+                2 => if h.slot == 15 { plus_hit += b.amount } else if h.slot == 17 { plus_far += b.amount }
+                4 => if b.with == 0 { more.armor += b.amount } else if b.with < 7 { guard[b.with.to_u64()] += b.amount }
+                5 => gives.push((b.with, b.amount))
+                _ => ()
+            }
+        }
+        for (kind, n) in gives {
             match kind {
                 0 => more.mana += n, 1 => more.health += n, 3 => worn[1] += n, 4 => worn[0] += n, 5 => worn[3] += n, 6 => worn[4] += n, 7 => worn[2] += n
                 38 => { more.attack += n; more.ranged += n }, 39 => more.ranged += n, 45 => more.spell += n
@@ -209,10 +253,10 @@ pub fn stats(ch: Character, c: content.Content, a: Auras) -> Stats {
     let shot = (far.2.to_f32() * a.swing_time(true)).to_u32()
     let plus = a.total_in(content.AURA_MOD_DAMAGE_DONE, 1).to_f32()
     let times = a.times_in(content.AURA_MOD_DAMAGE_PERCENT_DONE, 1)
-    let bonus = attack.to_f32() / 14.0 * hit.2.to_f32() / 1000.0 + plus
-    let spread = ranged.to_f32() / 14.0 * far.2.to_f32() / 1000.0 + dart * far.2.to_f32() / 1000.0 + plus
+    let bonus = attack.to_f32() / 14.0 * hit.2.to_f32() / 1000.0 + plus + plus_hit.to_f32()
+    let spread = ranged.to_f32() / 14.0 * far.2.to_f32() / 1000.0 + dart * far.2.to_f32() / 1000.0 + plus + plus_far.to_f32()
     let resist: [u32; 7] = [0u32; 7]
-    for i in 1..7u64 { resist[i] = floored(a.resistance(1u32 << i.to_u32(), 0.0, 0.0).to_i64()) }
+    for i in 1..7u64 { resist[i] = floored(a.resistance(1u32 << i.to_u32(), guard[i].to_f32(), 0.0).to_i64()) }
     let health = b.health + over_twenty(v[2], 10) + more.health + floored(a.total(AURA_MORE_HEALTH).to_i64())
     let mana = if b.mana > 0 { b.mana + over_twenty(v[3], 15) + more.mana + floored(a.total(AURA_MORE_ENERGY).to_i64()) } else { 0 }
     Stats {
@@ -301,6 +345,11 @@ pub struct Player {
     pub evict_ms: u64 = 0
     /// Whether they never roll for loot.
     pub passes: bool = false
+    /// Spells that enchantments on worn things keep up now.
+    pub work_auras: Vec<u32>
+    /// Whose bank was opened last, or zero.
+    pub banker: u64
+    pub killed_by_player: bool
 }
 
 pub const ITEM_ID: u64 = 0x4000_0000_0000_0000
@@ -351,6 +400,9 @@ pub fn Player.show_skills(mut p: Player) {
         let k = p.c.skills[i]
         p.set(P_SKILL_INFO_1_1 + i * 3, k.id | k.step << 16)
         p.set(P_SKILL_INFO_1_1 + i * 3 + 1, k.value | k.max << 16)
+        // What worn things add, green beside the number.
+        let more = p.magic.auras.total_of(30, k.id.to_i32())
+        p.set(P_SKILL_INFO_1_1 + i * 3 + 2, unsigned(more) & 0xFFFF)
     }
 }
 
@@ -436,7 +488,7 @@ pub fn Player.enter(sid: u64, move c: Character, data: content.Content, now_ms: 
         sid: sid, guid: c.id.to_u64(), c: move c, stats: s, fields: Vec.filled(P_END, 0), dirty: Set.new(), move_: Movement.at(place), clock: .None
         seen: Set.new(), look_at_ms: 0, sync_at_ms: now_ms, sync: 0, sync_sent_ms: 0, leave_at_ms: .None, entered_ms: now_ms, target: 0, attacking: 0, swing_ms: 0, told_ms: 0, told_items: Map.new(), channels: [], regen_ms: now_ms + 2000, looting: 0, orders: 0, reclaim_ms: 0, talking: 0, menu: 0, stock: 0, sold: [], givers_stale: false, fell: false, shared: (0, 0), fall_z: place.z, fall_ms: 0, breath: 180_000, deep: false, inn: .None, away: false, around_ms: now_ms + 1000
         offer: Offer { with: 0, open: false, items: [], money: 0, accepted: false }
-        magic: Magic.new(), spent_ms: 0, item_waits: [], held: false, ride: .None
+        magic: Magic.new(), spent_ms: 0, item_waits: [], held: false, ride: .None, work_auras: [], banker: 0, killed_by_player: false
     }
     p.move_.time = (now_ms & 0xFFFF_FFFF).to_u32()
     p.set_id(O_GUID, p.guid)
@@ -515,15 +567,21 @@ pub fn Player.show_level(mut p: Player, data: content.Content) {
 /// What is worn, for everyone, and what is carried, for the owner.
 pub fn Player.show_items(mut p: Player) {
     p.show_sold()
-    if p.c.ammo != 0 { p.set(P_AMMO_ID, p.c.ammo) }
-    for slot in 0..PACK_END.to_u64() {
-        let at = p.c.item_at(slot.to_u32())
-        let held = if at is .Some(i) { (p.c.items[i].entry, ITEM_ID | p.c.items[i].id.to_u64()) } else { (0u32, 0u64) }
-        p.set_id(PF_INV_SLOT_HEAD + slot * 2, held.1)
-        if slot < 19 { p.set(P_VISIBLE_ITEM_1_ENTRYID + slot * 2, held.0) }
-        if slot >= 15 && slot < 18 { p.set(U_VIRTUAL_ITEM_SLOT_ID + slot - 15, held.0) }
+    p.set(P_AMMO_ID, p.c.ammo)
+    p.set(P_BYTES_2, p.fields[P_BYTES_2] & 0xFF00_FFFF | p.c.bank_bags << 16)
+    // Everything with a place on the character itself, but for what was sold.
+    let at: Vec<u64> = Vec.filled(150, NOT_THERE)
+    for n in 0..p.c.items.len() { let s = p.c.items[n].slot.to_u64(); if s < 150 { at[s] = n } }
+    for slot in 0..150u64 {
+        if slot >= 74 && slot < 86 { continue }
+        let there = at[slot] != NOT_THERE
+        p.set_id(PF_INV_SLOT_HEAD + slot * 2, if there { ITEM_ID | p.c.items[at[slot]].id.to_u64() } else { 0 })
+        let entry = if there { p.c.items[at[slot]].entry } else { 0 }
+        if slot < 19 { p.set(P_VISIBLE_ITEM_1_ENTRYID + slot * 2, entry); p.set(P_VISIBLE_ITEM_1_ENTRYID + slot * 2 + 1, if there { p.c.items[at[slot]].glow() } else { 0 }) }
+        if slot >= 15 && slot < 18 { p.set(U_VIRTUAL_ITEM_SLOT_ID + slot - 15, entry) }
     }
 }
+priv const NOT_THERE: u64 = 0xFFFF_FFFF
 
 /// Notes where the player stands and how they are, for the next visit.
 pub fn Player.save(p: Player, now_ms: u64) -> Character {

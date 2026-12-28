@@ -32,6 +32,7 @@ pub const BY_STANDING: u32 = 0x4_0000
 priv const UNIT_TARGET: u32 = 0x11_018E
 priv const HELPS: u32 = 0x10C
 priv const STUNNED: u32 = 0x4_0000
+priv const TURNS: u32 = 0x30
 priv const FLEEING: u32 = 0x80_0000
 priv const CONFUSED: u32 = 0x40_0000
 priv const CROWD: f32 = 50.0
@@ -193,7 +194,9 @@ priv fn World.attempt(w: World, u: Who, sp: content.Spell, c: Cast, v: Option<Wh
         let p = w.players[i]
         t.known = c.item != 0 || p.c.spells.contains(sp.id)
         t.has_reagents = p.lacks(sp).is_none()
-        if sp.item_class >= 0 { t.has_weapon = p.c.items.any { h => h.slot < 19 && if data.items.lookup(h.entry) is .Some(it) { item_fits(sp, it.class.to_u32(), it.subclass.to_u32(), it.slot.to_u32()) } else { false } } }
+        // What a craft works on is looked at in `hindrance`.
+        if sp.item_class >= 0 && c.targets.mask & AT_ITEM == 0 { t.has_weapon = p.c.items.any { h => h.slot < 19 && if data.items.lookup(h.entry) is .Some(it) { item_fits(sp, it.class.to_u32(), it.subclass.to_u32(), it.slot.to_u32()) } else { false } } }
+        t.has_tools = p.has_tools(sp, data)
         t.has_focus = sp.focus == 0 || w.focus_near(i, sp.focus, data)
     }
     t
@@ -229,6 +232,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
         w.fails(u, sp, c, why, missing)
         return false
     }
+    if u is .One(i) && w.hindrance(i, sp, c, data) is .Some(h) { if h.0 == 27 { w.refuse(i, 50, 0, 0, 0) }; w.fails(u, sp, c, h.0, h.1); return false }
     if u is .One(i) && sp.has(content.ATTR0_USES_RANGED_SLOT) && w.players[i].needs_ammo(data) && w.players[i].ammo(data).is_none() { w.fails(u, sp, c, NO_AMMO, 0); return false }
     c.began_ms = w.now_ms
     c.ends_ms = w.now_ms + ms.to_u64()
@@ -284,6 +288,7 @@ priv fn World.end_channel(mut w: World, u: Who, c: Cast, sp: content.Spell, data
     let guid = w.guid_of(u)
     w.around(guid, channel_update(guid, 0), true)
     w.show_channel(u, 0, 0)
+    w.lift_placed(guid, sp.id)
     // What it held on its targets goes with it.
     for v in [w.who(c.targets.thing), Option.Some(u)] {
         let .Some(t) = v else { continue }
@@ -314,8 +319,11 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     let xa = w.auras_of(other)
     let waits = match u { .One(i) => w.players[i].magic.waits.clone(), .Beast(k) => w.creatures[k].magic.waits.clone() }
     let t = w.attempt(u, sp, c, v, 0, true, data)
-    if may_cast(data.spells, sp, me, ca, x, xa, waits, t) is .Some(why) {
-        w.fails(u, sp, c, why, 0)
+    let stop = may_cast(data.spells, sp, me, ca, x, xa, waits, t)
+    let short = 0u32
+    if stop.is_none() && u is .One(i) && w.hindrance(i, sp, c, data) is .Some(h) { stop = .Some(h.0); short = h.1 }
+    if stop is .Some(why) {
+        w.fails(u, sp, c, why, short)
         if !c.triggered { w.around(guid, spell_failure(guid, c.count, c.spell, why), true); w.around(guid, spell_failed_other(guid, c.count, c.spell, why), true) }
         return
     }
@@ -385,15 +393,13 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
             match u { .One(i) => w.players[i].magic.cast = .Some(move ch), .Beast(k) => w.creatures[k].magic.cast = .Some(move ch) }
         }
     }
-    // Opening a chest, a door or a plant.
-    if u is .One(i) && c.targets.mask & AT_OBJECT != 0 { for e in sp.effects { if e.kind == OPEN_LOCK { w.unlock(i, c.targets.thing, data) } } }
+    if u is .One(i) { w.work(i, sp, c, data) }
     for s in struck {
         let far = if w.who(s.0) is .Some(t) { ground.apart(here.1, w.place_of(t).1) } else { 0.0 }
         let fl = Flight { lands_ms: w.now_ms + if sp.speed > 0.0 && s.0 != guid { (std.num.max(far, 5.0) / sp.speed * 1000.0).to_u64() } else { 0 }, caster: guid, target: s.0, spell: sp.id, effects: s.1, jump: s.2, item: c.item, reflected: s.3, value: c.value }
         if fl.lands_ms <= w.now_ms { w.land(fl, data) } else { w.flights.push(fl) }
     }
 }
-priv const OPEN_LOCK: u32 = 33
 
 /// A chain's further targets.
 priv fn World.chain(mut w: World, u: Who, sp: content.Spell, mut hits: Vec<u64>, mut struck: Vec<(u64, u32, u32, bool)>, data: content.Content) {
@@ -515,7 +521,7 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
         .Learn(spell) => if v is .One(i) { w.teach(i, spell, data) }
         .Trigger(spell, value) => if u is .Some(x) { let c = Cast.of(spell, 0, Targets.unit(to)); c.triggered = true; c.value = value; if w.depth < 4 { w.depth += 1; let _ = w.begin_cast(x, move c, data); w.depth -= 1 } }
         .Teleport(p) => if v is .One(i) { w.move_to(i, p, data) }
-        .Create(item, n) => if v is .One(i) { let _ = w.give_item(i, item, n, .Made, data) }
+        .Create(item, n) => if v is .One(i) { w.make(i, sp, item, n, data) }
         // Players' own companions need more than this.
         .Summon(kind, sort) => if u is .Some(.Beast(k)) && kind > 0 { w.call_up(k, v, sp, kind.to_u32(), sort, data) }
         .Other(kind, n) => w.named_deed(u, v, sp, kind, n, f, data)
@@ -601,7 +607,9 @@ priv fn World.deal(mut w: World, u: Option<Who>, from: u64, v: Who, h: Harm, sp:
     let harm = std.num.min(r.left, health)
     match v {
         .One(i) => {
+            if u is .Some(.One(_n)) && r.left >= health { w.players[i].killed_by_player = true }
             w.hurt_player(i, r.left)
+            if r.left > 0 { w.scuff(i, data) }
             if u is .Some(.Beast(k)) { if w.players[i].is_alive() { w.hear(k, HARMED_FOE, to, r.left, 0, 0, data) } else { w.hear(k, KILLED, to, 0, 0, 0, data) } }
         }
         .Beast(k) => {
@@ -950,6 +958,8 @@ priv fn World.use_item(mut w: World, i: u64, u: UseItem, data: content.Content) 
     let h = w.players[i].c.items[n].clone()
     let .Some(it) = data.items.lookup(h.entry) else { return }
     if ITEM_ID | h.id.to_u64() != u.item { return }
+    let why = w.players[i].may_use(it, data)
+    if why != 0 { w.refuse(i, why, u.item, 0, it.level); return }
     for x in data.uses(it) {
         if x.trigger != 0 && x.trigger != 5 || x.spell == 0 { continue }
         let spell = x.spell
@@ -960,6 +970,8 @@ priv fn World.use_item(mut w: World, i: u64, u: UseItem, data: content.Content) 
         if it.binds == 3 { w.players[i].c.items[n].bound = true }
         let c = Cast.of(spell, u.cast.count, u.cast.targets.clone())
         c.item = u.item
+        // A recipe teaches the spell it names besides.
+        if x.spell == 483 || x.spell == 55884 { for y in data.uses(it) { if y.trigger == 6 { if w.players[i].c.spells.contains(y.spell) { return }; c.value = .Some(y.spell.to_i32()) } } }
         let _ = w.begin_cast(.One(i), move c, data)
         return
     }
@@ -972,7 +984,7 @@ pub fn Player.held_kind(p: Player, slot: u32, data: content.Content) -> Option<(
 }
 pub fn Player.ammo(p: Player, data: content.Content) -> Option<u64> {
     let want: u8 = if p.held_kind(17, data) is .Some(k) && k.1 == 3 { 3 } else { 2 }
-    p.c.items.find_index { h => if data.items.lookup(h.entry) is .Some(it) { it.class == 6 && it.subclass == want } else { false } }
+    p.c.items.find_index { h => if data.items.lookup(h.entry) is .Some(it) { it.class == 6 && it.subclass == want && (p.c.ammo == 0 || p.c.ammo == h.entry) && !is_banked(h.slot) } else { false } }
 }
 priv fn Player.spend_ammo(mut p: Player, data: content.Content) -> Option<(u32, u32)> {
     if !p.needs_ammo(data) { if p.c.item_at(17) is .Some(n) && data.items.lookup(p.c.items[n].entry) is .Some(it) { return .Some((it.display, it.slot.to_u32())) }; return .None }
@@ -997,6 +1009,8 @@ pub fn World.teach(mut w: World, i: u64, spell: u32, data: content.Content) {
     if sp.is_passive() { w.apply_own(i, spell, data) }
     // One that teaches more, as weapon skills and professions do.
     for e in sp.effects { if e.kind == content.EFFECT_LEARN_SPELL && e.trigger != 0 && e.trigger != spell { w.teach(i, e.trigger, data) } }
+    // A craft, or a new tier of one.
+    for e in sp.effects { if e.kind == content.EFFECT_SKILL { w.set_tier(i, e.misc.to_u32(), std.num.max(e.least(), 1).to_u32(), data) } }
     w.reckon(.One(i), data)
 }
 
@@ -1032,6 +1046,15 @@ pub fn World.apply_own(mut w: World, i: u64, spell: u32, data: content.Content) 
     w.put_auras(u, a)
 }
 
+/// Takes a player's own passive spell off again.
+pub fn World.drop_own(mut w: World, i: u64, spell: u32, data: content.Content) {
+    let me = w.players[i].guid
+    let a = w.lift_auras(.One(i))
+    let gone = a.take_spell(spell, me)
+    w.put_auras(.One(i), a)
+    w.lost_auras(.One(i), gone, data)
+}
+
 /// The auras a character comes into the world with.
 pub fn World.wake_spells(mut w: World, i: u64, data: content.Content) {
     for s in w.players[i].c.spells.clone() { if data.spells.get(s) is .Some(sp) && sp.is_passive() { w.apply_own(i, s, data) } }
@@ -1054,6 +1077,9 @@ pub fn World.stand(mut w: World, i: u64, state: u32) {
 /// Moving breaks off a cast and wears off what movement ends.
 pub fn World.moves(mut w: World, i: u64, data: content.Content) {
     let flags = w.players[i].move_.flags
+    // Whoever walks or turns no longer sits.
+    let sits = w.players[i].fields[U_BYTES_1] & 255
+    if flags & (MOVES | TURNS) != 0 && (sits == 1 || sits == 2 || sits >= 4 && sits < 7) { w.stand(i, 0); w.wear(.One(i), BY_STANDING, 0, data) }
     if flags & MOVES == 0 { return }
     w.wear(.One(i), BY_MOVING, 0, data)
     let .Some(c) = w.players[i].magic.cast else { return }
