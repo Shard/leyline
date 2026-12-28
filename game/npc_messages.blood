@@ -1,0 +1,356 @@
+/// The words between a client and the people of the world: quests, menus, vendors and trainers.
+///
+/// Layouts from AzerothCore's `GossipDef.cpp`, `QuestDef.cpp`, `QuestPackets.cpp`, `ItemPackets.cpp`,
+/// `QuestHandler.cpp`, `ItemHandler.cpp`, `QueryHandler.cpp`, `MiscHandler.cpp` and `Player.cpp`
+/// (GPL-2.0-or-later). The trainer messages are from how the client reads them, not from its code.
+/// Not ported: translations, and sharing quests with a party.
+namespace game
+
+// Numbers `ops.blood` doesn't have, from the same list.
+priv const SMSG_QUESTUPDATE_FAILED: u16 = 0x196
+priv const SMSG_QUESTUPDATE_FAILEDTIMER: u16 = 0x197
+priv const SMSG_QUESTUPDATE_ADD_PVP_KILL: u16 = 0x46F
+priv const SMSG_GOSSIP_POI: u16 = 0x224
+priv const SMSG_TRAINER_BUY_FAILED: u16 = 0x1B4
+/// The client moved a quest to another slot; the world listens for it.
+pub const CMSG_QUESTLOG_SWAP_QUEST: u16 = 0x193
+
+pub fn quest_status(npc: u64, mark: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTGIVER_STATUS)
+    p.u64(npc); p.u8(mark.to_u8())
+    p
+}
+
+/// The marks of everyone in sight who has quests.
+pub fn quest_statuses(marks: Vec<(u64, u32)>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTGIVER_STATUS_MULTIPLE)
+    p.u32(marks.len().to_u32())
+    for m in marks { p.u64(m.0); p.u8(m.1.to_u8()) }
+    p
+}
+
+/// A quest in someone's list. `icon` is 2 to take it, 4 to hand it in, 0 for one done on the spot.
+@derive(Copy, Eq)
+pub struct QuestRow { pub quest: u32, pub icon: u32 }
+
+priv fn put_quest_row(r: QuestRow, all: content.Quests, mut p: wire.Packet) {
+    let .Some(q) = all.all.get_view(r.quest) else { return }
+    p.u32(q.id); p.u32(r.icon); p.u32(q.level.to_u32()); p.u32(q.flags)
+    p.u8(if q.is_repeatable() && !q.is_daily() && !q.is_weekly() && !q.is_monthly() { 1 } else { 0 })
+    p.text(q.title)
+}
+
+/// A list of quests with a greeting over it, whose emote plays after a delay.
+pub fn quest_list(npc: u64, greeting: content.Greeting, rows: Vec<QuestRow>, all: content.Quests) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTGIVER_QUEST_LIST)
+    p.u64(npc); p.text(greeting.text); p.u32(greeting.delay_ms); p.u32(greeting.emote)
+    let known = rows.filter { r => all.all.contains(r.quest) }
+    p.u8(known.len().to_u8())
+    for r in known { put_quest_row(r, all, mut p) }
+    p
+}
+
+/// Items with their count and look, those there are, after how many.
+priv fn put_items(items: [(u32, u32)], looks: Map<u32, content.Item>, mut p: wire.Packet) {
+    let n: u32 = 0
+    for i in items { if i.0 != 0 { n += 1 } }
+    p.u32(n)
+    for i in items { if i.0 != 0 { p.u32(i.0); p.u32(i.1); p.u32(if looks.lookup(i.0) is .Some(it) { it.display } else { 0 }) } }
+}
+
+/// The part of a reward two windows share, from the honor on; `word` is one only the second has.
+priv fn put_reward(q: content.Quest, pay: Pay, word: Option<u32>, mut p: wire.Packet) {
+    p.u32(pay.honor); p.f32(0.0)
+    if word is .Some(w) { p.u32(w) }
+    p.u32(q.spell_shown); p.u32(q.spell_cast.to_u32()); p.u32(q.char_title); p.u32(q.talents); p.u32(q.arena); p.u32(0)
+    put_factions(q, mut p)
+}
+
+priv fn put_factions(q: content.Quest, mut p: wire.Packet) {
+    for f in q.factions { p.u32(f.0) }
+    for f in q.factions { p.u32(f.1.to_u32()) }
+    for f in q.factions { p.u32(f.2.to_u32()) }
+}
+
+/// The window that offers a quest.
+pub fn quest_details(q: content.Quest, npc: u64, s: Seeker, all: content.Quests, looks: Map<u32, content.Item>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTGIVER_QUEST_DETAILS)
+    let pay = quest_pay(q, s, all)
+    // The second id is a player who shares the quest.
+    p.u64(npc); p.u64(0); p.u32(q.id)
+    p.text(q.title); p.text(q.details); p.text(q.objectives)
+    p.u8(1); p.u32(q.flags); p.u32(q.players); p.u8(0)
+    if q.flags & content.QUEST_HIDDEN_REWARDS != 0 { p.zeros(16) } else {
+        put_items(q.choices, looks, mut p); put_items(q.gifts, looks, mut p)
+        p.u32(pay.money.to_u32()); p.u32(pay.xp)
+    }
+    put_reward(q, pay, .None, mut p)
+    p.u32(4)
+    for e in q.details_emotes { p.u32(e.0); p.u32(e.1) }
+    p
+}
+
+/// The window that asks for the goods, or that shows what is still missing.
+pub fn quest_request(q: content.Quest, npc: u64, complete: bool, closes: bool, looks: Map<u32, content.Item>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTGIVER_REQUEST_ITEMS)
+    p.u64(npc); p.u32(q.id); p.text(q.title); p.text(q.asks)
+    p.u32(0); p.u32(if complete { q.emote_done } else { q.emote_undone }); p.u32(if closes { 1 } else { 0 })
+    p.u32(q.flags); p.u32(q.players); p.u32(if q.money < 0 { (-q.money).to_u32() } else { 0 })
+    put_items(q.items, looks, mut p)
+    p.u32(if complete { 3 } else { 0 }); p.u32(4); p.u32(8); p.u32(16)
+    p
+}
+
+/// The window that shows the reward and lets one be chosen.
+pub fn quest_offer(q: content.Quest, npc: u64, s: Seeker, all: content.Quests, looks: Map<u32, content.Item>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTGIVER_OFFER_REWARD)
+    let pay = quest_pay(q, s, all)
+    p.u64(npc); p.u32(q.id); p.text(q.title); p.text(q.thanks)
+    p.u8(1); p.u32(q.flags); p.u32(q.players)
+    let n: u64 = 0
+    while n < 4 && q.thanks_emotes[n].0 != 0 { n += 1 }
+    p.u32(n.to_u32())
+    // Here the delay comes first; in the details it comes second.
+    for i in 0..n { p.u32(q.thanks_emotes[i].1); p.u32(q.thanks_emotes[i].0) }
+    put_items(q.choices, looks, mut p); put_items(q.gifts, looks, mut p)
+    p.u32(pay.money.to_u32()); p.u32(pay.xp)
+    put_reward(q, pay, .Some(8), mut p)
+    p
+}
+
+/// Handed in, and what it paid.
+pub fn quest_complete(q: content.Quest, r: Reward, s: Seeker, all: content.Quests) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTGIVER_QUEST_COMPLETE)
+    p.u32(q.id); p.u32(r.xp); p.u32(r.money.to_u32()); p.u32(quest_pay(q, s, all).honor); p.u32(q.talents); p.u32(q.arena)
+    p
+}
+
+/// Can't be taken, for one of the `REFUSED` reasons.
+pub fn quest_invalid(why: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_QUESTGIVER_QUEST_INVALID); p.u32(why); p }
+/// Can't be handed in; `why` is the reason an item couldn't be given.
+pub fn quest_failed(quest: u32, why: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_QUESTGIVER_QUEST_FAILED); p.u32(quest); p.u32(why); p }
+pub fn quest_log_full() -> wire.Packet { wire.Packet.new(SMSG_QUESTLOG_FULL) }
+/// The place was reached or the event seen. Kills say it by themselves.
+pub fn quest_update_complete(quest: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_QUESTUPDATE_COMPLETE); p.u32(quest); p }
+pub fn quest_update_failed(quest: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_QUESTUPDATE_FAILED); p.u32(quest); p }
+pub fn quest_update_late(quest: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_QUESTUPDATE_FAILEDTIMER); p.u32(quest); p }
+
+/// Objects have the top bit set where creatures don't.
+priv fn goal_entry(e: i32) -> u32 { if e < 0 { (-e).to_u32() | 0x8000_0000 } else { e.to_u32() } }
+
+/// One goal come nearer. `guid` is what was killed or used; it is left out for a kill that counted as another kind.
+pub fn quest_add_kill(k: Progress, guid: u64) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTUPDATE_ADD_KILL)
+    p.u32(k.quest); p.u32(goal_entry(k.entry)); p.u32(k.have); p.u32(k.need); p.u64(if k.itself { guid } else { 0 })
+    p
+}
+pub fn quest_add_player_kill(quest: u32, have: u32, need: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUESTUPDATE_ADD_PVP_KILL)
+    p.u32(quest); p.u32(have); p.u32(need)
+    p
+}
+
+/// Everything the client keeps about a quest.
+pub fn quest_answer(q: content.Quest, s: Seeker, all: content.Quests) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUEST_QUERY_RESPONSE)
+    let hidden = q.flags & content.QUEST_HIDDEN_REWARDS != 0
+    for v in [q.id, q.method, q.level.to_u32(), q.min_level, q.sort.to_u32(), q.kind, q.players, q.standing.0, q.standing.1.to_u32(), q.standing_below.0
+        q.standing_below.1.to_u32(), q.next_offered, q.xp_class, if hidden { 0 } else { quest_pay(q, s, all).money.to_u32() }, money_for_xp(q, all), q.spell_shown
+        q.spell_cast.to_u32(), q.honor] { p.u32(v) }
+    p.f32(q.honor_kills)
+    for v in [q.start_item, q.flags & 0xFFFF, q.char_title, q.slain, q.talents, q.arena, 0] { p.u32(v) }
+    if hidden { p.zeros(80) } else {
+        for g in q.gifts { p.u32(g.0); p.u32(g.1) }
+        for c in q.choices { p.u32(c.0); p.u32(c.1) }
+    }
+    put_factions(q, mut p)
+    p.u32(q.spot.0); p.f32(q.spot.1); p.f32(q.spot.2); p.u32(q.spot.3)
+    p.text(q.title); p.text(q.objectives); p.text(q.details); p.text(q.area); p.text(q.completed)
+    for i in 0..4u64 { p.u32(goal_entry(q.goals[i].0)); p.u32(q.goals[i].1); p.u32(q.sources[i].0); p.u32(0) }
+    for i in q.items { p.u32(i.0); p.u32(i.1) }
+    for t in q.goal_texts { p.text(t) }
+    p
+}
+
+/// Where the goals of some quests lie; only those in the log are told.
+pub fn quest_areas(quests: Vec<u32>, l: QuestLog, all: content.Quests) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_QUEST_POI_QUERY_RESPONSE)
+    let asked = quests.clone()
+    asked.sort(); asked.dedup()
+    p.u32(asked.len().to_u32())
+    for id in asked {
+        p.u32(id)
+        if l.find(id).is_none() || !all.areas.contains(id) { p.u32(0); continue }
+        let .Some(list) = all.areas.get_view(id) else { continue }
+        p.u32(list.len().to_u32())
+        for a in list {
+            for v in [a.id, a.goal.to_u32(), a.map, a.zone, a.floor, a.priority, a.flags, a.points.len().to_u32()] { p.u32(v) }
+            for x in a.points { p.u32(x.0.to_u32()); p.u32(x.1.to_u32()) }
+        }
+    }
+    p
+}
+
+/// A menu with its lines, then the quests of whoever it belongs to.
+pub fn gossip_message(npc: u64, menu: u32, text: u32, choices: Vec<content.Choice>, rows: Vec<QuestRow>, woman: bool, all: content.Quests) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_GOSSIP_MESSAGE)
+    p.u64(npc); p.u32(menu); p.u32(text); p.u32(choices.len().to_u32())
+    for c in choices {
+        p.u32(c.id); p.u8(c.icon); p.u8(if c.coded { 1 } else { 0 }); p.u32(c.cost)
+        p.text(if woman { c.text.1 } else { c.text.0 }); p.text(if woman { c.box.1 } else { c.box.0 })
+    }
+    let known = rows.filter { r => all.all.contains(r.quest) }
+    p.u32(known.len().to_u32())
+    for r in known { put_quest_row(r, all, mut p) }
+    p
+}
+pub fn gossip_complete() -> wire.Packet { wire.Packet.new(SMSG_GOSSIP_COMPLETE) }
+
+/// A flag on the map, when someone gives directions.
+pub fn gossip_spot(s: content.Spot) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_GOSSIP_POI)
+    p.u32(s.flags); p.f32(s.x); p.f32(s.y); p.u32(s.icon); p.u32(s.weight); p.text(s.name)
+    p
+}
+
+/// The words of a menu; the client picks one of the eight by chance. An unknown text still gets an answer.
+pub fn text_answer(id: u32, npcs: content.Npcs) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_NPC_TEXT_UPDATE)
+    p.u32(id)
+    let .Some(voices) = npcs.texts.get_view(id) else {
+        for _i in 0..8u64 { p.f32(0.0); p.text("Greetings $$N"); p.text("Greetings $$N"); p.zeros(28) }
+        return p
+    }
+    for v in voices {
+        p.f32(v.chance)
+        p.text(if v.male.is_empty() { v.female } else { v.male }); p.text(if v.female.is_empty() { v.male } else { v.female })
+        p.u32(v.language)
+        for e in v.emotes { p.u32(e.0); p.u32(e.1) }
+    }
+    p
+}
+
+/// A line of a vendor's window. `line` counts from one; `left` is all ones when it never runs out.
+@derive(Copy, Eq)
+pub struct ShownWare { pub line: u32, pub item: u32, pub display: u32, pub left: u32, pub price: u32, pub durability: u32, pub pack: u32, pub cost: u32 }
+
+pub fn vendor_list(vendor: u64, wares: Vec<ShownWare>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_LIST_INVENTORY)
+    p.u64(vendor); p.u8(wares.len().to_u8())
+    // With nothing to show, a reason follows; zero says that there is no stock.
+    if wares.is_empty() { p.u8(0) }
+    for w in wares { for v in [w.line, w.item, w.display, w.left, w.price, w.durability, w.pack, w.cost] { p.u32(v) } }
+    p
+}
+
+/// Bought: `left` is what the vendor still has, or all ones.
+pub fn bought(vendor: u64, line: u32, left: u32, count: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_BUY_ITEM)
+    p.u64(vendor); p.u32(line); p.u32(left); p.u32(count)
+    p
+}
+
+pub const BUY_NOT_FOUND: u8 = 0
+pub const BUY_SOLD: u8 = 1
+pub const BUY_NO_MONEY: u8 = 2
+pub const BUY_TOO_FAR: u8 = 5
+pub const BUY_NO_ROOM: u8 = 8
+pub const BUY_NO_STANDING: u8 = 12
+pub fn buy_failed(vendor: u64, item: u32, why: u8) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_BUY_FAILED)
+    p.u64(vendor); p.u32(item); p.u8(why)
+    p
+}
+
+pub const SELL_NOT_FOUND: u8 = 1
+pub const SELL_REFUSED: u8 = 2
+pub const SELL_NO_VENDOR: u8 = 3
+/// A sale that works says nothing.
+pub fn sell_failed(vendor: u64, item: u64, why: u8) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_SELL_ITEM)
+    p.u64(vendor); p.u64(item); p.u8(why)
+    p
+}
+
+pub const LESSON_OPEN: u8 = 0
+pub const LESSON_SHUT: u8 = 1
+pub const LESSON_KNOWN: u8 = 2
+
+/// A trainer's window: each lesson with its state and what it costs this player.
+pub fn trainer_list(npc: u64, kind: u32, greeting: str, lessons: Vec<(content.Lesson, u8, u32)>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_TRAINER_LIST)
+    p.u64(npc); p.u32(kind); p.u32(lessons.len().to_u32())
+    for x in lessons {
+        let l = x.0
+        p.u32(l.spell); p.u8(x.1); p.u32(x.2)
+        // Two prices in points: talents, then profession slots.
+        p.u32(0); p.u32(if l.profession { 1 } else { 0 })
+        p.u8(l.level.to_u8()); p.u32(l.skill.0); p.u32(l.skill.1)
+        for a in l.after { p.u32(a) }
+    }
+    p.text(greeting)
+    p
+}
+pub fn trained(npc: u64, spell: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_TRAINER_BUY_SUCCEEDED); p.u64(npc); p.u32(spell); p }
+
+pub const TRAIN_UNAVAILABLE: u32 = 0
+pub const TRAIN_NO_MONEY: u32 = 1
+pub fn train_failed(npc: u64, spell: u32, why: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_TRAINER_BUY_FAILED); p.u64(npc); p.u32(spell); p.u32(why); p }
+
+/// What the client asks of a quest giver, in any of its six messages. `choice` is the reward picked.
+@derive(Copy, Eq)
+pub struct QuestAsk { pub npc: u64, pub quest: u32, pub choice: u32 }
+
+/// Reads CMSG_QUESTGIVER_QUERY_QUEST, _ACCEPT_QUEST, _COMPLETE_QUEST, _REQUEST_REWARD and _CHOOSE_REWARD.
+pub fn read_quest_ask(op: u16, mut r: wire.Reader) -> QuestAsk fails { wire.Short } {
+    let a = QuestAsk { npc: r.u64()?, quest: r.u32()?, choice: 0 }
+    match op {
+        CMSG_QUESTGIVER_QUERY_QUEST => { let _ = r.u8()? }
+        CMSG_QUESTGIVER_ACCEPT_QUEST => { let _ = r.u32()? }
+        CMSG_QUESTGIVER_CHOOSE_REWARD => a.choice = r.u32()?
+        _ => ()
+    }
+    a
+}
+
+/// CMSG_QUEST_POI_QUERY; more than a log holds is refused, as an empty list.
+pub fn read_quest_areas(mut r: wire.Reader) -> Vec<u32> fails { wire.Short } {
+    let n = r.u32()?
+    let v: Vec<u32> = []
+    if n <= QUEST_LOG_SIZE { for _i in 0..n { v.push(r.u32()?) } }
+    v
+}
+
+pub struct GossipPick { pub npc: u64, pub menu: u32, pub choice: u32, pub code: str }
+
+/// CMSG_GOSSIP_SELECT_OPTION; the code is only there when the line asked for one.
+pub fn read_gossip_pick(mut r: wire.Reader) -> GossipPick fails { wire.Short } {
+    let g = GossipPick { npc: r.u64()?, menu: r.u32()?, choice: r.u32()?, code: "" }
+    if r.left() > 0 { g.code = r.text()? }
+    g
+}
+
+/// CMSG_NPC_TEXT_QUERY: the text, and who would say it.
+pub fn read_text_ask(mut r: wire.Reader) -> (u32, u64) fails { wire.Short } { let t = r.u32()?; (t, r.u64()?) }
+
+/// `line` counts from one. The bag is zero when the client leaves the place to us.
+@derive(Copy, Eq)
+pub struct BuyAsk { pub vendor: u64, pub item: u32, pub line: u32, pub count: u32, pub bag: u64, pub slot: u8 }
+
+/// Reads CMSG_BUY_ITEM and CMSG_BUY_ITEM_IN_SLOT.
+pub fn read_buy(op: u16, mut r: wire.Reader) -> BuyAsk fails { wire.Short } {
+    let b = BuyAsk { vendor: r.u64()?, item: r.u32()?, line: r.u32()?, count: 0, bag: 0, slot: 255 }
+    if op == CMSG_BUY_ITEM_IN_SLOT { b.bag = r.u64()?; b.slot = r.u8()? }
+    // The server counts in a byte, and at least one.
+    b.count = std.num.max(r.u32()? & 255, 1)
+    b
+}
+
+/// CMSG_SELL_ITEM: vendor, item, and how many; zero is the whole stack.
+pub fn read_sell(mut r: wire.Reader) -> (u64, u64, u32) fails { wire.Short } { let v = r.u64()?; let i = r.u64()?; (v, i, r.u32()?) }
+/// CMSG_BUYBACK_ITEM: vendor and slot.
+pub fn read_buyback(mut r: wire.Reader) -> (u64, u32) fails { wire.Short } { let v = r.u64()?; (v, r.u32()?) }
+/// CMSG_REPAIR_ITEM: vendor, item or zero for everything, and whether the guild pays.
+pub fn read_repair(mut r: wire.Reader) -> (u64, u64, bool) fails { wire.Short } { let v = r.u64()?; let i = r.u64()?; (v, i, r.u8()? != 0) }
+/// CMSG_TRAINER_BUY_SPELL: trainer and lesson.
+pub fn read_train(mut r: wire.Reader) -> (u64, u32) fails { wire.Short } { let t = r.u64()?; (t, r.u32()?) }
