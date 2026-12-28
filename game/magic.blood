@@ -18,6 +18,8 @@ priv const ITEM_GONE: u8 = 43
 priv const NOT_READY_ITEM: u8 = 45
 priv const NO_AMMO: u8 = 75
 priv const NOT_IN_ARENA: u8 = 151
+/// Says nothing.
+priv const NO_HANDS: u8 = 27
 priv const IN_PROGRESS: u8 = 105
 
 /// What wears an aura off, as bits.
@@ -126,7 +128,8 @@ pub fn World.actor(w: World, u: Who, data: content.Content) -> Actor {
             let a = Actor.plain(c.guid, c.level)
             a.alive = c.mode != .Dead && c.mode != .Gone; a.moving = c.path.is_some(); a.fighting = c.mode == .Fight; a.casting = c.magic.cast.is_some()
             a.at = c.at(); a.facing = c.o; a.reach = c.reach * c.size; a.health = c.health; a.max_health = c.max_health; a.base_health = c.max_health; a.base_mana = c.max_mana
-            a.power[0] = c.mana; a.max_power[0] = c.max_mana
+            let fuel = c.fuel.to_u64()
+            a.uses = c.fuel; a.power[fuel] = c.mana; a.max_power[fuel] = c.max_mana
             let .Some(kind) = data.kinds.get_view(c.kind) else { return a }
             a.class = kind.unit_class
             a.kind = if kind.kind == 0 { 0 } else { 1u32 << (kind.kind - 1) }
@@ -144,6 +147,7 @@ priv fn evens(kind: Option<(u8, u8)>) -> f32 { if kind is .Some(x) && x.0 == 2 {
 /// Whether one would harm the other, and whether they are friends.
 pub fn World.feelings(w: World, a: Who, b: Who, data: content.Content) -> (bool, bool) {
     if a == b { return (false, true) }
+    if !w.rides.is_empty() { let x = w.behind(a); let y = w.behind(b); if x != a || y != b { return if x == y { (false, true) } else { w.feelings(x, y, data) } } }
     match a {
         .One(i) => match b {
             .One(k) => { let foes = w.foes(i, k, data); (foes, !foes && (w.allied(i, k) ?? (team_of(w.players[i], data) == team_of(w.players[k], data)))) }
@@ -177,6 +181,7 @@ pub fn World.nearby(w: World, map: u32, at: engine.Vec3, reach: f32) -> Vec<Who>
 
 priv fn World.fails(mut w: World, u: Who, sp: content.Spell, c: Cast, why: u8, missing: u32) {
     if u is .One(i) && !c.triggered { let sid = w.players[i].sid; w.send(sid, cast_failed(sp, c.count, why, missing)) }
+    if u is .Beast(k) && !c.triggered && w.creatures[k].driver != 0 { w.tell_driver(k, c.spell, c.count, why) }
 }
 
 /// What the world knows about one attempt.
@@ -232,6 +237,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
         w.fails(u, sp, c, why, missing)
         return false
     }
+    if u is .One(i) && !c.triggered && w.hands_full(i) { w.fails(u, sp, c, NO_HANDS, 0); return false }
     if u is .One(i) && !c.triggered && w.barred_spell(i, sp) { w.fails(u, sp, c, NOT_IN_ARENA, 0); return false }
     if u is .One(i) && w.hindrance(i, sp, c, data) is .Some(h) { if h.0 == 27 { w.refuse(i, 50, 0, 0, 0) }; w.fails(u, sp, c, h.0, h.1); return false }
     if u is .One(i) && sp.has(content.ATTR0_USES_RANGED_SLOT) && w.players[i].needs_ammo(data) && w.players[i].ammo(data).is_none() { w.fails(u, sp, c, NO_AMMO, 0); return false }
@@ -374,11 +380,11 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
                 if owed { w.show_things(i, data) }
                 if sp.is_finisher() { w.set_combo(i, 0, 0) }
             }
-            .Beast(k) => if price > 0 && sp.power == POWER_MANA { w.creatures[k].mana -= std.num.min(price, w.creatures[k].mana); w.creatures[k].spent_ms = w.now_ms; let m = w.creatures[k].mana; w.show(k, [(U_POWER1, m)]) }
+            .Beast(k) => if price > 0 && sp.power == w.creatures[k].fuel { w.creatures[k].mana -= std.num.min(price, w.creatures[k].mana); w.creatures[k].spent_ms = w.now_ms; let m = w.creatures[k].mana; let at = U_POWER1 + w.creatures[k].fuel.to_u64(); w.show(k, [(at, m)]) }
         }
         let swing = me.ranged.swing_ms
         if !sp.cools_after() {
-            match u { .One(i) => w.players[i].magic.waits.start(sp, ca, swing, w.now_ms), .Beast(k) => w.creatures[k].magic.waits.start(sp, ca, swing, w.now_ms) }
+            match u { .One(i) => w.players[i].magic.waits.start(sp, ca, swing, w.now_ms), .Beast(k) => { w.creatures[k].magic.waits.start(sp, ca, swing, w.now_ms); if w.creatures[k].driver != 0 { w.tell_driver_wait(k, sp) } } }
         }
     }
     let key = 0u32
@@ -529,7 +535,7 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
         .Teleport(p) => if v is .One(i) { w.move_to(i, p, data) }
         .Create(item, n) => if v is .One(i) { w.make(i, sp, item, n, data) }
         // Players' own companions need more than this.
-        .Summon(kind, sort) => if u is .Some(.Beast(k)) && kind > 0 && w.lets(sp.id, 0, data) { w.call_up(k, v, sp, kind.to_u32(), sort, data) }
+        .Summon(kind, sort) => if u is .Some(.Beast(k)) && kind > 0 && w.lets(sp.id, 0, data) { w.call_up(k, v, sp, kind.to_u32(), sort, data) } else if u is .Some(.One(i)) && kind > 0 { let _ = w.call_vehicle(i, v, sp, kind.to_u32(), sort, .None, data) }
         .Other(kind, n) => w.named_deed(u, v, sp, kind, n, f, data)
     }
 }
@@ -673,6 +679,7 @@ priv fn World.put_aura(mut w: World, v: Who, sp: content.Spell, plan: AuraPlan, 
         if v is .One(i) && w.players[i].stats.power == POWER_RAGE { w.players[i].set_power(std.num.min(w.players[i].power(), 100)) }
     }
     w.reckon(v, data)
+    if sp.has_aura(content.AURA_CONTROL_VEHICLE) { w.boards(v, sp, plan.caster, data) }
     if data.plots.spell_parts.contains(sp.id) { let _ = w.spell_plays(sp.id, .Puts(plan.caster, v), data) }
 }
 
@@ -688,6 +695,7 @@ pub fn World.lost_auras(mut w: World, v: Who, gone: Vec<Aura>, data: content.Con
     let to = w.guid_of(v)
     for x in gone {
         if x.slot != NO_SLOT { w.around(to, aura_gone(to, x.slot), true) }
+        if v is .Beast(_) && x.parts.any({ p => p.kind == content.AURA_CONTROL_VEHICLE }) { w.step_down(x.caster, data) }
         if v is .One(i) && x.caster == to && data.spells.get(x.spell) is .Some(sp) && sp.cools_after() {
             let a = w.auras_of(v)
             w.players[i].magic.waits.start(sp, a, 0, w.now_ms)
@@ -783,6 +791,8 @@ priv fn World.set_speed(mut w: World, v: Who, speed: f32) {
         .Beast(k) => {
             w.creatures[k].magic.speed = speed
             let run = if data_run(w, k) is .Some(r) { r } else { 7.0 }
+            // Whoever drives it has to be told as they are of their own.
+            if w.player(w.creatures[k].driver) is .Some(i) { let q = wire.Packet.new(SMSG_FORCE_RUN_SPEED); q.packed(guid); q.u32(w.players[i].orders); q.u8(0); q.f32(speed * run); w.players[i].orders += 1; let sid = w.players[i].sid; w.send(sid, q) }
             let p = wire.Packet.new(SMSG_SPLINE_RUN_SPEED)
             p.packed(guid); p.f32(speed * run)
             w.around(guid, p, false)

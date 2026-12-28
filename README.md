@@ -47,7 +47,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 
 ## What it can't do yet
 
-Talents and most class spells above level 20, pets and totems, mounts, achievements, honor, Alterac Valley, Strand of the Ancients and Isle of Conquest, vehicles, the dungeon finder, guild banks and charters, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
+Talents and most class spells above level 20, pets and totems, mounts, achievements, honor, Alterac Valley, Strand of the Ancients and Isle of Conquest, the dungeon finder, guild banks and charters, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
 
 ## Working on it
 
