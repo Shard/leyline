@@ -1,0 +1,469 @@
+/// What client and server say to each other about spells, auras and cooldowns, byte for byte.
+///
+/// Ported from AzerothCore's `Spell.cpp`, `SpellAuras.cpp`, `SpellEffects.cpp`, `Unit.cpp`,
+/// `Player.cpp` and `SpellHandler.cpp` (GPL-2.0-or-later). Left out: the state of a death knight's
+/// runes in `SMSG_SPELL_GO`, a missile's path, and `SMSG_SPELLLOGEXECUTE`.
+namespace game
+
+priv const CMSG_USE_ITEM_OP: u16 = 0x0AB
+priv const SMSG_SUPERCEDED_SPELL_OP: u16 = 0x12C
+priv const MSG_CHANNEL_START_OP: u16 = 0x139
+priv const MSG_CHANNEL_UPDATE_OP: u16 = 0x13A
+priv const CMSG_CANCEL_CHANNELLING_OP: u16 = 0x13B
+priv const SMSG_CLEAR_COOLDOWN_OP: u16 = 0x1DE
+priv const SMSG_REMOVED_SPELL_OP: u16 = 0x203
+priv const SMSG_DISPEL_FAILED_OP: u16 = 0x262
+priv const SMSG_SPELLORDAMAGE_IMMUNE_OP: u16 = 0x263
+priv const SMSG_SET_FLAT_SPELL_MODIFIER_OP: u16 = 0x266
+priv const SMSG_SET_PCT_SPELL_MODIFIER_OP: u16 = 0x267
+priv const SMSG_SPELLDISPELLOG_OP: u16 = 0x27B
+priv const SMSG_CANCEL_AUTO_REPEAT_OP: u16 = 0x29C
+
+/// Which message is one of these, for whoever sorts what comes in.
+pub fn is_use_item(op: u16) -> bool { op == CMSG_USE_ITEM_OP }
+pub fn is_cancel_channel(op: u16) -> bool { op == CMSG_CANCEL_CHANNELLING_OP }
+
+// What a cast is pointed at.
+
+pub const AT_UNIT: u32 = 0x2
+pub const AT_ITEM: u32 = 0x10
+pub const AT_SOURCE: u32 = 0x20
+pub const AT_GROUND: u32 = 0x40
+pub const AT_OBJECT: u32 = 0x800
+pub const AT_TRADE_ITEM: u32 = 0x1000
+pub const AT_TEXT: u32 = 0x2000
+/// A unit, either sort of corpse, an object or a companion: one id for them all.
+priv const NAMES_THING: u32 = 0x1_8A02
+
+/// A place, on board of a ship when `ship` isn't zero.
+@derive(Copy)
+pub struct Spot { pub ship: u64, pub at: engine.Vec3 }
+
+/// The block that says so; `mask` has a bit for each part that is there.
+pub struct Targets {
+    pub mask: u32
+    /// Unit, corpse or object.
+    pub thing: u64
+    pub item: u64
+    pub source: Spot
+    pub ground: Spot
+    pub text: str
+}
+
+pub fn Targets.none() -> Targets {
+    let nowhere = Spot { ship: 0, at: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    Targets { mask: 0, thing: 0, item: 0, source: nowhere, ground: nowhere, text: "" }
+}
+pub fn Targets.unit(guid: u64) -> Targets {
+    let t = Targets.none()
+    t.mask = AT_UNIT
+    t.thing = guid
+    t
+}
+
+priv fn read_spot(mut r: wire.Reader) -> Spot fails { wire.Short } { Spot { ship: r.packed()?, at: engine.Vec3 { x: r.f32()?, y: r.f32()?, z: r.f32()? } } }
+pub fn read_targets(mut r: wire.Reader) -> Targets fails { wire.Short } {
+    let t = Targets.none()
+    t.mask = r.u32()?
+    if t.mask & NAMES_THING != 0 { t.thing = r.packed()? }
+    if t.mask & (AT_ITEM | AT_TRADE_ITEM) != 0 { t.item = r.packed()? }
+    if t.mask & AT_SOURCE != 0 { t.source = read_spot(mut r)? }
+    if t.mask & AT_GROUND != 0 { t.ground = read_spot(mut r)? }
+    if t.mask & AT_TEXT != 0 { t.text = r.text()? }
+    t
+}
+priv fn put_spot(mut p: wire.Packet, s: Spot) { p.packed(s.ship); p.f32(s.at.x); p.f32(s.at.y); p.f32(s.at.z) }
+pub fn put_targets(mut p: wire.Packet, t: Targets) {
+    p.u32(t.mask)
+    if t.mask & NAMES_THING != 0 { p.packed(t.thing) }
+    if t.mask & (AT_ITEM | AT_TRADE_ITEM) != 0 { p.packed(t.item) }
+    if t.mask & AT_SOURCE != 0 { put_spot(mut p, t.source) }
+    if t.mask & AT_GROUND != 0 { put_spot(mut p, t.ground) }
+    if t.mask & AT_TEXT != 0 { p.text(t.text) }
+}
+
+// From the client.
+
+/// `CMSG_CAST_SPELL`, and the end of `CMSG_USE_ITEM`.
+pub struct CastRequest {
+    /// Counts the client's casts; every answer about this one repeats it.
+    pub count: u8
+    pub spell: u32
+    pub targets: Targets
+    /// For something thrown: the angle and speed.
+    pub arc: Option<(f32, f32)>
+    /// A movement message follows in the same body, its number first.
+    pub moves: bool
+}
+
+priv fn read_rest(mut r: wire.Reader, count: u8, spell: u32, flags: u8) -> CastRequest fails { wire.Short } {
+    let c = CastRequest { count: count, spell: spell, targets: read_targets(mut r)?, arc: .None, moves: false }
+    if flags & 2 != 0 {
+        c.arc = .Some((r.f32()?, r.f32()?))
+        c.moves = r.u8()? != 0
+    }
+    c
+}
+pub fn read_cast(mut r: wire.Reader) -> CastRequest fails { wire.Short } {
+    let count = r.u8()?
+    let spell = r.u32()?
+    let flags = r.u8()?
+    read_rest(mut r, count, spell, flags)?
+}
+
+/// `CMSG_USE_ITEM`: where the item is, which one the client thinks it is, and the cast it asks for.
+pub struct UseItem { pub bag: u8, pub slot: u8, pub item: u64, pub glyph: u32, pub cast: CastRequest }
+pub fn read_use_item(mut r: wire.Reader) -> UseItem fails { wire.Short } {
+    let bag = r.u8()?
+    let slot = r.u8()?
+    let count = r.u8()?
+    let spell = r.u32()?
+    let item = r.u64()?
+    let glyph = r.u32()?
+    let flags = r.u8()?
+    UseItem { bag: bag, slot: slot, item: item, glyph: glyph, cast: read_rest(mut r, count, spell, flags)? }
+}
+
+/// The spell in `CMSG_CANCEL_CAST`, behind a count that nobody needs.
+pub fn read_cancel_cast(mut r: wire.Reader) -> u32 fails { wire.Short } { let _ = r.u8()?; r.u32()? }
+/// The spell in `CMSG_CANCEL_AURA` and `CMSG_CANCEL_CHANNELLING`. `CMSG_CANCEL_AUTO_REPEAT_SPELL` is empty.
+pub fn read_cancel(mut r: wire.Reader) -> u32 fails { wire.Short } { r.u32()? }
+
+// A cast on its way.
+
+priv const CAST_UNSEEN: u32 = 0x1
+priv const CAST_ARC: u32 = 0x2
+priv const CAST_MISSILE: u32 = 0x20
+priv const CAST_GO: u32 = 0x100
+priv const CAST_POWER: u32 = 0x800
+priv const CAST_NO_GLOBAL: u32 = 0x4_0000
+
+/// What the messages of one cast have in common.
+@derive(Copy)
+pub struct CastNote {
+    pub caster: u64
+    /// The item it is cast from, or zero.
+    pub item: u64
+    pub count: u8
+    /// Set off by another spell rather than asked for.
+    pub triggered: bool
+    /// The caster's power after the cost, for a player's spell that has one.
+    pub power_left: Option<u32>
+    /// What flies from a ranged weapon: the item's display and inventory type.
+    pub ammo: (u32, u32)
+}
+/// The simplest cast: from the book, nothing to pay, nothing that flies.
+pub fn CastNote.of(caster: u64, count: u8) -> CastNote { CastNote { caster: caster, item: 0, count: count, triggered: false, power_left: .None, ammo: (0, 0) } }
+
+priv fn cast_flags(sp: content.Spell, n: CastNote) -> u32 {
+    let f = 0u32
+    if n.triggered && !sp.is_auto_repeat() && n.count == 0 && !sp.is_channeled() && (sp.cast_ms ?? 0) <= 0 { f |= CAST_UNSEEN }
+    if sp.has(content.ATTR0_USES_RANGED_SLOT) || sp.is_custom(content.CUSTOM_NEEDS_AMMO) { f |= CAST_MISSILE }
+    if n.power_left.is_some() { f |= CAST_POWER }
+    f
+}
+priv fn put_cast(mut p: wire.Packet, sp: content.Spell, n: CastNote, flags: u32) {
+    p.packed(if n.item != 0 { n.item } else { n.caster })
+    p.packed(n.caster)
+    p.u8(n.count)
+    p.u32(sp.id)
+    p.u32(flags)
+}
+
+/// `cast_ms` is how long it will take. To everyone near.
+pub fn spell_start(sp: content.Spell, n: CastNote, cast_ms: u32, t: Targets) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_SPELL_START)
+    let flags = cast_flags(sp, n) | CAST_ARC
+    if sp.power == POWER_RUNE && sp.runes != [0u32; 4] { flags |= CAST_NO_GLOBAL }
+    put_cast(mut p, sp, n, flags)
+    p.u32(cast_ms)
+    put_targets(mut p, t)
+    if n.power_left is .Some(v) { p.u32(v) }
+    if flags & CAST_MISSILE != 0 { p.u32(n.ammo.0); p.u32(n.ammo.1) }
+    p
+}
+
+/// The cast is done: who it hits, and who it doesn't and why. `reflected` is how it fared against
+/// its own caster where a miss is `.Reflect`. At most 255 of each are told.
+pub fn spell_go(sp: content.Spell, n: CastNote, now_ms: u32, hits: Vec<u64>, misses: Vec<(u64, Reach)>, reflected: Reach, t: Targets) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_SPELL_GO)
+    let flags = cast_flags(sp, n) | CAST_GO
+    if sp.global_ms == 0 { flags |= CAST_NO_GLOBAL }
+    put_cast(mut p, sp, n, flags)
+    p.u32(now_ms)
+    let k = std.num.min(hits.len(), 255)
+    p.u8(k.to_u8())
+    for i in 0..k { p.u64(hits[i]) }
+    let m = std.num.min(misses.len(), 255)
+    p.u8(m.to_u8())
+    for i in 0..m {
+        p.u64(misses[i].0)
+        p.u8(misses[i].1.number())
+        if misses[i].1 is .Reflect { p.u8(reflected.number()) }
+    }
+    put_targets(mut p, t)
+    if n.power_left is .Some(v) { p.u32(v) }
+    if flags & CAST_MISSILE != 0 { p.u32(n.ammo.0); p.u32(n.ammo.1) }
+    if t.mask & AT_GROUND != 0 { p.u8(0) }
+    p
+}
+
+/// The answer to a cast that may not be, to its caster alone. `missing` is the item for
+/// `FAIL_REAGENTS`; other reasons that need more take it from the spell.
+pub fn cast_failed(sp: content.Spell, count: u8, why: u8, missing: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_CAST_FAILED)
+    p.u8(count)
+    p.u32(sp.id)
+    p.u8(why)
+    match why {
+        content.FAIL_REQUIRES_SPELL_FOCUS => p.u32(sp.focus)
+        content.FAIL_TOTEMS => for t in sp.totems { if t != 0 { p.u32(t) } }
+        content.FAIL_TOTEM_CATEGORY => for t in sp.totem_categories { if t != 0 { p.u32(t) } }
+        content.FAIL_EQUIPPED_ITEM_CLASS => { p.u32(sp.item_class.to_u32()); p.u32(sp.item_subclasses) },
+        content.FAIL_REAGENTS => p.u32(missing)
+        content.FAIL_PREVENTED_BY_MECHANIC => p.u32(sp.mechanic)
+        _ => ()
+    }
+    p
+}
+
+priv fn broken_off(op: u16, caster: u64, count: u8, spell: u32, why: u8) -> wire.Packet {
+    let p = wire.Packet.new(op)
+    p.packed(caster)
+    p.u8(count)
+    p.u32(spell)
+    p.u8(why)
+    p
+}
+/// A cast that had begun was broken off. Both go to everyone near, the caster too.
+pub fn spell_failure(caster: u64, count: u8, spell: u32, why: u8) -> wire.Packet { broken_off(SMSG_SPELL_FAILURE, caster, count, spell, why) }
+pub fn spell_failed_other(caster: u64, count: u8, spell: u32, why: u8) -> wire.Packet { broken_off(SMSG_SPELL_FAILED_OTHER, caster, count, spell, why) }
+
+priv fn about(op: u16, unit: u64, v: u32) -> wire.Packet {
+    let p = wire.Packet.new(op)
+    p.packed(unit)
+    p.u32(v)
+    p
+}
+/// Damage set the cast back by so much.
+pub fn spell_delayed(caster: u64, by_ms: u32) -> wire.Packet { about(SMSG_SPELL_DELAYED, caster, by_ms) }
+pub fn channel_start(caster: u64, spell: u32, ms: u32) -> wire.Packet {
+    let p = about(MSG_CHANNEL_START_OP, caster, spell)
+    p.u32(ms)
+    p
+}
+/// Time a channel has left; zero ends it.
+pub fn channel_update(caster: u64, left_ms: u32) -> wire.Packet { about(MSG_CHANNEL_UPDATE_OP, caster, left_ms) }
+pub fn cancel_auto_repeat(unit: u64) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_CANCEL_AUTO_REPEAT_OP)
+    p.packed(unit)
+    p
+}
+
+// Cooldowns and the book.
+
+/// Spells that have to wait and how long. `flags` 1 leaves the global cooldown in, 2 adds it.
+pub fn spell_cooldowns(unit: u64, flags: u8, list: Vec<(u32, u32)>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_SPELL_COOLDOWN)
+    p.u64(unit)
+    p.u8(flags)
+    for x in list { p.u32(x.0); p.u32(x.1) }
+    p
+}
+priv fn of_spell(op: u16, spell: u32, unit: u64) -> wire.Packet {
+    let p = wire.Packet.new(op)
+    p.u32(spell)
+    p.u64(unit)
+    p
+}
+/// The wait of a spell that `cools_after` begins now.
+pub fn cooldown_event(spell: u32, unit: u64) -> wire.Packet { of_spell(SMSG_COOLDOWN_EVENT, spell, unit) }
+pub fn clear_cooldown(spell: u32, unit: u64) -> wire.Packet { of_spell(SMSG_CLEAR_COOLDOWN_OP, spell, unit) }
+
+pub fn learned_spell(spell: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_LEARNED_SPELL)
+    p.u32(spell)
+    p.u16(0)
+    p
+}
+/// A higher rank takes the place of a lower one, in the book and on the bars.
+pub fn superceded_spell(old: u32, new: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_SUPERCEDED_SPELL_OP)
+    p.u32(old)
+    p.u32(new)
+    p
+}
+pub fn removed_spell(spell: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_REMOVED_SPELL_OP)
+    p.u32(spell)
+    p
+}
+
+/// What a talent does to spells, one message for each bit of its mask: `bit` is that bit, `op` a
+/// `SPELLMOD_` number and `total` all such changes together.
+pub fn spell_modifier(percent: bool, bit: u8, op: u8, total: i32) -> wire.Packet {
+    let p = wire.Packet.new(if percent { SMSG_SET_PCT_SPELL_MODIFIER_OP } else { SMSG_SET_FLAT_SPELL_MODIFIER_OP })
+    p.u8(bit)
+    p.u8(op)
+    p.u32(total.to_u32())
+    p
+}
+
+// What spells did, for the combat log.
+
+priv fn from_to(op: u16, target: u64, by: u64, spell: u32) -> wire.Packet {
+    let p = wire.Packet.new(op)
+    p.packed(target)
+    p.packed(by)
+    p.u32(spell)
+    p
+}
+
+/// Damage of a blow or a leech's tick. `h.damage` is what `Auras.absorb` left, `health` what the
+/// target had before.
+pub fn damage_log(target: u64, by: u64, spell: u32, h: Harm, absorbed: u32, health: u32) -> wire.Packet {
+    let p = from_to(SMSG_SPELLNONMELEEDAMAGELOG, target, by, spell)
+    p.u32(h.damage)
+    p.u32(h.damage - std.num.min(h.damage, health))
+    p.u8(h.school.to_u8())
+    p.u32(absorbed)
+    p.u32(h.resisted)
+    p.u8(0)
+    p.u8(0)
+    p.u32(h.blocked)
+    p.u32(if h.crit { 2 } else { 0 })
+    p.u8(0)
+    p
+}
+/// `over` is what the target had no room for.
+pub fn heal_log(target: u64, by: u64, spell: u32, amount: u32, over: u32, absorbed: u32, crit: bool) -> wire.Packet {
+    let p = from_to(SMSG_SPELLHEALLOG, target, by, spell)
+    p.u32(amount)
+    p.u32(over)
+    p.u32(absorbed)
+    p.u8(if crit { 1 } else { 0 })
+    p.u8(0)
+    p
+}
+pub fn energize_log(target: u64, by: u64, spell: u32, power: u32, amount: u32) -> wire.Packet {
+    let p = from_to(SMSG_SPELLENERGIZELOG, target, by, spell)
+    p.u32(power)
+    p.u32(amount)
+    p
+}
+pub fn miss_log(by: u64, spell: u32, misses: Vec<(u64, Reach)>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_SPELLLOGMISS)
+    p.u32(spell)
+    p.u64(by)
+    p.u8(0)
+    p.u32(misses.len().to_u32())
+    for m in misses { p.u64(m.0); p.u8(m.1.number()) }
+    p
+}
+/// A tick that did nothing, or damage that a shield against its school kept off.
+pub fn immune_log(by: u64, target: u64, spell: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_SPELLORDAMAGE_IMMUNE_OP)
+    p.u64(by)
+    p.u64(target)
+    p.u32(spell)
+    p.u8(0)
+    p
+}
+pub fn dispel_log(target: u64, by: u64, spell: u32, gone: Vec<u32>) -> wire.Packet {
+    let p = from_to(SMSG_SPELLDISPELLOG_OP, target, by, spell)
+    p.u8(0)
+    p.u32(gone.len().to_u32())
+    for id in gone { p.u32(id); p.u8(0) }
+    p
+}
+pub fn dispel_failed(by: u64, target: u64, spell: u32, kept: Vec<u32>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_DISPEL_FAILED_OP)
+    p.u64(by)
+    p.u64(target)
+    p.u32(spell)
+    for id in kept { p.u32(id) }
+    p
+}
+
+priv fn tick_of(target: u64, x: Aura, k: u64) -> wire.Packet {
+    let p = from_to(SMSG_PERIODICAURALOG, target, x.caster, x.spell)
+    p.u32(1)
+    p.u32(x.parts[k].kind)
+    p
+}
+/// A tick of damage; `k` is the aura's part. A leech's is told with `damage_log`.
+pub fn tick_damage_log(target: u64, x: Aura, k: u64, h: Harm, absorbed: u32, health: u32) -> wire.Packet {
+    let p = tick_of(target, x, k)
+    p.u32(h.damage)
+    p.u32(h.damage - std.num.min(h.damage, health))
+    p.u32(h.school)
+    p.u32(absorbed)
+    p.u32(h.resisted)
+    p.u8(if h.crit { 1 } else { 0 })
+    p
+}
+pub fn tick_heal_log(target: u64, x: Aura, k: u64, amount: u32, over: u32, absorbed: u32, crit: bool) -> wire.Packet {
+    let p = tick_of(target, x, k)
+    p.u32(amount)
+    p.u32(over)
+    p.u32(absorbed)
+    p.u8(if crit { 1 } else { 0 })
+    p
+}
+pub fn tick_energize_log(target: u64, x: Aura, k: u64, power: u32, amount: u32) -> wire.Packet {
+    let p = tick_of(target, x, k)
+    p.u32(power)
+    p.u32(amount)
+    p
+}
+/// Power taken by a tick, and the caster's share of it.
+pub fn tick_drain_log(target: u64, x: Aura, k: u64, power: u32, amount: u32, share: f32) -> wire.Packet {
+    let p = tick_energize_log(target, x, k, power, amount)
+    p.f32(share)
+    p
+}
+
+// Auras on a unit.
+
+priv fn put_aura(mut p: wire.Packet, unit: u64, x: Aura, now_ms: u64) {
+    let f = 0u32
+    for k in 0..3u64 { if x.parts[k].kind != 0 { f |= 1u32 << k.to_u32() } }
+    let own = x.caster == unit
+    if own { f |= 0x8 }
+    // A paladin's aura shows as his only on himself.
+    if !x.positive { f |= 0x80 } else if own || x.specific != content.SPECIFIC_AURA { f |= 0x10 }
+    let timed = x.max_ms > 0 && x.timed
+    if timed { f |= 0x20 }
+    p.u8(x.slot)
+    p.u32(x.spell)
+    p.u8(f.to_u8())
+    p.u8(x.caster_level.to_u8())
+    p.u8(if x.stackable { x.stacks } else { x.charges })
+    if !own { p.packed(x.caster) }
+    if timed {
+        p.u32(x.max_ms.to_u32())
+        p.u32(x.left_ms(now_ms).to_u32())
+    }
+}
+
+/// An aura that is new or changed. One at `NO_SLOT` has no message.
+pub fn aura_update(unit: u64, x: Aura, now_ms: u64) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_AURA_UPDATE)
+    p.packed(unit)
+    put_aura(mut p, unit, x, now_ms)
+    p
+}
+pub fn aura_gone(unit: u64, slot: u8) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_AURA_UPDATE)
+    p.packed(unit)
+    p.u8(slot)
+    p.u32(0)
+    p
+}
+/// All of them, for someone who just came to see the unit.
+pub fn aura_update_all(unit: u64, a: Auras, now_ms: u64) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_AURA_UPDATE_ALL)
+    p.packed(unit)
+    for x in a.list { if x.slot != NO_SLOT { put_aura(mut p, unit, x, now_ms) } }
+    p
+}

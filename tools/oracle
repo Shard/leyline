@@ -3,17 +3,59 @@
 # Its two files are copied to out/ first, so that the stubs win over the headers beside them.
 set -euo pipefail
 cd /w; mkdir -p out/oracle-src
-cp /ac/src/server/game/Grids/GridTerrainData.{h,cpp} out/oracle-src/
-clang++ -std=c++20 -O2 -march=x86-64-v3 -ffp-contract=off -Ioracle/stubs -Iout/oracle-src oracle/terrain.cpp out/oracle-src/GridTerrainData.cpp -o out/oracle-terrain
+game=/ac/src/server/game
+cp $game/Grids/GridTerrainData.{h,cpp} out/oracle-src/
+clang++ -std=c++20 -O2 -march=x86-64-v3 -ffp-contract=off -Ioracle/stubs -Iout/oracle-src oracle/terrain.cpp out/oracle-src/GridTerrainData.cpp -o out/oracle-terrain & terrain=$!
+
 # The reward formulas alone, cut out of their file, so that the rest of the server isn't needed.
-awk '/^uint32 Quest::(XPValue|GetRewMoneyMaxLevel|CalculateHonorGain)\(/,/^}/' /ac/src/server/game/Quests/QuestDef.cpp > out/oracle-src/quest_xp.inc
-clang++ -std=c++20 -O2 -march=x86-64-v3 -ffp-contract=off -Iout/oracle-src oracle/quest_xp.cpp -o out/oracle-quest
+awk '/^uint32 Quest::(XPValue|GetRewMoneyMaxLevel|CalculateHonorGain)\(/,/^}/' $game/Quests/QuestDef.cpp > out/oracle-src/quest_xp.inc
+clang++ -std=c++20 -O2 -march=x86-64-v3 -ffp-contract=off -Iout/oracle-src oracle/quest_xp.cpp -o out/oracle-quest & quest=$!
 # The collision code is compiled where it lies; the stubs win because they come first. What of G3D
 # nothing calls is dropped at the link, and with it the rest of that library.
-c=/ac/src/common/Collision; g=/ac/deps/g3dlite; mkdir -p out/oracle-sight-o; rm -f out/oracle-sight-o/*.o
-inc=(-Ioracle/stubs/sight -I$c -I$c/Management -I$c/Maps -I$c/Models -I$g/include -I/ac/src/server/game/Maps)
-printf '%s\n' $c/BoundingIntervalHierarchy.cpp $c/Management/{VMapMgr2,VMapFactory,WorldModelStore}.cpp $c/Maps/MapTree.cpp $c/Models/{ModelInstance,WorldModel}.cpp \
-  /ac/src/server/game/Maps/MapCollisionData.cpp $g/source/{AABox,CollisionDetection,Matrix3,MemoryManager,Ray,Vector3,g3dmath}.cpp oracle/sight.cpp |
-  xargs -P 6 -I{} sh -c 'f=$1; shift; "$@" -c "$f" -o "out/oracle-sight-o/$(basename "$f" .cpp).o"' _ {} \
-  clang++ -std=c++20 -O2 -DNDEBUG -march=x86-64-v3 -ffp-contract=off -ffunction-sections -fdata-sections -w "${inc[@]}"
-clang++ -fuse-ld=lld -Wl,--gc-sections out/oracle-sight-o/*.o -o out/oracle-sight
+sight() {
+  local c=/ac/src/common/Collision g=/ac/deps/g3dlite; mkdir -p out/oracle-sight-o; rm -f out/oracle-sight-o/*.o
+  local inc=(-Ioracle/stubs/sight -I$c -I$c/Management -I$c/Maps -I$c/Models -I$g/include -I$game/Maps)
+  printf '%s\n' $c/BoundingIntervalHierarchy.cpp $c/Management/{VMapMgr2,VMapFactory,WorldModelStore}.cpp $c/Maps/MapTree.cpp $c/Models/{ModelInstance,WorldModel}.cpp \
+    $game/Maps/MapCollisionData.cpp $g/source/{AABox,CollisionDetection,Matrix3,MemoryManager,Ray,Vector3,g3dmath}.cpp oracle/sight.cpp |
+    xargs -P 6 -I{} sh -c 'f=$1; shift; "$@" -c "$f" -o "out/oracle-sight-o/$(basename "$f" .cpp).o"' _ {} \
+    clang++ -std=c++20 -O2 -DNDEBUG -march=x86-64-v3 -ffp-contract=off -ffunction-sections -fdata-sections -w "${inc[@]}"
+  clang++ -fuse-ld=lld -Wl,--gc-sections out/oracle-sight-o/*.o -o out/oracle-sight
+}
+sight & sight=$!
+
+# The spell oracle: whole functions picked out by name, unchanged, and AzerothCore's own headers of
+# numbers and tables. Headers that would pull in the rest of the server are empty here.
+s=out/oracle-spell-src; rm -rf $s; mkdir -p $s/boost/container
+pick() { local file=$1 class=$2; shift 2; for f in "$@"; do awk -v n="$class$f(" 'index($0, n) && /^[a-zA-Z]/ && !/;$/ { p = 1; found = 1 } p { print } p && /^}/ { p = 0 } END { exit !found }' "$file" || { echo "no $class$f in $file" >&2; exit 1; }; done; }
+for h in Object.h Containers.h Errors.h Optional.h boost/container/flat_set.hpp; do : > $s/$h; done
+cp $game/Spells/SpellInfo.h $game/Spells/SpellDefines.h $game/Spells/Auras/SpellAuraDefines.h $game/Entities/Unit/UnitDefines.h $game/Maps/AreaDefines.h /ac/src/server/shared/SharedDefines.h /ac/src/common/Utilities/{Util.h,EnumFlag.h} $s/
+cp /ac/src/server/shared/DataStores/{DBCStructure.h,DBCfmt.h,DBCEnums.h} /ac/src/common/{Define.h,CompilerDefs.h} $s/
+awk '/^enum (WeaponAttackType|DamageEffectType|MeleeHitOutcome|VictimState|CurrentSpellTypes)/, /^};/' $game/Entities/Unit/Unit.h > $s/spell_enums.inc
+awk '/^enum (ProcFlags$|EffectRadiusIndex)/, /^};/' $game/Spells/SpellMgr.h >> $s/spell_enums.inc
+awk '/^enum ItemSubclassWeapon/, /^};/; /^#define ITEM_SUBCLASS_MASK_WEAPON_RANGED/, /[^\\]$/' $game/Entities/Item/ItemTemplate.h >> $s/spell_enums.inc
+# From the first group to the last map: the plain types of SpellMgr.h, without its class.
+awk '/^enum SpellGroup$/ { p = 1 } /^#define SPELL_GROUP_DB_RANGE_MIN/ { p = 0; print } /^enum SpellGroupStackRule/ { p = 1 } /^struct SpellThreatEntry/ { p = 0 } /^struct SpellBonusEntry/ { p = 1 } /^enum EnchantProcAttributes|^struct SpellThreatEntry|^enum ProcFlags/ { p = 0 } p { print }' $game/Spells/SpellMgr.h > $s/spell_mgr_types.inc
+grep -E '^typedef .*(SpellSpellGroupMap|SpellGroupSpellMap|SkillLineAbilityMap|SpellCooldownOverrideMap|TalentAdditionalSet|SpellBonusMap|SpellChainMap)' $game/Spells/SpellMgr.h > $s/typedefs
+awk '/^struct SpellChainNode/, /^};/' $game/Spells/SpellMgr.h > $s/chain; awk '/^struct SpellCooldownOverride/, /^};/' $game/Spells/SpellMgr.h > $s/wait
+{
+  awk '/SpellImplicitTargetInfo::_data =/, /^} };/' $game/Spells/SpellInfo.cpp; awk '/SpellEffectInfo::_data =/, /^} };/' $game/Spells/SpellInfo.cpp
+  pick $game/Spells/SpellInfo.cpp '' GetTargetFlagMask
+  pick $game/Spells/SpellInfo.cpp SpellImplicitTargetInfo:: SpellImplicitTargetInfo IsArea GetSelectionCategory GetReferenceType GetObjectType GetCheckType GetDirectionType GetTarget GetExplicitTargetMask
+  pick $game/Spells/SpellInfo.cpp SpellEffectInfo:: SpellEffectInfo IsEffect IsAura IsTargetingArea IsAreaAuraEffect IsUnitOwnedAuraEffect CalcValue HasRadius CalcRadius GetMissingTargetMask GetImplicitTargetType GetUsedTargetObjectType
+  pick $game/Spells/SpellInfo.cpp SpellInfo:: SpellInfo GetCategory HasEffect HasAura IsProfessionOrRiding IsAbilityLearnedWithProfession IsAffectingArea IsPassive ComputeIsStackableWithRanks ComputeIsCritCapable IsPositive IsPositiveEffect IsChanneled \
+    IsRangedWeaponSpell IsAutoRepeatRangedSpell CheckShapeshift GetSchoolMask GetAllEffectsMechanicMask GetEffectMechanicMask GetEffectMechanic GetAuraState LoadAuraState GetSpellSpecific LoadSpellSpecific GetMaxRange GetDuration GetMaxDuration CalcCastTime \
+    GetMaxTicks CalcPowerCost IsRanked GetRank GetFirstRankSpell GetNextRankSpell GetPrevRankSpell _InitializeExplicitTargetMask _IsPositiveEffect _IsPositiveSpell _IsPositiveTarget
+  pick $game/Spells/SpellMgr.cpp '' IsPrimaryProfessionSkill IsPartOfSkillLine
+  pick $game/Spells/SpellMgr.cpp SpellMgr:: LoadSpellCooldownOverrides LoadSpellTalentRanks LoadSpellRanks LoadSpellSpecificAndAuraState LoadSkillLineAbilityMap LoadSpellInfoCustomAttributes LoadSpellGroups LoadSpellGroupStackRules LoadSpellBonuses \
+    IsSpellMemberOfSpellGroup GetSetOfSpellsInSpellGroup CheckSpellGroupStackRules GetSpellBonusData
+  # The corrections, up to those of other tables.
+  sed -n '/^inline void ApplySpellFix/,/^}/p' $game/Spells/SpellInfoCorrections.cpp
+  sed -n '/^void SpellMgr::LoadSpellInfoCorrections/,/^}/p' $game/Spells/SpellInfoCorrections.cpp | sed '/The Veiled Sea area/,$d'; echo '}'
+  pick $game/Entities/Unit/Unit.cpp Unit:: ModSpellCastTime MeleeSpellHitResult MagicSpellHitResult MeleeSpellMissChance GetMechanicResistChance GetEffectiveResistChance CalcArmorReducedDamage IsDamageReducedByArmor CalculateDefaultCoefficient \
+    CalculateLevelPenalty GetCastingTimeForBonus CalcSpellDuration
+} > $s/spell_picked.inc
+cat $s/chain $s/wait $s/typedefs >> $s/spell_mgr_types.inc
+clang++ -std=c++20 -O1 -march=x86-64-v3 -ffp-contract=off -w -ferror-limit=0 -I$s oracle/spell.cpp -o out/oracle-spell
+for p in $terrain $quest $sight; do wait "$p"; done
+# What AzerothCore corrects in the client's spells, for content/spells.blood; it needs both tables.
+if [[ -e out/content/spell_dbc.tsv && -e /data/dbc/Spell.dbc ]]; then out/oracle-spell fixes /data/dbc out/content > out/content/spell_fixes.tsv; fi

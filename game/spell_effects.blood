@@ -1,0 +1,341 @@
+/// What a spell does to those it lands on, and what its auras do as they tick.
+///
+/// `landing` says which effects a unit gets, `deeds` what they come to, `tick` the same for a part
+/// of an aura whose time came. They only say what happens: the world changes health and power, keeps
+/// the auras, and tells the clients.
+///
+/// Ported from AzerothCore's `Spell.cpp`, `SpellEffects.cpp`, `SpellAuraEffects.cpp` and, for one
+/// ability, `spell_warrior.cpp` (GPL-2.0-or-later). Three abilities that draw on attack power are
+/// here because level ten needs them; no other rule for one named spell is. What isn't carried out
+/// comes back as `.Other` with its effect, so that the world can tell what it leaves out.
+namespace game
+
+/// One thing that a spell does to a unit.
+@derive(Copy)
+pub enum Deed {
+    /// Damage; run it through `Auras.absorb` first.
+    Harm(Harm)
+    /// Damage as in `Harm`, of which the caster heals `leeched`.
+    Leech(Harm, f32)
+    Heal(u32, bool)
+    /// Leaves its aura, through `Auras.apply`.
+    Leave(AuraPlan)
+    /// Power given: which, and how much.
+    Energize(u32, u32)
+    /// Power taken: which, how much, and the caster's share of what there was.
+    Drain(u32, u32, f32)
+    /// Power burnt: the same, and damage for each point. `burnt` makes the damage of it.
+    Burn(u32, u32, f32)
+    /// Kinds to take off, and how many tries; through `Auras.dispel`.
+    Dispel(u32, u32)
+    /// Breaks a cast off and locks its schools for so long; `may_interrupt` says which casts.
+    Interrupt(u32)
+    Combo(u32)
+    Threat(i32)
+    Taunt
+    Kill
+    /// Offers life with so much health and mana.
+    Raise(u32, u32)
+    Learn(u32)
+    /// Casts another spell on the unit, with the value given in place of its own or none.
+    Trigger(u32, Option<i32>)
+    Teleport(content.Place)
+    Summon(i32, i32)
+    Create(u32, u32)
+    /// Named and not done: the effect's number and its place in the spell.
+    Other(u32, u64)
+}
+
+/// A unit as the world sees it from the caster.
+@derive(Copy)
+pub struct Seen {
+    pub hostile: bool
+    pub friendly: bool
+    pub party: bool
+    pub raid: bool
+    /// It is what the cast was pointed at.
+    pub aimed: bool
+    pub pet: bool
+}
+
+/// Half of the sixty degrees that most cones open to.
+priv const FRONT: f32 = 0.5235988
+/// In a channel's interrupt flags: an interruption breaks it off.
+priv const CHANNEL_INTERRUPT: u32 = 8
+
+/// Which effects land on a unit, a bit each, before any roll. `target` is what the cast points at and
+/// `ground` the place, if any. A chain's further targets are `jumps`, and what an area aura brings to
+/// the caster's friends is the world's to follow.
+pub fn landing(sp: content.Spell, c: Actor, ca: Auras, v: Actor, seen: Seen, target: Option<engine.Vec3>, ground: Option<engine.Vec3>) -> u32 {
+    let m = 0u32
+    for i in 0..3u64 {
+        let e = sp.effects[i]
+        if e.kind != 0 && lands(sp, e, c, ca, v, seen, target, ground) { m |= 1u32 << i.to_u32() }
+    }
+    m
+}
+
+priv fn lands(sp: content.Spell, e: content.SpellEffect, c: Actor, ca: Auras, v: Actor, seen: Seen, target: Option<engine.Vec3>, ground: Option<engine.Vec3>) -> bool {
+    let own = c.guid == v.guid
+    if own && sp.has(content.ATTR1_EXCLUDE_CASTER) { return false }
+    let named = false
+    for t in [e.target_a, e.target_b] {
+        if t == 0 { continue }
+        let k = content.target_kind(t)
+        // A place alone picks nobody; what it is measured from does.
+        if k.object == 2 || k.object == 1 { continue }
+        named = true
+        if k.is_area() {
+            if own && k.who == 2 || !v.alive && !sp.has(content.ATTR2_ALLOW_DEAD_TARGET) { continue }
+            if !is_who(k.who, seen, own) { continue }
+            let from = match k.from { 5 | 4 => ground ?? (if e.target_a == 22 || k.from == 4 { c.at } else { target ?? c.at }), 2 => target ?? c.at, _ => c.at }
+            // A creature is hit where its body reaches.
+            let r = radius(sp, e, c.level, ca) + if k.from == 1 || k.from == 3 || c.is_player && !v.is_player { v.reach } else { 0.0 }
+            if within(from, v.at, r) && (k.choice != 4 || in_cone(sp, t, c, v)) { return true }
+            continue
+        }
+        if k.from == 1 && k.choice == 1 { if own && t != 5 || t == 5 && seen.pet { return true } } else if (k.from == 2 || k.choice == 2) && seen.aimed { return true }
+    }
+    // An effect without a target of its own takes the spell's, or the caster for want of one.
+    !named && (seen.aimed || own && target.is_none())
+}
+priv fn within(a: engine.Vec3, b: engine.Vec3, r: f32) -> bool { (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z) <= r * r }
+priv fn is_who(who: u32, seen: Seen, own: bool) -> bool { match who { 0 => true, 2 => seen.hostile, 3 => own || seen.friendly, 4 => own || seen.party, 5 | 6 => own || seen.raid || seen.party, _ => false } }
+priv fn in_cone(sp: content.Spell, target: u32, c: Actor, v: Actor) -> bool {
+    let half = match target { 24 => 0.2094395, 54 => 0.4712389, 104 => 0.9075712, _ => FRONT }
+    let dx = v.at.x - c.at.x
+    let dy = v.at.y - c.at.y
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    let ahead = dx * std.f32.cos(c.facing) + dy * std.f32.sin(c.facing)
+    if sp.is_custom(content.CUSTOM_CONE_BACK) { return 0.0 - ahead >= far * std.f32.cos(half) }
+    far <= std.num.max(v.reach, 2.0) || ahead >= far * std.f32.cos(half)
+}
+
+/// The next unit a chain goes to, as an index in `others`: those that are its kind of target and
+/// weren't hit yet, `from` where it stands. Healing seeks the worst wounded, anything else the nearest.
+pub fn jump(sp: content.Spell, healing: bool, from: Actor, others: Vec<Actor>) -> Option<u64> {
+    let r = match sp.defense { 3 => 7.5, 2 => 10.0, _ => if healing { 12.5 } else { 10.0f32 } }
+    let best: Option<u64> = .None
+    let mark: f32 = 0.0
+    for i in 0..others.len() {
+        let v = others[i]
+        let d = std.f32.sqrt((v.at.x - from.at.x) * (v.at.x - from.at.x) + (v.at.y - from.at.y) * (v.at.y - from.at.y) + (v.at.z - from.at.z) * (v.at.z - from.at.z))
+        if !v.alive || d > r + v.reach + from.reach { continue }
+        let score = if healing { (v.max_health - std.num.min(v.health, v.max_health)).to_f32() } else { 0.0 - d }
+        if healing && score <= 0.0 || best.is_some() && score <= mark { continue }
+        best = .Some(i)
+        mark = score
+    }
+    best
+}
+
+/// What a spell's effects do to `v`, those in `effects` only and in the order to carry them out:
+/// auras, then the rest, then damage and healing. `jump` counts the targets a chain had before.
+pub fn deeds(spells: content.Spells, sp: content.Spell, effects: u32, jump: u32, c: Actor, ca: Auras, v: Actor, va: Auras, hostile: bool, item: u64, mut rng: engine.Rng) -> Vec<Deed> {
+    let list: Vec<Deed> = []
+    let kept = 0u32
+    let auras = 0u32
+    for i in 0..3u64 {
+        let bit = 1u32 << i.to_u32()
+        if effects & bit == 0 || sp.effects[i].kind == 0 || is_immune_to_effect(sp, i, v, va) && !sp.has(content.ATTR0_NO_IMMUNITIES) { continue }
+        kept |= bit
+        if sp.effects[i].is_aura() { auras |= bit }
+    }
+    if auras != 0 && (v.alive || sp.has(content.ATTR3_ALLOW_AURA_WHILE_DEAD) || sp.has(content.ATTR2_ALLOW_DEAD_TARGET)) { list.push(.Leave(aura_plan(spells, sp, auras, c, ca, v, va, hostile, item, mut rng))) }
+
+    let damage = 0u32
+    let hurts = false
+    let which: u64 = 0
+    let healing = 0u32
+    let heals = false
+    let leech: Option<f32> = .None
+    let weapon = 3u64
+    for i in 0..3u64 { match sp.effects[i].kind { content.EFFECT_WEAPON_DAMAGE | content.EFFECT_WEAPON_DAMAGE_NOSCHOOL | content.EFFECT_NORMALIZED_WEAPON_DMG | content.EFFECT_WEAPON_PERCENT_DAMAGE => weapon = i, _ => () } }
+    for i in 0..3u64 {
+        let e = sp.effects[i]
+        if kept >> i.to_u32() & 1 == 0 || e.is_aura() { continue }
+        let fades = jumped(sp, i, jump, ca)
+        let value = if i == weapon || is_weapon(e.kind) { 0 } else { effect_value(spells, sp, i, c, ca, mut rng) }
+        let amount = std.num.max(value, 0).to_u32()
+        match e.kind {
+            content.EFFECT_SCHOOL_DAMAGE | content.EFFECT_HEALTH_LEECH => {
+                if !v.alive { continue }
+                if e.kind == content.EFFECT_HEALTH_LEECH { leech = .Some(e.multiplier) } else { amount = std.num.max(value + from_attack_power(sp, value, c), 0).to_u32() }
+                let d = damage_taken(spells, sp, damage_done(spells, sp, i, amount, c, ca, v, va, .Blow), c, va, .Blow, 1)
+                damage += (d.to_f32() * fades).to_u32()
+                hurts = true
+                which = i
+            },
+            content.EFFECT_ENVIRONMENTAL_DAMAGE => if v.alive { damage += amount; hurts = true; which = i }
+            // The last weapon effect stands for them all.
+            content.EFFECT_WEAPON_DAMAGE | content.EFFECT_WEAPON_DAMAGE_NOSCHOOL | content.EFFECT_NORMALIZED_WEAPON_DMG | content.EFFECT_WEAPON_PERCENT_DAMAGE => {
+                if i != weapon || !v.alive { continue }
+                damage += (weapon_damage(spells, sp, c, ca, v, va, mut rng).to_f32() * fades).to_u32()
+                hurts = true
+                which = i
+            },
+            content.EFFECT_HEAL | content.EFFECT_HEAL_PCT | content.EFFECT_HEAL_MECHANICAL => {
+                if !v.alive || value < 0 { continue }
+                let whole = if e.kind == content.EFFECT_HEAL_PCT { (v.max_health.to_u64() * amount.to_u64() / 100).to_u32() } else { amount }
+                let h = healing_taken(spells, sp, healing_done(spells, sp, i, whole, c, ca, .Blow), c, va, .Blow, 1)
+                healing += (h.to_f32() * fades).to_u32()
+                heals = true
+            },
+            content.EFFECT_HEAL_MAX_HEALTH => if v.alive { healing += if value == 0 { c.max_health } else { v.max_health - std.num.min(v.health, v.max_health) }; heals = true }
+            content.EFFECT_ENERGIZE | content.EFFECT_ENERGIZE_PCT => {
+                let p = e.misc.to_u32()
+                if !v.alive || value < 0 || p > POWER_RUNIC || v.max_power[p.to_u64()] == 0 || v.is_player && v.uses != p { continue }
+                list.push(.Energize(p, if e.kind == content.EFFECT_ENERGIZE_PCT { (v.max_power[p.to_u64()].to_u64() * amount.to_u64() / 100).to_u32() } else { amount }))
+            },
+            content.EFFECT_POWER_DRAIN | content.EFFECT_POWER_BURN => {
+                let p = e.misc.to_u32()
+                if !v.alive || value < 0 || p > POWER_RUNIC || v.uses != p { continue }
+                if e.kind == content.EFFECT_POWER_BURN { list.push(.Burn(p, std.num.min(amount, v.power[p.to_u64()]), e.multiplier)); continue }
+                let d = damage_taken(spells, sp, damage_done(spells, sp, i, amount, c, ca, v, va, .Blow), c, va, .Blow, 1)
+                list.push(.Drain(p, std.num.min(d, v.power[p.to_u64()]), if c.guid == v.guid { 0.0 } else { e.multiplier }))
+            },
+            content.EFFECT_DISPEL => list.push(.Dispel(dispel_mask(e.misc.to_u32()), amount))
+            content.EFFECT_INTERRUPT_CAST => if v.alive { list.push(.Interrupt(std.num.max(lasting(sp, c, ca, va, 1u32 << i.to_u32()), 0).to_u32())) }
+            content.EFFECT_ADD_COMBO_POINTS => if value > 0 { list.push(.Combo(amount)) }
+            content.EFFECT_THREAT => if v.alive && !v.is_player { list.push(.Threat(value)) }
+            content.EFFECT_ATTACK_ME => if v.alive && !v.is_player { list.push(.Taunt) }
+            content.EFFECT_INSTAKILL => if v.alive { list.push(.Kill) }
+            content.EFFECT_RESURRECT => if !v.alive && v.is_player { list.push(.Raise(share(v.max_health, amount), share(v.max_power[0], amount))) }
+            content.EFFECT_RESURRECT_NEW => if !v.alive && v.is_player { list.push(.Raise(amount, std.num.max(e.misc, 0).to_u32())) }
+            content.EFFECT_SELF_RESURRECT => if !v.alive && v.is_player { list.push(if value < 0 { .Raise((0 - value).to_u32(), std.num.max(e.misc, 0).to_u32()) } else { .Raise(share(v.max_health, amount), share(v.max_power[0], amount)) }) }
+            content.EFFECT_LEARN_SPELL => list.push(.Learn(e.trigger))
+            content.EFFECT_TRIGGER_SPELL | content.EFFECT_TRIGGER_MISSILE | content.EFFECT_FORCE_CAST => if e.trigger != 0 { list.push(.Trigger(e.trigger, .None)) }
+            content.EFFECT_TRIGGER_SPELL_WITH_VALUE | content.EFFECT_TRIGGER_MISSILE_SPELL_WITH_VALUE | content.EFFECT_FORCE_CAST_WITH_VALUE => if e.trigger != 0 { list.push(.Trigger(e.trigger, .Some(value))) }
+            content.EFFECT_TELEPORT_UNITS => list.push(if spells.places.lookup(sp.id << 2 | i.to_u32()) is .Some(p) { .Teleport(p) } else { .Other(e.kind, i) })
+            content.EFFECT_SUMMON => list.push(.Summon(e.misc, e.misc_b))
+            content.EFFECT_CREATE_ITEM => list.push(.Create(e.item, std.num.max(amount, 1)))
+            _ => list.push(.Other(e.kind, i))
+        }
+    }
+    if hurts {
+        let h = harm(sp, which, damage, c, ca, v, va, .Blow, mut rng)
+        list.push(if leech is .Some(rate) { .Leech(h, rate) } else { .Harm(h) })
+    }
+    if heals {
+        let crit = is_crit(crit_chance(sp, c, ca, v, va), mut rng)
+        list.push(.Heal(if crit { crit_healing(sp, healing, ca, v) } else { healing }, crit))
+    }
+    list
+}
+priv fn share(of: u32, percent: u32) -> u32 { (of.to_u64() * percent.to_u64() / 100).to_u32() }
+priv fn is_weapon(kind: u32) -> bool { kind == content.EFFECT_WEAPON_DAMAGE || kind == content.EFFECT_WEAPON_DAMAGE_NOSCHOOL || kind == content.EFFECT_NORMALIZED_WEAPON_DMG || kind == content.EFFECT_WEAPON_PERCENT_DAMAGE }
+
+/// What is left of an effect on a chain's later targets.
+priv fn jumped(sp: content.Spell, i: u64, jump: u32, ca: Auras) -> f32 {
+    let f: f32 = 1.0
+    if sp.effects[i].chain < 2 { return f }
+    for _ in 0..jump { f *= ca.tuned(sp, content.SPELLMOD_VALUE_MULTIPLIER, sp.effects[i].chain_multiplier) }
+    f
+}
+
+/// Attack power in abilities whose share of it no table holds: a rogue's first finisher, a warrior's
+/// blow after a kill.
+priv fn from_attack_power(sp: content.Spell, value: i32, c: Actor) -> i32 {
+    let ap = c.main.attack_power.to_f32()
+    if sp.family == content.FAMILY_ROGUE && sp.family_flags[1] & 8 == 0 && sp.family_flags[0] & 0x2_0000 != 0 && c.is_player { return (ap * c.combo.to_f32() * 0.07).to_i32() }
+    // Its value is the share in percent, not an amount.
+    if sp.family == content.FAMILY_WARRIOR && sp.family_flags[1] & 0x100 != 0 { return (ap * value.to_f32() / 100.0).to_i32() - value }
+    0
+}
+
+/// Damage for power that was burnt.
+pub fn burnt(sp: content.Spell, points: u32, rate: f32, c: Actor, ca: Auras, v: Actor, va: Auras, mut rng: engine.Rng) -> Harm { harm(sp, 0, (points.to_f32() * rate).to_u32(), c, ca, v, va, .Blow, mut rng) }
+
+/// Health the caster gets back for damage it dealt through a leech.
+pub fn leeched(spells: content.Spells, sp: content.Spell, i: u64, dealt: u32, rate: f32, c: Actor, ca: Auras, pace: Pace) -> u32 {
+    healing_taken(spells, sp, healing_done(spells, sp, i, (dealt.to_f32() * rate).to_u32(), c, ca, pace), c, ca, pace, 1)
+}
+
+/// Works out the aura that a spell leaves on `v`: `effects` are those that land there.
+pub fn aura_plan(spells: content.Spells, sp: content.Spell, effects: u32, c: Actor, ca: Auras, v: Actor, va: Auras, hostile: bool, item: u64, mut rng: engine.Rng) -> AuraPlan {
+    let amounts: [i32; 3] = [0i32; 3]
+    let breaks = sp.proc_flags != 0 && !sp.has_aura(content.AURA_PROC_TRIGGER_SPELL)
+    for i in 0..3u64 {
+        let e = sp.effects[i]
+        if effects >> i.to_u32() & 1 == 0 || !e.is_aura() { continue }
+        let n = effect_value(spells, sp, i, c, ca, mut rng)
+        let up = std.num.max(n, 0).to_u32()
+        amounts[i] = match e.aura {
+            content.AURA_MOD_CONFUSE | content.AURA_MOD_FEAR | content.AURA_MOD_STUN | content.AURA_MOD_ROOT | content.AURA_TRANSFORM => if breaks { (c.crowd_health.to_f32() / 4.75).to_i32() } else { n }
+            content.AURA_PERIODIC_DAMAGE | content.AURA_PERIODIC_LEECH => damage_done(spells, sp, i, up + bled(sp, i, c, ca), c, ca, v, va, .Tick).to_i32()
+            content.AURA_PERIODIC_HEAL => healing_done(spells, sp, i, up, c, ca, .Tick).to_i32()
+            content.AURA_DAMAGE_SHIELD => damage_done(spells, sp, i, up, c, ca, v, va, .Blow).to_i32()
+            _ => n
+        }
+    }
+    let quick = sp.has(content.ATTR5_SPELL_HASTE_AFFECTS_PERIODIC) || ca.sum(content.AURA_PERIODIC_HASTE, { x, p => x.touches(p, sp) }) != 0
+    let max = lasting(sp, c, ca, va, effects)
+    AuraPlan {
+        amounts: amounts, effects: effects, max_ms: max, charges: std.num.max(ca.tuned_int(sp, content.SPELLMOD_CHARGES, sp.charges.to_i32()), 0).to_u32(), haste: if quick { ca.cast_time() } else { 1.0 }
+        caster: c.guid, caster_level: c.level, item: item, by_friend: !hostile && c.guid != v.guid
+    }
+}
+/// A warrior's bleeding wound takes a fifth of a weapon's blow each tick.
+priv fn bled(sp: content.Spell, i: u64, c: Actor, ca: Auras) -> u32 {
+    if sp.family != content.FAMILY_WARRIOR || sp.family_flags[0] & 0x20 == 0 || i != 0 { return 0 }
+    ca.tuned(sp, content.SPELLMOD_ALL_EFFECTS, (c.main.min + c.main.max) / 2.0 * 0.2).to_u32()
+}
+
+/// What one tick of an aura on `v` does; `k` is the part, from `AuraEvent.Tick`. `c` is whoever cast
+/// it, or `Actor.plain` with `x.caster` and `x.caster_level` when that one is gone.
+pub fn tick(spells: content.Spells, x: Aura, k: u64, c: Actor, ca: Auras, v: Actor, va: Auras, mut rng: engine.Rng) -> Vec<Deed> {
+    let .Some(sp) = spells.get(x.spell) else { return [] }
+    let p = x.parts[k]
+    if !v.alive { return [] }
+    let up = std.num.max(p.amount, 0).to_u32()
+    let stacks = x.stacks.to_u32()
+    let which = p.misc.to_u32()
+    match p.kind {
+        content.AURA_PERIODIC_DAMAGE | content.AURA_PERIODIC_DAMAGE_PERCENT | content.AURA_PERIODIC_LEECH => {
+            if is_immune_to_school(sp, va, v) { return [] }
+            let d = if p.kind == content.AURA_PERIODIC_DAMAGE_PERCENT { std.f32.ceil(v.max_health.to_f32() * up.to_f32() / 100.0).to_u32() } else { damage_taken(spells, sp, up, c, va, .Tick, stacks) }
+            let h = harm(sp, k, d, c, ca, v, va, .Tick, mut rng)
+            [if p.kind == content.AURA_PERIODIC_LEECH { .Leech(h, p.rate) } else { .Harm(h) }]
+        },
+        content.AURA_PERIODIC_HEAL | content.AURA_OBS_MOD_HEALTH => {
+            if x.max_ms < 0 && v.health >= v.max_health { return [] }
+            let h = if p.kind == content.AURA_OBS_MOD_HEALTH { share(v.max_health, up) } else { healing_taken(spells, sp, (up.to_f32() * ca.times(content.AURA_MOD_HEALING_DONE_PERCENT)).to_u32(), c, va, .Tick, stacks) }
+            let crit = p.kind == content.AURA_PERIODIC_HEAL && ca.sum(content.AURA_ABILITY_PERIODIC_CRIT, { y, q => y.touches(q, sp) }) != 0 && is_crit(crit_chance(sp, c, ca, v, va), mut rng)
+            [.Heal(if crit { crit_healing(sp, h, ca, v) } else { h }, crit)]
+        },
+        content.AURA_PERIODIC_ENERGIZE | content.AURA_OBS_MOD_POWER => {
+            if which == 0xFFFF_FFFE || which == 127 { which = v.uses }
+            if which > POWER_RUNIC || v.max_power[which.to_u64()] == 0 || v.is_player && v.uses != which || x.max_ms < 0 && v.power[which.to_u64()] >= v.max_power[which.to_u64()] { return [] }
+            [.Energize(which, if p.kind == content.AURA_OBS_MOD_POWER { share(v.max_power[which.to_u64()], up) } else { up })]
+        },
+        content.AURA_PERIODIC_MANA_LEECH | content.AURA_POWER_BURN => {
+            if which > POWER_RUNIC || v.uses != which || !c.alive { return [] }
+            let w = which.to_u64()
+            let d = if p.kind == content.AURA_PERIODIC_MANA_LEECH && sp.cost_percent != 0 { std.num.min(share(v.max_power[w], up), share(c.max_power[w], up * 2)) } else { up }
+            d = std.num.min(d, v.power[w])
+            [if p.kind == content.AURA_POWER_BURN { .Burn(which, d, p.rate) } else { .Drain(which, d, p.rate) }]
+        },
+        content.AURA_PERIODIC_TRIGGER_SPELL => if sp.effects[k].trigger != 0 { [.Trigger(sp.effects[k].trigger, .None)] } else { [] }
+        content.AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE => if sp.effects[k].trigger != 0 { [.Trigger(sp.effects[k].trigger, .Some(p.amount))] } else { [] }
+        _ => [.Other(sp.effects[k].kind, k)]
+    }
+}
+priv fn is_immune_to_school(sp: content.Spell, va: Auras, v: Actor) -> bool { !sp.has(content.ATTR0_NO_IMMUNITIES) && sp.school != 0 && sp.school & ~(shielded(va) | v.immune_schools) == 0 }
+
+/// Whether an interruption breaks a cast of `other` off. `channel` when it is being channeled.
+pub fn may_interrupt(other: content.Spell, channel: bool) -> bool {
+    other.prevention == 1 && (if channel { other.channel_interrupts & CHANNEL_INTERRUPT != 0 } else { other.interrupts & content.INTERRUPT_INTERRUPT != 0 })
+}
+
+/// Threat a cast makes beside its damage and healing, shared among `targets`.
+pub fn threat(spells: content.Spells, sp: content.Spell, c: Actor, targets: u32) -> f32 {
+    if targets == 0 || sp.has(content.ATTR1_NO_THREAT) || sp.has(content.ATTR3_SUPPRESS_TARGET_PROCS) { return 0.0 }
+    let t = if spells.threat(sp.id) is .Some(x) { x.ap * c.main.attack_power.to_f32() + x.flat.to_f32() } else if sp.is_custom(content.CUSTOM_NO_INITIAL_THREAT) { 0.0 } else { sp.level.to_f32() }
+    t / targets.to_f32()
+}
+
+/// Power that a cast takes when it is over: one that needs a hit and missed gives most of it back.
+pub fn spent(sp: content.Spell, price: u32, missed: bool, c: Actor, mut rng: engine.Rng) -> u32 {
+    if !missed || !c.is_player || sp.power != POWER_RAGE && sp.power != POWER_ENERGY && sp.power != POWER_RUNIC { return price }
+    (rng.next() % (price / 4 + 1).to_u64()).to_u32()
+}

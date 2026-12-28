@@ -1,0 +1,209 @@
+/// Auras on made-up spells; `content.made_spells` says which durations and forms its tables have.
+namespace game
+
+priv const ME: u64 = 1
+priv const FOE: u64 = 2
+
+/// 300 burns 10 every 3 of 10 seconds, 302 stacks to three, 303 shields 50 against fire, 304 30 against
+/// all, 305 is a stun that damage breaks, 306 slows, 309 and 310 exclude each other.
+priv fn some_auras() -> content.Spells fails { std.sys.IoError, content.BadContent } {
+    content.made_spells([
+        (300, [(40, 1), (71, 6), (95, 3), (98, 3000), (80, 9), (74, 1), (86, 6), (225, 4), (208, 5), (2, 1)])
+        (301, [(40, 3), (71, 6), (95, 29), (80, 4), (74, 1), (86, 1), (110, 2)])
+        (302, [(40, 1), (71, 6), (95, 29), (80, 4), (74, 1), (86, 1), (49, 3)])
+        (303, [(40, 1), (71, 6), (95, 69), (80, 49), (74, 1), (86, 1), (110, 4)])
+        (304, [(40, 1), (71, 6), (95, 69), (80, 29), (74, 1), (86, 1), (110, 127)])
+        (305, [(40, 1), (71, 6), (95, 12), (74, 1), (86, 6), (83, 12), (34, 0x10_0000), (2, 1), (32, 2)])
+        (306, [(40, 1), (71, 6), (95, 33), (80, 0xFFFF_FFE2), (86, 6), (2, 2)])
+        (307, [(40, 1), (71, 6), (95, 31), (80, 39), (74, 1), (86, 1), (32, 8)])
+        (308, [(40, 1), (71, 6), (95, 31), (80, 19), (74, 1), (86, 1), (4, 0x8000_0000)])
+        (309, [(40, 3), (71, 6), (95, 99), (80, 19), (74, 1), (86, 1)])
+        (310, [(40, 3), (71, 6), (95, 99), (80, 29), (74, 1), (86, 1)])
+        (311, [(40, 3), (71, 6), (95, 97), (80, 39), (74, 1), (86, 1), (110, 127), (101, 0x4000_0000)])
+        (312, [(40, 3), (71, 6), (95, 36), (110, 1), (86, 1)])
+        (313, [(40, 3), (71, 6), (95, 99), (80, 9), (74, 1), (86, 1), (12, 1)])
+        (314, [(40, 1), (71, 6), (95, 3), (98, 3000), (80, 9), (74, 1), (86, 6), (225, 4), (208, 5), (36, 2)])
+        // A talent's: a tenth off the cost, for spells of its family with the first flag.
+        (320, [(40, 3), (4, 0x40), (71, 6), (95, 108), (80, 0xFFFF_FFF5), (74, 1), (86, 1), (110, 14), (122, 1), (208, 5)])
+        (321, [(208, 5), (209, 1)])
+        (322, [(208, 5), (209, 2)])
+    ], "7\t309\n7\t310\n", "7\t1\n")?
+}
+priv fn plan(amount: i32, ms: i32, caster: u64) -> AuraPlan { AuraPlan { amounts: [amount, 0, 0], effects: 1, max_ms: ms, charges: 0, haste: 1.0, caster: caster, caster_level: 5, item: 0, by_friend: false } }
+
+test "an aura ticks at its pace and ends after its last tick" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let r = a.apply(s, sp(s, 300)?, plan(10, 10000, FOE), 1000)
+    assert r.landing == .New && r.slot == 0 && a.has(content.AURA_PERIODIC_DAMAGE)
+    assert a.step(3999).is_empty()
+    let times: Vec<u32> = []
+    let ended = 0u32
+    for now in [4000u64, 7000, 10999, 11000] {
+        for e in a.step(now) { match e { .Tick(x, k) => times.push(now.to_u32() + k.to_u32() + (x.parts[k].amount - 10).to_u32()), .Ended(x) => ended += x.spell } }
+    }
+    assert times == [4000, 7000, 10999] && ended == 300 && a.list.is_empty() && !a.has(content.AURA_PERIODIC_DAMAGE)
+}
+
+test "ticks that were slept through all come, before the end" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 300)?, plan(10, 10000, FOE), 0)
+    let events = a.step(60000)
+    assert events.len() == 4
+    match events[3] { .Ended(x) => assert x.spell == 300, .Tick(x, k) => assert false }
+}
+
+test "cast again, damage keeps its rhythm and a stack grows to its limit" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 300)?, plan(10, 10000, FOE), 0)
+    let _ = a.step(3000)
+    let r = a.apply(s, sp(s, 300)?, plan(12, 10000, FOE), 5000)
+    assert r.landing == .Refreshed && a.list.len() == 1 && a.list[0].ends_ms == 15000 && a.list[0].parts[0].next_ms == 6000 && a.list[0].parts[0].amount == 12
+    let b = Auras.new()
+    for i in 0..4u64 { let _ = b.apply(s, sp(s, 302)?, plan(5, 10000, ME), i * 100) }
+    assert b.list.len() == 1 && b.list[0].stacks == 3 && b.total(content.AURA_MOD_STAT) == 15 && b.list[0].left_ms(300) == 10000
+}
+
+test "two casters' wounds stand side by side, two of their buffs don't" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 300)?, plan(10, 10000, FOE), 0)
+    let _ = a.apply(s, sp(s, 300)?, plan(10, 10000, 3), 0)
+    assert a.list.len() == 2 && a.list[1].slot == 1
+    let _ = a.apply(s, sp(s, 301)?, plan(5, -1, ME), 0)
+    let r = a.apply(s, sp(s, 301)?, plan(5, -1, 3), 0)
+    assert a.list.len() == 3 && r.gone.len() == 1 && r.gone[0].caster == ME
+}
+
+test "of an exclusive group only the last stays" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 309)?, plan(20, -1, ME), 0)
+    let r = a.apply(s, sp(s, 310)?, plan(30, -1, FOE), 0)
+    assert r.gone.len() == 1 && r.gone[0].spell == 309 && a.total(content.AURA_MOD_ATTACK_POWER) == 30
+}
+
+test "slots are filled from the lowest free one" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 300)?, plan(1, 10000, FOE), 0)
+    let _ = a.apply(s, sp(s, 301)?, plan(1, -1, ME), 0)
+    assert a.take_spell(300, 0).len() == 1
+    assert a.apply(s, sp(s, 306)?, plan(-30, 10000, FOE), 0).slot == 0
+}
+
+test "what auras add up to" {
+    let a = Auras.new()
+    a.give(content.AURA_MOD_STAT, 5, 2)
+    a.give(content.AURA_MOD_STAT, 3, -1)
+    a.give(content.AURA_MOD_PERCENT_STAT, 10, 2)
+    assert a.total(content.AURA_MOD_STAT) == 8 && a.total_of(content.AURA_MOD_STAT, 2) == 5
+    assert a.stat(2, 100.0, 7.0).round() == 125.0 && a.stat(0, 100.0, 0.0) == 103.0
+    a.give(content.AURA_MOD_RESISTANCE, 50, 1)
+    a.give(content.AURA_MOD_RESISTANCE, 20, 4)
+    a.give(content.AURA_MOD_RESISTANCE_PCT, 100, 1)
+    assert a.resistance(1, 100.0, 10.0) == 320 && a.resistance(4, 0.0, 0.0) == 20
+    // The strongest slow counts, not their sum, and the fastest run.
+    a.give(content.AURA_MOD_INCREASE_SPEED, 40, 0)
+    a.give(content.AURA_MOD_DECREASE_SPEED, -50, 0)
+    a.give(content.AURA_MOD_DECREASE_SPEED, -30, 0)
+    assert (a.speed(false) - 0.7).abs() < 0.001
+    a.give(content.AURA_MOD_MELEE_HASTE, 25, 0)
+    a.give(content.AURA_MOD_CASTING_SPEED_NOT_STACK, -50, 0)
+    assert (a.swing_time(false) - 0.8).abs() < 0.001 && a.swing_time(true) == 1.0 && a.cast_time() == 1.5
+}
+
+test "talents change only the spells they are about" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 320)?, plan(-10, -1, ME), 0)
+    assert a.list[0].slot == NO_SLOT
+    assert a.tuned_int(sp(s, 321)?, content.SPELLMOD_COST, 200) == 180 && a.tuned_int(sp(s, 322)?, content.SPELLMOD_COST, 200) == 200
+    assert a.tuned_int(sp(s, 321)?, content.SPELLMOD_RANGE, 200) == 200
+}
+
+test "a shield against one school goes before one against all" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 304)?, plan(30, 10000, ME), 0)
+    let _ = a.apply(s, sp(s, 303)?, plan(50, 10000, ME), 0)
+    let r = a.absorb(60, 4, 0)
+    assert r.0.absorbed == 60 && r.0.left == 0 && r.1.len() == 1 && r.1[0].spell == 303 && a.list[0].parts[0].amount == 20
+    let q = a.absorb(60, 1, 0)
+    assert q.0.absorbed == 20 && q.0.left == 40 && a.list.is_empty()
+}
+
+test "a mana shield holds as long as the mana does" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 311)?, plan(40, -1, ME), 0)
+    let r = a.absorb(100, 1, 20)
+    // Two mana a point, so twenty keep ten off.
+    assert r.0.absorbed == 10 && r.0.mana == 20 && r.0.left == 90 && a.list[0].parts[0].amount == 30
+}
+
+test "damage wears a stun down and breaks what can't bear any" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 305)?, plan(100, 10000, FOE), 0)
+    assert a.control().stunned && a.strain(60, 0).is_empty() && a.strain(200, 305).is_empty()
+    assert a.strain(40, 0).len() == 1 && !a.control().stunned
+    let _ = a.apply(s, sp(s, 305)?, plan(100, 10000, FOE), 0)
+    assert a.interrupt(2, 305).is_empty() && a.interrupt(2, 0).len() == 1
+}
+
+test "moving ends what movement ends" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 307)?, plan(40, 10000, ME), 0)
+    let _ = a.apply(s, sp(s, 301)?, plan(5, -1, ME), 0)
+    assert a.interrupt(content.AURA_INTERRUPT_MOVE, 0).len() == 1 && a.has_spell(301)
+}
+
+test "what a player may click away" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 307)?, plan(40, 10000, ME), 0)
+    let _ = a.apply(s, sp(s, 306)?, plan(-30, 10000, FOE), 0)
+    let _ = a.apply(s, sp(s, 308)?, plan(20, 10000, ME), 0)
+    assert a.cancel(s, 306).is_empty() && a.cancel(s, 308).is_empty() && a.cancel(s, 307).len() == 1 && a.list.len() == 2
+}
+
+test "leaving a shape takes what was cast in it" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 312)?, plan(0, -1, ME), 0)
+    let _ = a.apply(s, sp(s, 313)?, plan(10, -1, ME), 0)
+    assert a.control().form == 1 && a.leave_form(s, 1).is_empty()
+    assert a.leave_form(s, 0).len() == 1 && a.has_spell(312)
+}
+
+test "death leaves only what is passive" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 320)?, plan(-10, -1, ME), 0)
+    let _ = a.apply(s, sp(s, 301)?, plan(5, -1, ME), 0)
+    assert a.die(s).len() == 1 && a.has_spell(320)
+}
+
+test "a dispel takes harm off a friend and help off a foe" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, 300)?, plan(10, 10000, FOE), 0)
+    let _ = a.apply(s, sp(s, 306)?, plan(-30, 10000, FOE), 0)
+    assert a.dispellable(dispel_mask(1), true, false).len() == 1 && a.dispellable(dispel_mask(1), false, false).is_empty() && a.dispellable(dispel_mask(7), true, false).len() == 2
+    let rng = engine.Rng.new(1)
+    let r = a.dispel(dispel_mask(1), 5, true, false, mut rng)
+    assert r.0.len() == 1 && r.0[0].spell == 300 && r.1.is_empty() && a.has_spell(306)
+}
+
+test "the last charge takes its aura along" {
+    let s = some_auras()?
+    let a = Auras.new()
+    let p = plan(10, 10000, FOE)
+    p.charges = 2
+    let _ = a.apply(s, sp(s, 314)?, p, 0)
+    assert a.spend(314, 0).is_none() && a.spend(314, 0).is_some() && a.list.is_empty() && a.spend(314, 0).is_none()
+}
