@@ -17,5 +17,6 @@
 - A call that can fail in more than one way: `let x: Option<T> = try f()`. A bare `.None` or `.Some(x)` needs a type to go by: annotate the `let`.
 - `w.players[i]` in a `let` is a view that borrows `w`. Copy plain numbers out before changing the world, or take the view again after. A binding from `is .Some(c)` is a copy: change it and put it back.
 - A closure in the head of an `if` or `match` needs parentheses: `if v.any({ x => ... }) {`. One that captures can't be kept in a `let`.
-- `priv` hides per file, but names must differ across a whole package, tests included.
+- `priv` hides per file, but names must differ across a whole package, tests included. That is so for `priv fn T.f`; a plain `priv fn` or `priv const` can be used from the package's other files.
+- A field's default may be a number, a list or a map, not a tuple. Give such a struct a function that makes an empty one.
 - Building a long text by `"$text$more"` copies it each time. Write it out in pieces.
