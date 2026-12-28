@@ -1,0 +1,192 @@
+/// Any value as bytes and back, field by field and by name.
+///
+/// A server that is rebuilt while people play hands its whole world to the new one this way. What
+/// was changed in between is what a mod's author just wrote, so the two seldom agree on every type:
+/// a field that is new starts as it would in a new value, one that is gone is passed over, and one
+/// that no longer reads is noted in `lost` and starts anew. Only the same machine reads it back, so
+/// nothing here is a format to rely on.
+namespace keep
+
+/// Where a value is read from.
+pub struct Reader {
+    pub at: u64
+    /// The records being read, the innermost last: where each starts and ends.
+    frames: Vec<(u64, u64)>
+    /// What was there and could not be read, or was not there: names of fields.
+    pub lost: Vec<str>
+    pub fresh: Vec<str>
+    /// Whether the last field asked for was there.
+    pub fine: bool
+}
+
+pub fn Reader.new() -> Reader { Reader { at: 0, frames: [], lost: [], fresh: [], fine: false } }
+
+/// `put` adds a value to `out`; `take` reads one back; `blank` is one with nothing in it.
+@deriver(keep.derive, uses: [keep.open, keep.shut, keep.field, keep.enter, keep.leave, keep.choice, keep.which, keep.read, keep.unknown])
+pub trait Keep {
+    fn put(x: Self, mut out: std.bytes.Bytes)
+    fn take(bytes: [u8], mut r: Reader) -> Self from {} fails { std.Malformed }
+    fn blank() -> Self from {}
+}
+
+/// All of a value.
+pub fn pack<T: Keep>(x: T) -> std.bytes.Bytes { let out = std.bytes.Bytes.new(); Keep.put(x, mut out); out }
+pub fn unpack<T: Keep>(bytes: [u8], mut r: Reader) -> T fails { std.Malformed } { Keep.take<T>(bytes, mut r)? }
+
+/// A name as a number, the same in every build.
+pub fn key(name: str) -> u32 {
+    let h: u64 = 0x811C9DC5
+    for i in 0..name.len() { h = ((h ^ name.byte(i).to_u64()) * 0x01000193) & 0xFFFF_FFFF }
+    h.to_u32()
+}
+
+/// A record starts with its length, filled in when it is shut.
+pub fn open(mut out: std.bytes.Bytes) -> u64 { let at = out.len(); out.push_u32_le(0); at }
+pub fn shut(mut out: std.bytes.Bytes, at: u64) { let n = out.len() - at - 4; out.put_u32_le(at, n.to_u32()) }
+
+pub fn field<T: Keep>(mut out: std.bytes.Bytes, k: u32, x: T) { out.push_u32_le(k); let at = open(mut out); Keep.put(x, mut out); shut(mut out, at) }
+
+priv fn word(bytes: [u8], mut r: Reader) -> u32 fails { std.Malformed } {
+    if r.at + 4 > bytes.len() { fail std.Malformed { at: r.at } }
+    let v = std.bytes.load_u32_le(bytes, r.at)
+    r.at += 4
+    v
+}
+priv fn long(bytes: [u8], mut r: Reader) -> u64 fails { std.Malformed } {
+    if r.at + 8 > bytes.len() { fail std.Malformed { at: r.at } }
+    let v = std.bytes.load_u64_le(bytes, r.at)
+    r.at += 8
+    v
+}
+/// How many of something follow, each of at least a byte or none at all.
+priv fn count(bytes: [u8], mut r: Reader) -> u64 fails { std.Malformed } { word(bytes, mut r)?.to_u64() }
+
+pub fn enter(bytes: [u8], mut r: Reader) fails { std.Malformed } {
+    let n = word(bytes, mut r)?.to_u64()
+    if r.at + n > bytes.len() { fail std.Malformed { at: r.at } }
+    r.frames.push((r.at, r.at + n))
+}
+pub fn choice(mut out: std.bytes.Bytes, k: u32) { out.push_u32_le(k) }
+/// Which of an enum's choices this record is. Its fields start after that.
+pub fn which(bytes: [u8], mut r: Reader) -> u32 fails { std.Malformed } {
+    let k = word(bytes, mut r)?
+    let n = r.frames.len()
+    if n > 0 { r.frames[n - 1].0 = r.at }
+    k
+}
+/// Out of a record, past whatever of it was not asked for.
+pub fn leave(mut r: Reader) { if (try r.frames.pop()) is .Ok(f) { r.at = f.1 } }
+
+/// Whether this record has the field; the next to be read is then its value.
+priv fn has(bytes: [u8], mut r: Reader, k: u32) -> bool {
+    let n = r.frames.len()
+    if n == 0 { return false }
+    let f = r.frames[n - 1]
+    // Written and read in the same order, unless the type changed.
+    if r.at + 8 <= f.1 && std.bytes.load_u32_le(bytes, r.at) == k { r.at += 4; return true }
+    let at = f.0
+    while at + 8 <= f.1 {
+        if std.bytes.load_u32_le(bytes, at) == k { r.at = at + 4; return true }
+        at += 8 + std.bytes.load_u32_le(bytes, at + 4).to_u64()
+    }
+    false
+}
+
+/// The value of field `k`. Without one, or if it no longer reads as one, it is blank and `fine` is false.
+pub fn read<T: Keep>(bytes: [u8], mut r: Reader, k: u32, name: str) -> T {
+    r.fine = false
+    if !has(bytes, mut r, k) { r.fresh.push(name.clone()); return Keep.blank<T>() }
+    let depth = r.frames.len()
+    let end = r.at + 4 + std.bytes.load_u32_le(bytes, r.at).to_u64()
+    r.at += 4
+    let v: Option<T> = try { .Some(Keep.take<T>(bytes, mut r)?) } catch { std.Malformed { .. } => .None }
+    while r.frames.len() > depth { let _ = try r.frames.pop() }
+    let whole = r.at == end
+    r.at = end
+    // Something else was here if it did not read exactly this far.
+    if whole && v is .Some(x) { r.fine = true; return x }
+    r.fine = false
+    r.lost.push(name.clone())
+    Keep.blank<T>()
+}
+
+/// For a choice this build doesn't have.
+pub fn unknown<T>(r: Reader) -> T fails { std.Malformed } { fail std.Malformed { at: r.at } }
+
+impl Keep for bool { fn put(x: bool, mut out: std.bytes.Bytes) { out.push_byte(if x { 1 } else { 0 }) } fn take(bytes: [u8], mut r: Reader) -> bool fails { std.Malformed } { Keep.take<u8>(bytes, mut r)? != 0 } fn blank() -> bool { false } }
+impl Keep for u8 {
+    fn put(x: u8, mut out: std.bytes.Bytes) { out.push_byte(x) }
+    fn take(bytes: [u8], mut r: Reader) -> u8 fails { std.Malformed } { if r.at >= bytes.len() { fail std.Malformed { at: r.at } }; r.at += 1; bytes[r.at - 1] }
+    fn blank() -> u8 { 0 }
+}
+impl Keep for u16 {
+    fn put(x: u16, mut out: std.bytes.Bytes) { out.push_u16_le(x) }
+    fn take(bytes: [u8], mut r: Reader) -> u16 fails { std.Malformed } { let a = Keep.take<u8>(bytes, mut r)?; let b = Keep.take<u8>(bytes, mut r)?; a.to_u16() | b.to_u16() << 8 }
+    fn blank() -> u16 { 0 }
+}
+impl Keep for u32 { fn put(x: u32, mut out: std.bytes.Bytes) { out.push_u32_le(x) } fn take(bytes: [u8], mut r: Reader) -> u32 fails { std.Malformed } { word(bytes, mut r)? } fn blank() -> u32 { 0 } }
+impl Keep for u64 { fn put(x: u64, mut out: std.bytes.Bytes) { out.push_u64_le(x) } fn take(bytes: [u8], mut r: Reader) -> u64 fails { std.Malformed } { long(bytes, mut r)? } fn blank() -> u64 { 0 } }
+impl Keep for i32 { fn put(x: i32, mut out: std.bytes.Bytes) { out.push_u32_le(x.to_u32()) } fn take(bytes: [u8], mut r: Reader) -> i32 fails { std.Malformed } { word(bytes, mut r)?.to_i32() } fn blank() -> i32 { 0 } }
+impl Keep for i64 { fn put(x: i64, mut out: std.bytes.Bytes) { out.push_u64_le(x.to_u64()) } fn take(bytes: [u8], mut r: Reader) -> i64 fails { std.Malformed } { long(bytes, mut r)?.to_i64() } fn blank() -> i64 { 0 } }
+impl Keep for f32 { fn put(x: f32, mut out: std.bytes.Bytes) { out.push_u32_le(x.to_bits()) } fn take(bytes: [u8], mut r: Reader) -> f32 fails { std.Malformed } { f32.from_bits(word(bytes, mut r)?) } fn blank() -> f32 { 0.0 } }
+impl Keep for f64 { fn put(x: f64, mut out: std.bytes.Bytes) { out.push_u64_le(x.to_bits()) } fn take(bytes: [u8], mut r: Reader) -> f64 fails { std.Malformed } { f64.from_bits(long(bytes, mut r)?) } fn blank() -> f64 { 0.0 } }
+
+priv fn some(bytes: [u8], mut r: Reader) -> [u8] from { bytes } fails { std.Malformed } {
+    let n = count(bytes, mut r)?
+    if r.at + n > bytes.len() { fail std.Malformed { at: r.at } }
+    r.at += n
+    bytes[r.at - n..r.at]
+}
+impl Keep for str { fn put(x: str, mut out: std.bytes.Bytes) { out.push_u32_le(x.len().to_u32()); out.push_str(x) } fn take(bytes: [u8], mut r: Reader) -> str fails { std.Malformed } { std.bytes.to_str(some(bytes, mut r)?)? } fn blank() -> str { "" } }
+impl Keep for std.bytes.Bytes {
+    fn put(x: std.bytes.Bytes, mut out: std.bytes.Bytes) { out.push_u32_le(x.len().to_u32()); out.push_bytes(x.view_of()) }
+    fn take(bytes: [u8], mut r: Reader) -> std.bytes.Bytes fails { std.Malformed } { let b = std.bytes.Bytes.new(); b.push_bytes(some(bytes, mut r)?); b }
+    fn blank() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+}
+
+impl<T: Keep> Keep for Vec<T> {
+    fn put(x: Vec<T>, mut out: std.bytes.Bytes) { out.push_u32_le(x.len().to_u32()); for e in x { Keep.put(e, mut out) } }
+    fn take(bytes: [u8], mut r: Reader) -> Vec<T> fails { std.Malformed } {
+        let n = count(bytes, mut r)?
+        let v: Vec<T> = []
+        for _ in 0..n { v.push(Keep.take<T>(bytes, mut r)?) }
+        v
+    }
+    fn blank() -> Vec<T> { [] }
+}
+impl<T: Keep> Keep for Option<T> {
+    fn put(x: Option<T>, mut out: std.bytes.Bytes) { match x { .Some(v) => { out.push_byte(1); Keep.put(v, mut out) }, .None => out.push_byte(0) } }
+    fn take(bytes: [u8], mut r: Reader) -> Option<T> fails { std.Malformed } { if Keep.take<bool>(bytes, mut r)? { .Some(Keep.take<T>(bytes, mut r)?) } else { .None } }
+    fn blank() -> Option<T> { .None }
+}
+impl<K: std.Eq + std.Hash + Keep, V: Keep> Keep for Map<K, V> {
+    fn put(x: Map<K, V>, mut out: std.bytes.Bytes) {
+        out.push_u32_le(x.len().to_u32())
+        let k = x.keys_view()
+        let v = x.values_view()
+        for i in 0..k.len() { Keep.put(k[i], mut out); Keep.put(v[i], mut out) }
+    }
+    // In the order they were in, which the world's rolls depend on.
+    fn take(bytes: [u8], mut r: Reader) -> Map<K, V> fails { std.Malformed } {
+        let n = count(bytes, mut r)?
+        let m: Map<K, V> = Map.new()
+        for _ in 0..n { let k = Keep.take<K>(bytes, mut r)?; let v = Keep.take<V>(bytes, mut r)?; m.insert(k, v) }
+        m
+    }
+    fn blank() -> Map<K, V> { Map.new() }
+}
+impl<T: std.Eq + std.Hash + Keep> Keep for Set<T> {
+    fn put(x: Set<T>, mut out: std.bytes.Bytes) { out.push_u32_le(x.len().to_u32()); for e in x { Keep.put(e, mut out) } }
+    fn take(bytes: [u8], mut r: Reader) -> Set<T> fails { std.Malformed } { let n = count(bytes, mut r)?; let s: Set<T> = Set.new(); for _ in 0..n { let _ = s.insert(Keep.take<T>(bytes, mut r)?) }; s }
+    fn blank() -> Set<T> { Set.new() }
+}
+impl<A: Keep, B: Keep> Keep for (A, B) {
+    fn put(x: (A, B), mut out: std.bytes.Bytes) { Keep.put(x.0, mut out); Keep.put(x.1, mut out) }
+    fn take(bytes: [u8], mut r: Reader) -> (A, B) fails { std.Malformed } { let a = Keep.take<A>(bytes, mut r)?; let b = Keep.take<B>(bytes, mut r)?; (a, b) }
+    fn blank() -> (A, B) { (Keep.blank<A>(), Keep.blank<B>()) }
+}
+impl<A: Keep, B: Keep, C: Keep> Keep for (A, B, C) {
+    fn put(x: (A, B, C), mut out: std.bytes.Bytes) { Keep.put(x.0, mut out); Keep.put(x.1, mut out); Keep.put(x.2, mut out) }
+    fn take(bytes: [u8], mut r: Reader) -> (A, B, C) fails { std.Malformed } { let a = Keep.take<A>(bytes, mut r)?; let b = Keep.take<B>(bytes, mut r)?; let c = Keep.take<C>(bytes, mut r)?; (a, b, c) }
+    fn blank() -> (A, B, C) { (Keep.blank<A>(), Keep.blank<B>(), Keep.blank<C>()) }
+}
