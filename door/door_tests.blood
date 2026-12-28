@@ -1,0 +1,99 @@
+/// Requests and frames as they come off a socket, and messages as an agent reads them.
+namespace door
+
+priv fn bytes(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
+
+test "a request is taken only when it is whole" {
+    let b = bytes("POST /action?x=1 HTTP/1.1\r\nauthorization: Bearer abc\r\nContent-Length: 5\r\n\r\nhel")
+    assert request(mut b) is .Wait
+    b.push_str("loGET /health HTTP/1.1\r\n\r\n")
+    let .Got { it } = request(mut b) else { assert false; return }
+    assert it.method == "POST" && it.path == "/action" && it.query == "x=1" && it.bearer == "abc" && it.body.len() == 5 && it.stay
+    let .Got { it } = request(mut b) else { assert false; return }
+    assert it.method == "GET" && it.path == "/health" && b.is_empty()
+}
+
+test "what is too long or no request is refused" {
+    let b = bytes("GET / HTTP/1.1\r\nx: ")
+    for _i in 0..9000u64 { b.push_byte('a') }
+    assert request(mut b) is .Bad { status: 431, .. }
+    assert request(mut bytes("POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n")) is .Bad { status: 413, .. }
+    assert request(mut bytes("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n")) is .Bad { status: 400, .. }
+    assert request(mut bytes("nonsense\r\n\r\n")) is .Bad { status: 400, .. }
+    assert asked("a=1&token=a%20b&c", "token") == "a b" && asked("token=%zz", "token") == ""
+}
+
+test "frames: the key's answer, and what listeners send" {
+    // The example of RFC 6455.
+    assert handshake("dGhlIHNhbXBsZSBub25jZQ==").into_str_lossy().contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    let b = std.bytes.Bytes.new()
+    for x in [0x89u8, 0x82, 1, 2, 3, 4, 'h' ^ 1] { b.push_byte(x) }
+    assert said(mut b) is .Wait
+    b.push_byte('i' ^ 2)
+    let .Ping { body } = said(mut b) else { assert false; return }
+    assert body == ['h', 'i'] && b.is_empty()
+    // Unmasked, or longer than anyone needs.
+    let bad = std.bytes.Bytes.new()
+    for x in [0x81u8, 1, 0] { bad.push_byte(x) }
+    assert said(mut bad) is .End
+    let long = std.bytes.Bytes.new()
+    for x in [0x82u8, 0xFF, 0, 0, 0, 0] { long.push_byte(x) }
+    assert said(mut long) is .End
+    let some: Vec<u8> = Vec.filled(200, 0)
+    let many: Vec<u8> = Vec.filled(70000, 0)
+    assert frame(1, some).len() == 204 && frame(1, many).len() == 70010
+}
+
+priv fn told(op: u32, p: wire.Packet) -> str {
+    let all = shapes()
+    let .Some(s) = all.get_view(op) else { return "no shape" }
+    let j = std.json.Writer.new()
+    let items: Vec<u32> = []
+    let r = wire.Reader.new(p.body.view_of().to_vec())
+    j.begin_object()
+    try { s.write(mut r, mut j, Lore.new(mut Map.new()), content.Content.blank(), mut items)? } catch { wire.Short {} => return "short" }
+    j.end_object()
+    "${j.finish()} ${items.len()}"
+}
+
+test "messages by their layouts" {
+    let p = wire.Packet.new(0x19F)
+    p.u64(5); p.u8(1); p.u32(1); p.u32(159); p.u32(0); p.u32(0xFFFF_FFFF); p.u32(25); p.u32(0); p.u32(5); p.u32(0)
+    assert told(0x19F, p) == "{\"vendorGuid\":\"5\",\"items\":[{\"slot\":1,\"itemId\":159,\"leftInStock\":-1,\"price\":25,\"buyCount\":5,\"extendedCost\":0}]} 1"
+    let q = wire.Packet.new(0x19F)
+    q.u64(5); q.u8(0); q.u8(2)
+    assert told(0x19F, q) == "{\"vendorGuid\":\"5\",\"items\":[],\"emptyReason\":2} 0"
+    let n = wire.Packet.new(0x33D)
+    n.u32(2); n.text("one"); n.text("two")
+    assert told(0x33D, n) == "{\"lineCount\":2,\"lines\":[\"one\",\"two\"]} 0"
+    // A count with nothing behind it.
+    let c = wire.Packet.new(0x33D)
+    c.u32(4_000_000_000)
+    assert told(0x33D, c) == "short"
+}
+
+test "every layout is one it knows" {
+    let all = shapes()
+    assert all.len() > 100
+    for s in all.values_view() { let deep: i64 = 0; for x in s.steps { if x.read is .Many { .. } { deep += 1 }; if x.read == .End { deep -= 1 } }; assert deep == 0 }
+}
+
+priv fn ask(path: str, body: str) -> str { "POST $path HTTP/1.1\r\nAuthorization: Bearer 0123456789012345678901234567890123\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+test "bad requests are answered and leave nothing behind" {
+    // A world without content has no races to make a character of: the door says so and goes on.
+    let w = game.World.new(1, 1_000_000, "hello")
+    let data = content.Content.blank()
+    let d = Door.new("0123456789012345678901234567890123", true, Lore.new(mut Map.new()))
+    d.open(7)
+    let b = bytes(ask("/session", "{\"token\":\"tttttttttttttttttttttttttttttttt\",\"character\":\"Abc\",\"race\":1,\"class\":1}"))
+    provide { nav.Ways.None } { d.hear(7, mut b, mut w, data, [1u8; 32]) }
+    assert d.out.len() == 1 && d.out[0].1.clone().into_str_lossy().contains("char_create_failed_code_49")
+    assert w.sessions.is_empty() && d.agents.is_empty()
+    for body in ["", "[]", "{", "{\"token\":5}", "{\"token\":\"x\",\"action\":\"raw\",\"opcode\":\"CMSG_EMOTE\",\"payload\":\"0g\"}", "{\"token\":\"x\",\"action\":\"move_to\",\"x\":1e999,\"y\":null,\"z\":\"\"}"] {
+        let b = bytes(ask("/action", body))
+        provide { nav.Ways.None } { d.hear(7, mut b, mut w, data, [1u8; 32]) }
+    }
+    assert d.out.len() == 7
+    for i in 1..7u64 { assert d.out[i].1.clone().into_str_lossy().starts_with("HTTP/1.1 40") }
+}
