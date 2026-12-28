@@ -1,0 +1,136 @@
+/// What mages' spells and talents do that no table says.
+///
+/// Ported from AzerothCore's `spell_mage.cpp`, and from what `Aura::HandleAuraSpecificMods` does for
+/// mages (GPL-2.0-or-later); `lab crowns` counts which scripts are here and which aren't. Ignite,
+/// Magic Absorption and the chill of Blizzard are in `talents.blood`; what a shield is worth, and what
+/// Ice Lance and Shatter do to the frozen, is in `class_rules.blood`.
+namespace game
+
+pub fn World.mage_lands(mut w: World, u: Who, v: Who, sp: content.Spell, n: u64, data: content.Content) -> bool {
+    let me = w.guid_of(u)
+    match sp.first {
+        // Whatever is of frost is ready again.
+        11958 => if u is .One(i) { w.refresh(i, { s => s.family == content.FAMILY_MAGE && s.school & 16 != 0 && s.id != 11958 && s.cooldown_ms + s.category_cooldown_ms > 0 }, data) }
+        31687 => { let _ = w.set_off(u, if w.has_on(u, 70937) { 70908 } else { 70907 }, me, .None, data) }
+        // The images are in the first part, and nothing comes of the ticks.
+        55342 => { let _ = (v, n) }
+        _ => return false
+    }
+    true
+}
+
+/// Whoever steals magic has it from then on, for two minutes at most.
+pub fn World.steals(mut w: World, u: Who, v: Who, sp: content.Spell, n: u64, data: content.Content) {
+    let count = std.num.max(w.worth(u, sp, n, data), 1).to_u32()
+    let me = w.guid_of(u)
+    let to = w.guid_of(v)
+    let a = w.lift_auras(v)
+    let r = a.dispel(dispel_mask(sp.effects[n].misc.to_u32()), count, false, false, mut w.rng)
+    w.put_auras(v, a)
+    if r.1.len() > 0 { w.around(to, dispel_failed(me, to, sp.id, r.1), true) }
+    if r.0.is_empty() { return }
+    w.around(to, steal_log(to, me, sp.id, [x.spell for x in r.0]), true)
+    w.lost_auras(v, r.0, data)
+    for x in r.0 {
+        let b = w.lift_auras(u)
+        let mine = b.adopt(x, me, w.now_ms)
+        w.put_auras(u, b)
+        if mine.slot != NO_SLOT { w.around(me, aura_update(me, mine, w.now_ms), true) }
+    }
+    w.reckon(u, data)
+}
+
+pub fn mage_answers(x: Aura) -> bool { match x.first { 44445 | 44449 | 29074 | 31656 | 31571 | 54646 => true, _ => false } }
+
+/// Whether one lets something pass. Some of the dice are here, for want of a chance in the tables.
+pub fn World.mage_declines(mut w: World, v: Who, other: Who, x: Aura, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
+    let me = w.guid_of(v)
+    match x.first {
+        // Anything but a swing only for those with the talent for it.
+        30482 => if by.is_some() && e.flags & 8 == 0 {
+            let rank = 0u32
+            for y in w.auras_of(v).list { if y.family == content.FAMILY_MAGE && y.parts[0].kind == content.AURA_ADD_FLAT_MODIFIER && data.spells.get(y.spell) is .Some(s) && s.icon == 16 { rank = s.rank.to_u32() } }
+            w.rng.next() % 100 >= (rank * 50).to_u64()
+        } else { false }
+        44449 | 29074 | 31571 => by.is_none()
+        // A spell that isn't critical makes the next more likely to be, and one that is uses it up.
+        11129 => if e.hits & 2 == 0 { let _ = w.set_off(v, 28682, me, .None, data); true } else { false }
+        31656 => !(by is .Some(b) && b.id == 12654)
+        // The dearest spell always has the chance, any other half of the time.
+        44404 => !(by is .Some(b)) || by is .Some(b) && b.family_flags[0] & 0x2000_0000 == 0 && w.rng.next() % 2 == 0
+        12536 => by is .Some(b) && b.family == content.FAMILY_MAGE && b.family_flags[0] & 0x800 != 0 && w.has_on(v, 44401)
+        31661 => by is .Some(b) && b.family == content.FAMILY_MAGE && b.icon == 3000
+        44546 => by is .Some(b) && b.family_flags[0] & 0x10_0000 != 0 && b.id != 12486
+        54646 => !(w.who(x.caster) is .Some(u) && w.lives(u)) || other == v && x.caster == me
+        _ => false
+    }
+}
+
+pub fn World.mage_answer(mut w: World, v: Who, _other: Who, x: Aura, sp: content.Spell, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
+    let me = w.guid_of(v)
+    let base = match v { .One(i) => w.players[i].stats.base.mana, .Beast(_) => 0u32 }
+    match x.first {
+        // Two critical strikes in a row; the first is kept in mind for as long as it takes.
+        44445 => {
+            let had = w.waits_for(me, 44445)
+            w.rests.retain { r => r.0 != me || r.1 != 44445 }
+            if e.hits & 2 == 0 { return true }
+            if !had { w.rests.push((me, 44445, w.now_ms + 3_600_000)) } else if (w.rng.next() % 100).to_i32() < x.parts[0].amount { let _ = w.set_off(v, 48108, me, .None, data) }
+        }
+        // A critical spell costs more.
+        44449 => if v is .One(i) && by is .Some(b) {
+            let n = part_of(cost(data.spells, b, w.actor(v, data), w.auras_of(v)), x.parts[1].amount)
+            if n > 0 { let _ = w.drain(.One(i), POWER_MANA, n.to_u32()) }
+        }
+        // Part of what a critical spell costs by itself comes back. A bomb's blast costs what the bomb did.
+        29074 => if by is .Some(b) {
+            let s = b
+            if b.icon == 3000 && b.cost == 0 && b.cost_percent == 0 { if data.spells.get(data.spells.at_rank(44457, data.spells.rank(b.id))) is .Some(bomb) { s = bomb } }
+            let n = part_of(s.cost + (base.to_u64() * s.cost_percent.to_u64() / 100).to_u32(), x.parts[0].amount)
+            if n > 0 { let _ = w.set_off(v, 29077, me, .Some(n), data) }
+        }
+        31656 => if data.spells.get(67545) is .Some(s) { let _ = w.set_off(v, 67545, me, .Some(part_of(base, s.effects[0].least())), data) }
+        31571 => { let _ = w.set_off(v, if sp.rank <= 1 { 57529 } else { 57531 }, me, .None, data) }
+        // Whoever gave it is the better for it too.
+        54646 => { let _ = w.set_off(v, 54648, x.caster, .None, data) }
+        _ => return false
+    }
+    true
+}
+
+pub fn World.mage_on(mut w: World, v: Who, sp: content.Spell, data: content.Content) {
+    let me = w.guid_of(v)
+    // Twice as if they were frozen; this counts the two.
+    if sp.id == 44544 { let _ = w.set_off(v, 74396, me, .None, data); w.recharge(v, 74396, me, 2) }
+}
+pub fn World.mage_off(mut w: World, v: Who, x: Aura, data: content.Content) {
+    if x.family != content.FAMILY_MAGE { return }
+    let me = w.guid_of(v)
+    let ended = x.max_ms >= 0 && x.ends_ms <= w.now_ms
+    match x.first {
+        66 => if ended { let _ = w.set_off(v, 32612, me, .None, data) }
+        74396 => w.take_aura(v, 44544, 0, data)
+        28682 => w.take_aura(v, 11129, 0, data)
+        11129 => w.take_aura(v, 28682, 0, data)
+        44457 => if ended { w.bomb_bursts(v, x, data) }
+        // A barrier that breaks may freeze whoever is near.
+        11426 => if x.parts[0].amount <= 0 && w.who(x.caster) is .Some(u) { for y in w.auras_of(u).list { if y.first == 44745 && data.spells.get(y.spell) is .Some(s) && (w.rng.next() % 100).to_u32() < s.proc_chance { let _ = w.set_off(u, 55080, me, .None, data) } } }
+        _ => ()
+    }
+}
+priv fn World.bomb_bursts(mut w: World, v: Who, x: Aura, data: content.Content) { if w.who(x.caster) is .Some(u) && x.parts[1].amount > 0 { let _ = w.set_off(u, x.parts[1].amount.to_u32(), w.guid_of(v), .None, data) } }
+pub fn World.mage_dispelled(mut w: World, v: Who, x: Aura, data: content.Content) { if x.first == 44457 { w.bomb_bursts(v, x, data) } }
+
+pub fn World.mage_struck(mut w: World, u: Who, _v: Who, sp: content.Spell, data: content.Content) { if sp.id == 45438 && sp.caster_aura_not != 0 { let _ = w.set_off(u, sp.caster_aura_not, w.guid_of(u), .None, data) } }
+
+/// What a mage's shields took makes their spells stronger for a while.
+pub fn World.mage_absorbed(mut w: World, v: Who, much: u32, data: content.Content) {
+    let me = w.guid_of(v)
+    for x in w.auras_of(v).list {
+        if x.first != 44394 { continue }
+        let n = part_of(much, x.parts[0].amount)
+        for y in w.auras_of(v).list { if y.spell == 44413 && y.max_ms > 0 && y.ends_ms > w.now_ms { n += (y.parts[0].amount.to_f32() * (y.ends_ms - w.now_ms).to_f32() / y.max_ms.to_f32()).to_i32() } }
+        if n > 0 { let _ = w.set_off(v, 44413, me, .Some(n), data) }
+        return
+    }
+}
