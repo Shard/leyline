@@ -1,0 +1,279 @@
+/// Where everything a quest may ask for comes from: who drops an item, what gives a credit, which line
+/// of which script calls a creature. The tables read backwards, once, for `ways.blood` to plan with.
+namespace sweep
+
+/// Something that yields an item: `sort` says what `id` names.
+@derive(Copy)
+pub struct Source { pub sort: u8, pub id: u32, pub chance: f32 }
+pub const CORPSE: u8 = 1
+pub const CHEST: u8 = 2
+pub const SKIN: u8 = 3
+pub const POCKET: u8 = 4
+pub const WATER: u8 = 5
+pub const BOX: u8 = 6
+pub const DUST: u8 = 7
+pub const ORE: u8 = 8
+pub const HERB: u8 = 9
+pub const SPELL_LOOT: u8 = 10
+
+/// Whose a line of a script is: `sort` 0 a kind of creature, 1 a spawn, 2 a list, 3 a kind of thing, 4 one thing, 5 a place.
+@derive(Copy, Eq)
+pub struct Owner { pub sort: u8, pub id: u32 }
+
+/// Lists by the number of what they lead to: lines of scripts, spells, events or kinds.
+pub struct Atlas {
+    pub spawns: Map<u32, Vec<u32>> = []
+    pub things: Map<u32, Vec<u32>> = []
+    /// Things that aren't there until something brings them.
+    pub late: Map<u32, Vec<u32>> = []
+    /// Kinds of creatures and of things that stand only where another phase shows them.
+    pub phased: Set<u32> = []
+    pub phased_things: Set<u32> = []
+    /// Quests that are switched off.
+    pub off: Set<u32> = []
+    pub owners: Vec<Owner> = []
+    pub credits: Map<u32, Vec<u32>> = []
+    pub dones: Map<u32, Vec<u32>> = []
+    pub calls: Map<u32, Vec<u32>> = []
+    pub casts: Map<u32, Vec<u32>> = []
+    pub lists: Map<u32, Vec<u32>> = []
+    pub tells: Map<u64, Vec<u32>> = []
+    /// Lines that put up a kind of thing.
+    pub sets: Map<u32, Vec<u32>> = []
+    pub gives: Map<u32, Vec<u32>> = []
+    /// Lines that make a kind of creature a giver of quests, which it isn't always.
+    pub wakes: Map<u32, Vec<u32>> = []
+    pub spell_credits: Map<u32, Vec<u32>> = []
+    pub spell_dones: Map<u32, Vec<u32>> = []
+    pub spell_calls: Map<u32, Vec<u32>> = []
+    pub spell_things: Map<u32, Vec<u32>> = []
+    pub spell_makes: Map<u32, Vec<u32>> = []
+    pub spell_events: Map<u32, Vec<u32>> = []
+    /// Spells that set off another.
+    pub parents: Map<u32, Vec<u32>> = []
+    pub event_credits: Map<u32, Vec<u32>> = []
+    pub event_dones: Map<u32, Vec<u32>> = []
+    pub event_calls: Map<u32, Vec<u32>> = []
+    pub event_things: Map<u32, Vec<u32>> = []
+    /// Kinds of things by the event and the spell that using them sets off.
+    pub thing_events: Map<u32, Vec<u32>> = []
+    pub thing_spells: Map<u32, Vec<u32>> = []
+    /// Whom and what a spell looks for by itself: kinds of creatures, of things, and whether they are to be dead.
+    pub aims: Map<u32, Vec<u32>> = []
+    pub aims_things: Map<u32, Vec<u32>> = []
+    pub on_dead: Set<u32> = []
+    /// Kinds of things that serve as a fire, an altar and the like, by what for.
+    pub hearths: Map<u32, Vec<u32>> = []
+    /// Items by the spell that using them casts, and that spell by the item.
+    pub tools: Map<u32, Vec<u32>> = []
+    pub tool_of: Map<u32, u32> = []
+    pub sources: Map<u32, Vec<Source>> = []
+    /// Vendors by what they sell, with the line it is on.
+    pub vendors: Map<u32, Vec<(u32, u32)>> = []
+    pub rewards: Map<u32, Vec<u32>> = []
+    /// Items that begin a quest.
+    pub openers: Map<u32, Vec<u32>> = []
+    /// Kinds of creatures whose death counts for another's.
+    pub likes: Map<u32, Vec<u32>> = []
+    pub clicks: Map<u32, Vec<u32>> = []
+    /// Kinds of vehicles by the spells on their bars.
+    pub drivers: Map<u32, Vec<u32>> = []
+    /// Triggers by the quest they finish.
+    pub places: Map<u32, Vec<u32>> = []
+    /// Who gives a quest and who takes it back: kinds of creatures, then of things; and the event it is given at.
+    pub givers: Map<u32, Vec<u32>> = []
+    pub thing_givers: Map<u32, Vec<u32>> = []
+    pub takers: Map<u32, Vec<u32>> = []
+    pub thing_takers: Map<u32, Vec<u32>> = []
+    pub feasts: Map<u32, u32> = []
+}
+
+pub fn list_of(m: Map<u32, Vec<u32>>, id: u32) -> Vec<u32> { m.lookup(id) ?? [] }
+
+priv fn note(mut m: Map<u32, Vec<u32>>, key: u32, v: u32) {
+    if key == 0 { return }
+    if m.index_of_opt(key) is .Some(i) { m.with_value_mut(i) { l => if !l.contains(v) { l.push(v) } } } else { m.insert(key, [v]) }
+}
+
+pub fn Atlas.draw(c: content.Content, dir: str) -> Atlas needs { std.sys.Fs } fails { std.sys.IoError, content.BadContent } {
+    let a = Atlas {}
+    for i in 1..c.spawns.len() { a.spawns.push_entry(c.spawns[i].kind, i.to_u32()) }
+    for i in 0..c.things.all.len() { if c.things.all[i].late { a.late.push_entry(c.things.all[i].kind, i.to_u32()) } else { a.things.push_entry(c.things.all[i].kind, i.to_u32()) } }
+    a.read_phases(content.rows_of(dir, "creature")?, true)?
+    a.read_phases(content.rows_of(dir, "gameobject")?, false)?
+    let r = content.rows_of(dir, "disables")?
+    let d = (r.col("sourceType")?, r.col("entry")?)
+    while r.next() { if r.u32(d.0) == 1 { let _ = a.off.insert(r.u32(d.1)) } }
+    let r = content.rows_of(dir, "conditions")?
+    let k = (r.col("SourceTypeOrReferenceId")?, r.col("SourceEntry")?, r.col("ConditionTypeOrReference")?, r.col("ConditionValue1")?, r.col("ConditionValue2")?, r.col("NegativeCondition")?)
+    while r.next() {
+        let of = r.i64(k.0)
+        if of != 13 && of != 17 { continue }
+        let (spell, kind, what, which, not) = (r.i64(k.1), r.i64(k.2), r.i64(k.3), r.i64(k.4), r.i64(k.5) != 0)
+        if spell <= 0 || which < 0 { continue }
+        if kind == 36 && not { let _ = a.on_dead.insert(spell.to_u32()) }
+        if not { continue }
+        if kind == 31 && what == 3 { note(mut a.aims, spell.to_u32(), which.to_u32()) }
+        if kind == 31 && what == 5 { note(mut a.aims_things, spell.to_u32(), which.to_u32()) }
+        // Near one of them, alive or not.
+        if kind == 29 { note(mut a.aims, spell.to_u32(), what.to_u32()) }
+        if kind == 30 { note(mut a.aims_things, spell.to_u32(), what.to_u32()) }
+    }
+    a.read_lines(c)
+    a.read_spells(c)
+    for (id, steps) in c.plots.steps.entries() { for s in steps { match s.deed { 7 => note(mut a.event_dones, s.a, id), 8 => note(mut a.event_credits, s.a, id), 10 => note(mut a.event_calls, s.a, id), 9 => if c.things.find(s.a) is .Some(n) { note(mut a.event_things, c.things.all[n].kind, id) }, _ => () } } }
+    for (id, k) in c.things.kinds.entries() {
+        match k.kind {
+            3 => note(mut a.thing_events, k.data[6], id)
+            6 => note(mut a.thing_spells, k.data[3], id)
+            10 => { note(mut a.thing_events, k.data[2], id); note(mut a.thing_spells, k.data[10], id) }
+            22 => note(mut a.thing_spells, k.data[0], id)
+            8 => note(mut a.hearths, k.data[0], id)
+            _ => ()
+        }
+    }
+    for (id, k) in c.kinds.entries() { note(mut a.likes, k.credit.0, id); note(mut a.likes, k.credit.1, id) }
+    for (id, l) in c.rides.clicks.entries() { for x in l { note(mut a.clicks, x.spell, id) } }
+    for (id, l) in c.rides.bars.entries() { for s in l { note(mut a.drivers, s, id) } }
+    for (t, q) in c.places.quests.entries() { note(mut a.places, q, t) }
+    for (id, l) in c.quests.starts.entries() { for q in l { note(mut a.givers, q, id) } }
+    for (id, l) in c.quests.object_starts.entries() { for q in l { note(mut a.thing_givers, q, id) } }
+    for (id, l) in c.quests.ends.entries() { for q in l { note(mut a.takers, q, id) } }
+    for (id, l) in c.quests.object_ends.entries() { for q in l { note(mut a.thing_takers, q, id) } }
+    for (id, l) in c.seasons.starts.entries() { for x in l { note(mut a.givers, x.1, id); a.feasts.insert(x.1, x.0) } }
+    for (id, l) in c.seasons.object_starts.entries() { for x in l { note(mut a.thing_givers, x.1, id); a.feasts.insert(x.1, x.0) } }
+    a.read_items(c)
+    a
+}
+
+priv fn Atlas.read_phases(mut a: Atlas, move r: content.Rows, beasts: bool) fails { content.BadContent } {
+    let k = (r.col("id")?, r.col("phaseMask")?)
+    while r.next() { if r.u32(k.1) & 1 == 0 { if beasts { let _ = a.phased.insert(r.u32(k.0)) } else { let _ = a.phased_things.insert(r.u32(k.0)) } } }
+}
+
+priv fn Atlas.read_lines(mut a: Atlas, c: content.Content) {
+    a.owners = Vec.filled(c.scripts.lines.len(), Owner { sort: 9, id: 0 })
+    let sorts: [Map<u32, (u32, u32)>; 6] = [c.scripts.kinds.clone(), c.scripts.spawns.clone(), c.scripts.lists.clone(), c.scripts.things.clone(), c.scripts.thing_spawns.clone(), c.scripts.areas.clone()]
+    for s in 0..6u64 { for (id, at) in sorts[s].entries() { for n in at.0..at.0 + at.1 { a.owners[n.to_u64()] = Owner { sort: s.to_u8(), id: id } } } }
+    for i in 0..c.scripts.lines.len() {
+        let l = c.scripts.lines[i]
+        let n = i.to_u32()
+        match l.action {
+            33 => note(mut a.credits, l.a[0], n)
+            15 | 26 => note(mut a.dones, l.a[0], n)
+            53 => note(mut a.dones, l.a[3], n)
+            12 | 36 => note(mut a.calls, l.a[0], n)
+            107 => { let o = a.owners[i]; if c.scripts.helpers.get_view(kind_of(o, c)) is .Some(v) { for h in v { if h.group == l.a[0] { note(mut a.calls, h.kind, n) } } } }
+            11 | 85 | 86 | 134 | 75 => note(mut a.casts, l.a[0], n)
+            80 => note(mut a.lists, l.a[0], n)
+            87 => for x in l.a { note(mut a.lists, x, n) }
+            88 => for x in l.a[0]..std.num.min(l.a[1], l.a[0] + 20) + 1 { note(mut a.lists, x, n) }
+            45 => { let key = l.a[0].to_u64() << 32 | l.a[1].to_u64(); a.tells.push_entry(key, n) }
+            50 => note(mut a.sets, l.a[0], n)
+            70 => if l.target == 14 { note(mut a.sets, l.t[1], n) } else if l.target == 15 || l.target == 20 || l.target == 13 { note(mut a.sets, l.t[0], n) }
+            81 | 82 => if l.a[0] & 2 != 0 { note(mut a.wakes, if l.target == 19 || l.target == 11 || l.target == 9 { l.t[0] } else if l.target == 10 { l.t[1] } else { kind_of(a.owners[i], c) }, n) }
+            56 => note(mut a.gives, l.a[0], n)
+            _ => ()
+        }
+    }
+}
+
+/// The kind of creature a script is of, or zero.
+pub fn kind_of(o: Owner, c: content.Content) -> u32 { match o.sort { 0 => o.id, 1 => if c.spawn_of(o.id) is .Some(n) { c.spawns[n].kind } else { 0 }, 2 => if c.kinds.contains(o.id / 100) { o.id / 100 } else { 0 }, _ => 0 } }
+/// The kind of thing a script is of, or zero.
+pub fn thing_of(o: Owner, c: content.Content) -> u32 { match o.sort { 3 => o.id, 4 => if c.things.find(o.id) is .Some(n) { c.things.all[n].kind } else { 0 }, 2 => if c.things.kinds.contains(o.id / 100) { o.id / 100 } else { 0 }, _ => 0 } }
+
+priv fn Atlas.read_spells(mut a: Atlas, c: content.Content) {
+    for id in c.spells.all() {
+        let .Some(sp) = c.spells.get(id) else { continue }
+        for e in sp.effects {
+            if e.kind == 0 { continue }
+            let what = std.num.max(e.misc, 0).to_u32()
+            match e.kind {
+                90 | 134 => note(mut a.spell_credits, what, id)
+                16 | 139 => note(mut a.spell_dones, what, id)
+                28 => note(mut a.spell_calls, what, id)
+                50 | 76 | 104 | 105 | 106 | 107 => note(mut a.spell_things, what, id)
+                24 | 157 => note(mut a.spell_makes, e.item, id)
+                61 => note(mut a.spell_events, what, id)
+                _ => ()
+            }
+            if e.trigger != 0 && e.kind != content.EFFECT_LEARN_SPELL { note(mut a.parents, e.trigger, id) }
+        }
+    }
+}
+
+priv struct Flat { of: Map<u32, Vec<(u32, f32)>> = [] }
+
+/// What a table yields, with those it refers to, and about how often.
+priv fn flatten(t: Vec<content.Drop>, only: u8, c: content.Content, mut seen: Flat, depth: u32) -> Vec<(u32, f32)> {
+    let v: Vec<(u32, f32)> = []
+    if depth > 5 { return v }
+    for d in t {
+        if only != 0 && d.group != only { continue }
+        let part = d.chance
+        if d.chance <= 0.0 {
+            // Without a chance of its own, it shares what the others of its group leave.
+            let left: f32 = 100.0
+            let many: f32 = 0.0
+            for o in t { if o.group == d.group { if o.chance <= 0.0 { many += 1.0 } else { left -= o.chance } } }
+            part = std.num.max(left, 0.0) / std.num.max(many, 1.0)
+        }
+        if d.table == 0 { v.push((d.item, part)); continue }
+        let key = d.table << 8 | d.group.to_u32()
+        if !seen.of.contains(key) {
+            let more = if c.shared_drops.get_view(d.table) is .Some(s) { flatten(s, d.group, c, mut seen, depth + 1) } else { [] }
+            seen.of.insert(key, more)
+        }
+        if seen.of.get_view(key) is .Some(l) { for x in l { v.push((x.0, x.1 * part / 100.0)) } }
+    }
+    v
+}
+
+priv fn Atlas.read_items(mut a: Atlas, c: content.Content) {
+    let wanted: Set<u32> = []
+    for (id, q) in c.quests.all.entries() {
+        for i in q.items { let _ = wanted.insert(i.0) }
+        for i in q.sources { let _ = wanted.insert(i.0) }
+        let _ = wanted.insert(q.start_item)
+        for g in q.gifts { note(mut a.rewards, g.0, id) }
+        for g in q.choices { note(mut a.rewards, g.0, id) }
+        note(mut a.rewards, q.start_item, id)
+    }
+    for (id, it) in c.items.entries() {
+        let opens = c.item_u32(it, "startquest")
+        if opens != 0 { note(mut a.openers, opens, id) }
+        if opens != 0 || it.class == 12 || it.class == 13 { let _ = wanted.insert(id) }
+        for u in c.uses(it) { if u.trigger == 0 || u.trigger == 5 { note(mut a.tools, u.spell, id); if !a.tool_of.contains(id) { a.tool_of.insert(id, u.spell) } } }
+    }
+    for (_id, x) in c.npcs.costs.entries() { for i in x.items { let _ = wanted.insert(i.0) } }
+    // Whatever those are found in is wanted as well.
+    for (box, t) in c.trades.boxes.entries() { for d in t { if wanted.contains(d.item) { let _ = wanted.insert(box); break } } }
+    let _ = wanted.remove(0)
+    let seen = Flat {}
+    let corpses: Map<u32, Vec<u32>> = []
+    let skins: Map<u32, Vec<u32>> = []
+    let pockets: Map<u32, Vec<u32>> = []
+    for (id, k) in c.kinds.entries() { note(mut corpses, k.loot, id); note(mut skins, k.skin, id); note(mut pockets, k.pocket, id) }
+    let chests: Map<u32, Vec<u32>> = []
+    for (id, k) in c.things.kinds.entries() { if k.kind == 3 { note(mut chests, k.data[1], id) } }
+    a.read_drops(CORPSE, c.drops, .Some(corpses), c, wanted, mut seen)
+    a.read_drops(CHEST, c.things.drops, .Some(chests), c, wanted, mut seen)
+    a.read_drops(SKIN, c.trades.skins, .Some(skins), c, wanted, mut seen)
+    a.read_drops(POCKET, c.kits.pockets, .Some(pockets), c, wanted, mut seen)
+    a.read_drops(WATER, c.trades.fish, .None, c, wanted, mut seen)
+    a.read_drops(BOX, c.trades.boxes, .None, c, wanted, mut seen)
+    a.read_drops(DUST, c.trades.dust, .None, c, wanted, mut seen)
+    a.read_drops(ORE, c.trades.ore, .None, c, wanted, mut seen)
+    a.read_drops(HERB, c.trades.herbs, .None, c, wanted, mut seen)
+    a.read_drops(SPELL_LOOT, c.trades.made, .None, c, wanted, mut seen)
+    for (who, l) in c.npcs.wares.entries() { for n in 0..l.len() { a.vendors.push_entry(l[n].item, (who, n.to_u32())) } }
+}
+
+priv fn Atlas.read_drops(mut a: Atlas, sort: u8, all: Map<u32, Vec<content.Drop>>, whose: Option<Map<u32, Vec<u32>>>, c: content.Content, wanted: Set<u32>, mut seen: Flat) {
+    for (table, t) in all.entries() {
+        let who: Vec<u32> = if whose is .Some(m) { m.lookup(table) ?? [] } else { [table] }
+        if who.is_empty() { continue }
+        for x in flatten(t, 0, c, mut seen, 0) { if wanted.contains(x.0) { for id in who { a.sources.push_entry(x.0, Source { sort: sort, id: id, chance: x.1 }) } } }
+    }
+}

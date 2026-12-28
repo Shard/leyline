@@ -38,6 +38,17 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 
 `raid` is the one to believe about raids: ten classes with their talents, stances, auras, pets and four or five spells each, on a pack of core hounds, which get up again unless all die at once, so the fight never ends. `lucifron` and `moltencore` are forty with a spell or two and no talents; they cost less than a tenth as much. Every scenario says how many casts were refused and names the spells that never went off, so that one that stopped doing its work shows.
 
+## Which quests can be done
+
+`tools/sweep` plays every quest in the world, each by a character who may have it, with the messages a client sends, and writes what came of it to `out/sweep/table.tsv`. It takes half a minute with eight processes; `--levels 1-20`, `--zone NAME`, `--group world` or `--ids 33,783` play a part of it in seconds. `--against TABLE` says what changed since an older table, and `out/sweep.bin out/content DATA tell ID` tells what was tried for one quest. Build it with `tools/dev blood build sweep.main -o out/sweep.bin`.
+
+- `ok` with `-` for marks: somebody offered it, every goal was met by the game's own means, somebody took it back and paid, and the next quest was offered if the same one gives it.
+- `ok` with marks: something was given instead. `given:luck` it drops, but not often enough to wait for all of it; `given:rare` it is in a table, but never dropped; `given:craft`, `fish`, `skin`, `dust`, `ore`, `herb`, `pocket` a trade makes or finds it; `given:quest N` it comes from that quest; `given:price` what a vendor asks for; `skill` and `standing` were raised; `again:N` the quest before was handed in once more to set something off.
+- `fail`: with how far it came and why. `script NAME` is a C++ script of AzerothCore that isn't here and has to do with it; it may not be the only thing missing.
+- `ac`: it can't be done on AzerothCore either: switched off, nobody gives or takes it, its event never comes, or it wants something that no table and no script there mentions.
+
+All rows take some things for granted: the character is put next to whoever it needs, kills with the owner's `.kill`, is healed all the time, has a level and the quests before this one given, and what it killed or emptied is back at once. So a pass doesn't say that a way there can be walked, that a fight can be won or is worth it, or what a second player near by would see. A failure says that the sweep found no way; it plans from the tables (`sweep/ways.blood`), and there may be one that it doesn't know.
+
 ## Mods
 
 Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has two to copy, and `script/README.md` explains the language's limits. `mods/mods.blood` lists what mods hear, may ask and may do.
@@ -58,6 +69,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 | `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
 | `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
 | `trial/` | Plays a scenario and measures it. |
+| `sweep/` | Plays every quest and says which can be done. |
 | `crowd/` | Fills a world with hunting players and measures what that costs. |
 | `oracle/`, `lab/` | AzerothCore's own code compiled to compare against, and our side of the comparison. |
 
