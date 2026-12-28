@@ -507,7 +507,7 @@ async function road() {
   }
 }
 
-/** Someone of twenty learns to ride, buys a horse and is quicker on it. */
+/** Someone of twenty learns to ride, buys a horse and is quicker on it, but not indoors. */
 async function riding() {
   const c = await made("yonder", 1, 1, 20);
   await c.order(".money 1000000");
@@ -545,6 +545,18 @@ async function riding() {
   const ride = await pace();
   const quicker = ride.yards / ride.ms / (foot.yards / foot.ms);
   check("rides, six tenths quicker", quicker > 1.45 && quicker < 1.75, [up.status, foot, ride, quicker]);
+  // Up to an inn and in at its door: the horse stays outside, and doesn't come in.
+  const mounted = () => c.state.self.mounted?.value ?? c.state.self.mounted;
+  await c.order(".go -9450 56 57", 2500);
+  const outside = mounted();
+  const way = await c.moveTo({ x: -9462, y: 16, z: 57 }, { timeout: 30_000 });
+  await Bun.sleep(500);
+  check("the horse is gone once one is inside", outside && !mounted() && way.status === "arrived", [outside, mounted(), way.status, c.state.self.position.value]);
+  const refused = heard(c, "SMSG_CAST_FAILED");
+  await c.castSpell(472, c.state.self.guid).catch(() => {});
+  const why = await refused;
+  await Bun.sleep(2500);
+  check("and can't be called there", !mounted() && why?.spellId === 472, why);
 }
 
 /** At a shed whose floor lies a yard over the bare ground: one stands on it, not in it, or no way leads on. */
