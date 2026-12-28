@@ -1,0 +1,387 @@
+/// Arena teams: up to twice as many as play, a captain, a rating for the team and for each of them,
+/// and what a rated match does to those.
+///
+/// Ported from AzerothCore's `ArenaTeam.cpp`, `ArenaTeamMgr.cpp`, `ArenaTeamHandler.cpp` and
+/// `Arena.cpp` (GPL-2.0-or-later). Not ported: charters, and handing out points each week. A team is
+/// founded by the owner's `.arenateam`.
+namespace game
+
+priv const SMSG_ARENA_TEAM_COMMAND_RESULT: u16 = 0x349
+priv const CMSG_ARENA_TEAM_QUERY: u16 = 0x34B
+priv const SMSG_ARENA_TEAM_QUERY_RESPONSE: u16 = 0x34C
+priv const CMSG_ARENA_TEAM_ROSTER: u16 = 0x34D
+priv const SMSG_ARENA_TEAM_ROSTER: u16 = 0x34E
+priv const CMSG_ARENA_TEAM_INVITE: u16 = 0x34F
+priv const SMSG_ARENA_TEAM_INVITE: u16 = 0x350
+priv const CMSG_ARENA_TEAM_ACCEPT: u16 = 0x351
+priv const CMSG_ARENA_TEAM_DECLINE: u16 = 0x352
+priv const CMSG_ARENA_TEAM_LEAVE: u16 = 0x353
+priv const CMSG_ARENA_TEAM_REMOVE: u16 = 0x354
+priv const CMSG_ARENA_TEAM_DISBAND: u16 = 0x355
+priv const CMSG_ARENA_TEAM_LEADER: u16 = 0x356
+priv const SMSG_ARENA_TEAM_EVENT: u16 = 0x357
+priv const SMSG_ARENA_TEAM_STATS: u16 = 0x35B
+priv const SMSG_ARENA_ERROR: u16 = 0x376
+priv const MSG_INSPECT_ARENA_TEAMS: u16 = 0x377
+/// Seven fields for each size: the team, its size, who isn't captain, games this week and season,
+/// wins, and one's own rating.
+priv const PF_ARENA_TEAM: u64 = 1256
+
+priv const TO_MAKE: u32 = 0
+priv const TO_ASK: u32 = 1
+priv const TO_QUIT: u32 = 3
+priv const MISHAP: u32 = 1
+priv const IN_ONE: u32 = 2
+priv const THEY_IN_ONE: u32 = 3
+priv const THEY_ASKED: u32 = 5
+priv const BAD_TEAM_NAME: u32 = 6
+priv const TAKEN_NAME: u32 = 7
+priv const CAPTAIN_STAYS: u32 = 8
+priv const NOT_IN_ONE: u32 = 9
+priv const NO_SUCH_FIGHTER: u32 = 0xB
+priv const FROM_OTHER_SIDE: u32 = 0xC
+priv const TOO_LOW: u32 = 0x15
+priv const TEAM_IS_FULL: u32 = 0x17
+priv const LOCKED_NOW: u32 = 0x1E
+
+priv const TEAM_JOINED: u8 = 3
+priv const TEAM_LEFT: u8 = 4
+priv const TEAM_REMOVED: u8 = 5
+priv const NEW_CAPTAIN: u8 = 7
+priv const TEAM_DISBANDED: u8 = 8
+
+/// What both sides lose when nobody wins.
+priv const DRAW_COSTS: i32 = -16
+priv const FIRST_MATCHMAKER: u32 = 1500
+
+@derive(std.Json)
+pub struct Champion { pub guid: u64, pub name: str, pub class: u32, pub rating: u32 = 0, pub matchmaker: u32 = 1500, pub week: u32 = 0, pub week_wins: u32 = 0, pub season: u32 = 0, pub season_wins: u32 = 0 }
+
+@derive(std.Json)
+pub struct ArenaTeam {
+    pub id: u32
+    pub name: str
+    /// Two, three or five.
+    pub size: u32
+    pub captain: u64
+    pub team: u32
+    /// Its banner: ground, sign and its colour, border and its colour.
+    pub banner: Vec<u32>
+    pub rating: u32 = 0
+    pub week: u32 = 0
+    pub week_wins: u32 = 0
+    pub season: u32 = 0
+    pub season_wins: u32 = 0
+    pub last_foe: u32 = 0
+    pub members: Vec<Champion> = []
+}
+
+pub fn World.team_by(w: World, id: u32) -> Option<u64> { if id == 0 { return .None }; w.war.teams.find_index { t => t.id == id } }
+pub fn World.team_of_size(w: World, guid: u64, size: u32) -> Option<u64> { w.war.teams.find_index { t => t.size == size && t.members.any { m => m.guid == guid } } }
+priv fn slot_of(size: u32) -> u64 { match size { 2 => 0, 3 => 1, _ => 2 } }
+/// How a team stands among those of its size.
+priv fn World.place_of_team(w: World, t: u64) -> u32 { let r = w.war.teams[t].rating; let s = w.war.teams[t].size; let n = 1u32; for x in w.war.teams { if x.size == s && x.rating > r { n += 1 } }; n }
+
+pub fn World.restore_teams(mut w: World, move all: Vec<ArenaTeam>) { for t in move all { w.war.next_team = std.num.max(w.war.next_team, t.id); w.war.teams.push(t) } }
+
+// ---- Ratings
+
+/// The chance of winning against a team of another rating.
+pub fn chance_against(own: u32, other: u32) -> f64 { 1.0 / (1.0 + std.f64.exp(2.302585092994046 * (other.to_f64() - own.to_f64()) / 650.0)) }
+priv fn up(v: f64) -> i32 { std.f64.ceil(v).to_i32() }
+/// What a match does to a matchmaker rating.
+pub fn matchmaker_change(own: u32, other: u32, won: bool) -> i32 { up(((if won { 1.0f64 } else { 0.0 }) - chance_against(own, other)) * 24.0) }
+/// What it does to a team's or a player's own rating: more for those who are still low.
+pub fn rating_change(own: u32, other: u32, won: bool) -> i32 {
+    let c = chance_against(own, other)
+    if !won { return up(-24.0 * c) }
+    let times = if own < 1000 { 48.0 } else if own < 1300 { 24.0 + 24.0 * (1300.0 - own.to_f64()) / 300.0 } else { 24.0 }
+    up(times * (1.0 - c))
+}
+priv fn moved_by(v: u32, change: i32) -> u32 { std.num.max(v.to_i64() + change.to_i64(), 0).to_u32() }
+
+/// The mean matchmaker rating of those of a team who are about to play.
+pub fn World.matchmaker_of(w: World, team: u32, who: Vec<u64>) -> u32 {
+    let .Some(t) = w.team_by(team) else { return FIRST_MATCHMAKER }
+    let sum = 0u32
+    let n = 0u32
+    for m in w.war.teams[t].members { if who.contains(m.guid) { sum += m.matchmaker; n += 1 } }
+    if n == 0 { FIRST_MATCHMAKER } else { sum / n }
+}
+
+priv fn World.team_played(mut w: World, t: u64, change: i32, won: bool) {
+    w.war.teams[t].rating = moved_by(w.war.teams[t].rating, change)
+    w.war.teams[t].week += 1
+    w.war.teams[t].season += 1
+    if won { w.war.teams[t].week_wins += 1; w.war.teams[t].season_wins += 1 }
+}
+priv fn World.member_played(mut w: World, t: u64, guid: u64, against: u32, change: i32, won: bool) {
+    let .Some(m) = w.war.teams[t].members.find_index { x => x.guid == guid } else { return }
+    let team = w.war.teams[t].rating
+    let x = w.war.teams[t].members[m].clone()
+    x.rating = moved_by(x.rating, rating_change(x.rating, against, won))
+    // One's matchmaker rating doesn't climb past the team's.
+    if !won { x.matchmaker = moved_by(x.matchmaker, change) } else if x.matchmaker < team { x.matchmaker = std.num.min(x.matchmaker + std.num.max(change, 0).to_u32(), team) }
+    x.week += 1
+    x.season += 1
+    if won { x.week_wins += 1; x.season_wins += 1 }
+    w.war.teams[t].members[m] = x
+    if w.player(guid) is .Some(i) { w.show_teams(i) }
+}
+
+/// A rated match is over: both teams' ratings and their members'.
+pub fn World.settle_rated(mut w: World, n: u64, winner: u64, data: content.Content) {
+    let ids = w.war.matches[n].teams
+    let .Some(a) = w.team_by(ids[0]) else { return }
+    let .Some(b) = w.team_by(ids[1]) else { return }
+    if a == b { return }
+    let stood = w.war.matches[n].ratings
+    let t = [a, b]
+    // One that is won in no time doesn't count for the winner.
+    let valid = w.war.matches[n].starts_ms > 0 && w.now_ms >= w.war.matches[n].starts_ms + 15_000
+    if winner == NEITHER {
+        for s in 0..2u64 { w.team_played(t[s], DRAW_COSTS, false); w.war.matches[n].changes[s] = DRAW_COSTS }
+    } else {
+        let l = 1 - winner
+        if valid { let c = rating_change(w.war.teams[t[winner]].rating, stood[l], true); w.team_played(t[winner], c, true); w.war.matches[n].changes[winner] = c }
+        let c = rating_change(w.war.teams[t[l]].rating, stood[winner], false)
+        w.team_played(t[l], c, false)
+        w.war.matches[n].changes[l] = c
+        for x in w.war.matches[n].mates.clone() {
+            let won = x.side == winner
+            if won && !valid { continue }
+            w.member_played(t[x.side], x.guid, stood[1 - x.side], matchmaker_change(stood[x.side], stood[1 - x.side], won), won)
+        }
+    }
+    w.war.teams[a].last_foe = ids[1]
+    w.war.teams[b].last_foe = ids[0]
+    w.unsaved = true
+    for x in t { for m in w.war.teams[x].members.clone() { if w.player(m.guid) is .Some(i) { w.tell_team_stats(i, x) } } }
+    let _ = data
+}
+/// Someone left a rated match before its end: for them it is lost.
+pub fn World.count_quitter(mut w: World, n: u64, x: Contender) {
+    if w.war.matches[n].phase != .On { return }
+    let .Some(t) = w.team_by(w.war.matches[n].teams[x.side]) else { return }
+    let r = w.war.matches[n].ratings
+    w.member_played(t, x.guid, r[1 - x.side], matchmaker_change(r[x.side], r[1 - x.side], false), false)
+    w.unsaved = true
+}
+/// Someone who was asked into a rated match didn't come.
+pub fn World.forfeit(mut w: World, n: u64, side: u64, guid: u64) {
+    let .Some(t) = w.team_by(w.war.matches[n].teams[side]) else { return }
+    let r = w.war.matches[n].ratings
+    w.member_played(t, guid, r[1 - side], matchmaker_change(r[side], r[1 - side], false), false)
+    w.unsaved = true
+}
+
+// ---- What clients are told
+
+pub fn World.team_result(mut w: World, i: u64, what: u32, team: str, name: str, why: u32) {
+    let p = wire.Packet.new(SMSG_ARENA_TEAM_COMMAND_RESULT)
+    p.u32(what); p.text(team); p.text(name); p.u32(why)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+/// They have no team of that size.
+pub fn World.no_team(mut w: World, i: u64, size: u32) { let p = wire.Packet.new(SMSG_ARENA_ERROR); p.u32(0); p.u8(size.to_u8()); let sid = w.players[i].sid; w.send(sid, p) }
+
+/// A player's teams, in the fields only they see.
+pub fn World.show_teams(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    for size in [2u32, 3, 5] {
+        let at = PF_ARENA_TEAM + slot_of(size) * 7
+        let v: [u32; 7] = [0u32; 7]
+        if w.team_of_size(me, size) is .Some(t) {
+            let x = w.war.teams[t]
+            for m in x.members { if m.guid == me { v = [x.id, size, if x.captain == me { 0 } else { 1 }, m.week, m.season, m.season_wins, m.rating] } }
+        }
+        for k in 0..7u64 { w.players[i].set(at + k, v[k]) }
+    }
+}
+
+priv fn World.tell_team(mut w: World, i: u64, t: u64) {
+    let x = w.war.teams[t]
+    let p = wire.Packet.new(SMSG_ARENA_TEAM_QUERY_RESPONSE)
+    p.u32(x.id); p.text(x.name); p.u32(x.size)
+    for v in x.banner { p.u32(v) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.tell_team_stats(mut w: World, i: u64, t: u64) {
+    let rank = w.place_of_team(t)
+    let x = w.war.teams[t]
+    let p = wire.Packet.new(SMSG_ARENA_TEAM_STATS)
+    p.u32(x.id); p.u32(x.rating); p.u32(x.week); p.u32(x.week_wins); p.u32(x.season); p.u32(x.season_wins); p.u32(rank)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.tell_roster(mut w: World, i: u64, t: u64) {
+    let x = w.war.teams[t]
+    let p = wire.Packet.new(SMSG_ARENA_TEAM_ROSTER)
+    p.u32(x.id); p.u8(0); p.u32(x.members.len().to_u32()); p.u32(x.size)
+    for m in x.members {
+        let on = w.player(m.guid)
+        p.u64(m.guid); p.u8(if on.is_some() { 1 } else { 0 }); p.text(m.name); p.u32(if m.guid == x.captain { 0 } else { 1 })
+        p.u8(if on is .Some(k) { w.players[k].c.level.to_u8() } else { 0 }); p.u8(m.class.to_u8())
+        p.u32(m.week); p.u32(m.week_wins); p.u32(m.season); p.u32(m.season_wins); p.u32(m.rating)
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.team_event(mut w: World, t: u64, what: u8, words: Vec<str>, guid: u64) {
+    let p = wire.Packet.new(SMSG_ARENA_TEAM_EVENT)
+    p.u8(what); p.u8(words.len().to_u8())
+    for s in words { p.text(s) }
+    if guid != 0 { p.u64(guid) }
+    for m in w.war.teams[t].members.clone() { if w.player(m.guid) is .Some(k) { let sid = w.players[k].sid; w.send(sid, p.clone()) } }
+}
+
+// ---- Coming and going
+
+/// Founds a team. Says why not when it can't.
+pub fn World.found_team(mut w: World, i: u64, size: u32, name: str, data: content.Content) -> bool {
+    let me = w.players[i].guid
+    let ok = name.len() > 1 && name.len() <= 24 && !name.starts_with(" ") && !name.ends_with(" ") && (size == 2 || size == 3 || size == 5)
+    for k in 0..name.len() { let b = name.byte(k); if b < ' ' || b == '|' { ok = false } }
+    if !ok { w.team_result(i, TO_MAKE, name, "", BAD_TEAM_NAME); return false }
+    if w.war.teams.any({ t => t.name.ascii_lower_str() == name.ascii_lower_str() }) { w.team_result(i, TO_MAKE, name, "", TAKEN_NAME); return false }
+    if w.team_of_size(me, size).is_some() { w.team_result(i, TO_MAKE, name, "", IN_ONE); return false }
+    w.war.next_team += 1
+    let r = w.rng.next()
+    let banner: Vec<u32> = [0xFF00_0000 | (r & 0xFF_FFFF).to_u32(), (r >> 24 & 63).to_u32(), 0xFFFF_FFFF, (r >> 32 & 3).to_u32(), 0xFF00_0000]
+    w.war.teams.push(ArenaTeam { id: w.war.next_team, name: name.clone(), size: size, captain: me, team: team_of(w.players[i], data), banner: banner })
+    w.enlist(w.war.teams.len() - 1, i)
+    w.team_result(i, TO_MAKE, name, "", 0)
+    true
+}
+priv fn World.enlist(mut w: World, t: u64, i: u64) {
+    let rating = if w.war.teams[t].rating >= 1000 { 1000 } else { 0 }
+    w.war.teams[t].members.push(Champion { guid: w.players[i].guid, name: w.players[i].c.name.clone(), class: w.players[i].c.class, rating: rating })
+    w.players[i].team_call = 0
+    w.unsaved = true
+    w.show_teams(i)
+}
+/// Whether someone of a team is in a match or asked into one, so that it may not change.
+priv fn World.team_is_busy(w: World, t: u64) -> bool {
+    let id = w.war.teams[t].id
+    w.war.queue.any({ q => q.team == id && q.map != 0 }) || w.war.matches.any({ m => m.rated && m.phase != .Over && (m.teams[0] == id || m.teams[1] == id) })
+}
+priv fn World.discharge(mut w: World, t: u64, guid: u64) {
+    // With them goes the team's place in the queue.
+    let id = w.war.teams[t].id
+    let gone = [k for k in 0..w.war.queue.len() if w.war.queue[k].team == id && w.war.queue[k].who.any({ x => x.0 == guid })]
+    if gone.len() > 0 { w.unqueue(gone[0]) }
+    w.war.teams[t].members.retain { m => m.guid != guid }
+    w.unsaved = true
+    if w.player(guid) is .Some(i) { w.team_result(i, TO_QUIT, w.war.teams[t].name.clone(), "", 0); w.show_teams(i) }
+}
+priv fn World.end_team(mut w: World, t: u64, by: str) {
+    let name = w.war.teams[t].name.clone()
+    w.team_event(t, TEAM_DISBANDED, [by.clone(), name], 0)
+    for m in w.war.teams[t].members.clone() { w.discharge(t, m.guid) }
+    let _ = try w.war.teams.remove(t)
+}
+/// A character is gone for good.
+pub fn World.forget_fighter(mut w: World, guid: u64) {
+    let t: u64 = 0
+    while t < w.war.teams.len() {
+        w.war.teams[t].members.retain { m => m.guid != guid }
+        if w.war.teams[t].members.is_empty() { let _ = try w.war.teams.remove(t); continue }
+        if w.war.teams[t].captain == guid { w.war.teams[t].captain = w.war.teams[t].members[0].guid }
+        t += 1
+    }
+}
+
+priv fn World.ask_to_team(mut w: World, i: u64, id: u32, raw: str, data: content.Content) {
+    let me = w.players[i].guid
+    let name = proper(raw) ?? ""
+    let .Some(k) = w.players.find_index { q => q.c.name == name } else { w.team_result(i, TO_MAKE, "", raw, NO_SUCH_FIGHTER); return }
+    if w.players[k].c.level < 80 { w.team_result(i, TO_MAKE, "", name, TOO_LOW); return }
+    let .Some(t) = w.team_by(id) else { w.team_result(i, TO_MAKE, "", "", NOT_IN_ONE); return }
+    if !w.war.teams[t].members.any({ m => m.guid == me }) { w.team_result(i, TO_MAKE, "", "", CAPTAIN_STAYS); return }
+    if w.players[k].c.shuns(me) { return }
+    let other = w.players[k].guid
+    if team_of(w.players[k], data) != team_of(w.players[i], data) { w.team_result(i, TO_ASK, "", "", FROM_OTHER_SIDE); return }
+    if w.team_of_size(other, w.war.teams[t].size).is_some() { w.team_result(i, TO_ASK, "", name, THEY_IN_ONE); return }
+    if w.players[k].team_call != 0 { w.team_result(i, TO_ASK, "", name, THEY_ASKED); return }
+    if w.war.teams[t].members.len() >= w.war.teams[t].size.to_u64() * 2 { w.team_result(i, TO_MAKE, w.war.teams[t].name.clone(), "", TEAM_IS_FULL); return }
+    w.players[k].team_call = id
+    let p = wire.Packet.new(SMSG_ARENA_TEAM_INVITE)
+    p.text(w.players[i].c.name); p.text(w.war.teams[t].name)
+    let sid = w.players[k].sid
+    w.send(sid, p)
+}
+
+/// Messages about arena teams. False when it is about something else.
+pub fn World.handle_teams(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let me = w.players[i].guid
+    match op {
+        CMSG_ARENA_TEAM_QUERY => if w.team_by(r.u32()?) is .Some(t) { w.tell_team(i, t); w.tell_team_stats(i, t) }
+        CMSG_ARENA_TEAM_ROSTER => if w.team_by(r.u32()?) is .Some(t) { w.tell_roster(i, t) }
+        CMSG_ARENA_TEAM_INVITE => { let id = r.u32()?; let name = r.text()?; w.ask_to_team(i, id, name, data) }
+        CMSG_ARENA_TEAM_ACCEPT => {
+            let .Some(t) = w.team_by(w.players[i].team_call) else { return true }
+            w.players[i].team_call = 0
+            if w.team_of_size(me, w.war.teams[t].size).is_some() { w.team_result(i, TO_MAKE, "", "", IN_ONE); return true }
+            if w.war.teams[t].team != team_of(w.players[i], data) { w.team_result(i, TO_MAKE, "", "", FROM_OTHER_SIDE); return true }
+            if w.war.teams[t].members.len() >= w.war.teams[t].size.to_u64() * 2 { w.team_result(i, TO_MAKE, "", "", MISHAP); return true }
+            w.enlist(t, i)
+            w.team_event(t, TEAM_JOINED, [w.players[i].c.name.clone(), w.war.teams[t].name.clone()], me)
+        }
+        CMSG_ARENA_TEAM_DECLINE => w.players[i].team_call = 0
+        CMSG_ARENA_TEAM_LEAVE => {
+            let .Some(t) = w.team_by(r.u32()?) else { return true }
+            if !w.war.teams[t].members.any({ m => m.guid == me }) { return true }
+            if w.team_is_busy(t) { w.team_result(i, TO_QUIT, "", "", LOCKED_NOW); return true }
+            if w.war.teams[t].captain == me {
+                if w.war.teams[t].members.len() > 1 { w.team_result(i, TO_QUIT, "", "", CAPTAIN_STAYS) } else { w.end_team(t, w.players[i].c.name.clone()) }
+                return true
+            }
+            w.discharge(t, me)
+            w.team_event(t, TEAM_LEFT, [w.players[i].c.name.clone(), w.war.teams[t].name.clone()], me)
+        }
+        CMSG_ARENA_TEAM_DISBAND => {
+            let .Some(t) = w.team_by(r.u32()?) else { return true }
+            if w.war.teams[t].captain == me && !w.team_is_busy(t) { w.end_team(t, w.players[i].c.name.clone()) }
+        }
+        CMSG_ARENA_TEAM_REMOVE | CMSG_ARENA_TEAM_LEADER => {
+            let id = r.u32()?
+            let raw = r.text()?
+            let .Some(t) = w.team_by(id) else { return true }
+            if w.war.teams[t].captain != me { w.team_result(i, TO_MAKE, "", "", CAPTAIN_STAYS); return true }
+            let .Some(name) = proper(raw) else { return true }
+            let .Some(m) = w.war.teams[t].members.find_index { m => m.name == name } else { w.team_result(i, TO_MAKE, "", name, NO_SUCH_FIGHTER); return true }
+            let who = w.war.teams[t].members[m].guid
+            let mine = w.players[i].c.name.clone()
+            let team = w.war.teams[t].name.clone()
+            if who == me { if op == CMSG_ARENA_TEAM_REMOVE { w.team_result(i, TO_QUIT, "", "", CAPTAIN_STAYS) }; return true }
+            if op == CMSG_ARENA_TEAM_LEADER {
+                w.war.teams[t].captain = who
+                w.unsaved = true
+                w.show_teams(i)
+                if w.player(who) is .Some(k) { w.show_teams(k) }
+                w.team_event(t, NEW_CAPTAIN, [mine, name, team], 0)
+                return true
+            }
+            if w.team_is_busy(t) { w.team_result(i, TO_QUIT, "", "", LOCKED_NOW); return true }
+            w.discharge(t, who)
+            w.team_event(t, TEAM_REMOVED, [name, team, mine], 0)
+        }
+        MSG_INSPECT_ARENA_TEAMS => {
+            let who = r.u64()?
+            if !w.players[i].seen.contains(who) || w.player(who).is_none() { return true }
+            let sid = w.players[i].sid
+            for size in [2u32, 3, 5] {
+                let .Some(t) = w.team_of_size(who, size) else { continue }
+                let x = w.war.teams[t]
+                let .Some(m) = x.members.find_index { m => m.guid == who } else { continue }
+                let p = wire.Packet.new(MSG_INSPECT_ARENA_TEAMS)
+                p.u64(who); p.u8(slot_of(size).to_u8()); p.u32(x.id); p.u32(x.rating); p.u32(x.season); p.u32(x.season_wins); p.u32(x.members[m].season); p.u32(x.members[m].rating)
+                w.out.push(Out { sid: sid, to: [], packet: p })
+            }
+        }
+        _ => return false
+    }
+    true
+}

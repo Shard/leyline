@@ -9,7 +9,6 @@ namespace game
 pub const SIGHT: f32 = 90.0
 priv const CMSG_LFD_LOCKS: u16 = 0x36E
 priv const SMSG_LFG_PLAYER_INFO: u16 = 0x36F
-priv const CMSG_BATTLEFIELD_STATUS: u16 = 0x2D3
 priv const CMSG_UI_TIME: u16 = 0x4F6
 priv const SMSG_UI_TIME: u16 = 0x4F7
 priv const LOOK_MS: u64 = 400
@@ -37,6 +36,8 @@ pub struct World {
     pub motd: str
     /// Seconds clients' clocks are ahead of UTC.
     pub zone_s: i64
+    /// The day, week and month it is, for quests.
+    pub page: Vec<u32>
     /// Whether chat takes commands; see `commands.blood`.
     pub commands: bool
     pub rng: engine.Rng
@@ -99,9 +100,16 @@ pub struct World {
     pub copies_ms: u64
     pub rolls: Vec<Roll>
     pub next_roll: u64
+    pub duels: Vec<Duel>
+    pub next_duel: u32
+    pub guilds: Vec<Guild>
+    pub next_guild: u32
+    /// Whether ground that belongs to neither side, or to the other, puts players in the war.
+    pub pvp: bool = false
     /// What was thrown and hasn't landed, and how deep spells set each other off now.
     pub flights: Vec<Flight>
     pub depth: u32
+    pub war: War
     /// Places in `creatures` whose creature is gone for good, and the last low id given to a summoned one.
     pub vacant: Vec<u32>
     pub next_made: u32
@@ -126,12 +134,15 @@ pub struct World {
     /// When scripts of auras come round: on whom, which. And whether one just kept an effect back.
     pub beats: Vec<(u64, u32, u64)> = []
     pub hindered: bool = false
+    /// Tips each account was shown, and whether what accounts keep has changed.
+    pub tips: Map<str, Vec<u32>> = []
+    pub desks_changed: bool = false
 }
 
 pub fn World.new(seed: u64, epoch_s: u64, motd: str) -> World {
     World {
-        book: Book.new(), now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), zone_s: 0, commands: false, rng: engine.Rng.new(seed), sessions: [], players: [], seats: Map.new(), creatures: [], by_guid: Map.new(), grid: Map.new()
-        woken: Set.new(), lots: Map.new(), seasons: Set.new(), seasons_ms: 0, keeps_seasons: true, characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, news: [], listened: false, xp_rate: 1.0, quest_rate: 1.0, flights: [], depth: 0, vacant: [], next_made: 0, rests: [], scarce: [], next_letter: 0, mail_at_s: 0, auctions: [], next_auction: 0, auctions_ms: 0, placed: [], next_thing: 0, catches: Map.new(), groups: [], next_group: 0, stats_ms: 0, berths: [], boats_ms: 0, copies: [], next_copy: 0, copies_ms: 0, rolls: [], next_roll: 0, out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
+        book: Book.new(), now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), zone_s: 0, page: [], commands: false, rng: engine.Rng.new(seed), sessions: [], players: [], seats: Map.new(), creatures: [], by_guid: Map.new(), grid: Map.new()
+        woken: Set.new(), lots: Map.new(), seasons: Set.new(), seasons_ms: 0, keeps_seasons: true, characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, news: [], listened: false, xp_rate: 1.0, quest_rate: 1.0, flights: [], depth: 0, war: War {}, vacant: [], next_made: 0, rests: [], scarce: [], next_letter: 0, mail_at_s: 0, auctions: [], next_auction: 0, auctions_ms: 0, placed: [], next_thing: 0, catches: Map.new(), groups: [], next_group: 0, stats_ms: 0, berths: [], boats_ms: 0, copies: [], next_copy: 0, copies_ms: 0, rolls: [], next_roll: 0, duels: [], next_duel: 0, guilds: [], next_guild: 0, out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
     }
 }
 
@@ -162,7 +173,7 @@ pub fn World.around(mut w: World, guid: u64, p: wire.Packet, also: bool) {
 }
 
 /// A new connection that proved it holds `account`.
-pub fn World.connect(mut w: World, sid: u64, account: str) { w.sessions.push(Session { sid: sid, account: account.clone(), guid: 0 }) }
+pub fn World.connect(mut w: World, sid: u64, account: str) { w.sessions.push(Session { sid: sid, account: account.clone(), guid: 0 }); w.tell_tips(sid) }
 
 /// The connection is gone: the character is kept and leaves at once.
 pub fn World.disconnect(mut w: World, sid: u64) {
@@ -176,8 +187,12 @@ pub fn World.leave(mut w: World, sid: u64) {
     w.end_trade(i, 3)
     let guid = w.players[i].guid
     w.lift_placed(guid, 0)
+    w.stop_waiting(guid)
+    let _ = w.drop_mate(guid)
     let _ = w.players[i].c.finish_spent()
     let c = w.players[i].save(w.now_ms)
+    let id = c.id
+    let name = c.name.clone()
     c.left_s = w.clock_s()
     w.report("logout", guid, [.Text(c.name.clone())])
     w.characters.insert(c.id, c)
@@ -190,6 +205,8 @@ pub fn World.leave(mut w: World, sid: u64) {
     w.seat()
     if w.session(sid) is .Some(s) { w.sessions[s].guid = 0 }
     w.group_presence(guid)
+    w.tell_friends(guid, false)
+    w.sleep_guild(id, name)
 }
 
 /// The characters as they are now, those in the world included.
@@ -208,7 +225,9 @@ pub fn World.receive(mut w: World, data: content.Content, sid: u64, op: u32, mov
 
 pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut r: wire.Reader) fails { wire.Short } {
     let .Some(s) = w.session(sid) else { return }
+    if w.handle_tips(sid, op, mut r)? { return }
     if w.sessions[s].guid == 0 {
+        if w.handle_mirror(sid, op, mut r)? { return }
         match op {
             CMSG_CHAR_ENUM => w.list_characters(sid, data)
             CMSG_CHAR_CREATE => w.create_character(sid, data, mut r)?
@@ -221,7 +240,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
     let .Some(i) = w.player_of(sid) else { return }
     if is_movement(op) { if w.players[i].ride.is_none() { w.moved(i, op, mut r, data)?; w.moves(i, data) }; return }
     if w.is_aloft(i, op, mut r, data)? { return }
-    if w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_crafts(i, op, mut r, data)? || w.handle_works(i, op, mut r, data)? || w.handle_bank(i, op, mut r, data)? || w.handle_mail(i, op, mut r, data)? || w.handle_auction(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? || w.handle_rolls(i, op, mut r, data)? || w.handle_raid(i, op, mut r, data)? { return }
+    if w.handle_matches(i, op, mut r, data)? || w.handle_queues(i, op, mut r, data)? || w.handle_teams(i, op, mut r, data)? || w.handle_odds(i, op, mut r, data)? || w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_crafts(i, op, mut r, data)? || w.handle_works(i, op, mut r, data)? || w.handle_bank(i, op, mut r, data)? || w.handle_mail(i, op, mut r, data)? || w.handle_auction(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? || w.handle_rolls(i, op, mut r, data)? || w.handle_raid(i, op, mut r, data)? || w.handle_duels(i, op, mut r, data)? || w.handle_friends(i, op, mut r, data)? || w.handle_guild(i, op, mut r, data)? { return }
     match op {
         CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
         CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
@@ -282,12 +301,11 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
         CMSG_MESSAGECHAT => w.chat(i, mut r, data)?
         CMSG_JOIN_CHANNEL => w.join_channel(i, mut r)?
         CMSG_LEAVE_CHANNEL => w.leave_channel(i, mut r)?
-        CMSG_SET_ACTIONBAR_TOGGLES => { let b = r.u8()?.to_u32(); w.players[i].set(PF_BYTES, w.players[i].fields[PF_BYTES] & 0xFF00_FFFF | b << 16) }
         // Nothing to queue for yet: no dungeons to offer, and none locked.
         CMSG_LFD_LOCKS => { let p = wire.Packet.new(SMSG_LFG_PLAYER_INFO); p.u8(0); p.u32(0); w.send(sid, p) }
         CMSG_UI_TIME => { let p = wire.Packet.new(SMSG_UI_TIME); p.u32(w.clock_s().to_u32()); w.send(sid, p) }
         // Answered only while there is something to say.
-        CMSG_LFG_GET_STATUS | CMSG_BATTLEFIELD_STATUS => ()
+        CMSG_LFG_GET_STATUS => ()
         CMSG_REQUEST_RAID_INFO => { let p = wire.Packet.new(SMSG_RAID_INSTANCE_INFO); p.u32(0); w.send(sid, p) }
         // No ticket is open.
         CMSG_GMTICKET_GETTICKET => { let p = wire.Packet.new(SMSG_GMTICKET_GETTICKET); p.u32(10); w.send(sid, p) }
@@ -308,8 +326,6 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
             p.u32(t); p.u32(t); p.u8(show)
             w.send(sid, p)
         }
-        CMSG_WHO => w.who_list(sid)
-        CMSG_CONTACT_LIST => { let p = wire.Packet.new(SMSG_CONTACT_LIST); p.u32(7); p.u32(0); w.send(sid, p) }
         _ => w.handle_anywhere(sid, op, mut r)?
     }
 }
@@ -347,11 +363,35 @@ pub fn World.handle_anywhere(mut w: World, sid: u64, op: u16, mut r: wire.Reader
             let key = w.settings_key(s, kind)
             let left = r.left()
             w.settings.insert(key, (time, size, r.bytes(left)?))
+            w.desks_changed = true
             let p = wire.Packet.new(SMSG_UPDATE_ACCOUNT_DATA_COMPLETE)
             p.u32(kind); p.u32(0)
             w.send(sid, p)
         }
         _ => { let n = w.unanswered.lookup(op) ?? 0; w.unanswered.insert(op, n + 1) }
+    }
+}
+
+/// What accounts keep, in the order of their names; and what was kept, put back.
+pub fn World.keep_desks(mut w: World) -> Vec<Desk> {
+    w.desks_changed = false
+    let names: Vec<str> = [k.clone() for k in w.tips.keys_view()]
+    let keys = [k.clone() for k in w.settings.keys_view()]
+    keys.sort()
+    for k in keys { let who = k.split("/")[0].clone(); if !names.contains(who) { names.push(who) } }
+    names.sort()
+    let v: Vec<Desk> = []
+    for n in names {
+        let d = Desk { account: n.clone(), tips: w.tips.get_cloned(n) ?? [] }
+        for k in keys { if k.split("/")[0] == n && w.settings.get_view_str(k) is .Some(x) { d.papers.push(Paper { key: k.clone(), time: x.0, size: x.1, body: x.2.clone() }) } }
+        v.push(d)
+    }
+    v
+}
+pub fn World.restore_desks(mut w: World, move all: Vec<Desk>) {
+    for d in move all {
+        if d.tips.len() == 8 { w.tips.insert(d.account.clone(), d.tips.clone()) }
+        for x in d.papers { w.settings.insert(x.key.clone(), (x.time, x.size, x.body.clone())) }
     }
 }
 
@@ -392,8 +432,8 @@ pub fn World.list_characters(mut w: World, sid: u64, data: content.Content) {
         for v in [c.race, c.class, c.gender, c.skin, c.face, c.hair, c.hair_color, c.facial, c.level] { p.u8((v & 255).to_u8()) }
         p.u32(if c.first { 0 } else { c.zone }); p.u32(c.map); p.f32(at.x); p.f32(at.y); p.f32(at.z)
         p.u32(0)
-        // No declined names, nothing to customize, then whether the intro is still to come and no pet.
-        p.u32(0x200_0000); p.u32(0); p.u8(if c.first { 1 } else { 0 }); p.zeros(12)
+        // No declined names, what else marks it, whether it may be made over, then whether the intro is still to come and no pet.
+        p.u32(0x200_0000 | c.marks()); p.u32(if c.habits.may_remake { 1 } else { 0 }); p.u8(if c.first { 1 } else { 0 }); p.zeros(12)
         for slot in 0..23u32 {
             let it: Option<content.Item> = .None
             if c.item_at(slot) is .Some(i) { it = data.items.lookup(c.items[i].entry) }
@@ -441,7 +481,14 @@ pub fn World.create_character(mut w: World, sid: u64, data: content.Content, mut
 
 pub fn World.delete_character(mut w: World, sid: u64, guid: u64) {
     let mine = guid <= 0xFFFF_FFFF && w.owned(sid).contains(guid.to_u32())
-    if mine { let _ = w.characters.remove(guid.to_u32()); w.unsaved = true }
+    if mine {
+        let id = guid.to_u32()
+        if w.characters.get_cloned(id) is .Some(c) { w.forget_mate(id, c.name) }
+        w.forget_contact(id)
+        w.forget_fighter(guid)
+        let _ = w.characters.remove(id)
+        w.unsaved = true
+    }
     let p = wire.Packet.new(SMSG_CHAR_DELETE)
     p.u8(if mine { 0x47 } else { 0x48 })
     w.send(sid, p)
@@ -505,9 +552,6 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     let p = wire.Packet.new(SMSG_LEARNED_DANCE_MOVES)
     p.zeros(8)
     w.send(sid, p)
-    let p = wire.Packet.new(SMSG_CONTACT_LIST)
-    p.u32(7); p.u32(0)
-    w.send(sid, p)
     if data.starts.get_view(content.pair(q.c.race, q.c.class)) is .Some(st) {
         let h = q.c.home_of(data)
         let p = wire.Packet.new(SMSG_BINDPOINTUPDATE)
@@ -536,9 +580,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     let p = wire.Packet.new(SMSG_ALL_ACHIEVEMENT_DATA)
     p.u32(0xFFFF_FFFF); p.u32(0xFFFF_FFFF)
     w.send(sid, p)
-    let p = wire.Packet.new(SMSG_EQUIPMENT_SET_LIST)
-    p.u32(0)
-    w.send(sid, p)
+    w.send(sid, q.c.gear_sets())
     let p = wire.Packet.new(SMSG_LOGIN_SETTIMESPEED)
     p.u32(packed_time((w.clock_s().to_i64() + w.zone_s).to_u64())); p.f32(0.01666667); p.u32(0)
     w.send(sid, p)
@@ -558,7 +600,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     // Ships come first, for one may be aboard.
     w.show_boats(i, data)
     let u = Updates.new()
-    let _ = w.players[i].show_objects(data, mut u)
+    let _ = w.players[i].show_objects(w.now_ms, data, mut u)
     u.create_unit(guid, TYPE_PLAYER, true, w.players[i].move_.block(SPEEDS), w.players[i].fields)
     let _ = w.players[i].take_changed()
     w.send(sid, u.packet())
@@ -574,26 +616,10 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     w.players[i].givers_stale = true
     w.group_presence(guid)
     w.wake_flights(i, data)
-}
-
-priv fn reputations(c: Character, data: content.Content) -> wire.Packet {
-    let flags: Vec<u8> = Vec.filled(128, 0)
-    let earned: Vec<u32> = Vec.filled(128, 0)
-    let race = 1u32 << (c.race - 1)
-    let class = 1u32 << (c.class - 1)
-    for f in data.reputations {
-        for i in 0..4u64 {
-            if (f.races[i] & race != 0 || f.races[i] == 0 && f.classes[i] != 0) && (f.classes[i] & class != 0 || f.classes[i] == 0) {
-                flags[f.list.to_u64()] = (f.flags[i] & 255).to_u8() | if c.earned(f.faction) != 0 { 1 } else { 0 }
-                earned[f.list.to_u64()] = unsigned(c.earned(f.faction))
-                break
-            }
-        }
-    }
-    let p = wire.Packet.new(SMSG_INITIALIZE_FACTIONS)
-    p.u32(128)
-    for n in 0..128u64 { p.u8(flags[n]); p.u32(earned[n]) }
-    p
+    w.send_contacts(i, 7)
+    w.tell_friends(guid, true)
+    w.wake_guild(i)
+    w.show_teams(i)
 }
 
 // ---- Moving and seeing
@@ -601,7 +627,7 @@ priv fn reputations(c: Character, data: content.Content) -> wire.Packet {
 pub fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) fails { wire.Short } {
     let guid = r.packed()?
     if guid != w.players[i].guid { return }
-    let m = Movement.read(mut r)?
+    let m = Movement.read_with(mut r, w.players[i].grants)?
     if !m.is_sane() { return }
     if m.flags & ON_TRANSPORT != 0 && !w.may_ride(i, m, data) { return }
     // Everyone else is told in the server's time.
@@ -630,7 +656,7 @@ pub fn World.wake(mut w: World, data: content.Content, cell: u64) {
 }
 
 pub fn World.wake_spawn(mut w: World, i: u32, map: u32, data: content.Content) {
-    if w.spawned(i, map, w.rigor_of(map), data) is .Some(c) { let _ = w.seat_creature(c) }
+    if w.spawned(i, map, w.rigor_of(map), data) is .Some(c) { c.roles |= w.season_roles(i, data); let _ = w.seat_creature(c) }
 }
 
 /// Brings one player's view up to date: what came near is created, what went away is dropped.
@@ -643,6 +669,8 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
     w.ground.ask(map, x, y, SIGHT)
     w.open_pools(map, data)
     let ghost = w.players[i].c.ghost
+    // On a field players see each other from further off.
+    let far = if w.match_on(map).is_some() { 250.0 } else { SIGHT }
     let u = Updates.new()
     let now: Set<u64> = Set.new()
     let new: Vec<u64> = []
@@ -665,10 +693,12 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
         }
     } }
     for q in w.players {
-        if q.guid != me && !q.away && q.c.map == map && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, SIGHT) { let _ = now.insert(q.guid); if !w.players[i].seen.contains(q.guid) { new.push(q.guid) } }
+        if q.guid != me && !q.away && q.c.map == map && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, far) { let _ = now.insert(q.guid); if !w.players[i].seen.contains(q.guid) { new.push(q.guid) } }
     }
     w.look_at_things(i, data, map, x, y, w.players[i].seen, mut now, mut u)
     w.look_at_movers(data, map, x, y, w.players[i].seen, mut now, mut u)
+    w.look_at_flags(data, map, x, y, w.players[i].seen, mut now, mut u)
+    w.look_at_props(data, map, w.players[i].seen, mut now, mut u)
     w.look_at_corpses(map, x, y, w.players[i].seen, mut now, mut u, data)
     let lost: Vec<u64> = []
     for g in w.players[i].seen.items_view() { if !now.contains(g) { lost.push(g) } }
@@ -705,10 +735,12 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
 
 // ---- Talking
 
-priv fn chat_packet(kind: u8, language: u32, from: u64, to: u64, text: str) -> wire.Packet {
+priv fn chat_packet(kind: u8, language: u32, from: u64, to: u64, text: str) -> wire.Packet { chat_packet_as(kind, language, from, to, text, 0) }
+/// `tag` marks someone away or busy.
+pub fn chat_packet_as(kind: u8, language: u32, from: u64, to: u64, text: str, tag: u8) -> wire.Packet {
     let p = wire.Packet.new(SMSG_MESSAGECHAT)
     p.u8(kind); p.u32(language); p.u64(from); p.u32(0); p.u64(to)
-    p.u32(text.len().to_u32() + 1); p.text(text); p.u8(0)
+    p.u32(text.len().to_u32() + 1); p.text(text); p.u8(tag)
     p
 }
 
@@ -728,34 +760,18 @@ pub fn World.chat(mut w: World, i: u64, mut r: wire.Reader, data: content.Conten
     let kind = r.u32()?
     let language = r.u32()?
     let guid = w.players[i].guid
-    let sid = w.players[i].sid
+    if !w.may_say(i, kind, language, mut r)? { return }
     if kind == 7 {
-        let to = proper(r.text()?) ?? ""
+        let to = r.text()?
         let text = r.text()?
-        if language == ADDON {
-            // What an addon tells its own player is how it talks to the server's mods.
-            let cut = try std.text.split_once(text, "\t")
-            if to == w.players[i].c.name && cut is .Ok(p) { w.report("addon", guid, [.Text(p.before.clone()), .Text(p.after.clone())]) }
-            if w.players.find_index({ q => q.c.name == to }) is .Some(k) { let their = w.players[k].sid; w.send(their, chat_packet(7, language, guid, w.players[k].guid, text)) }
-            return
-        }
-        let at = w.players.find_index { q => q.c.name == to }
-        let .Some(k) = at else {
-            let p = wire.Packet.new(0x2A9)
-            p.text(to)
-            w.send(sid, p)
-            return
-        }
-        let other = w.players[k].guid
-        let their = w.players[k].sid
-        w.send(their, chat_packet(7, language, guid, other, text))
-        w.send(sid, chat_packet(9, language, other, other, text))
+        if language == ADDON && to == w.players[i].c.name && (try std.text.split_once(text, "\t")) is .Ok(p) { w.report("addon", guid, [.Text(p.before.clone()), .Text(p.after.clone())]) }
+        if !text.is_empty() && text.len() <= 255 { w.whisper(i, language, to, text, data) }
         return
     }
     if kind == 17 {
         let name = r.text()?
         let text = r.text()?
-        if !text.is_empty() && text.len() <= 255 { w.channel_line(i, language, name, text) }
+        if !text.is_empty() && text.len() <= 255 { w.channel_line(i, language, name, text, data) }
         return
     }
     // To the party; its leader's words look different.
@@ -763,15 +779,23 @@ pub fn World.chat(mut w: World, i: u64, mut r: wire.Reader, data: content.Conten
         let text = r.text()?
         if text.is_empty() || text.len() > 255 || w.raid_chat(i, kind, language, text) || kind != 2 && kind != 51 { return }
         let leads = if w.group_of(guid) is .Some(n) { w.groups[n].leader == guid } else { false }
-        if w.to_party(i, chat_packet(if leads { 51 } else { 2 }, language, guid, guid, text), true) { w.report("party_chat", guid, [.Text(text.clone())]) }
+        if w.to_party(i, chat_packet_as(if leads { 51 } else { 2 }, language, guid, guid, text, w.tag_of(i)), true) { w.report("party_chat", guid, [.Text(text.clone())]) }
         return
     }
+    if kind == 44 || kind == 45 {
+        let text = r.text()?
+        let .Some(n) = w.group_of(guid) else { return }
+        if text.is_empty() || text.len() > 255 || w.groups[n].field == 0 { return }
+        w.to_group(n, chat_packet_as(if w.groups[n].leader == guid { 45 } else { 44 }, language, guid, guid, text, w.tag_of(i)), false)
+        return
+    }
+    if kind == 4 || kind == 5 { let text = r.text()?; let _ = w.guild_chat(i, kind, language, text); return }
     let reach = match kind { 1 | 10 => SAY, 6 => YELL, _ => return }
     let text = r.text()?
     if text.is_empty() || text.len() > 255 { return }
     if kind == 1 && w.command(i, text, data) { return }
     w.report("chat", guid, [.Text(text.clone())])
-    let p = chat_packet(kind.to_u8(), language, guid, guid, text)
+    let p = chat_packet_as(kind.to_u8(), language, guid, guid, text, w.tag_of(i))
     let x = w.players[i].move_.x
     let y = w.players[i].move_.y
     let map = w.players[i].c.map
@@ -799,17 +823,6 @@ pub fn World.text_emote(mut w: World, i: u64, data: content.Content, mut r: wire
     p.u64(guid); p.u32(emote); p.u32(number); p.u32(name.len().to_u32() + 1); p.text(name)
     w.around(guid, p, true)
     if w.by_guid.lookup(at) is .Some(k) && w.players[i].seen.contains(at) { w.hear(k, EMOTED_AT, guid, emote, 0, 0, data) }
-}
-
-pub fn World.who_list(mut w: World, sid: u64) {
-    let p = wire.Packet.new(SMSG_WHO)
-    let n = std.num.min(w.players.len(), 49)
-    p.u32(n.to_u32()); p.u32(w.players.len().to_u32())
-    for k in 0..n {
-        let c = w.players[k].c
-        p.text(c.name); p.text(""); p.u32(c.level); p.u32(c.class); p.u32(c.race); p.u8(c.gender.to_u8()); p.u32(c.zone)
-    }
-    w.send(sid, p)
 }
 
 pub fn World.name_answer(mut w: World, sid: u64, guid: u64) {
@@ -862,6 +875,8 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
     w.tend_boats(data)
     w.tend_copies(data)
     w.tend_rolls(data)
+    w.tend_duels(data)
+    w.tend_war(data)
     for sid in leaving {
         w.leave(sid)
         w.send(sid, wire.Packet.new(SMSG_LOGOUT_COMPLETE))

@@ -1,0 +1,109 @@
+/// Arenas and battlegrounds: who may enter them, how many, from where they start, and who takes
+/// players in.
+///
+/// Meanings follow AzerothCore's `BattlegroundMgr.cpp`, `DBCStructure.h` and `DBCStores.cpp`
+/// (GPL-2.0-or-later).
+namespace content
+
+pub struct Field {
+    pub id: u32
+    pub map: u32
+    pub arena: bool
+    pub name: str
+    /// How many a side needs to begin, and how many it holds.
+    pub least: u32
+    pub most: u32
+    pub min_level: u32
+    pub max_level: u32
+    /// Where the Alliance and the Horde begin; in an arena, gold and green.
+    pub starts: [Place; 2]
+    /// How far from there one may stray before it begins, or zero for as far as one gets.
+    pub strays: f32
+    /// How often it comes up against the others.
+    pub weight: u32
+    /// For one that stands for others, their maps.
+    pub maps: Vec<u32>
+    /// The largest group that may join as one.
+    pub group: u32
+}
+
+/// The levels that play a map together.
+@derive(Copy)
+pub struct Bracket { pub map: u32, pub id: u32, pub low: u32, pub high: u32 }
+
+pub struct Battles {
+    pub fields: Map<u32, Field> = []
+    pub brackets: Vec<Bracket> = []
+    /// Which field each battlemaster takes players to.
+    pub masters: Map<u32, u32> = []
+    /// Graveyards by number, for fields' own.
+    pub graves: Map<u32, Place> = []
+    /// What is called out on fields, by the text's number.
+    pub calls: Map<u32, str> = []
+    /// Events that are a field's call to arms, a bit for each field.
+    pub calls_to_arms: Map<u32, u32> = []
+}
+
+pub const ALL_ARENAS: u32 = 6
+pub const ANY_FIELD: u32 = 32
+
+/// The field that is played on a map.
+pub fn Battles.on(b: Battles, map: u32) -> Option<Field> {
+    for f in b.fields.values_view() { if f.map == map && f.maps.len() < 2 { return .Some(f.clone()) } }
+    .None
+}
+pub fn Battles.is_field(b: Battles, map: u32) -> bool { b.fields.values_view().any { f => f.map == map } }
+
+/// The bracket of a level on a field, or none when it is too low or too high for it.
+pub fn Battles.bracket(b: Battles, f: Field, level: u32) -> Option<Bracket> {
+    if level < f.min_level || level > f.max_level { return .None }
+    // Past the last bracket's end counts as in it.
+    let best: Option<Bracket> = .None
+    for x in b.brackets { if x.map == f.map && level >= x.low { if best is .Some(y) && y.low > x.low { continue }; best = .Some(x) } }
+    if best is .Some(x) && level > x.high && level < 80 { return .None }
+    best
+}
+
+/// Where the texts are that are called out on fields.
+priv const CALLED_OUT: [(u32, u32); 12] = [(9801, 9809), (10014, 10016), (10199, 10291), (10596, 10600), (10633, 10640), (15739, 15742), (17819, 17838), (18193, 18196), (18359, 18384), (23210, 23211), (28944, 29449), (35377, 35414)]
+priv fn is_called(id: u32) -> bool { for c in CALLED_OUT { if id >= c.0 && id <= c.1 { return true } }; false }
+
+pub fn load_battles(content: str, dbc: str) -> Battles needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let d = Dir { content: content.clone(), dbc: dbc.clone() }
+    let b = Battles {}
+    let r = d.rows("game_graveyard")?
+    let c = (r.col("ID")?, r.col("Map")?, r.col("x")?, r.col("y")?, r.col("z")?)
+    while r.next() { b.graves.insert(r.u32(c.0), Place { map: r.u32(c.1), x: r.f32(c.2), y: r.f32(c.3), z: r.f32(c.4), o: 0.0 }) }
+    let t = d.table("PvpDifficulty")?
+    for i in 0..t.rows { b.brackets.push(Bracket { map: t.u32(i, 1), id: t.u32(i, 2), low: t.u32(i, 3), high: t.u32(i, 4) }) }
+    let t = d.table("BattlemasterList")?
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..t.rows { at.insert(t.u32(i, 0), i) }
+    let r = d.rows("battleground_template")?
+    let c: Vec<u64> = []
+    for n in ["ID", "MinPlayersPerTeam", "MaxPlayersPerTeam", "MinLvl", "MaxLvl", "AllianceStartLoc", "AllianceStartO", "HordeStartLoc", "HordeStartO", "StartMaxDist", "Weight"] { c.push(r.col(n)?) }
+    while r.next() {
+        let id = r.u32(c[0])
+        let .Some(i) = at.lookup(id) else { continue }
+        let nowhere = Place { map: t.u32(i, 1), x: 0.0, y: 0.0, z: 0.0, o: 0.0 }
+        let a = b.graves.lookup(r.u32(c[5])) ?? nowhere
+        let h = b.graves.lookup(r.u32(c[7])) ?? nowhere
+        a.o = r.f32(c[6]); h.o = r.f32(c[8])
+        let maps: Vec<u32> = []
+        for k in 1..9u64 { if t.u32(i, k) < 0x8000_0000 { maps.push(t.u32(i, k)) } }
+        b.fields.insert(id, Field {
+            id: id, map: t.u32(i, 1), arena: t.u32(i, 9) == 4, name: t.text(i, 11), least: r.u32(c[1]), most: r.u32(c[2]), min_level: r.u32(c[3]), max_level: r.u32(c[4])
+            starts: [a, h], strays: r.f32(c[9]), weight: r.u32(c[10]), maps: maps, group: t.u32(i, 28)
+        })
+    }
+    let r = d.rows("battlemaster_entry")?
+    let c = (r.col("entry")?, r.col("bg_template")?)
+    while r.next() { b.masters.insert(r.u32(c.0), r.u32(c.1)) }
+    let r = d.rows("game_event_battleground_holiday")?
+    let c = (r.col("eventEntry")?, r.col("bgflag")?)
+    while r.next() { b.calls_to_arms.insert(r.u32(c.0), r.u32(c.1)) }
+    let r = d.rows("broadcast_text")?
+    let c = (r.col("ID")?, r.col("MaleText")?, r.col("FemaleText")?)
+    while r.next() { if is_called(r.u32(c.0)) { let a = r.text(c.1); b.calls.insert(r.u32(c.0), if a.is_empty() { r.text(c.2) } else { a }) } }
+    b
+}

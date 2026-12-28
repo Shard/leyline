@@ -1,0 +1,291 @@
+/// The war between the two sides: ground that puts one in it, ground where anyone fights anyone and
+/// ground where nobody does, the guards who mind it, and honor.
+///
+/// Ported from AzerothCore's `Player.cpp`, `PlayerUpdates.cpp`, `PlayerMisc.cpp`, `KillRewarder.cpp`,
+/// `Unit.cpp`, `Creature.cpp`, `GuardAI.cpp`, `SpellEffects.cpp` and `MiscHandler.cpp` (GPL-2.0-or-later).
+/// Not ported: battlegrounds and Wintergrasp with their spirit healers' waits, arena points earned, and
+/// tokens for kills. Kills that cost honor went out of the game before this version of it.
+///
+/// `duels.blood` has the flag itself and the blows between players.
+namespace game
+
+priv const SMSG_ZONE_UNDER_ATTACK: u16 = 0x254
+priv const SMSG_PVP_CREDIT: u16 = 0x28C
+priv const MSG_INSPECT_HONOR_STATS: u16 = 0x2D6
+priv const CMSG_HEARTH_AND_RESURRECT: u16 = 0x49C
+
+priv const PF_KILLS: u64 = 1225
+priv const PF_TODAY: u64 = 1226
+priv const PF_YESTERDAY: u64 = 1227
+priv const PF_LIFETIME: u64 = 1228
+priv const PF_HONOR: u64 = 1277
+priv const PF_ARENA: u64 = 1278
+priv const MOST_HONOR: u32 = 75_000
+priv const DAY_S: u64 = 86_400
+
+/// Kinds of ground: the few pits where all fight all, the great cities, Wintergrasp, and where one may
+/// go home as a ghost.
+priv const PIT: u32 = 0x80
+priv const CAPITAL: u32 = 0x100
+priv const WINTERGRASP: u32 = 0x100_0000
+priv const HEARTH_GROUND: u32 = 0x800_0000
+/// Whose a zone is.
+priv const OF_ALLIANCE: u32 = 2
+priv const OF_HORDE: u32 = 4
+/// In the second byte of `U_BYTES_2`, beside `FLAGGED`.
+priv const FOR_ALL: u32 = 0x400
+priv const AT_PEACE: u32 = 0x800
+priv const FOR_ALL_MS: u64 = 30_000
+/// How long guards remember one who attacked a player, and how far off they see it.
+priv const CONTESTED_MS: u64 = 30_000
+priv const GUARD_REACH: f32 = 45.0
+/// Quests that put one in the war.
+priv const WAR_QUEST: u32 = 0x2000
+priv const GUARD_KIND: u32 = 0x8000
+/// Whoever just came is worth no honor for a while.
+priv const HONORLESS: u32 = 2479
+priv const AURA_NO_CREDIT: u32 = 159
+priv const AURA_MORE_HONOR: u32 = 281
+priv const LEADER_RANK: u32 = 19
+pub const EFFECT_HONOR: u32 = 45
+priv const NO_HONOR_LEFT: u8 = 69
+priv const NO_ARENA_LEFT: u8 = 70
+priv const RATED_TOO_LOW: u8 = 80
+
+/// What a character has won in the war. The days are those of the server's clock.
+@derive(Copy, std.Json)
+pub struct Honor {
+    pub points: u32 = 0
+    pub arena: u32 = 0
+    /// Kills and honor of the day it was last counted, and of the one before.
+    pub kills: u32 = 0
+    pub earned: u32 = 0
+    pub kills_before: u32 = 0
+    pub earned_before: u32 = 0
+    pub lifetime: u32 = 0
+    pub day: u64 = 0
+}
+
+/// Moves the counts on when another day has come.
+pub fn Honor.turn(mut h: Honor, day: u64) {
+    if day <= h.day { return }
+    if day == h.day + 1 { h.kills_before = h.kills; h.earned_before = h.earned } else { h.kills_before = 0; h.earned_before = 0 }
+    h.kills = 0; h.earned = 0; h.day = day
+}
+
+pub fn Player.show_honor(mut p: Player) {
+    let h = p.c.honor
+    p.set(PF_KILLS, h.kills & 0xFFFF | (h.kills_before & 0xFFFF) << 16)
+    p.set(PF_TODAY, h.earned); p.set(PF_YESTERDAY, h.earned_before); p.set(PF_LIFETIME, h.lifetime)
+    p.set(PF_HONOR, h.points); p.set(PF_ARENA, h.arena)
+}
+
+/// Adds honor. `from` is who fell for it and their rank, or zeros; without it nothing is said.
+pub fn World.give_honor(mut w: World, i: u64, n: u32, from: Option<(u64, u32)>) {
+    let me = w.players[i].guid
+    w.board_honor(me, n)
+    w.players[i].c.honor.turn(w.clock_s() / DAY_S)
+    if from is .Some(f) {
+        let p = wire.Packet.new(SMSG_PVP_CREDIT)
+        p.u32(n); p.u64(f.0); p.u32(f.1)
+        let sid = w.players[i].sid
+        w.send(sid, p)
+    }
+    let h = w.players[i].c.honor
+    h.points = std.num.min(h.points.saturating_add(n), std.num.max(MOST_HONOR, h.points))
+    h.earned = h.earned.saturating_add(n)
+    w.players[i].c.honor = h
+    w.players[i].show_honor()
+}
+
+/// What felling someone of level `victim` is worth to one of level `level`, before it is shared.
+pub fn kill_honor(level: u32, victim: u32) -> f32 {
+    let g = gray(level)
+    if victim <= g || level <= g { return 0.0 }
+    std.f32.ceil(1.55 * level.to_f32() * (victim - g).to_f32() / (level - g).to_f32())
+}
+
+/// Player `k` fell to player `i`: honor for them and whoever fought beside them.
+pub fn World.honor_kill(mut w: World, i: u64, k: u64, data: content.Content) {
+    let victim = w.players[k].guid
+    let at = w.players[k].at()
+    let level = w.players[k].c.level
+    let side = team_of(w.players[k], data)
+    let worthless = w.players[k].magic.auras.has(AURA_NO_CREDIT)
+    let who = [w.players[n].guid for n in w.sharers(i, w.players[k].c.map, at) if w.players[n].is_alive()]
+    let among = std.num.max(who.len(), 1).to_f32()
+    let killer = w.players[i].guid
+    for g in who {
+        let .Some(n) = w.player(g) else { continue }
+        // The quest counts it even when there is no honor in it.
+        let s = w.seeker(n, data)
+        if w.players[n].c.quests.slay(s, data.quests) is .Some(q) {
+            let sid = w.players[n].sid
+            w.send(sid, quest_add_player_kill(q.0, q.1, q.2))
+            w.players[n].show_quests()
+            w.players[n].givers_stale = true
+        }
+        let worth = kill_honor(w.players[n].c.level, level)
+        if worthless || worth <= 0.0 || team_of(w.players[n], data) == side { continue }
+        let more = 1.0 + w.players[n].magic.auras.most(AURA_MORE_HONOR).to_f32() / 100.0
+        w.players[n].c.honor.turn(w.clock_s() / DAY_S)
+        w.players[n].c.honor.kills += 1
+        w.players[n].c.honor.lifetime += 1
+        w.give_honor(n, (worth / among * more).to_u32(), .Some((victim, 0)))
+        w.report("honor_kill", g, [.Num(victim.to_f64())])
+    }
+    w.report("slain", victim, [.Num(killer.to_f64())])
+}
+
+/// A creature died to these players: its people hear of a guard's death, and a leader's is worth honor.
+pub fn World.war_kill(mut w: World, i: u64, k: u64, who: Vec<u64>, kind: content.Kind, data: content.Content) {
+    let c = w.creatures[k]
+    if kind.flags_extra & GUARD_KIND != 0 {
+        let p = wire.Packet.new(SMSG_ZONE_UNDER_ATTACK)
+        p.u32(w.ground.area(c.home.map, c.x, c.y))
+        let mine = team_of(w.players[i], data)
+        let sids = [q.sid for q in w.players if team_of(q, data) != mine]
+        for s in sids { w.send(s, p.clone()) }
+    }
+    if !kind.racial_leader { return }
+    let alive = [n for n in who if w.players[n].is_alive()]
+    for n in alive {
+        let more = 1.0 + w.players[n].magic.auras.most(AURA_MORE_HONOR).to_f32() / 100.0
+        w.give_honor(n, (100.0 / alive.len().to_f32() * more).to_u32(), .Some((c.guid, LEADER_RANK)))
+    }
+}
+
+/// A spell that gives honor: marks of honor and the like say it tenfold, small numbers grow with the level.
+pub fn World.spell_honor(mut w: World, i: u64, n: i32, item: bool) {
+    if n < 0 { return }
+    let level = w.players[i].c.level
+    let v = if item { n.to_u32() / 10 } else if n <= 50 { std.f32.ceil(n.to_f32() * level.to_f32() * 1.55).to_u32() } else { n.to_u32() }
+    w.give_honor(i, v, .Some((0, 0)))
+}
+
+/// Why something can't be paid for in honor and arena points, or nothing when it can.
+pub fn Player.short_of(p: Player, c: content.Cost) -> Option<u8> {
+    if c.honor > p.c.honor.points { return .Some(NO_HONOR_LEFT) }
+    if c.arena > p.c.honor.arena { return .Some(NO_ARENA_LEFT) }
+    // Nobody has a rating while there are no arenas.
+    if c.rating > 0 { return .Some(RATED_TOO_LOW) }
+    .None
+}
+pub fn Player.spend_honor(mut p: Player, c: content.Cost) {
+    p.c.honor.points -= std.num.min(c.honor, p.c.honor.points)
+    p.c.honor.arena -= std.num.min(c.arena, p.c.honor.arena)
+    p.show_honor()
+}
+/// Something went back to where it was bought.
+pub fn Player.regain_honor(mut p: Player, c: content.Cost) {
+    p.c.honor.points = std.num.min(p.c.honor.points.saturating_add(c.honor), std.num.max(MOST_HONOR, p.c.honor.points))
+    p.c.honor.arena = p.c.honor.arena.saturating_add(c.arena)
+    p.show_honor()
+}
+
+// ---- The ground
+
+/// Whether both are where all may fight all, and not in it together.
+pub fn World.in_pit(w: World, i: u64, k: u64) -> bool {
+    let a = w.players[i].fields[U_BYTES_2]
+    let b = w.players[k].fields[U_BYTES_2]
+    if a & b & FOR_ALL == 0 || (a | b) & AT_PEACE != 0 { return false }
+    let g = w.group_of(w.players[i].guid)
+    g.is_none() || g != w.group_of(w.players[k].guid)
+}
+
+/// Whether standing in a zone puts one in the war.
+priv fn World.is_hostile_ground(w: World, z: content.Area, side: u32) -> bool {
+    match z.team {
+        OF_ALLIANCE => side != 7 && (w.pvp || z.flags & CAPITAL != 0)
+        OF_HORDE => side != 1 && (w.pvp || z.flags & CAPITAL != 0)
+        0 => w.pvp || z.flags & WINTERGRASP != 0
+        _ => false
+    }
+}
+
+/// Once a second: what the ground does to one's flags, and whether guards saw what one did.
+pub fn World.mind_war(mut w: World, i: u64, area: u32, data: content.Content) {
+    if data.places.areas.lookup(area) is .Some(a) {
+        let zone = if a.zone != 0 { data.places.areas.lookup(a.zone) ?? a } else { a }
+        let hostile = w.is_hostile_ground(zone, team_of(w.players[i], data)) || w.players[i].c.quests.taken.any({ t => if data.quests.all.get_view(t.id) is .Some(q) { q.flags & WAR_QUEST != 0 } else { false } })
+        if hostile {
+            if w.players[i].flag_ms < NEVER_MS {
+                // The clock starts once they are out of there.
+                w.flag_until(i, w.now_ms + FLAG_MS)
+                w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] & ~PVP_TIMER)
+            }
+            if w.players[i].landed && data.spells.get(HONORLESS).is_some() { let c = Cast.of(HONORLESS, 0, Targets.none()); c.triggered = true; let _ = w.begin_cast(.One(i), move c, data) }
+        } else if w.players[i].in_war && w.players[i].flag_ms < NEVER_MS { w.flag_until(i, w.now_ms + FLAG_MS) }
+        w.players[i].in_war = hostile
+        w.players[i].landed = false
+
+        let peace = a.flags & SANCTUARY != 0
+        let b = w.players[i].fields[U_BYTES_2]
+        b = if peace { b | AT_PEACE } else { b & ~AT_PEACE }
+        // Leaving the pit in the middle of a fight doesn't end it at once.
+        let timed = w.players[i].flag_ms != 0 && w.players[i].flag_ms < NEVER_MS
+        if a.flags & PIT != 0 && !peace && zone.flags & CAPITAL == 0 { b |= FOR_ALL; w.players[i].pit_ms = 0 }
+        else if b & FOR_ALL != 0 {
+            if w.players[i].pit_ms == 0 { w.players[i].pit_ms = w.now_ms + FOR_ALL_MS }
+            if peace || !timed || w.now_ms >= w.players[i].pit_ms { b &= ~FOR_ALL; w.players[i].pit_ms = 0 }
+        }
+        w.players[i].set(U_BYTES_2, b)
+    }
+    if w.players[i].defied {
+        w.players[i].defied = false
+        if w.guard_sees(i, data) { w.players[i].contested_ms = CONTESTED_MS; w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] | CONTESTED) }
+    } else if w.players[i].contested_ms > 0 && w.players[i].fields[U_FLAGS] & IN_COMBAT == 0 {
+        w.players[i].contested_ms -= std.num.min(w.players[i].contested_ms, 1000)
+        if w.players[i].contested_ms == 0 { w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] & ~CONTESTED) }
+    }
+}
+
+/// Whether a guard who goes after those who attack players is near enough to have seen it.
+priv fn World.guard_sees(w: World, i: u64, data: content.Content) -> bool {
+    let at = w.players[i].at()
+    let map = w.players[i].c.map
+    let xs = (content.cell_index(at.x - GUARD_REACH), content.cell_index(at.x + GUARD_REACH))
+    let ys = (content.cell_index(at.y - GUARD_REACH), content.cell_index(at.y + GUARD_REACH))
+    for a in xs.0..xs.1 + 1 { for b in ys.0..ys.1 + 1 {
+        let .Some(list) = w.grid.get_view(content.cell_of(map, a, b)) else { continue }
+        for n32 in list {
+            let n = n32.to_u64()
+            let c = w.creatures[n]
+            if c.mode == .Dead || c.mode == .Gone || c.hidden || ground.apart(at, c.at()) > GUARD_REACH { continue }
+            if data.factions.lookup(c.faction) is .Some(f) && f.flags & AFTER_FIGHTERS != 0 && w.sees(.Beast(n), .One(i)) { return true }
+        }
+    } }
+    false
+}
+
+/// Whoever helps someone who is in the war is in it as well.
+pub fn World.side_with(mut w: World, i: u64, k: u64) {
+    if w.is_flagged(k) && w.players[i].flag_ms < NEVER_MS { w.flag_until(i, w.now_ms + FLAG_MS) }
+    if w.players[k].contested_ms > 0 { w.players[i].defied = true }
+}
+
+/// Messages about the war. False when it is about something else.
+pub fn World.handle_war(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let sid = w.players[i].sid
+    match op {
+        MSG_INSPECT_HONOR_STATS => {
+            let g = r.u64()?
+            let .Some(k) = w.may_inspect(i, g, data) else { return true }
+            w.players[k].c.honor.turn(w.clock_s() / DAY_S)
+            w.players[k].show_honor()
+            let h = w.players[k].c.honor
+            let p = wire.Packet.new(MSG_INSPECT_HONOR_STATS)
+            p.u64(g); p.u8((h.points & 255).to_u8()); p.u32(w.players[k].fields[PF_KILLS]); p.u32(h.earned); p.u32(h.earned_before); p.u32(h.lifetime)
+            w.send(sid, p)
+        }
+        // Only battlegrounds have spirit healers who raise all around them at once.
+        CMSG_HEARTH_AND_RESURRECT => if w.area_flags(i, data) & HEARTH_GROUND != 0 {
+            if !w.players[i].is_alive() { w.revive(i, 1.0) }
+            let h = w.players[i].c.home_of(data)
+            w.move_to(i, h.0, data)
+        }
+        _ => return false
+    }
+    true
+}

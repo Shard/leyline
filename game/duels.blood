@@ -1,0 +1,287 @@
+/// Players against players: duels, and the flag of those who are out for a fight.
+///
+/// Ported from AzerothCore's `DuelHandler.cpp`, `SpellEffects.cpp`, `Player.cpp`, `PlayerMisc.cpp`,
+/// `PlayerUpdates.cpp`, `MiscHandler.cpp` and `Unit.cpp` (GPL-2.0-or-later). Not ported: mounted
+/// duels. `war.blood` has honor, and what the ground does to the flag.
+namespace game
+
+priv const SMSG_DUEL_REQUESTED: u16 = 0x167
+priv const SMSG_DUEL_OUTOFBOUNDS: u16 = 0x168
+priv const SMSG_DUEL_INBOUNDS: u16 = 0x169
+priv const SMSG_DUEL_COMPLETE: u16 = 0x16A
+priv const SMSG_DUEL_WINNER: u16 = 0x16B
+priv const CMSG_DUEL_ACCEPTED: u16 = 0x16C
+priv const CMSG_DUEL_CANCELLED: u16 = 0x16D
+priv const CMSG_TOGGLE_PVP: u16 = 0x253
+priv const SMSG_DUEL_COUNTDOWN: u16 = 0x2B7
+pub const EFFECT_DUEL: u32 = 83
+priv const BEG: u32 = 7267
+priv const TRIUMPH: u32 = 52852
+/// Which areas allow duels, and which allow no fighting between players at all.
+priv const ALLOWS_DUELS: u32 = 0x40
+priv const SANCTUARY: u32 = 0x800
+priv const P_DUEL_ARBITER: u64 = 148
+priv const P_DUEL_TEAM: u64 = 156
+/// The sign of one who may be attacked by the other side.
+priv const FLAGGED: u32 = 0x100
+priv const IN_PVP: u32 = 0x200
+priv const PVP_TIMER: u32 = 0x4_0000
+priv const FLAG_MS: u64 = 300_000
+/// A fight with a player is over this long after the last blow.
+priv const FOUGHT_MS: u64 = 5500
+/// Low ids of duel flags; spawns stay below them, and copies of dungeons above.
+priv const FLAG_IDS: u32 = 0x70_0000
+
+pub struct Duel {
+    /// Who asked, and who was asked.
+    pub a: u64
+    pub b: u64
+    pub map: u32
+    pub flag: content.Thing
+    /// When it starts or did, or zero until the other agrees.
+    pub start_ms: u64
+    pub begun: bool
+    /// When each has been away from the flag for too long.
+    pub out: [u64; 2]
+}
+
+pub fn World.duel_of(w: World, guid: u64) -> Option<u64> { w.duels.find_index { d => d.a == guid || d.b == guid } }
+
+/// Whether two are fighting a duel with each other now.
+pub fn World.dueling(w: World, a: u64, b: u64) -> bool { w.duels.any { d => d.begun && (d.a == a && d.b == b || d.a == b && d.b == a) } }
+
+/// Whether one player may harm another.
+pub fn World.foes(w: World, i: u64, k: u64, data: content.Content) -> bool {
+    if i == k || w.players[k].away || w.players[k].ride.is_some() || !w.players[k].is_alive() || w.players[i].c.map != w.players[k].c.map { return false }
+    if w.duels.len() > 0 && w.dueling(w.players[i].guid, w.players[k].guid) { return true }
+    if w.allied(i, k) is .Some(same) { return !same && w.battle_is_on(i) }
+    if (!w.is_flagged(k) || team_of(w.players[i], data) == team_of(w.players[k], data)) && !w.in_pit(i, k) { return false }
+    !w.in_sanctuary(i, data) && !w.in_sanctuary(k, data)
+}
+pub fn World.is_flagged(w: World, i: u64) -> bool { w.players[i].fields[U_BYTES_2] & FLAGGED != 0 }
+
+pub fn World.area_flags(w: World, i: u64, data: content.Content) -> u32 {
+    let m = w.players[i].move_
+    if data.places.areas.lookup(w.ground.area(w.players[i].c.map, m.x, m.y)) is .Some(a) { a.flags } else { 0 }
+}
+priv fn World.in_sanctuary(w: World, i: u64, data: content.Content) -> bool { w.area_flags(i, data) & SANCTUARY != 0 }
+
+// ---- Blows
+
+/// One player did something hostile to another: both are in a fight, and whoever wronged one of the other
+/// side can be attacked for it.
+pub fn World.defy(mut w: World, i: u64, k: u64) {
+    for n in [i, k] { w.players[n].fought_ms = w.now_ms + FOUGHT_MS; w.set_fighting(n, true) }
+    if w.dueling(w.players[i].guid, w.players[k].guid) { return }
+    if w.allied(i, k).is_some() { return }
+    w.players[i].defied = true
+    if w.players[i].flag_ms < NEVER_MS { w.flag_until(i, w.now_ms + FLAG_MS) }
+}
+
+/// Damage to a player from whoever dealt it. A duel ends before it kills.
+pub fn World.hurt_player_by(mut w: World, i: u64, by: u64, damage: u32, data: content.Content) {
+    let me = w.players[i].guid
+    if by != me && w.player(by) is .Some(k) { w.defy(k, i) }
+    let health = w.players[i].fields[U_HEALTH]
+    if damage + 1 >= health && health > 0 && w.dueling(me, by) {
+        w.hurt_player(i, health - 1)
+        w.end_duel(me, false, false, data)
+        return
+    }
+    if w.war.matches.len() > 0 { w.count_harm(i, by, damage) }
+    if damage >= health && by != me && w.player(by).is_some() { w.players[i].killed_by_player = true }
+    let lived = w.players[i].is_alive()
+    w.hurt_player(i, damage)
+    if lived && !w.players[i].is_alive() && by != me && w.player(by) is .Some(k) { w.honor_kill(k, i, data) }
+}
+
+/// The player's weapon swings at another player.
+pub fn World.strike_player(mut w: World, i: u64, k: u64, data: content.Content) {
+    let guid = w.players[k].guid
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    if !w.foes(i, k, data) { w.stop_attack(i, guid); return }
+    let m = w.players[i].move_
+    let t = w.players[k].move_
+    let far = ground.apart(w.players[i].at(), w.players[k].at()) >= melee(1.5) + 1.0
+    if far || !is_ahead(m.x, m.y, m.o, t.x, t.y, 1.0471976) {
+        w.players[i].swing_ms = w.now_ms + 100
+        if w.now_ms >= w.players[i].told_ms {
+            w.players[i].told_ms = w.now_ms + 2000
+            w.send(sid, wire.Packet.new(if far { SMSG_ATTACKSWING_NOTINRANGE } else { SMSG_ATTACKSWING_BADFACING }))
+        }
+        return
+    }
+    let f = w.players[i].fighter(data)
+    w.players[i].swing_ms = w.now_ms + f.swing_ms.to_u64()
+    w.players[i].told_ms = 0
+    w.wear(.One(i), BY_STRIKING, 0, data)
+    if w.players[i].magic.next is .Some(n) {
+        let cast = n.clone()
+        w.players[i].magic.next = .None
+        if cast.targets.thing == guid { w.finish_cast(.One(i), move cast, data); return }
+    }
+    let blow = swing(f, w.players[k].fighter(data), is_ahead(t.x, t.y, t.o, m.x, m.y, 1.5707964), mut w.rng)
+    let health = w.players[k].fields[U_HEALTH]
+    let kept = 0u32
+    if blow.damage > 0 { let s = w.soak(.One(k), w.lessened(.One(k), blow.damage), 1, data); blow.damage = s.left; kept = s.absorbed }
+    w.around(me, swing_packet(me, guid, blow, health, kept), true)
+    if w.players[i].stats.power == 1 && blow.damage > 0 {
+        let more = rage(w.players[i].c.level, blow.damage, true, f.swing_ms, blow.outcome == .Crit)
+        w.players[i].set_power(w.players[i].power() + more)
+    }
+    if blow.damage > 0 { w.shaken(.One(k), blow.damage, 0, true, data) }
+    w.hurt_player_by(k, me, blow.damage, data)
+    if blow.outcome is .Miss | .Dodge | .Parry { return }
+    if w.foes(k, i, data) { w.thorns(.One(k), .One(i), data) }
+    if w.foes(i, k, data) { w.answer(.One(i), .One(k), 0x40_0004, blow.outcome == .Crit, .None, data) }
+    if w.foes(k, i, data) { w.answer(.One(k), .One(i), 0x8 | if blow.damage > 0 { 0x10_0000 } else { 0 }, blow.outcome == .Crit, .None, data) }
+}
+
+// ---- Duels
+
+/// The spell that asks for a duel plants a flag between the two.
+pub fn World.challenge(mut w: World, i: u64, k: u64, kind: u32, data: content.Content) {
+    let me = w.players[i].guid
+    let other = w.players[k].guid
+    if i == k || w.duel_of(me).is_some() || w.duel_of(other).is_some() || w.players[i].c.map != w.players[k].c.map { return }
+    for n in [i, k] {
+        let f = w.area_flags(n, data)
+        // Where the ground isn't known there is nothing against it.
+        if f != 0 && f & ALLOWS_DUELS == 0 { let sid = w.players[i].sid; w.tell(sid, "Dueling isn't allowed here."); return }
+    }
+    let a = w.players[i].at()
+    let b = w.players[k].at()
+    w.next_duel = (w.next_duel + 1) & 0xFFFF
+    let place = content.Place { map: w.players[i].c.map, x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, z: a.z, o: w.players[i].move_.o }
+    let flag = content.Thing { id: FLAG_IDS | w.next_duel, kind: kind, place: place, turn: 0, respawn_s: 0, progress: 100, state: 1 }
+    let guid = thing_guid(flag)
+    w.duels.push(Duel { a: me, b: other, map: place.map, flag: flag, start_ms: 0, begun: false, out: [0, 0] })
+    let p = wire.Packet.new(SMSG_DUEL_REQUESTED)
+    p.u64(guid); p.u64(me)
+    for n in [i, k] {
+        w.players[n].set_id(P_DUEL_ARBITER, guid)
+        w.players[n].look_at_ms = 0
+        let sid = w.players[n].sid
+        w.look(data, n)
+        w.send(sid, p.clone())
+    }
+}
+
+/// The flags of duels near a place, for `World.look`.
+pub fn World.look_at_flags(w: World, data: content.Content, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates) {
+    for d in w.duels {
+        if d.map != map || !near(x, y, d.flag.place.x, d.flag.place.y, SIGHT) { continue }
+        let guid = thing_guid(d.flag)
+        let _ = now.insert(guid)
+        if !seen.contains(guid) && data.things.kinds.get_view(d.flag.kind) is .Some(k) { u.create_thing(d.flag, k, 1, k.flags, 0, w.now_ms, 0) }
+    }
+}
+
+/// A duel is over: `loser` lost it, or ran away, or it never came to a fight.
+priv fn World.end_duel(mut w: World, loser: u64, fled: bool, called_off: bool, data: content.Content) {
+    let .Some(n) = w.duel_of(loser) else { return }
+    let .Ok(d) = try w.duels.remove(n) else { return }
+    let winner = if d.a == loser { d.b } else { d.a }
+    let p = wire.Packet.new(SMSG_DUEL_COMPLETE)
+    p.u8(if called_off { 0 } else { 1 })
+    for g in [loser, winner] {
+        let .Some(i) = w.player(g) else { continue }
+        let sid = w.players[i].sid
+        w.send(sid, p.clone())
+        w.players[i].set_id(P_DUEL_ARBITER, 0)
+        w.players[i].set(P_DUEL_TEAM, 0)
+        w.players[i].look_at_ms = 0
+        if !d.begun { continue }
+        let other = if g == loser { winner } else { loser }
+        if w.players[i].attacking == other { w.stop_attack(i, other) }
+        if w.players[i].magic.cast is .Some(c) && c.targets.thing == other { w.break_cast(.One(i), INTERRUPTED, data) }
+        if w.players[i].magic.combo_on == other { w.set_combo(i, 0, 0) }
+        // What they did to each other goes with it.
+        let gone = w.players[i].magic.auras.take { x => !x.positive && x.caster == other }
+        w.lost_auras(.One(i), gone, data)
+        w.players[i].fought_ms = 0
+    }
+    if called_off { return }
+    let .Some(l) = w.player(loser) else { return }
+    let .Some(v) = w.player(winner) else { return }
+    let p = wire.Packet.new(SMSG_DUEL_WINNER)
+    p.u8(if fled { 1 } else { 0 }); p.text(w.players[v].c.name); p.text(w.players[l].c.name)
+    w.around(loser, p, true)
+    w.report("duel", winner, [.Text(w.players[v].c.name.clone()), .Text(w.players[l].c.name.clone())])
+    if !fled { w.perform(l, BEG, data) }
+    w.perform(v, TRIUMPH, data)
+}
+priv fn World.perform(mut w: World, i: u64, spell: u32, data: content.Content) {
+    let c = Cast.of(spell, 0, Targets.unit(w.players[i].guid))
+    c.triggered = true
+    let _ = w.begin_cast(.One(i), move c, data)
+}
+
+/// Follows duels: the countdown, who strays, and who is gone or dead.
+pub fn World.tend_duels(mut w: World, data: content.Content) {
+    if w.duels.is_empty() { return }
+    let over: Vec<(u64, bool)> = []
+    for n in 0..w.duels.len() {
+        let d = w.duels[n].clone()
+        let who = [w.player(d.a), w.player(d.b)]
+        let bad: Option<u64> = .None
+        for k in 0..2u64 {
+            let g = if k == 0 { d.a } else { d.b }
+            let .Some(i) = who[k] else { bad = .Some(g); continue }
+            if w.players[i].away || w.players[i].c.map != d.map || !w.players[i].is_alive() { bad = .Some(g); continue }
+            let m = w.players[i].move_
+            let far = near(m.x, m.y, d.flag.place.x, d.flag.place.y, if d.out[k] == 0 { 50.0 } else { 40.0 })
+            let sid = w.players[i].sid
+            if d.out[k] == 0 { if !far { w.duels[n].out[k] = w.now_ms + 10_000; w.send(sid, wire.Packet.new(SMSG_DUEL_OUTOFBOUNDS)) } }
+            else if far { w.duels[n].out[k] = 0; w.send(sid, wire.Packet.new(SMSG_DUEL_INBOUNDS)) }
+            else if w.now_ms >= d.out[k] { over.push((g, d.begun)) }
+        }
+        if bad is .Some(g) { over.push((g, false)); continue }
+        if d.start_ms != 0 && !d.begun && w.now_ms >= d.start_ms {
+            w.duels[n].begun = true
+            for k in 0..2u64 { if who[k] is .Some(i) { w.players[i].set(P_DUEL_TEAM, k.to_u32() + 1) } }
+        }
+    }
+    for x in over { w.end_duel(x.0, true, !x.1, data) }
+}
+
+// ---- The flag of war
+
+pub fn World.flag_until(mut w: World, i: u64, until: u64) {
+    w.players[i].flag_ms = until
+    let on = until > w.now_ms
+    w.players[i].set(U_BYTES_2, if on { w.players[i].fields[U_BYTES_2] | FLAGGED } else { w.players[i].fields[U_BYTES_2] & ~FLAGGED })
+    let f = w.players[i].fields[P_FLAGS] & ~(IN_PVP | PVP_TIMER)
+    w.players[i].set(P_FLAGS, if until >= NEVER_MS { f | IN_PVP } else if on { f | PVP_TIMER } else { f })
+}
+
+/// Lets the flag down in time. Whether a fight with a player still goes on.
+pub fn World.mind_flag(mut w: World, i: u64) -> bool {
+    if w.players[i].flag_ms != 0 && w.players[i].flag_ms <= w.now_ms { w.flag_until(i, 0) }
+    w.now_ms < w.players[i].fought_ms
+}
+
+/// Messages about duels and fighting players. False when it is about something else.
+pub fn World.handle_duels(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let me = w.players[i].guid
+    match op {
+        CMSG_DUEL_ACCEPTED => {
+            let flag = r.u64()?
+            let .Some(n) = w.duel_of(me) else { return true }
+            if w.duels[n].b != me || w.duels[n].start_ms != 0 || thing_guid(w.duels[n].flag) != flag { return true }
+            w.duels[n].start_ms = w.now_ms + 3000
+            let p = wire.Packet.new(SMSG_DUEL_COUNTDOWN)
+            p.u32(3000)
+            for g in [w.duels[n].a, me] { if w.player(g) is .Some(k) { let sid = w.players[k].sid; w.send(sid, p.clone()) } }
+        }
+        CMSG_DUEL_CANCELLED => if w.duel_of(me) is .Some(n) { let begun = w.duels[n].begun; w.end_duel(me, false, !begun, data) }
+        CMSG_TOGGLE_PVP => {
+            let on = if r.left() == 1 { r.u8()? != 0 } else { w.players[i].flag_ms < NEVER_MS }
+            // Taking it down takes a while.
+            if on { w.flag_until(i, NEVER_MS) } else if w.players[i].flag_ms != 0 { w.flag_until(i, w.now_ms + FLAG_MS) }
+        }
+        _ => return false
+    }
+    true
+}
