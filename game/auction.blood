@@ -1,0 +1,338 @@
+/// The auction house: putting things up, bidding, buying at once, looking for things, and the
+/// letters that follow.
+///
+/// Ported from AzerothCore's `AuctionHouseHandler.cpp`, `AuctionHouseMgr.cpp` and
+/// `AuctionHouseSearcher.cpp` (GPL-2.0-or-later). Not ported: searching by the names of random
+/// suffixes, a list of pending sales, and one house for both sides.
+namespace game
+
+priv const MSG_AUCTION_HELLO: u16 = 0x255
+priv const CMSG_AUCTION_SELL_ITEM: u16 = 0x256
+priv const CMSG_AUCTION_REMOVE_ITEM: u16 = 0x257
+priv const CMSG_AUCTION_LIST_ITEMS: u16 = 0x258
+priv const CMSG_AUCTION_LIST_OWNER_ITEMS: u16 = 0x259
+priv const CMSG_AUCTION_PLACE_BID: u16 = 0x25A
+priv const SMSG_AUCTION_COMMAND_RESULT: u16 = 0x25B
+priv const SMSG_AUCTION_LIST_RESULT: u16 = 0x25C
+priv const SMSG_AUCTION_OWNER_LIST_RESULT: u16 = 0x25D
+priv const SMSG_AUCTION_BIDDER_NOTIFICATION: u16 = 0x25E
+priv const SMSG_AUCTION_OWNER_NOTIFICATION: u16 = 0x25F
+priv const CMSG_AUCTION_LIST_BIDDER_ITEMS: u16 = 0x264
+priv const SMSG_AUCTION_BIDDER_LIST_RESULT: u16 = 0x265
+priv const CMSG_AUCTION_LIST_PENDING_SALES: u16 = 0x48F
+priv const SMSG_AUCTION_LIST_PENDING_SALES: u16 = 0x490
+priv const NPC_AUCTIONEER: u32 = 0x20_0000
+
+priv const SELL: u32 = 0
+priv const CANCEL: u32 = 1
+priv const BID: u32 = 2
+priv const FINE: u32 = 0
+priv const NOT_TAKEN: u32 = 2
+priv const TOO_DEAR: u32 = 3
+priv const NOT_THERE_ANY_MORE: u32 = 4
+priv const OWN_AUCTION: u32 = 10
+
+/// What a letter from the house tells of.
+priv const OUTBID: u32 = 0
+priv const WON: u32 = 1
+priv const SOLD_IT: u32 = 2
+priv const EXPIRED: u32 = 3
+priv const GONE_FOR_BIDDER: u32 = 4
+priv const TAKEN_BACK: u32 = 5
+priv const SALE_PENDING: u32 = 6
+
+priv const A_PAGE: u64 = 50
+/// A search for everything at once stops here, so that it fits in one message.
+priv const MOST_AT_ONCE: u64 = 400
+priv const TOP_MONEY: u32 = 2_147_483_646
+priv const ANY: u32 = 0xFFFF_FFFF
+
+@derive(std.Json)
+pub struct Auction {
+    pub id: u32
+    pub house: u32
+    pub item: Held
+    pub owner: u32
+    pub first: u32
+    pub buyout: u32
+    pub deposit: u32
+    pub ends_s: u64
+    pub bidder: u32 = 0
+    pub bid: u32 = 0
+}
+
+/// Puts kept auctions back, before anyone connects.
+pub fn World.restore_auctions(mut w: World, move all: Vec<Auction>) {
+    for a in all { w.next_auction = std.num.max(w.next_auction, a.id); w.next_item = std.num.max(w.next_item, a.item.id) }
+    w.auctions = move all
+}
+
+/// How much more the next bid must be.
+priv fn step_up(bid: u32) -> u32 { std.num.max(bid / 20, 1) }
+priv fn Auction.cut(a: Auction, data: content.Content) -> u32 { if data.trades.houses.lookup(a.house) is .Some(h) { (a.bid.to_u64() * h.cut.to_u64() / 100).to_u32() } else { 0 } }
+
+/// What putting something up costs, for so many hours.
+pub fn deposit_of(it: content.Item, count: u32, hours: u32, h: content.House) -> u32 {
+    let n = it.sell.to_u64() * count.to_u64() * h.deposit.to_u64() * 3 / 100 * (hours / 12).to_u64()
+    std.num.clamp(n, 100, TOP_MONEY.to_u64()).to_u32()
+}
+
+/// Which house an auctioneer belongs to: the Alliance's, the Horde's, or the neutral one.
+priv fn World.house_of(w: World, i: u64, guid: u64, data: content.Content) -> Option<u32> {
+    let .Some(g) = w.giver(i, guid, NPC_AUCTIONEER, data) else { return .None }
+    let .Some(k) = data.kinds.get_view(g.entry) else { return .None }
+    let .Some(f) = data.factions.lookup(k.faction) else { return .None }
+    .Some(if f.ours & 2 != 0 { 2 } else if f.ours & 4 != 0 { 6 } else { 7 })
+}
+
+pub fn World.open_house(mut w: World, i: u64, guid: u64, data: content.Content) {
+    let .Some(h) = w.house_of(i, guid, data) else { return }
+    let p = wire.Packet.new(MSG_AUCTION_HELLO)
+    p.u64(guid); p.u32(h); p.u8(1)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.house_says(mut w: World, i: u64, id: u32, about: u32, came: u32) {
+    let p = wire.Packet.new(SMSG_AUCTION_COMMAND_RESULT)
+    p.u32(id); p.u32(about); p.u32(came)
+    if came == FINE && about != SELL { p.u32(0) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- Letters
+
+/// A letter's title and body are numbers, which the client makes words of.
+priv fn World.house_writes(mut w: World, a: Auction, what: u32, to: u32, other: u32, money: u32, with_item: bool, delay_s: u64, data: content.Content) {
+    let l = Letter.from(FROM_HOUSE, a.house, "${a.item.entry}:0:$what:${a.id}:${a.item.count}")
+    let who = hex16(other)
+    let sold = what == WON || what == SOLD_IT || what == SALE_PENDING || what == OUTBID || what == GONE_FOR_BIDDER
+    let cut = if what == SOLD_IT || what == SALE_PENDING || what == OUTBID { a.cut(data) } else { 0 }
+    let later = if what == SALE_PENDING { w.mail_wait_s() } else { 0u64 }
+    let at = if what == SALE_PENDING { packed_time(w.clock_s() + later) } else { 0 }
+    l.body = "$who:${if sold { a.bid } else { 0 }}:${a.buyout}:${if what == WON { 0 } else { a.deposit }}:$cut:$later:$at"
+    l.money = money
+    l.marks = 0x4
+    if with_item { l.items = [a.item.clone()] }
+    w.post(to, move l, delay_s)
+}
+priv fn hex16(v: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    let digits: Vec<u8> = []
+    let n = v
+    loop { let d = (n % 16).to_u8(); digits.push(if d < 10 { '0' + d } else { 'a' + d - 10 }); n /= 16; if n == 0 { break } }
+    for _k in digits.len()..16 { b.push_byte(' ') }
+    for k in 0..digits.len() { b.push_byte(digits[digits.len() - 1 - k]) }
+    b.into_str_lossy()
+}
+
+/// The auction went to its bidder.
+priv fn World.settle(mut w: World, a: Auction, data: content.Content) {
+    w.house_writes(a, SALE_PENDING, a.owner, a.bidder, 0, false, 0, data)
+    let share = std.num.min(a.bid.to_u64() + a.deposit.to_u64() - std.num.min(a.cut(data).to_u64(), a.bid.to_u64()), TOP_MONEY.to_u64()).to_u32()
+    let wait = w.mail_wait_s()
+    w.house_writes(a, SOLD_IT, a.owner, a.bidder, share, false, wait, data)
+    w.tell_owner(a)
+    w.house_writes(a, WON, a.bidder, a.owner, 0, true, 0, data)
+    if w.player(a.bidder.to_u64()) is .Some(i) { w.tell_bidder(i, a, a.bidder, 0, 0) }
+}
+priv fn World.tell_owner(mut w: World, a: Auction) {
+    let .Some(i) = w.player(a.owner.to_u64()) else { return }
+    let p = wire.Packet.new(SMSG_AUCTION_OWNER_NOTIFICATION)
+    p.u32(a.id); p.u32(a.bid); p.u32(0); p.u64(0); p.u32(a.item.entry); p.u32(0); p.f32(0.0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.tell_bidder(mut w: World, i: u64, a: Auction, who: u32, sum: u32, more: u32) {
+    let p = wire.Packet.new(SMSG_AUCTION_BIDDER_NOTIFICATION)
+    p.u32(a.house); p.u32(a.id); p.u64(who.to_u64()); p.u32(sum); p.u32(more); p.u32(a.item.entry); p.u32(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Ends the auctions whose time has come.
+pub fn World.tend_auctions(mut w: World, data: content.Content) {
+    if w.auctions.is_empty() || w.now_ms < w.auctions_ms { return }
+    w.auctions_ms = w.now_ms + 10_000
+    let now = w.clock_s()
+    let over = [a.clone() for a in w.auctions if a.ends_s <= now]
+    if over.is_empty() { return }
+    w.auctions.retain { a => a.ends_s > now }
+    for a in over {
+        if a.bidder != 0 { w.settle(a, data) } else { w.tell_owner(a); w.house_writes(a, EXPIRED, a.owner, 0, 0, true, 0, data) }
+    }
+    w.unsaved = true
+}
+
+// ---- Selling and bidding
+
+priv fn World.put_up(mut w: World, i: u64, npc: u64, parts: Vec<(u64, u32)>, first: u32, buyout: u32, minutes: u32, data: content.Content) {
+    if first == 0 || parts.is_empty() || minutes != 720 && minutes != 1440 && minutes != 2880 { return }
+    let .Some(house) = w.house_of(i, npc, data) else { return }
+    let .Some(terms) = data.trades.houses.lookup(house) else { return }
+    if first > TOP_MONEY || buyout > TOP_MONEY || w.auctions.len() >= 50_000 { w.house_says(i, 0, SELL, NOT_TAKEN); return }
+    let entry = 0u32
+    let count = 0u64
+    let seen: Vec<u64> = []
+    let whole: Option<Held> = .None
+    for x in parts {
+        let .Some(n) = w.players[i].c.find_held(x.0) else { w.house_says(i, 0, SELL, NOT_THERE_ANY_MORE); return }
+        let h = w.players[i].c.items[n].clone()
+        if entry == 0 { entry = h.entry }
+        let conjured = if data.items.lookup(h.entry) is .Some(it) { it.flags & 2 != 0 } else { true }
+        if h.entry != entry || x.1 == 0 || h.count < x.1 || h.bound || conjured || !w.players[i].c.is_free(n) || is_banked(h.slot) || seen.contains(x.0) { w.house_says(i, 0, SELL, NOT_TAKEN); return }
+        seen.push(x.0)
+        count += x.1.to_u64()
+        if whole.is_none() { whole = .Some(h) }
+    }
+    let .Some(it) = data.items.lookup(entry) else { return }
+    let .Some(h) = whole else { return }
+    if count > std.num.max(it.stack, 1).to_u64() { w.house_says(i, 0, SELL, NOT_TAKEN); return }
+    let deposit = deposit_of(it, count.to_u32(), minutes / 60, terms)
+    if !w.pay(i, deposit) { w.house_says(i, 0, SELL, TOO_DEAR); return }
+    for x in parts { if w.players[i].c.find_held(x.0) is .Some(n) { w.players[i].c.items[n].count -= x.1 } }
+    w.players[i].c.items.retain { t => t.count > 0 }
+    // Of a stack that stays in part, what goes up is a thing of its own.
+    if w.players[i].c.items.any({ t => t.id == h.id }) { w.next_item += 1; h.id = w.next_item }
+    h.count = count.to_u32()
+    h.slot = NOWHERE
+    w.next_auction += 1
+    let id = w.next_auction
+    w.auctions.push(Auction { id: id, house: house, item: h, owner: w.players[i].c.id, first: first, buyout: buyout, deposit: deposit, ends_s: w.clock_s() + minutes.to_u64() * 60 })
+    w.unsaved = true
+    w.show_things(i, data)
+    w.house_says(i, id, SELL, FINE)
+}
+
+priv fn World.place_bid(mut w: World, i: u64, npc: u64, id: u32, price: u32, data: content.Content) {
+    let .Some(house) = w.house_of(i, npc, data) else { return }
+    if id == 0 || price == 0 { return }
+    let .Some(n) = w.auctions.find_index { a => a.id == id && a.house == house } else { w.house_says(i, 0, BID, NOT_THERE_ANY_MORE); return }
+    let a = w.auctions[n].clone()
+    let me = w.players[i].c.id
+    let own = a.owner == me || if w.characters.get_view(a.owner) is .Some(o) { o.account == w.players[i].c.account } else { false }
+    if own { w.house_says(i, 0, BID, OWN_AUCTION); return }
+    let buys = a.buyout != 0 && price >= a.buyout
+    let sum = if buys { a.buyout } else { price }
+    if price <= a.bid || price < a.first || !buys && a.bid > 0 && price.to_u64() < a.bid.to_u64() + step_up(a.bid).to_u64() { return }
+    if !w.pay(i, if a.bidder == me { sum - std.num.min(a.bid, sum) } else { sum }) { return }
+    if a.bidder != 0 && a.bidder != me {
+        w.house_writes(a, OUTBID, a.bidder, a.owner, a.bid, false, 0, data)
+        if w.player(a.bidder.to_u64()) is .Some(k) { w.tell_bidder(k, a, me, sum, step_up(a.bid)) }
+    }
+    a.bidder = me
+    a.bid = sum
+    w.unsaved = true
+    w.house_says(i, id, BID, FINE)
+    if buys { let _ = try w.auctions.remove(n); w.settle(a, data) } else { w.auctions[n] = a }
+}
+
+priv fn World.take_down(mut w: World, i: u64, npc: u64, id: u32, data: content.Content) {
+    let .Some(house) = w.house_of(i, npc, data) else { return }
+    let me = w.players[i].c.id
+    let .Some(n) = w.auctions.find_index { a => a.id == id && a.house == house && a.owner == me } else { w.house_says(i, 0, CANCEL, NOT_TAKEN); return }
+    let a = w.auctions[n].clone()
+    if a.bidder != 0 {
+        if !w.pay(i, a.cut(data)) { return }
+        w.house_writes(a, GONE_FOR_BIDDER, a.bidder, a.owner, a.bid, false, 0, data)
+    }
+    let _ = try w.auctions.remove(n)
+    w.house_writes(a, TAKEN_BACK, a.owner, 0, 0, true, 0, data)
+    w.unsaved = true
+    w.house_says(i, id, CANCEL, FINE)
+}
+
+// ---- Looking
+
+priv struct Search { from: u32, name: str, least: u32, most: u32, slot: u32, class: u32, subclass: u32, quality: u32, usable: bool, all: bool, order: Vec<(u8, bool)> }
+
+priv fn name_of(it: content.Item, data: content.Content) -> str { let r = data.item_row(it); r.text(r.col("name") ?? 0).ascii_lower_str() }
+
+priv fn Search.finds(s: Search, a: Auction, p: Player, data: content.Content) -> bool {
+    let .Some(it) = data.items.lookup(a.item.entry) else { return false }
+    if s.class != ANY && it.class.to_u32() != s.class || s.subclass != ANY && it.subclass.to_u32() != s.subclass { return false }
+    // Robes count as what is worn on the chest.
+    if s.slot != ANY && it.slot.to_u32() != s.slot && !(s.slot == 5 && it.slot == 20) { return false }
+    if s.quality != ANY && it.quality.to_u32() < s.quality || s.least != 0 && (it.level < s.least || s.most != 0 && it.level > s.most) { return false }
+    if s.usable && p.may_use(it, data) != 0 { return false }
+    s.name.is_empty() || name_of(it, data).contains(s.name)
+}
+
+/// What a list is sorted by: the client numbers its columns.
+priv fn sort_key(a: Auction, by: u8, data: content.Content) -> u64 {
+    let .Some(it) = data.items.lookup(a.item.entry) else { return 0 }
+    match by { 0 => it.level.to_u64(), 1 => it.quality.to_u64(), 2 | 6 | 10 => if a.buyout != 0 { a.buyout.to_u64() } else { 0xFFFF_FFFF }, 3 => a.ends_s, 8 => std.num.max(a.bid, a.first).to_u64(), 9 => a.item.count.to_u64(), _ => 0 }
+}
+
+priv fn World.search(mut w: World, i: u64, house: u32, s: Search, data: content.Content) {
+    let found: Vec<u64> = []
+    for n in 0..w.auctions.len() { if w.auctions[n].house == house && (s.all || s.finds(w.auctions[n], w.players[i], data)) { found.push(n) } }
+    if !s.all && found.len() > A_PAGE {
+        // The last column named weighs least; sorting keeps what was equal in place.
+        for k in 0..s.order.len() {
+            let by = s.order[s.order.len() - 1 - k]
+            if by.0 == 5 { found.sort_by_key { n => if data.items.lookup(w.auctions[n].item.entry) is .Some(it) { name_of(it, data) } else { "" } } } else { found.sort_by_key { n => sort_key(w.auctions[n], by.0, data) } }
+            if by.1 { found.reverse() }
+        }
+    }
+    let from = std.num.min(if s.all { 0 } else { s.from.to_u64() }, found.len())
+    let some = [w.auctions[n].clone() for n in found[from..std.num.min(from + if s.all { MOST_AT_ONCE } else { A_PAGE }, found.len())]]
+    let all = found.len().to_u32()
+    w.show_auctions(i, SMSG_AUCTION_LIST_RESULT, some, all, data)
+}
+
+priv fn World.show_auctions(mut w: World, i: u64, op: u16, list: Vec<Auction>, all: u32, data: content.Content) {
+    let now = w.clock_s()
+    let p = wire.Packet.new(op)
+    p.u32(list.len().to_u32())
+    for a in list {
+        p.u32(a.id); p.u32(a.item.entry)
+        for v in a.item.seven(data) { p.u32(v) }
+        p.u32(unsigned(a.item.random)); p.u32(a.item.seed); p.u32(a.item.count); p.u32(0); p.u32(0)
+        p.u64(a.owner.to_u64()); p.u32(a.first); p.u32(if a.bid > 0 { step_up(a.bid) } else { 0 }); p.u32(a.buyout)
+        p.u32(((a.ends_s - std.num.min(now, a.ends_s)) * 1000 & 0xFFFF_FFFF).to_u32()); p.u64(a.bidder.to_u64()); p.u32(a.bid)
+    }
+    // After how long it may ask again.
+    p.u32(all); p.u32(300)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Messages about auctions. False when it is about something else.
+pub fn World.handle_auction(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op == CMSG_AUCTION_LIST_PENDING_SALES { let p = wire.Packet.new(SMSG_AUCTION_LIST_PENDING_SALES); p.u32(0); let sid = w.players[i].sid; w.send(sid, p); return true }
+    if !(op >= MSG_AUCTION_HELLO && op <= CMSG_AUCTION_PLACE_BID || op == CMSG_AUCTION_LIST_BIDDER_ITEMS) { return false }
+    let npc = r.u64()?
+    let me = w.players[i].c.id
+    match op {
+        MSG_AUCTION_HELLO => w.open_house(i, npc, data)
+        CMSG_AUCTION_SELL_ITEM => {
+            let n = r.u32()?
+            if n > 160 { w.house_says(i, 0, SELL, NOT_TAKEN); return true }
+            let parts: Vec<(u64, u32)> = []
+            for _k in 0..n { let g = r.u64()?; parts.push((g, r.u32()?)) }
+            let first = r.u32()?
+            let buyout = r.u32()?
+            w.put_up(i, npc, parts, first, buyout, r.u32()?, data)
+        }
+        CMSG_AUCTION_PLACE_BID => { let id = r.u32()?; w.place_bid(i, npc, id, r.u32()?, data) }
+        CMSG_AUCTION_REMOVE_ITEM => { let id = r.u32()?; w.take_down(i, npc, id, data) }
+        CMSG_AUCTION_LIST_ITEMS => {
+            let s = Search { from: r.u32()?, name: r.text()?.ascii_lower_str(), least: r.u8()?.to_u32(), most: r.u8()?.to_u32(), slot: r.u32()?, class: r.u32()?, subclass: r.u32()?, quality: r.u32()?, usable: r.u8()? != 0, all: r.u8()? != 0, order: [] }
+            let n = r.u8()?
+            if n > 12 { return true }
+            for _k in 0..n { let by = r.u8()?; s.order.push((by, r.u8()? == 1)) }
+            if w.house_of(i, npc, data) is .Some(h) { w.search(i, h, s, data) }
+        }
+        _ => {
+            let .Some(h) = w.house_of(i, npc, data) else { return true }
+            let own = op == CMSG_AUCTION_LIST_OWNER_ITEMS
+            let some = [a.clone() for a in w.auctions if a.house == h && (if own { a.owner == me } else { a.bidder == me })]
+            some.truncate(MOST_AT_ONCE)
+            let n = some.len().to_u32()
+            w.show_auctions(i, if own { SMSG_AUCTION_OWNER_LIST_RESULT } else { SMSG_AUCTION_BIDDER_LIST_RESULT }, some, n, data)
+        }
+    }
+    true
+}
