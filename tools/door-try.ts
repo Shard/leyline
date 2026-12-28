@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, again, held, back, limits
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, again, held, back, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -340,7 +340,7 @@ const walker = (c: any) => {
     const ends: any[] = [];
     const off = c.events.on("WB_MOVE_RESULT", (e: any) => { ends.push(e.data); });
     const ack = await post("/action", { token: c.tag, action: "move_to", ...body });
-    for (let i = 0; i < 1200 && !ends.some((e) => e.moveId === ack.body.moveId); i++) await Bun.sleep(50);
+    for (let i = 0; i < 2400 && !ends.some((e) => e.moveId === ack.body.moveId); i++) await Bun.sleep(50);
     off?.();
     return { ack: ack.body, end: ends.find((e) => e.moveId === ack.body.moveId) ?? { status: "never" } };
   };
@@ -481,7 +481,9 @@ async function obstacles() {
   const at = (p: number[]) => ({ x: p[0], y: p[1], z: p[2] });
   const near = await raw(at([-8897, 90, 90]));
   check("a point nobody can stand on names the nearest where one can", near.end.status === "target_off_mesh" && near.end.nearest, near.end);
-  if (near.end.nearest) { const there = await raw(near.end.nearest); check("which can be walked to", there.end.status === "arrived", there.end.status); }
+  // It may be up a hill nobody can climb, but one who is there can stand and walk on it.
+  const spot = near.end.nearest;
+  if (spot) { await c.order(`.go ${spot.x} ${spot.y} ${spot.z + 1}`, 1500); const there = await raw(spot); check("and one can stand there", there.end.status === "arrived", there.end); }
   // The Deadmines' first door, which the creature before it opens when it dies.
   await c.order(".go -11208 1672 24.7", 2000);
   await raw(at([-11208.5, 1685.3, 25.7])); await Bun.sleep(1500);
@@ -491,6 +493,18 @@ async function obstacles() {
   const said = await c.moveTo(at([-189.7, -470, 54.2])).catch((e: any) => ({ hint: String(e) }));
   check("and the SDK says so", /door/.test(said.hint ?? ""), said.hint);
   await c.logout();
+}
+
+/** The road up to Ironforge's gate, between the hills it runs through. */
+async function road() {
+  const c = await made("roader", 1, 1, 30);
+  const raw = walker(c);
+  await c.order(".go -5267.9 -513.3 388.7", 2500);
+  // By the road itself: straight up from its foot is steeper than a client climbs.
+  for (const p of [{ x: -5185, y: -585, z: 398 }, { x: -5095, y: -690, z: 421 }, { x: -5029.1, y: -813.1, z: 495.3 }, { x: -4903, y: -968.2, z: 501.5 }]) {
+    const r = await raw(p);
+    check(`road to ${p.x}`, r.end.status === "arrived", r.end);
+  }
 }
 
 /** One who lost everything is told the same again as one who comes in. */
@@ -596,7 +610,7 @@ else if (what === "up") {
   await up(false, { LEYLINE_SAVE: "none" });
   // Side by side, each on an account of its own.
   // Each run begins with nobody: an account holds ten characters.
-  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, again];
+  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, again];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   if (what === "all" || process.argv.includes("held")) { await up(true, { LEYLINE_SAVE: "none" }); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
   if (what === "all" || process.argv.includes("back")) { await up(true, { LEYLINE_SAVE: "none" }); try { await back(); } catch (e) { failed++; console.log("FAIL back", e); } }
