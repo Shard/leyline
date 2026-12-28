@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, again, held, back, limits
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, shed, again, held, back, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -507,6 +507,17 @@ async function road() {
   }
 }
 
+/** Before a shed whose floor is a piece of the mesh of its own: from its opening the way leads on, not in for good. */
+async function shed() {
+  const c = await made("sheds", 1, 2, 5);
+  const raw = walker(c);
+  for (const y of [-244.8, -242.12729]) {
+    await c.order(`.go -8938.253 ${y} 79.33`, 2500);
+    const r = await raw({ x: -8850.29, y: -224.03, z: 81.7778 });
+    check(`on from the shed at ${y}`, r.end.status === "arrived", r.end);
+  }
+}
+
 /** One who lost everything is told the same again as one who comes in. */
 async function again() {
   const c = await made("again", 1, 8, 12);
@@ -610,7 +621,7 @@ else if (what === "up") {
   await up(false, { LEYLINE_SAVE: "none" });
   // Side by side, each on an account of its own.
   // Each run begins with nobody: an account holds ten characters.
-  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, again];
+  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, shed, again];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   if (what === "all" || process.argv.includes("held")) { await up(true, { LEYLINE_SAVE: "none" }); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
   if (what === "all" || process.argv.includes("back")) { await up(true, { LEYLINE_SAVE: "none" }); try { await back(); } catch (e) { failed++; console.log("FAIL back", e); } }
