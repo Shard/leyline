@@ -15,7 +15,7 @@ priv const LOGIN_DOOR: u64 = 1 << 40
 priv const WORLD_DOOR: u64 = 1 << 41
 priv const STOP: u64 = 1 << 42
 
-priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, mods: str, seasons: bool, seed: Option<u64> }
+priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, mods: str, seasons: bool, keeps: bool, seed: Option<u64> }
 
 priv fn setting(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? other.clone() }
 priv fn number(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -42,6 +42,8 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         mods: setting("LEYLINE_MODS", "mods.d")
         // Holidays and other events of the calendar.
         seasons: setting("LEYLINE_SEASONS", "1") != "0"
+        // "sqlite" keeps characters in the state folder's world.db; "none" forgets them with the process.
+        keeps: setting("LEYLINE_SAVE", "sqlite") != "none"
         // The same dice every time, for a run that is to be repeated.
         seed: number("LEYLINE_SEED")
     }
@@ -122,15 +124,20 @@ priv fn Host.read_mods(mut h: Host) needs { std.sys.Fs, std.sys.Stdio, script.Lu
     }
 }
 
-priv fn Host.save(mut h: Host) needs { std.sys.Fs, std.sys.Stdio, script.Lua } {
+/// Everything worth keeping, a row each.
+priv fn Host.rows(mut h: Host) -> Vec<store.Row> needs { script.Lua } {
+    let rows: Vec<store.Row> = []
+    for c in h.world.keep() { rows.push(store.Row { table: "characters", key: "${c.id}", body: std.json.encode(c) }) }
+    for a in h.world.auctions { rows.push(store.Row { table: "auctions", key: "${a.id}", body: std.json.encode(a) }) }
     for s in h.mods.save() { h.mod_states.insert(s.0.clone(), s.1.clone()) }
-    let kept: Vec<Kept> = []
-    for name in h.mod_states.keys() { if h.mod_states.get_cloned(name) is .Some(s) { kept.push(Kept { name: name.clone(), state: s }) } }
-    if !kept.is_empty() { try { std.sys.Fs.write_atomic("${h.set.state}/mods.json", std.json.encode(kept))? } catch { std.sys.IoError { path, .. } => say("could not save $path") } }
-    let all = h.world.keep()
-    // Even when empty, or what was sold would be there again.
-    if h.world.next_auction > 0 { try { std.sys.Fs.write_atomic("${h.set.state}/auctions.json", std.json.encode(h.world.auctions))? } catch { std.sys.IoError { path, .. } => say("could not save $path") } }
-    try { std.sys.Fs.write_atomic("${h.set.state}/characters.json", std.json.encode(all))? } catch { std.sys.IoError { path, .. } => say("could not save $path") }
+    // Also of mods that are not there now, which may come back.
+    for name in h.mod_states.keys() { if h.mod_states.get_cloned(name) is .Some(s) { rows.push(store.Row { table: "mods", key: name.clone(), body: std.json.encode(Kept { name: name.clone(), state: s }) }) } }
+    rows
+}
+
+priv fn Host.save(mut h: Host, mut kept: store.Store) needs { std.sys.Fs, std.sys.Stdio, script.Lua } {
+    let rows = h.rows()
+    if (try kept.save(rows)) is .Err(e) { say("could not save: $e; trying again in a while") }
 }
 
 priv fn watch(mut poll: std.sys.Poller, fd: i32, token: u64, new: bool, write: bool) -> bool needs { std.sys.Poll } {
@@ -189,7 +196,7 @@ priv fn Host.hang_up(mut h: Host, mut poll: std.sys.Poller, fd: i32, move c: Con
     match move c.talk {
         .World { gate, sid } => {
             let _ = h.sockets.remove(sid)
-            if !gate.account.is_empty() { h.world.disconnect(sid); h.save(); say("${gate.account} left") }
+            if !gate.account.is_empty() { h.world.disconnect(sid); h.save_at_ms = 0; say("${gate.account} left") }
         }
         .Login(_) => ()
     }
@@ -284,24 +291,27 @@ priv fn listen(address: str, port: u16) -> i32 needs { std.sys.Net } fails { std
     raw
 }
 
-priv fn load_characters(path: str) -> Vec<game.Character> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if !std.sys.Fs.exists(path)? { return [] }
-    std.json.decode<Vec<game.Character>>(std.sys.Fs.read_text(path)?)?
+/// What servers before this one kept in files of their own: a list, or nothing.
+priv fn old_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "[]" } }
+
+/// Takes in what was kept. The first time with a new file, that is what the old ones hold.
+priv fn Host.restore(mut h: Host, mut s: store.Store, new: bool) needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let characters: Vec<game.Character> = []
+    let auctions: Vec<game.Auction> = []
+    for t in s.read("characters")? { characters.push(std.json.decode<game.Character>(t)?) }
+    for t in s.read("auctions")? { auctions.push(std.json.decode<game.Auction>(t)?) }
+    for t in s.read("mods")? { let k = std.json.decode<Kept>(t)?; h.mod_states.insert(k.name.clone(), k.state.clone()) }
+    if new {
+        characters = std.json.decode<Vec<game.Character>>(old_text("${h.set.state}/characters.json")?)?
+        auctions = std.json.decode<Vec<game.Auction>>(old_text("${h.set.state}/auctions.json")?)?
+        for k in std.json.decode<Vec<Kept>>(old_text("${h.set.state}/mods.json")?)? { h.mod_states.insert(k.name.clone(), k.state.clone()) }
+        if !characters.is_empty() { say("leyline: carried over ${characters.len()} characters from characters.json") }
+    }
+    h.world.restore_characters(move characters)
+    h.world.restore_auctions(move auctions)
 }
 
-priv fn load_auctions(path: str) -> Vec<game.Auction> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if !std.sys.Fs.exists(path)? { return [] }
-    std.json.decode<Vec<game.Auction>>(std.sys.Fs.read_text(path)?)?
-}
-
-priv fn load_kept(path: str) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let m: Map<str, str> = Map.new()
-    if !std.sys.Fs.exists(path)? { return m }
-    for k in std.json.decode<Vec<Kept>>(std.sys.Fs.read_text(path)?)? { m.insert(k.name.clone(), k.state.clone()) }
-    m
-}
-
-priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno } {
+priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
     let began = std.sys.Clock.now()
     std.sys.Fs.make_dir_all(set.state)?
     let data = content.load(set.content, "${set.data}/dbc")?
@@ -309,13 +319,16 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     let seed = set.seed ?? std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
     let h = Host {
         set: set.clone(), data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
-        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: load_kept("${set.state}/mods.json")?, mods_at_ms: 0
+        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0
     }
     h.world.commands = set.commands
     h.world.keeps_seasons = set.seasons
     h.world.zone_s = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
-    h.world.restore_characters(load_characters("${set.state}/characters.json")?)
-    h.world.restore_auctions(load_auctions("${set.state}/auctions.json")?)
+    let file = "${set.state}/world.db"
+    let new = !std.sys.Fs.exists(file)?
+    let kept = if set.keeps { store.Store.open(file)? } else { store.Store.forgetful()? }
+    defer { store.Store.close(move kept) }
+    if set.keeps { h.restore(mut kept, new)? } else { say("leyline: keeps no characters (LEYLINE_SAVE=none)") }
     h.read_accounts()
     h.read_mods()
     let login = listen(set.listen, set.login_port)?
@@ -343,7 +356,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         let _ = std.sys.Poll.wait(mut poll, mut ready, wait)?
         for i in 0..ready.len() {
             let ev = ready[i]
-            if ev.token.raw == STOP { h.save(); let odd: Vec<(u16, u64)> = []
+            if ev.token.raw == STOP { h.save(mut kept); let odd: Vec<(u16, u64)> = []
     for op in h.world.unanswered.keys_view() { odd.push((op, h.world.unanswered.lookup(op) ?? 0)) }
     odd.sort_by_key { x => x.0 }
     for x in odd { say("leyline: clients sent message ${x.0} ${x.1} times, which nothing here answers") }
@@ -356,7 +369,9 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         h.mods.hear(mut h.world, h.data)
         for line in h.mods.said() { say(line) }
         h.deliver(mut poll)
-        if t >= h.save_at_ms { h.save_at_ms = t + SAVE_MS; if h.world.unsaved || !h.world.players.is_empty() { h.save() } }
+        // What a player would miss, such as a new character, waits a second at most.
+        if h.world.unsaved { h.save_at_ms = std.num.min(h.save_at_ms, t + 1000) }
+        if t >= h.save_at_ms { h.save_at_ms = t + SAVE_MS; if h.world.unsaved || !h.world.players.is_empty() { h.save(mut kept) } }
         continue
     }
 }
@@ -394,8 +409,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Cloc
         std.sys.IoError { path, kind } => { say("leyline: $path: $kind"); 1 }
         content.BadContent.Dbc => { say("leyline: a client table is damaged"); 1 }
         content.BadContent.NoColumn(name) => { say("leyline: the content has no column $name; run tools/content again"); 1 }
-        std.json.Bad { .. } => { say("leyline: ${set.state}/characters.json is damaged"); 1 }
+        std.json.Bad { .. } => { say("leyline: a character or auction kept in ${set.state} can't be read"); 1 }
         std.Malformed { .. } => { say("leyline: a setting or saved file is malformed"); 1 }
         std.os.Errno { .. } => { say("leyline: the system refused"); 1 }
+        e => { say("leyline: ${set.state}/world.db: $e"); 1 }
     }
 }
