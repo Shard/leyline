@@ -1,0 +1,131 @@
+namespace game
+
+/// A creature that always holds one green thing, near two warriors in a party.
+priv fn hoard() -> content.Content {
+    let c = plain(18.0)
+    c.items.insert(500, content.Item.plain(500, 2))
+    let k = content.Kind.plain(7, 2)
+    k.loot = 7
+    c.kinds.insert(7, k)
+    c.drops.push_entry(7, content.Drop { item: 500, table: 0, chance: 100.0, quest: false, group: 0, min: 1, max: 1 })
+    c
+}
+priv fn paired(c: content.Content) -> World {
+    let w = entered(c, 5)
+    joined(mut w, c)
+    w.receive(c, 1, 0x6E, named("Other"))
+    w.receive(c, 2, 0x72, body([0]))
+    w
+}
+priv fn felled(mut w: World, c: content.Content) -> u64 needs { nav.Ways } {
+    run(mut w, c, 6000)
+    let g = w.creatures[0].guid
+    w.receive(c, 1, CMSG_ATTACKSWING.to_u32(), id_of(g))
+    run(mut w, c, 60000)
+    assert w.creatures[0].mode == .Dead
+    g
+}
+priv fn vote_of(item: u64, vote: u8) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(item); b.push_u32_le(0); b.push_byte(vote); b.into_vec() }
+
+test "a better thing is rolled for, need goes before greed, and nobody takes it meanwhile" {
+    provide { nav.Ways.None } {
+        let c = hoard()
+        let w = paired(c)
+        let g = felled(mut w, c)
+        assert w.creatures[0].loot.lots.len() == 1 && w.creatures[0].loot.lots[0].held == ROLLED_FOR
+        // Either may look, whoever's turn it is, and that starts the roll.
+        w.receive(c, 1, CMSG_LOOT.to_u32(), id_of(g))
+        w.receive(c, 2, CMSG_LOOT.to_u32(), id_of(g))
+        assert w.rolls.len() == 1 && times_sent(w, 0x2A1) == 2 && w.players[0].looting == g && w.players[1].looting == g
+        w.receive(c, 1, CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [0])
+        assert w.players[0].c.count(500) == 0
+        let item = w.rolls[0].item
+        w.receive(c, 1, 0x2A0, vote_of(item, 2))
+        // One vote each.
+        w.receive(c, 1, 0x2A0, vote_of(item, 1))
+        assert w.rolls.len() == 1
+        w.receive(c, 2, 0x2A0, vote_of(item, 1))
+        assert w.rolls.is_empty() && times_sent(w, 0x29F) == 2
+        assert w.players[0].c.count(500) == 0 && w.players[1].c.count(500) == 1 && w.creatures[0].loot.lots[0].taken
+    }
+}
+
+test "when time is up those who said nothing pass, and what nobody wants is anyone's" {
+    provide { nav.Ways.None } {
+        let c = hoard()
+        let w = paired(c)
+        let g = felled(mut w, c)
+        w.receive(c, 1, CMSG_LOOT.to_u32(), id_of(g))
+        assert w.rolls.len() == 1
+        run(mut w, c, 61000)
+        assert w.rolls.is_empty() && times_sent(w, 0x29E) == 2 && w.creatures[0].mode == .Dead
+        w.receive(c, 2, CMSG_LOOT.to_u32(), id_of(g))
+        assert w.rolls.is_empty()
+        w.receive(c, 2, CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [0])
+        assert w.players[1].c.count(500) == 1
+    }
+}
+
+test "the master hands things out, and nobody else does" {
+    provide { nav.Ways.None } {
+        let c = hoard()
+        let w = paired(c)
+        w.receive(c, 1, 0x7A, body([2, 2, 0, 2]))
+        assert w.groups[0].method == BY_MASTER && w.groups[0].master == 2
+        let g = felled(mut w, c)
+        w.receive(c, 1, CMSG_LOOT.to_u32(), id_of(g))
+        w.receive(c, 2, CMSG_LOOT.to_u32(), id_of(g))
+        assert w.rolls.is_empty() && times_sent(w, 0x2A4) == 2
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(g); b.push_byte(0); b.push_u64_le(1)
+        let gives = b.into_vec()
+        w.receive(c, 1, 0x2A3, gives.clone())
+        assert w.players[0].c.count(500) == 0
+        w.receive(c, 2, CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [0])
+        assert w.players[1].c.count(500) == 0
+        assert times_sent(w, 0x162) == 0
+        w.receive(c, 2, 0x2A3, gives.clone())
+        assert w.players[0].c.count(500) == 1 && times_sent(w, 0x162) == 2
+        w.receive(c, 2, 0x2A3, gives)
+        assert w.players[0].c.count(500) == 1
+    }
+}
+
+test "a party becomes a raid with parties, helpers and signs" {
+    provide { nav.Ways.None } {
+        let c = hoard()
+        let w = paired(c)
+        w.receive(c, 1, 0x28E, [])
+        assert !w.groups[0].raid
+        w.players[0].c.level = 10
+        w.players[1].c.level = 10
+        w.receive(c, 1, 0x28E, [])
+        assert w.groups[0].raid && w.in_raid(2) && w.same_party(1, 2) && w.seeker(1, c).raid
+        let b = std.bytes.Bytes.new()
+        b.push_str("other"); b.push_byte(0); b.push_byte(3)
+        let moves = b.into_vec()
+        w.receive(c, 2, 0x27E, moves.clone())
+        assert w.same_party(1, 2)
+        w.receive(c, 1, 0x27E, moves)
+        assert !w.same_party(1, 2) && w.groups[0].members[1].sub == 3
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(2); b.push_byte(1)
+        w.receive(c, 1, 0x28F, b.into_vec())
+        assert w.groups[0].leads(2)
+        // A sign stands over one at a time.
+        for n in [3u8, 5] { let b = std.bytes.Bytes.new(); b.push_byte(n); b.push_u64_le(77); w.receive(c, 2, 0x321, b.into_vec()) }
+        assert w.groups[0].icons[3] == 0 && w.groups[0].icons[5] == 77
+        w.receive(c, 2, 0x322, [])
+        assert times_sent(w, 0x322) == 2
+        w.receive(c, 1, 0x322, [1])
+        assert times_sent(w, 0x3AE) == 2
+        // Quests of no raid wait.
+        let q = content.Quest { id: 5 }
+        q.goals[0] = (7, 1)
+        c.quests.all.insert(5, q.clone())
+        let _ = w.players[0].c.quests.accept(q, w.seeker(0, c))
+        assert w.players[0].c.quests.kill(7, (0, 0), w.seeker(0, c), c.quests).is_empty()
+        w.receive(c, 2, 0x7B, [])
+        assert w.players[0].c.quests.kill(7, (0, 0), w.seeker(0, c), c.quests).len() == 1
+    }
+}

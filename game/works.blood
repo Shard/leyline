@@ -1,0 +1,217 @@
+/// Enchantments on items: random properties, a craft's work, oils and lures, gems; and what they give
+/// while the item is worn.
+///
+/// Ported from AzerothCore's `ItemEnchantmentMgr.cpp`, `Item.cpp`, `PlayerStorage.cpp`, `Player.cpp`
+/// and `ItemHandler.cpp` (GPL-2.0-or-later). Not ported: what some gems ask of the others,
+/// and suffixes on worn spells. Those that strike with a hit are in `kits.blood`.
+namespace game
+
+/// The places on an item: for good, for a while, three gems and their bonus, an added socket, five at random.
+pub const WORK_LASTING: u32 = 0
+pub const WORK_PASSING: u32 = 1
+pub const WORK_GEMS: u32 = 2
+pub const WORK_BONUS: u32 = 5
+pub const WORK_SOCKET: u32 = 6
+pub const WORK_RANDOM: u32 = 7
+
+priv const I_WORKS: u64 = 22
+priv const I_SEED: u64 = 58
+priv const I_RANDOM: u64 = 59
+priv const I_CREATOR: u64 = 10
+priv const SMSG_ENCHANTMENTLOG: u16 = 0x1D7
+priv const SMSG_ITEM_ENCHANT_TIME: u16 = 0x1EB
+priv const SMSG_SOCKET_GEMS_RESULT: u16 = 0x50B
+priv const META: u32 = 1
+
+/// Rolls what an item gets at random: its properties, or below zero its suffix, and the suffix's points.
+pub fn random_of(it: content.Item, data: content.Content, mut rng: engine.Rng) -> (i32, u32) {
+    let t = data.trades
+    if it.slot == 0 || it.quality < 2 || t.chances.is_empty() { return (0, 0) }
+    let own = data.item_u32(it, "RandomProperty")
+    let suffix = data.item_u32(it, "RandomSuffix")
+    if own == 0 && suffix == 0 || own != 0 && suffix != 0 { return (0, 0) }
+    let .Some(list) = t.chances.get_view(if own != 0 { own } else { suffix }) else { return (0, 0) }
+    let sum: f32 = 0.0
+    for x in list { sum += x.1 }
+    let roll = (rng.next() % 100000).to_f32() / 100000.0 * std.num.max(sum, 0.001)
+    let picked: u32 = 0
+    for x in list { roll -= x.1; if roll < 0.0 { picked = x.0; break } }
+    if own != 0 { return if t.properties.contains(picked) { (picked.to_i32(), 0) } else { (0, 0) } }
+    if !t.suffixes.contains(picked) { return (0, 0) }
+    (0 - picked.to_i32(), suffix_points(it, data))
+}
+
+/// How much a suffix has to share out on an item, by its place, quality and level.
+priv fn suffix_points(it: content.Item, data: content.Content) -> u32 {
+    let .Some(p) = data.trades.points.lookup(it.item_level) else { return 0 }
+    let size = match it.slot { 1 | 4 | 5 | 7 | 17 | 20 => 0u64, 3 | 6 | 8 | 10 | 12 => 1, 2 | 9 | 11 | 14 | 16 | 23 => 2, 13 | 21 | 22 => 3, 15 | 25 | 26 => 4, _ => return 0 }
+    match it.quality { 2 => p[10 + size], 3 => p[5 + size], 4 => p[size], _ => 0 }
+}
+
+/// Everything at work on an item: the place, the enchantment, and what a suffix makes of it.
+pub fn Held.at_work(h: Held, data: content.Content) -> Vec<(u32, u32, u32)> {
+    let v = [(w.at, w.id, 0u32) for w in h.works]
+    if h.random == 0 { return v }
+    let x = if h.random > 0 { data.trades.properties.lookup(h.random.to_u32()) } else { data.trades.suffixes.lookup((0 - h.random.to_i64()).to_u32()) }
+    if x is .Some(e) { for k in 0..5u64 { if e.works[k] != 0 { v.push((WORK_RANDOM + k.to_u32(), e.works[k], (e.shares[k].to_u64() * h.seed.to_u64() / 10000).to_u32())) } } }
+    v
+}
+
+/// What the enchantments on an item give.
+pub fn Held.boons(h: Held, data: content.Content) -> Vec<content.Boon> {
+    let v: Vec<content.Boon> = []
+    if h.works.is_empty() && h.random == 0 { return v }
+    for w in h.at_work(data) {
+        let .Some(e) = data.trades.works.lookup(w.1) else { continue }
+        for b in e.boons { if b.kind != 0 { v.push(content.Boon { kind: b.kind, amount: if b.amount == 0 { w.2 } else { b.amount }, with: b.with }) } }
+    }
+    v
+}
+
+/// Fills in the fields of an item that say what was done to it.
+pub fn Held.show_works(h: Held, mut f: Vec<u32>, data: content.Content) {
+    if h.maker != 0 { f[I_CREATOR] = h.maker }
+    f[I_SEED] = h.seed; f[I_RANDOM] = unsigned(h.random)
+    for w in h.at_work(data) { if w.0 < 12 { f[I_WORKS + w.0.to_u64() * 3] = w.1 } }
+    for w in h.works { if w.at < 12 && w.left_ms > 0 { let at = I_WORKS + w.at.to_u64() * 3; f[at + 1] = 1; f[at + 2] = w.charges } }
+}
+
+/// The first seven places, each with what is on it, how long and how often, as letters and auctions tell them.
+pub fn Held.seven(h: Held, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = Vec.filled(21, 0)
+    for w in h.works { if w.at < 7 { let k = w.at.to_u64() * 3; v[k] = w.id; v[k + 1] = w.left_ms; v[k + 2] = w.charges } }
+    v
+}
+
+/// The enchantment in one of its places, or zero.
+pub fn Held.bears(h: Held, at: u32) -> u32 { for w in h.works { if w.at == at { return w.id } }; 0 }
+
+/// The two enchantments everyone sees on something worn.
+pub fn Held.glow(h: Held) -> u32 {
+    let v: u32 = 0
+    for w in h.works { if w.at == WORK_LASTING { v |= w.id & 0xFFFF } else if w.at == WORK_PASSING { v |= (w.id & 0xFFFF) << 16 } }
+    v
+}
+
+/// Puts an enchantment on the `n`th thing a player carries, in place of what was there; `id` zero only takes it off.
+pub fn World.put_work(mut w: World, i: u64, n: u64, at: u32, id: u32, left_ms: u32, charges: u32, data: content.Content) {
+    let me = w.players[i].guid
+    let entry = w.players[i].c.items[n].entry
+    let item = ITEM_ID | w.players[i].c.items[n].id.to_u64()
+    for x in w.players[i].c.items[n].works.clone() { if x.at == at && at < 2 { w.around(me, work_log(me, 0, entry, x.id), true) } }
+    w.players[i].c.items[n].works.retain { x => x.at != at }
+    if id != 0 {
+        w.players[i].c.items[n].works.push(Work { at: at, id: id, left_ms: left_ms, charges: charges })
+        if at < 2 { w.around(me, work_log(me, me, entry, id), true) }
+    }
+    if at == WORK_PASSING { let sid = w.players[i].sid; w.send(sid, work_time(item, me, left_ms / 1000)) }
+    w.show_things(i, data)
+}
+priv fn work_log(whose: u64, by: u64, item: u32, id: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_ENCHANTMENTLOG); p.packed(whose); p.packed(by); p.u32(item); p.u32(id); p }
+priv fn work_time(item: u64, whose: u64, left_s: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_ITEM_ENCHANT_TIME); p.u64(item); p.u32(WORK_PASSING); p.u32(left_s); p.u64(whose); p }
+
+/// Tells a client that came in how long its oils and lures still last.
+pub fn World.tell_works(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    for h in w.players[i].c.items.clone() { for x in h.works { if x.left_ms > 0 { w.send(sid, work_time(ITEM_ID | h.id.to_u64(), me, x.left_ms / 1000)) } } }
+}
+
+/// Lets time pass on what lasts only a while.
+pub fn World.tend_works(mut w: World, i: u64, ms: u32, data: content.Content) {
+    let over = false
+    for h in mut w.players[i].c.items { for x in mut h.works { if x.left_ms > 0 { x.left_ms -= std.num.min(ms, x.left_ms); if x.left_ms == 0 { x.id = 0; over = true } } } }
+    if !over { return }
+    for h in mut w.players[i].c.items { h.works.retain { x => x.id != 0 } }
+    w.show_things(i, data)
+}
+
+/// Spells that enchantments on worn things keep up. Those of the item itself aren't among them.
+pub fn Player.work_spells(p: Player, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for h in p.c.items { if h.slot < 19 && !p.c.is_broken(h, data) { for b in h.boons(data) { if b.kind == 3 && b.with != 0 && !v.contains(b.with) { v.push(b.with) } } } }
+    v
+}
+
+/// Puts on and takes off those spells after what is worn changed.
+pub fn World.mind_works(mut w: World, i: u64, data: content.Content) {
+    let want = w.players[i].work_spells(data)
+    let have = w.players[i].work_auras.clone()
+    if want == have { return }
+    w.players[i].work_auras = want.clone()
+    for s in have { if !want.contains(s) { w.drop_own(i, s, data) } }
+    for s in want { if !have.contains(s) { w.apply_own(i, s, data) } }
+    w.reckon(.One(i), data)
+}
+
+// ---- Gems
+
+/// What a socket of an item takes, or zero where there is none.
+priv fn socket(it: content.Item, k: u64, data: content.Content) -> u32 { data.item_u32(it, "socketColor_${k + 1}") }
+
+priv fn gem_color(work: u32, data: content.Content) -> u32 {
+    let .Some(e) = data.trades.works.lookup(work) else { return 0 }
+    let .Some(gem) = data.items.lookup(e.gem) else { return 0 }
+    if data.trades.gems.lookup(data.item_u32(gem, "GemProperties")) is .Some(g) { g.1 } else { 0 }
+}
+
+/// Whether every socket holds a gem of its color, which brings the item's bonus.
+priv fn Held.all_fit(h: Held, it: content.Item, data: content.Content) -> bool {
+    let any = false
+    for k in 0..3u64 {
+        let c = socket(it, k, data)
+        if c == 0 { continue }
+        any = true
+        let n = h.works.find_index { x => x.at == WORK_GEMS + k.to_u32() }
+        let .Some(g) = n else { return false }
+        if gem_color(h.works[g].id, data) & c == 0 { return false }
+    }
+    any
+}
+
+priv fn World.set_gems(mut w: World, i: u64, item: u64, gems: [u64; 3], data: content.Content) {
+    let .Some(n) = w.players[i].c.find_held(item) else { return }
+    if gems[0] != 0 && (gems[0] == gems[1] || gems[0] == gems[2]) || gems[1] != 0 && gems[1] == gems[2] { return }
+    let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return }
+    let new: [u32; 3] = [0u32; 3]
+    let more = w.players[i].c.items[n].works.any { x => x.at == WORK_SOCKET }
+    let first: u64 = 0
+    while first < 3 && socket(it, first, data) != 0 { first += 1 }
+    for k in 0..3u64 {
+        if gems[k] == 0 { continue }
+        let .Some(g) = w.players[i].c.find_held(gems[k]) else { return }
+        let .Some(gem) = data.items.lookup(w.players[i].c.items[g].entry) else { return }
+        let .Some(p) = data.trades.gems.lookup(data.item_u32(gem, "GemProperties")) else { return }
+        let c = socket(it, k, data)
+        // Only an added socket is beyond the item's own.
+        if c == 0 && !(more && k == first) || (c == META) != (p.1 == META) { return }
+        new[k] = p.0
+    }
+    if new == [0u32; 3] { return }
+    for k in 0..3u64 {
+        if new[k] == 0 { continue }
+        if w.players[i].c.find_held(gems[k]) is .Some(g) { if w.players[i].c.items[g].count > 1 { w.players[i].c.items[g].count -= 1 } else { w.players[i].c.items[g].count = 0 } }
+    }
+    w.players[i].c.items.retain { h => h.count > 0 }
+    let .Some(n) = w.players[i].c.find_held(item) else { return }
+    for k in 0..3u64 { if new[k] != 0 { let at = WORK_GEMS + k.to_u32(); w.players[i].c.items[n].works.retain { x => x.at != at }; w.players[i].c.items[n].works.push(Work { at: at, id: new[k] }) } }
+    w.players[i].c.items[n].works.retain { x => x.at != WORK_BONUS }
+    let bonus = data.item_u32(it, "socketBonus")
+    if bonus != 0 && w.players[i].c.items[n].all_fit(it, data) { w.players[i].c.items[n].works.push(Work { at: WORK_BONUS, id: bonus }) }
+    w.show_things(i, data)
+    let p = wire.Packet.new(SMSG_SOCKET_GEMS_RESULT)
+    p.u64(item)
+    for k in 0..4u32 { let at = WORK_GEMS + k; let id = 0u32; for x in w.players[i].c.items[n].works { if x.at == at { id = x.id } }; p.u32(id) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv const CMSG_SOCKET_GEMS: u16 = 0x347
+/// Messages about enchantments. False when it is about something else.
+pub fn World.handle_works(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op != CMSG_SOCKET_GEMS { return false }
+    let item = r.u64()?
+    let gems: [u64; 3] = [r.u64()?, r.u64()?, r.u64()?]
+    w.set_gems(i, item, gems, data)
+    true
+}

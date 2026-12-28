@@ -1,0 +1,120 @@
+/// Events of the calendar: when they are on, and what they bring or take away.
+///
+/// Meanings of the tables follow AzerothCore's `GameEventMgr.cpp` (GPL-2.0-or-later). Times are
+/// taken as UTC. Not loaded: events that players set off, other looks and roles during an event,
+/// and which seasonal quests may be done again.
+namespace content
+
+pub struct Season {
+    pub id: u32
+    pub name: str
+    start_s: i64
+    end_s: i64
+    every_s: i64
+    lasts_s: i64
+    /// Its place in the client's calendar, and the hours of that holiday's stages before this one.
+    holiday: u32
+    before_s: i64
+    /// The day a holiday without a rule began on once.
+    anchor_s: i64
+}
+
+/// One thing an event sells.
+pub struct SeasonWare { pub season: u32, pub vendor: u32, pub item: u32, pub stock: u32, pub refill_s: u32, pub cost: u32 }
+
+pub struct Seasons {
+    pub all: Vec<Season> = []
+    /// The events a spawn or thing comes with; below zero, those it goes away for.
+    pub of: Map<u64, Vec<i32>> = []
+    pub members: Map<u32, Vec<u64>> = []
+    pub pools: Vec<(i32, u64)> = []
+    /// Quests someone offers during an event: by giver, the event and the quest.
+    pub starts: Map<u32, Vec<(u32, u32)>> = []
+    pub object_starts: Map<u32, Vec<(u32, u32)>> = []
+}
+
+/// Whether an event is on at a moment.
+pub fn Season.is_on(s: Season, now: i64) -> bool {
+    if s.lasts_s <= 0 { return false }
+    if s.holiday != 0 {
+        let year = date_of(now / 86400).0
+        for y in year - 1..year + 1 {
+            for d in holiday_days(s.holiday, y) { let from = d * 86400 + s.before_s; if now >= from && now < from + s.lasts_s { return true } }
+        }
+        return false
+    }
+    let from = if s.anchor_s != 0 { s.anchor_s } else { s.start_s }
+    from < now && now < s.end_s && s.every_s > 0 && (now - from) % s.every_s < s.lasts_s
+}
+
+/// `2016-10-29 00:00:00`; zero when there is none.
+priv fn moment(t: str) -> i64 {
+    if t.len() < 19 { return 0 }
+    day_of(digits(t, 0, 4), digits(t, 5, 7), digits(t, 8, 10)) * 86400 + digits(t, 11, 13) * 3600 + digits(t, 14, 16) * 60 + digits(t, 17, 19)
+}
+
+priv fn digits(t: str, from: u64, to: u64) -> i64 {
+    let n: i64 = 0
+    for i in from..to { n = n * 10 + (t.byte(i) & 15).to_i64() }
+    n
+}
+
+pub fn load_seasons(content: str, dbc: str, spawns: Vec<Spawn>, things: Things, pools: Pools) -> Seasons needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let s = Seasons {}
+    let h = dbc_of(dbc, "Holidays")?
+    let rows: Map<u32, u64> = Map.new()
+    for i in 0..h.rows { rows.insert(h.u32(i, 0), i) }
+    let r = rows_of(content, "game_event")?
+    let c = (r.col("eventEntry")?, r.col("start_time")?, r.col("end_time")?, r.col("occurence")?, r.col("length")?, r.col("holiday")?, r.col("holidayStage")?, r.col("description")?, r.col("world_event")?)
+    while r.next() {
+        if r.u32(c.8) != 0 { continue }
+        let one = Season {
+            id: r.u32(c.0), name: r.text(c.7), start_s: moment(r.text(c.1)), end_s: moment(r.text(c.2)), every_s: r.i64(c.3) * 60, lasts_s: r.i64(c.4) * 60, holiday: 0, before_s: 0, anchor_s: 0
+        }
+        if one.end_s == 0 { one.end_s = 4102444800 }
+        let stage = r.u32(c.6).to_u64()
+        if rows.lookup(r.u32(c.5)) is .Some(i) && stage > 0 && stage <= 10 {
+            // Hours of each stage are columns 1 to 10, its days 11 to 36.
+            let hours = h.u32(i, stage).to_i64()
+            // The faire's own table has none for its days.
+            if hours == 0 && stage == 1 { hours = 168 }
+            if hours > 0 { one.lasts_s = hours * 3600 }
+            for k in 1..stage { one.before_s += h.u32(i, k).to_i64() * 3600 }
+            if !holiday_days(r.u32(c.5), 2020).is_empty() { one.holiday = r.u32(c.5) } else if h.u32(i, 38) != 0 {
+                one.every_s = 0
+                for k in 1..11u64 { one.every_s += h.u32(i, k).to_i64() * 3600 }
+                let d = h.u32(i, 11)
+                one.anchor_s = day_of(2000 + (d >> 24 & 31).to_i64(), (d >> 20 & 15).to_i64() + 1, (d >> 14 & 63).to_i64() + 1) * 86400 + (d >> 6 & 31).to_i64() * 3600 + (d & 63).to_i64() * 60 + one.before_s
+            }
+        }
+        s.all.push(move one)
+    }
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..spawns.len() { at.insert(spawns[i].id, member_key(POOL_SPAWN, i)) }
+    s.tie(rows_of(content, "game_event_creature")?, at)?
+    at.clear()
+    for i in 0..things.all.len() { at.insert(things.all[i].id, member_key(POOL_THING, i)) }
+    s.tie(rows_of(content, "game_event_gameobject")?, at)?
+    at.clear()
+    for i in 0..pools.all.len() { at.insert(pools.all[i].id, i) }
+    let p = rows_of(content, "game_event_pool")?
+    let pc = (p.col("eventEntry")?, p.col("pool_entry")?)
+    while p.next() { if at.lookup(p.u32(pc.1)) is .Some(i) { s.pools.push((p.i64(pc.0).to_i32(), i)) } }
+    let q = rows_of(content, "game_event_creature_quest")?
+    let qc = (q.col("eventEntry")?, q.col("id")?, q.col("quest")?)
+    while q.next() { s.starts.push_entry(q.u32(qc.1), (q.u32(qc.0), q.u32(qc.2))) }
+    let o = rows_of(content, "game_event_gameobject_quest")?
+    let oc = (o.col("eventEntry")?, o.col("id")?, o.col("quest")?)
+    while o.next() { s.object_starts.push_entry(o.u32(oc.1), (o.u32(oc.0), o.u32(oc.2))) }
+    s
+}
+
+priv fn Seasons.tie(mut s: Seasons, move r: Rows, at: Map<u32, u64>) fails { BadContent } {
+    let c = (r.col("eventEntry")?, r.col("guid")?)
+    while r.next() {
+        let .Some(key) = at.lookup(r.u32(c.1)) else { continue }
+        let e = r.i64(c.0).to_i32()
+        s.of.push_entry(key, e)
+        s.members.push_entry(e.abs().to_u32(), key)
+    }
+}

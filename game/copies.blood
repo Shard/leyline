@@ -1,0 +1,374 @@
+/// Dungeons as copies: each party has its own, with creatures and things of its own.
+///
+/// A copy is a map by itself. Its number is the map's with the copy's above it, so whatever asks
+/// whether two are on the same map, or looks in a cell, tells copies apart without knowing of them.
+/// Only what comes from outside the world has to ask for the map underneath, by `ground.land`: the
+/// ground, spawns, doors, and what clients are told.
+///
+/// Ported from AzerothCore's `MapInstanced.cpp`, `Map.cpp`, `MapMgr.cpp`, `InstanceSaveMgr.cpp`,
+/// `Player.cpp`, `PlayerMisc.cpp`, `Group.cpp` and `MiscHandler.cpp` (GPL-2.0-or-later). Not ported:
+/// being saved to a raid or a heroic dungeon, their resets, how many one may enter in an hour, and
+/// encounters under way.
+namespace game
+
+priv const SMSG_TRANSFER_ABORTED: u16 = 0x040
+priv const SMSG_RAID_GROUP_ONLY: u16 = 0x286
+priv const SMSG_AREA_TRIGGER_MESSAGE: u16 = 0x2B8
+priv const CMSG_RESET_INSTANCES: u16 = 0x31D
+priv const SMSG_INSTANCE_RESET: u16 = 0x31E
+priv const SMSG_INSTANCE_RESET_FAILED: u16 = 0x31F
+priv const SMSG_RESET_FAILED_NOTIFY: u16 = 0x396
+priv const MSG_SET_RAID_DIFFICULTY: u16 = 0x4EB
+priv const SMSG_CORPSE_NOT_IN_INSTANCE: u16 = 0x506
+priv const HALL_FULL: u8 = 2
+priv const TOO_MANY_COPIES: u8 = 10
+priv const NO_SUCH_RIGOR: u8 = 8
+/// How long a copy lives on with nobody in it.
+priv const EMPTY_MS: u64 = 1_800_000
+/// How long one who left the party may stay.
+priv const EVICT_MS: u64 = 60_000
+/// Copies are numbered from one up to here; above their ids are those of the summoned.
+priv const COPIES: u32 = 1023
+
+pub struct Copy {
+    pub map: u32
+    pub rigor: u32
+    /// Whose it is: they, and parties they lead, come back to it.
+    pub bound: Vec<u64>
+    /// When it goes, once nobody is inside.
+    pub gone_ms: u64
+}
+
+/// The low id of the `nth` creature or thing of its map in a copy; spawns' own never reach this high.
+pub fn copied_id(map: u32, nth: u16) -> u32 { 0x80_0000 | (map >> 16 & 0x7FF) << 12 | nth.to_u32() & 0xFFF }
+
+/// A thing as it is on one map: in a copy it has an id of the copy's.
+pub fn housed(t: content.Thing, map: u32) -> content.Thing { if map > 0xFFFF { content.Thing { id: copied_id(map, t.nth), ..t } } else { t } }
+
+/// How hard a map is.
+pub fn World.rigor_of(w: World, map: u32) -> u32 {
+    if map <= 0xFFFF { return 0 }
+    for c in w.copies { if c.map == map { return c.rigor } }
+    0
+}
+
+/// A spawn's creature as it is on a map, or none when it isn't there at that map's rigor.
+pub fn World.spawned(mut w: World, n: u32, map: u32, rigor: u32, data: content.Content) -> Option<Creature> {
+    let s = data.spawns[n.to_u64()]
+    if s.modes.to_u32() >> rigor & 1 == 0 { return .None }
+    if map <= 0xFFFF { return Creature.new(n, data, mut w.rng, w.now_ms) }
+    let kind = s.kind
+    if rigor > 0 && data.kinds.get_view(s.kind) is .Some(k) { for m in [rigor, if rigor > 1 { rigor - 2 } else { 0 }] { if m > 0 && kind == s.kind && k.harder[m.to_u64() - 1] != 0 { kind = k.harder[m.to_u64() - 1] } } }
+    let .Some(c) = Creature.new_as(n, kind, data, mut w.rng, w.now_ms) else { return .None }
+    // Clients know it by its ordinary kind.
+    c.guid = CREATURE_ID | s.kind.to_u64() << 24 | copied_id(map, s.nth).to_u64()
+    c.home.map = map
+    c.cell = content.cell(map, c.x, c.y)
+    .Some(c)
+}
+
+/// Gives a creature a place in the list, one that was given up when there is any.
+pub fn World.seat_creature(mut w: World, move c: Creature) -> u64 {
+    let k = w.creatures.len()
+    let old: Option<u32> = (try w.vacant.pop()).ok()
+    if old is .Some(n) { k = n.to_u64() }
+    w.by_guid.insert(c.guid, k)
+    w.grid.push_entry(c.cell, k.to_u32())
+    if old.is_some() { w.creatures[k] = c } else { w.creatures.push(c) }
+    k
+}
+
+// ---- Whose copy
+
+priv fn leader_of(w: World, guid: u64) -> u64 { if w.group_of(guid) is .Some(n) { w.groups[n].leader } else { guid } }
+
+/// The copy of a dungeon that a character would enter.
+priv fn World.copy_of(w: World, guid: u64, base: u32, rigor: u32) -> Option<u64> {
+    let who = leader_of(w, guid)
+    w.copies.find_index { c => ground.land(c.map) == base && c.rigor == rigor && c.bound.contains(who) }
+}
+
+priv fn rigor_for(c: Character, h: content.Hall) -> u32 { if h.raid { c.raid_rigor } else { c.rigor } }
+
+/// Binds someone to a copy, and their party's leader when they have no other.
+priv fn World.bind(mut w: World, n: u64, guid: u64) {
+    let base = ground.land(w.copies[n].map)
+    let rigor = w.copies[n].rigor
+    let who = leader_of(w, guid)
+    for g in [guid, who] {
+        if w.copies[n].bound.contains(g) || g != guid && w.copy_of(guid, base, rigor).is_some() { continue }
+        for c in mut w.copies { if ground.land(c.map) == base && c.rigor == rigor { c.bound.retain { x => x != g } } }
+        w.copies[n].bound.push(g)
+    }
+}
+
+/// Someone joined or left a party: their copies are theirs no more, but for the one they are in.
+pub fn World.unbind(mut w: World, guid: u64) {
+    let map = if w.player(guid) is .Some(i) { w.players[i].c.map } else { 0 }
+    for c in mut w.copies { if c.map != map { c.bound.retain { x => x != guid } } }
+}
+
+/// Where a place in a dungeon is for one player: in the copy they are in, the one they have, or a new one.
+pub fn World.way_in(mut w: World, i: u64, to: content.Place, data: content.Content) -> Option<content.Place> {
+    let base = ground.land(to.map)
+    if ground.land(w.players[i].c.map) == base { return .Some(content.Place { map: w.players[i].c.map, ..to }) }
+    let .Some(h) = data.halls.get_view(base) else { return .Some(to) }
+    let .Some(r) = h.rigor(rigor_for(w.players[i].c, h)) else { return .Some(to) }
+    let me = w.players[i].guid
+    let n = if w.copy_of(me, base, r.mode) is .Some(n) { n } else {
+        let .Some(map) = w.free_number(base) else { w.turn_away(i, base, TOO_MANY_COPIES, 0); return .None }
+        w.copies.push(Copy { map: map, rigor: r.mode, bound: [], gone_ms: 0 })
+        w.copies.len() - 1
+    }
+    w.bind(n, me)
+    .Some(content.Place { map: w.copies[n].map, ..to })
+}
+
+/// Numbers go round, so that one just given up isn't used again at once.
+priv fn World.free_number(mut w: World, base: u32) -> Option<u32> {
+    for _t in 0..COPIES {
+        w.next_copy = w.next_copy % COPIES + 1
+        let slot = w.next_copy
+        if !w.copies.any({ c => c.map >> 16 == slot }) { return .Some(base | slot << 16) }
+    }
+    .None
+}
+
+/// A character comes back into a dungeon: to their copy while it lasts, or else to its door.
+pub fn World.come_back(mut w: World, mut p: Player, data: content.Content) {
+    let base = p.c.map
+    let .Some(h) = data.halls.get_view(base) else { return }
+    if h.rigor(rigor_for(p.c, h)) is .Some(r) && w.copy_of(p.guid, base, r.mode) is .Some(n) {
+        p.c.map = w.copies[n].map
+        if p.c.corpse.len() > 0 && p.c.corpse[0] == base { p.c.corpse[0] = p.c.map }
+        return
+    }
+    let .Some(out) = way_out(base, data) else { return }
+    p.c.map = out.map
+    p.move_ = Movement.at(out)
+    p.move_.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+    p.fall_z = out.z
+}
+
+/// Where a dungeon's door leads out to.
+priv fn way_out(base: u32, data: content.Content) -> Option<content.Place> {
+    let best: Option<(u32, content.Place)> = .None
+    for id in data.places.doors.keys_view() {
+        let .Some(t) = data.places.triggers.lookup(id) else { continue }
+        let .Some(to) = data.places.doors.lookup(id) else { continue }
+        if t.place.map != base || data.halls.contains(to.map) { continue }
+        if best is .Some(b) && b.0 < id { continue }
+        best = .Some((id, to))
+    }
+    if best is .Some(b) { .Some(b.1) } else { .None }
+}
+
+/// The graveyard outside a dungeon.
+pub fn World.grave_outside(w: World, i: u64, data: content.Content) -> Option<content.Place> {
+    let base = ground.land(w.players[i].c.map)
+    let .Some(h) = data.halls.get_view(base) else { return .None }
+    let .Some(door) = if h.door.is_some() { h.door } else { way_out(base, data) } else { return .None }
+    let team: u32 = if team_of(w.players[i], data) == 1 { 67 } else { 469 }
+    let at: Option<content.Place> = .None
+    let best: (bool, f32) = (false, 1.0e9)
+    for g in data.graves {
+        if g.place.map != door.map || g.team != 0 && g.team != team { continue }
+        // The dungeon's own before any other that is near its door.
+        let own = if data.places.areas.lookup(g.zone) is .Some(a) { a.map == base } else { false }
+        let d = flat(g.place.x, g.place.y, door.x, door.y)
+        if own == best.0 && d < best.1 || own && !best.0 { best = (own, d); at = .Some(g.place) }
+    }
+    at
+}
+
+// ---- At the door
+
+priv fn World.turn_away(mut w: World, i: u64, base: u32, why: u8, more: u32) {
+    let p = wire.Packet.new(SMSG_TRANSFER_ABORTED)
+    p.u32(base); p.u8(why)
+    if why == NO_SUCH_RIGOR { p.u8((more & 255).to_u8()) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.tell_at_door(mut w: World, i: u64, text: str) {
+    let p = wire.Packet.new(SMSG_AREA_TRIGGER_MESSAGE)
+    p.u32(text.len().to_u32() + 1); p.text(text)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Whether a dungeon's door lets a player through; says why when it doesn't.
+pub fn World.may_enter(mut w: World, i: u64, base: u32, data: content.Content) -> bool {
+    let .Some(h) = data.halls.get_view(base) else { return true }
+    if ground.land(w.players[i].c.map) == base { return true }
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    let ask = rigor_for(w.players[i].c, h)
+    let .Some(r) = h.rigor(ask) else { w.turn_away(i, base, NO_SUCH_RIGOR, ask); return false }
+    let g = w.group_of(me)
+    if h.raid && !(if g is .Some(n) { w.groups[n].raid } else { false }) { w.tell_at_door(i, "You must be in a raid group to enter this instance."); return false }
+    if w.players[i].c.ghost {
+        // Only to one's body, or through a dungeon that leads there.
+        let at = if w.players[i].c.corpse.len() > 0 { ground.land(w.players[i].c.corpse[0]) } else { 0 }
+        for _t in 0..4 { if at != base && at != 0 { at = if data.halls.get_view(at) is .Some(x) { x.parent } else { 0 } } }
+        if at != base { w.send(sid, wire.Packet.new(SMSG_CORPSE_NOT_IN_INSTANCE)); return false }
+    } else if !w.players[i].is_alive() { return false }
+    if w.copy_of(me, base, r.mode) is .Some(n) {
+        let map = w.copies[n].map
+        let inside = [q.guid for q in w.players if q.c.map == map]
+        let strange = inside.any { x => if g is .Some(n) { !w.groups[n].has(x) } else { true } }
+        if inside.len() >= std.num.max(r.most, 1).to_u64() || strange { w.turn_away(i, base, HALL_FULL, 0); return false }
+    }
+    if w.players[i].c.level < r.level { w.tell_at_door(i, "You must be at least level ${r.level} to enter."); return false }
+    for n in r.needs {
+        let .Some(k) = if n.leader { w.player(leader_of(w, me)) } else { Option.Some(i) } else { continue }
+        if n.team != 0 && n.team != team_of(w.players[k], data) { continue }
+        let ok = if n.is_item { w.players[k].c.items.any({ x => x.entry == n.id }) } else { w.players[k].c.quests.was_done(n.id) }
+        if !ok { w.tell_at_door(i, if n.note.is_empty() { "You do not meet the requirements to enter this instance." } else { n.note }); return false }
+    }
+    true
+}
+
+/// A player's client has loaded a map: what being in a dungeon does to them.
+pub fn World.enter_hall(mut w: World, i: u64, data: content.Content) {
+    let map = w.players[i].c.map
+    let sid = w.players[i].sid
+    let p = wire.Packet.new(SMSG_INSTANCE_DIFFICULTY)
+    p.u32(w.rigor_of(map)); p.u32(0)
+    w.send(sid, p)
+    w.players[i].evict_ms = 0
+    let .Some(h) = data.halls.get_view(ground.land(map)) else { return }
+    // A ghost who gets back inside finds its body there.
+    if w.players[i].c.ghost && w.players[i].c.corpse.len() > 0 && ground.land(w.players[i].c.corpse[0]) == ground.land(map) { w.revive(i, 0.5) }
+    if !h.mounts { w.shed_kind(.One(i), content.AURA_MOUNTED, data) }
+}
+
+// ---- Leaving, and what is left
+
+/// Someone who left their party in a dungeon has a minute to go; one who is back in it may stay.
+pub fn World.mind_guest(mut w: World, guid: u64, back: bool) {
+    let .Some(i) = w.player(guid) else { return }
+    let map = w.players[i].c.map
+    if map <= 0xFFFF { return }
+    let who = leader_of(w, guid)
+    let stays = back && w.copies.any { c => c.map == map && c.bound.contains(who) }
+    if stays && w.players[i].evict_ms == 0 { return }
+    w.players[i].evict_ms = if stays { 0 } else { w.now_ms + EVICT_MS }
+    let p = wire.Packet.new(SMSG_RAID_GROUP_ONLY)
+    p.u32(if stays { 0 } else { EVICT_MS.to_u32() }); p.u32(if stays { 0 } else { 1 })
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Follows copies: sends out those who may not stay, and drops the ones long empty.
+pub fn World.tend_copies(mut w: World, data: content.Content) {
+    if w.copies.is_empty() || w.now_ms < w.copies_ms { return }
+    w.copies_ms = w.now_ms + 1000
+    for i in 0..w.players.len() {
+        let t = w.players[i].evict_ms
+        if t == 0 || w.now_ms < t || w.players[i].away { continue }
+        w.players[i].evict_ms = 0
+        if w.grave_outside(i, data) is .Some(g) { w.move_to(i, g, data) }
+    }
+    let n: u64 = 0
+    while n < w.copies.len() {
+        let map = w.copies[n].map
+        if w.players.any({ p => p.c.map == map }) { w.copies[n].gone_ms = 0; n += 1; continue }
+        // One that is nobody's will not be entered again.
+        if w.copies[n].gone_ms == 0 { w.copies[n].gone_ms = w.now_ms + if w.copies[n].bound.is_empty() { 0 } else { EMPTY_MS } }
+        if w.now_ms >= w.copies[n].gone_ms || w.copies[n].bound.is_empty() { w.raze(n) } else { n += 1 }
+    }
+}
+
+/// Takes a copy and all that is in it out of the world.
+priv fn World.raze(mut w: World, n: u64) {
+    let .Ok(c) = try w.copies.remove(n) else { return }
+    let slot = (c.map >> 16).to_u64()
+    let cells = [x for x in w.grid.keys_view() if x >> 48 == slot]
+    let gone: Set<u32> = Set.new()
+    for x in cells {
+        if w.grid.get_view(x) is .Some(list) { for k in list { let _ = gone.insert(k) } }
+        let _ = w.grid.remove(x)
+    }
+    w.woken.retain { x => x >> 48 != slot }
+    let _ = w.lots.remove(c.map)
+    let all = gone.items()
+    all.sort()
+    for k in all {
+        let k = k.to_u64()
+        let guid = w.creatures[k].guid
+        let _ = w.by_guid.remove(guid)
+        w.creatures[k].mode = .Gone
+        w.creatures[k].active = false
+        w.creatures[k].foes.clear()
+        w.creatures[k].magic = Magic.new()
+        w.vacant.push(k.to_u32())
+    }
+    w.active.retain { k => !gone.contains(k) }
+    w.kept.retain { k => !gone.contains(k) }
+    let used = [g for g in w.used.keys_view() if g & 0x80_0000 != 0 && g >> 12 & 0x7FF == slot]
+    for g in used { let _ = w.used.remove(g) }
+}
+
+/// Gives up every copy of a kind that a player has, for a fresh one next time.
+priv fn World.reset(mut w: World, i: u64, raids: bool, rigor: u32, data: content.Content) {
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    let mine = [c.map for c in w.copies if c.bound.contains(me) && c.rigor == rigor]
+    for map in mine {
+        let base = ground.land(map)
+        if (if data.halls.get_view(base) is .Some(h) { h.raid } else { false }) != raids { continue }
+        let inside = [q.sid for q in w.players if q.c.map == map]
+        if inside.is_empty() {
+            if w.copies.find_index({ c => c.map == map }) is .Some(n) { w.raze(n) }
+            let p = wire.Packet.new(SMSG_INSTANCE_RESET)
+            p.u32(base)
+            w.send(sid, p)
+            continue
+        }
+        for s in inside { let p = wire.Packet.new(SMSG_RESET_FAILED_NOTIFY); p.u32(base); w.send(s, p) }
+        let p = wire.Packet.new(SMSG_INSTANCE_RESET_FAILED)
+        p.u32(0); p.u32(base)
+        w.send(sid, p)
+    }
+}
+
+/// Tells a client how hard the dungeons or raids it enters will be.
+pub fn World.show_rigor(mut w: World, i: u64, raids: bool) {
+    let p = wire.Packet.new(if raids { MSG_SET_RAID_DIFFICULTY } else { MSG_SET_DUNGEON_DIFFICULTY })
+    p.u32(if raids { w.players[i].c.raid_rigor } else { w.players[i].c.rigor }); p.u32(1); p.u32(if w.group_of(w.players[i].guid).is_some() { 1 } else { 0 })
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// One who joins a party takes over its leader's choice.
+pub fn World.follow_leader(mut w: World, i: u64) {
+    let .Some(k) = w.player(leader_of(w, w.players[i].guid)) else { return }
+    let to = (w.players[k].c.rigor, w.players[k].c.raid_rigor)
+    if w.players[i].c.rigor != to.0 { w.players[i].c.rigor = to.0; w.show_rigor(i, false) }
+    if w.players[i].c.raid_rigor != to.1 { w.players[i].c.raid_rigor = to.1; w.show_rigor(i, true) }
+}
+
+priv fn World.choose(mut w: World, i: u64, raids: bool, rigor: u32, data: content.Content) {
+    if rigor >= if raids { 4 } else { 2 } || rigor == if raids { w.players[i].c.raid_rigor } else { w.players[i].c.rigor } { return }
+    let me = w.players[i].guid
+    if leader_of(w, me) != me { return }
+    let all = w.party(i)
+    // Not while someone is inside.
+    for k in all { if data.halls.contains(ground.land(w.players[k].c.map)) || w.players[k].away { w.show_rigor(i, raids); return } }
+    w.reset(i, raids, if raids { w.players[i].c.raid_rigor } else { w.players[i].c.rigor }, data)
+    for k in all { if raids { w.players[k].c.raid_rigor = rigor } else { w.players[k].c.rigor = rigor }; w.show_rigor(k, raids) }
+}
+
+/// Messages about dungeons. False when it is about something else.
+pub fn World.handle_copies(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        // Heroic ones reset by themselves, not when asked.
+        CMSG_RESET_INSTANCES => { let me = w.players[i].guid; if leader_of(w, me) == me && w.players[i].c.rigor == 0 { w.reset(i, false, 0, data) } }
+        MSG_SET_DUNGEON_DIFFICULTY => w.choose(i, false, r.u32()?, data)
+        MSG_SET_RAID_DIFFICULTY => w.choose(i, true, r.u32()?, data)
+        _ => return false
+    }
+    true
+}

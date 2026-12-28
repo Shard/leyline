@@ -3,7 +3,7 @@
 ///
 /// Ported from AzerothCore's `QuestHandler.cpp`, `NPCHandler.cpp`, `ItemHandler.cpp`, `Player.cpp`,
 /// `PlayerQuest.cpp`, `PlayerStorage.cpp` and `ReputationMgr.cpp` (GPL-2.0-or-later). Not ported:
-/// banks, flights, auctions, mail, repairs (nothing wears out yet), refunds, standing that spills
+/// flights, refunds, standing that spills
 /// over to allied factions, and prices in honor or arena points.
 namespace game
 
@@ -13,7 +13,6 @@ priv const SMSG_SET_FACTION_VISIBLE: u16 = 0x123
 priv const SMSG_SET_FACTION_STANDING: u16 = 0x124
 priv const SMSG_PLAYERBOUND: u16 = 0x158
 priv const SMSG_BINDER_CONFIRM: u16 = 0x2EB
-priv const SMSG_SHOW_BANK: u16 = 0x1B8
 priv const PF_BUYBACK_SLOT: u64 = 472
 priv const PF_BUYBACK_PRICE: u64 = 1201
 priv const PF_BUYBACK_TIME: u64 = 1213
@@ -54,6 +53,7 @@ pub fn Character.earned(c: Character, faction: u32) -> i32 { for e in c.standing
 
 pub fn World.seeker(w: World, i: u64, data: content.Content) -> Seeker {
     let s = seeker(w.players[i].c, w.clock_s().to_u32())
+    s.raid = w.in_raid(w.players[i].guid)
     for r in data.reputations { let v = born_with(w.players[i].c, r) + w.players[i].c.earned(r.faction); if v != 0 { s.standing.insert(r.faction, v) } }
     s
 }
@@ -65,12 +65,12 @@ pub fn World.giver(w: World, i: u64, guid: u64, roles: u32, data: content.Conten
         if c.mode != .Rest || c.home.map != w.players[i].c.map || !w.players[i].seen.contains(guid) { return .None }
         if ground.apart(c.at(), w.players[i].at()) > TALK_REACH || !w.players[i].is_alive() { return .None }
         let .Some(kind) = data.kinds.get_view(c.kind) else { return .None }
-        let flags = c.npc_flags(kind, c.spot(data))
-        if roles != 0 && flags & roles == 0 || w.is_enemy(i, kind.faction, data) { return .None }
-        return .Some(Giver { guid: guid, entry: c.kind, flags: flags })
+        let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
+        if roles != 0 && flags & roles == 0 || w.is_enemy(i, c.faction, data) { return .None }
+        return .Some(Giver { guid: guid, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data) })
     }
     if roles & ~(NPC_GOSSIP | NPC_QUESTS) != 0 { return .None }
-    if w.thing_near(i, guid, data) is .Some(t) { return .Some(Giver { guid: guid, entry: t.kind, flags: 0, is_object: true }) }
+    if w.thing_near(i, guid, data) is .Some(t) { return .Some(Giver { guid: guid, entry: t.kind, flags: 0, is_object: true, extra: w.season_quests(t.kind, true, data) }) }
     .None
 }
 
@@ -81,7 +81,7 @@ pub fn World.is_enemy(w: World, i: u64, faction: u32, data: content.Content) -> 
 }
 
 /// The part of the price this player pays there.
-priv fn discount(g: Giver, s: Seeker, data: content.Content) -> f32 {
+pub fn discount(g: Giver, s: Seeker, data: content.Content) -> f32 {
     if data.kinds.get_view(g.entry) is .Some(k) && data.factions.lookup(k.faction) is .Some(f) { price_share(s.stands(f.faction)) } else { 1.0 }
 }
 
@@ -97,13 +97,13 @@ pub fn World.show_givers(mut w: World, i: u64, data: content.Content) {
         if w.by_guid.lookup(g) is .Some(k) {
             let c = w.creatures[k]
             let .Some(kind) = data.kinds.get_view(c.kind) else { continue }
-            let flags = c.npc_flags(kind, c.spot(data))
+            let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
             if flags & NPC_QUESTS == 0 { continue }
-            marks.push((g, if w.is_enemy(i, kind.faction, data) { 0 } else { giver_mark(Giver { guid: g, entry: c.kind, flags: flags }, l, s, data.quests) }))
+            marks.push((g, if w.is_enemy(i, c.faction, data) { 0 } else { giver_mark(Giver { guid: g, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data) }, l, s, data.quests) }))
         } else if g >> 48 == THING_ID >> 48 {
             let entry = (g >> 24 & 0xFF_FFFF).to_u32()
             let .Some(k) = data.things.kinds.get_view(entry) else { continue }
-            if k.kind == 2 { marks.push((g, giver_mark(Giver { guid: g, entry: entry, flags: 0, is_object: true }, l, s, data.quests))) }
+            if k.kind == 2 { marks.push((g, giver_mark(Giver { guid: g, entry: entry, flags: 0, is_object: true, extra: w.season_quests(entry, true, data) }, l, s, data.quests))) }
             if thing_matters(k, data) { u.values(g, [(G_DYNAMIC, 0xFFFF_0000 | shine(k, l, s, data))]) }
         }
     }
@@ -171,7 +171,7 @@ priv fn World.show_progress(mut w: World, i: u64, guid: u64, made: Vec<Progress>
 pub fn World.credit_kill(mut w: World, i: u64, guid: u64, kind: content.Kind, data: content.Content) {
     if w.players[i].c.quests.taken.is_empty() { return }
     let s = w.seeker(i, data)
-    let made = w.players[i].c.quests.kill(kind.entry, kind.credit, s, data.quests)
+    let made = w.players[i].c.quests.kill(if w.by_guid.lookup(guid) is .Some(k) { w.creatures[k].entry() } else { kind.entry }, kind.credit, s, data.quests)
     w.show_progress(i, guid, made)
 }
 
@@ -244,6 +244,7 @@ pub fn World.greet(mut w: World, i: u64, guid: u64, data: content.Content) {
     let l = w.players[i].c.quests.clone()
     let x = hello(g, l, s, data.quests, data.npcs, data.items)
     w.say_window(i, guid, x, data)
+    if w.by_guid.lookup(guid) is .Some(k) { w.hear(k, GREETED, w.players[i].guid, 0, 0, 0, data) }
 }
 
 priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Content) {
@@ -267,6 +268,7 @@ priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Con
     }
     for t in r.take { let n = std.num.min(t.1, w.players[i].c.count(t.0)); let _ = w.players[i].c.take(t.0, n) }
     w.players[i].c.quests.finish(q)
+    w.unsaved = true
     w.show_things(i, data)
     for x in r.give { let _ = w.give_item(i, x.0, x.1, .Bought, data) }
     if r.money > 0 { w.give_money(i, r.money.to_u32()) } else if r.money < 0 { let _ = w.pay(i, (-r.money).to_u32()) }
@@ -274,8 +276,10 @@ priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Con
     w.send(sid, quest_complete(q, r, s, data.quests))
     w.give_xp(i, (r.xp.to_f32() * w.quest_rate).to_u32(), 0, data)
     for f in r.standing { w.earn(i, f.0, f.1, data) }
+    w.write_after(i, a.quest, g, data)
     w.report("quest_done", w.players[i].guid, [.Num(a.quest.to_f64()), .Text(q.title.clone())])
     w.players[i].givers_stale = true
+    if w.by_guid.lookup(a.npc) is .Some(k) { w.hear(k, QUEST_PAID, w.players[i].guid, a.quest, 0, 0, data) }
     let s = w.seeker(i, data)
     let l = w.players[i].c.quests.clone()
     if next_quest(q, g, l, s, data.quests) is .Some(n) && data.quests.all.get_view(n) is .Some(nq) { let x = show_quest(nq, a.npc, l, s, data.quests, data.items); w.say_window(i, a.npc, x, data) }
@@ -375,12 +379,12 @@ priv fn World.sell(mut w: World, i: u64, vendor: u64, item: u64, count: u32, dat
     let h = w.players[i].c.items[n]
     let .Some(it) = data.items.lookup(h.entry) else { return }
     let some = if count == 0 { h.count } else { count }
-    let full = false
-    for x in w.players[i].c.items { if h.slot < 255 && x.slot >> 8 == h.slot { full = true } }
+    let full = !w.players[i].c.is_free(n) || is_banked(h.slot)
     if it.sell == 0 || some > h.count || full { w.send(sid, sell_failed(vendor, item, SELL_REFUSED)); return }
     let price = std.num.min(it.sell.to_u64() * some.to_u64(), 1_000_000_000).to_u32()
     // A part of a stack goes as a stack of its own.
-    let gone = Held { id: h.id, entry: h.entry, count: some, slot: 0, bound: h.bound }
+    let gone = h.clone()
+    gone.count = some; gone.slot = 0
     if some < h.count { w.next_item += 1; gone.id = w.next_item; w.players[i].c.items[n].count -= some } else { let id = h.id; w.players[i].c.items.retain { x => x.id != id } }
     let at = w.clock_s().to_u32()
     if w.players[i].sold.len() >= SOLD_MOST { let _ = try w.players[i].sold.remove(0) }
@@ -395,13 +399,13 @@ priv fn World.buy_back(mut w: World, i: u64, vendor: u64, slot: u32, data: conte
     let sid = w.players[i].sid
     if w.giver(i, vendor, NPC_VENDOR, data).is_none() { return }
     let .Some(n) = w.players[i].sold.find_index { x => x.held.slot == slot } else { w.send(sid, buy_failed(vendor, 0, BUY_NOT_FOUND)); return }
-    let h = w.players[i].sold[n].held
+    let h = w.players[i].sold[n].held.clone()
     let price = w.players[i].sold[n].price
     let .Some(it) = data.items.lookup(h.entry) else { return }
     if !w.players[i].c.has_room(it, h.count, data) { w.refuse(i, FULL, 0, 0, 0); return }
     if !w.pay(i, price) { w.send(sid, buy_failed(vendor, h.entry, BUY_NO_MONEY)); return }
     let _ = try w.players[i].sold.remove(n)
-    let _ = w.players[i].c.store(it, h.count, data, mut w.next_item)
+    let _ = w.players[i].c.receive(h, false, true, data)
     w.show_things(i, data)
 }
 
@@ -425,12 +429,7 @@ priv fn World.train(mut w: World, i: u64, guid: u64, spell: u32, data: content.C
             if !w.pay(i, l.money) { return }
             for x in l.spells { w.teach(i, x, data) }
             if l.tier.0 != 0 {
-                let most = l.tier.1 * 75
-                if w.players[i].c.skills.find_index({ k => k.id == l.tier.0 }) is .Some(n) {
-                    w.players[i].c.skills[n].max = std.num.max(w.players[i].c.skills[n].max, most)
-                    w.players[i].c.skills[n].step = l.tier.1
-                } else { w.players[i].c.skills.push(Known { id: l.tier.0, value: 1, max: most, step: l.tier.1 }) }
-                w.players[i].show_skills()
+                w.set_tier(i, l.tier.0, l.tier.1, data)
             }
             w.show_professions(i, data)
             w.send(sid, trained(guid, spell))
@@ -468,8 +467,10 @@ pub fn World.tell_home(mut w: World, i: u64, data: content.Content) {
 priv fn World.settle_in(mut w: World, i: u64, guid: u64, data: content.Content) {
     if w.giver(i, guid, NPC_INN, data).is_none() { return }
     let m = w.players[i].move_
-    let zone = w.players[i].c.zone
-    w.players[i].c.home = [w.players[i].c.map, zone, m.x.to_bits(), m.y.to_bits(), m.z.to_bits()]
+    // The place itself rather than its zone, as the hearthstone names it.
+    let area = w.ground.area(w.players[i].c.map, m.x, m.y)
+    let zone = if area != 0 { area } else { w.players[i].c.zone }
+    w.players[i].c.home = [ground.land(w.players[i].c.map), zone, m.x.to_bits(), m.y.to_bits(), m.z.to_bits()]
     w.tell_home(i, data)
     let p = wire.Packet.new(SMSG_PLAYERBOUND)
     p.u64(guid); p.u32(zone)
@@ -484,8 +485,9 @@ priv fn World.pick_line(mut w: World, i: u64, a: GossipPick, data: content.Conte
     if w.players[i].talking != a.npc { return }
     let .Some(g) = w.giver(i, a.npc, 0, data) else { return }
     let s = w.seeker(i, data)
+    let from = w.players[i].menu
     let r = pick(g, w.players[i].menu, a.choice, w.players[i].c.quests, s, data.quests, data.npcs, data.items)
-    if r.kind == 0 && r.packets.is_empty() { return }
+    if r.kind == 0 && r.packets.is_empty() { if w.by_guid.lookup(a.npc) is .Some(k) { w.hear(k, LINE_PICKED, w.players[i].guid, from, a.choice, 0, data) }; return }
     if r.cost > 0 && !w.pay(i, r.cost) { return }
     if r.accepts != 0 { let _ = w.accept(i, r.accepts, data) }
     w.players[i].menu = r.menu
@@ -493,12 +495,15 @@ priv fn World.pick_line(mut w: World, i: u64, a: GossipPick, data: content.Conte
     let kind = r.kind
     let stock = r.stock
     for p in move r.packets { w.send(sid, p) }
+    if w.by_guid.lookup(a.npc) is .Some(k) { w.hear(k, LINE_PICKED, w.players[i].guid, from, a.choice, 0, data) }
     let name = match kind {
         PICK_VENDOR => { w.show_wares(i, a.npc, stock, data); return }
         PICK_TRAINER => { w.show_lessons(i, a.npc, data); return }
         PICK_UNLEARN => { w.offer_wipe(i, a.npc); return }
+        PICK_TAXI => { w.show_flights(i, a.npc, data); return }
         PICK_INN => SMSG_BINDER_CONFIRM
-        PICK_BANK => SMSG_SHOW_BANK
+        PICK_AUCTION => { w.open_house(i, a.npc, data); return }
+        PICK_BANK => { w.show_bank(i, a.npc, data); return }
         _ => return
     }
     let p = wire.Packet.new(name)
@@ -515,9 +520,9 @@ pub fn World.handle_talk(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
             let guid = r.u64()?
             let s = w.seeker(i, data)
             let g = if w.by_guid.lookup(guid) is .Some(k) && data.kinds.get_view(w.creatures[k].kind) is .Some(kind) {
-                if w.is_enemy(i, kind.faction, data) { w.send(sid, quest_status(guid, 0)); return true }
-                Giver { guid: guid, entry: kind.entry, flags: w.creatures[k].npc_flags(kind, w.creatures[k].spot(data)) }
-            } else { Giver { guid: guid, entry: (guid >> 24 & 0xFF_FFFF).to_u32(), flags: 0, is_object: true } }
+                if w.is_enemy(i, w.creatures[k].faction, data) { w.send(sid, quest_status(guid, 0)); return true }
+                Giver { guid: guid, entry: kind.entry, flags: w.creatures[k].npc_flags(kind, data.spawns[w.creatures[k].spawn.to_u64()]), extra: w.season_quests(kind.entry, false, data) }
+            } else { Giver { guid: guid, entry: (guid >> 24 & 0xFF_FFFF).to_u32(), flags: 0, is_object: true, extra: w.season_quests((guid >> 24 & 0xFF_FFFF).to_u32(), true, data) } }
             w.send(sid, quest_status(guid, giver_mark(g, w.players[i].c.quests, s, data.quests)))
         }
         CMSG_GOSSIP_HELLO | CMSG_QUESTGIVER_HELLO => w.greet(i, r.u64()?, data)
@@ -542,7 +547,7 @@ pub fn World.handle_talk(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
         CMSG_QUESTGIVER_ACCEPT_QUEST => {
             let a = read_quest_ask(op, mut r)?
             // One that was taken by being read is accepted once more, which is fine.
-            if w.players[i].c.quests.find(a.quest).is_some() || w.can_offer(i, a.npc, a.quest, data) && w.accept(i, a.quest, data) { w.send(sid, gossip_complete()) }
+            if w.players[i].c.quests.find(a.quest).is_some() || w.can_offer(i, a.npc, a.quest, data) && w.accept(i, a.quest, data) { w.send(sid, gossip_complete()); if w.by_guid.lookup(a.npc) is .Some(k) { w.hear(k, QUEST_TAKEN, w.players[i].guid, a.quest, 0, 0, data) } }
         }
         CMSG_QUESTGIVER_COMPLETE_QUEST | CMSG_QUESTGIVER_REQUEST_REWARD => {
             let a = read_quest_ask(op, mut r)?
@@ -570,8 +575,7 @@ pub fn World.handle_talk(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
         CMSG_BUY_ITEM | CMSG_BUY_ITEM_IN_SLOT => w.buy(i, read_buy(op, mut r)?, data)
         CMSG_SELL_ITEM => { let a = read_sell(mut r)?; w.sell(i, a.0, a.1, a.2, data) }
         CMSG_BUYBACK_ITEM => { let a = read_buyback(mut r)?; w.buy_back(i, a.0, a.1, data) }
-        // Nothing wears out yet.
-        CMSG_REPAIR_ITEM => { let _ = read_repair(mut r)? }
+        CMSG_REPAIR_ITEM => { let a = read_repair(mut r)?; w.repair(i, a.0, a.1, a.2, data) }
         CMSG_TRAINER_LIST => w.show_lessons(i, r.u64()?, data)
         CMSG_TRAINER_BUY_SPELL => { let a = read_train(mut r)?; w.train(i, a.0, a.1, data) }
         CMSG_BINDER_ACTIVATE => w.settle_in(i, r.u64()?, data)

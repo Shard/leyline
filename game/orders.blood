@@ -1,0 +1,321 @@
+/// Where scripts send creatures: to a point, along a path, away from someone, after someone.
+///
+/// Ported from AzerothCore's `SmartAI.cpp`, `PointMovementGenerator.cpp`,
+/// `FleeingMovementGenerator.cpp`, `WaypointMovementGenerator.cpp` and `Creature.cpp`
+/// (GPL-2.0-or-later). Not ported: flight, jumps, paths taken as one curve, and transports.
+///
+/// Scripts only give orders; they are carried out here, once a step, where the ground's ways are at hand.
+namespace game
+
+/// What a creature was told to do before anything else.
+@derive(Copy)
+pub enum Order {
+    None
+    /// The script's number for it, where, and whether it is on its way.
+    Point(u32, engine.Vec3, bool)
+    /// Until when, and from whom.
+    Flee(u64, u64)
+    /// Runs for help to a place.
+    Seek(engine.Vec3)
+    /// Stands until then, and fights on.
+    Stand(u64)
+    /// Whom, how far off, at what angle.
+    Follow(u64, f32, f32)
+}
+
+/// A path a script sent it on.
+@derive(Copy)
+pub struct Walk {
+    pub path: u32
+    /// One of `Scripts.paths`, not of `Content.routes`.
+    pub ours: bool
+    /// It shows someone the way, or its script waits for each point; else it is just a round.
+    pub escort: bool
+    pub repeats: bool
+    /// The point it goes to, from zero, and whether it has set out for it.
+    pub at: u64
+    pub going: bool
+    pub waits_ms: u64
+    pub quest: u32
+    /// How long after the end it goes for good, or zero.
+    pub then_ms: u32
+    pub roles: u32
+    pub check_ms: u64
+}
+
+pub const FLEE_MS: u64 = 7000
+priv const HELP_MS: u64 = 2000
+priv const FLEE_REACH: f32 = 30.0
+priv const QUIET: f32 = 28.0
+priv const ESCORT_REACH: f32 = 60.0
+/// Kinds of movement as `MOVED` tells them.
+priv const BY_WAYPOINT: u32 = 2
+priv const BY_POINT: u32 = 8
+priv const BY_ESCORT: u32 = 17
+/// The stored list that holds who is escorted.
+pub const ESCORTED: u32 = 0xFFFFFF
+
+/// Runs for help, to the nearest that would give it, or just runs.
+pub fn World.flee(mut w: World, k: u64, data: content.Content) {
+    let .Some(foe) = w.who(w.creatures[k].target) else { return }
+    let to = w.nearest_helper(k, foe, FLEE_REACH, data)
+    let them = w.creatures[k].target
+    w.halt(k)
+    w.creatures[k].next_ms = w.now_ms
+    w.creatures[k].mind.slow = true
+    w.break_cast(.Beast(k), 40, data)
+    if to is .Some(n) { let at = w.creatures[n].at(); w.creatures[k].mind.order = .Seek(at) } else { w.creatures[k].mind.order = .Flee(w.now_ms + FLEE_MS, them) }
+    w.show_state(k, data)
+}
+
+/// How fast it goes; one that ran for help is slower for the rest of the fight.
+pub fn World.pace(w: World, k: u64, runs: bool, data: content.Content) -> f32 {
+    let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return 7.0 }
+    std.num.max(if !runs { 2.5 * kind.walk } else if w.creatures[k].mind.slow { 7.0 * w.creatures[k].run / 7.0 * 0.66 } else { w.creatures[k].run }, 0.5)
+}
+
+/// Sets out for a place, by the ground's ways or straight when there are none.
+priv fn World.head_for(mut w: World, k: u64, to: engine.Vec3, runs: bool, data: content.Content) needs { nav.Ways } {
+    let map = w.creatures[k].home.map
+    let from = w.creatures[k].at()
+    if ground.apart(from, to) < 0.3 { return }
+    w.ground.ask(map, to.x, to.y, 0.0)
+    let way = w.ground.route(map, from, to)
+    if way.len() < 2 || ground.apart(way[way.len() - 1], to) > 5.0 { way = [from, to] }
+    let speed = w.pace(k, runs, data)
+    let _ = w.go(k, move way, speed)
+}
+
+/// Does what a creature was told. True while that keeps it from anything else.
+pub fn World.obey(mut w: World, k: u64, data: content.Content) -> bool needs { nav.Ways } {
+    let going = w.creatures[k].path.is_some()
+    match w.creatures[k].mind.order {
+        .None => false
+        .Point(id, to, set_out) => {
+            if going { return true }
+            let runs = w.creatures[k].mind.runs
+            // A way may end before the point when it is a long one.
+            if !set_out || ground.apart(w.creatures[k].at(), to) > 5.0 && w.now_ms >= w.creatures[k].next_ms {
+                w.creatures[k].mind.order = .Point(id, to, true)
+                w.creatures[k].next_ms = w.now_ms + 500
+                w.head_for(k, to, runs, data)
+                if w.creatures[k].path.is_some() { return true }
+            } else if ground.apart(w.creatures[k].at(), to) > 5.0 { return true }
+            w.creatures[k].mind.order = .None
+            w.creatures[k].next_ms = w.now_ms + 1000
+            w.hear(k, MOVED, 0, BY_POINT, id, 0, data)
+            true
+        }
+        .Flee(until, from) => {
+            if w.now_ms >= until {
+                w.halt(k)
+                w.creatures[k].mind.order = .None
+                w.creatures[k].next_ms = 0
+                // A critter that has run is done with it.
+                if data.kinds.get_view(w.creatures[k].kind) is .Some(o) && o.kind == 8 { w.creatures[k].mind.evades = true }
+                w.show_state(k, data)
+                return false
+            }
+            if going || w.now_ms < w.creatures[k].next_ms { return true }
+            let me = w.creatures[k].at()
+            let at = if w.who(from) is .Some(u) { w.place_of(u).1 } else { me }
+            let far = std.num.min(ground.apart(me, at), QUIET)
+            let turn = (w.rng.next() % 1000).to_f32() / 1000.0
+            let angle = if far < 0.2 { turn * 6.2831855 } else { facing(at.x, at.y, me.x, me.y) + (turn - 0.5) * 0.7853982 }
+            let long = std.num.max((0.4 + (w.rng.next() % 900).to_f32() / 1000.0) * (QUIET - far), 3.0)
+            let map = w.creatures[k].home.map
+            let to = engine.Vec3 { x: me.x + std.f32.cos(angle) * long, y: me.y + std.f32.sin(angle) * long, z: me.z }
+            w.creatures[k].next_ms = w.now_ms + 200
+            w.ground.ask(map, to.x, to.y, 0.0)
+            let .Some(z) = w.ground.floor(map, to) else { return true }
+            to.z = z
+            let way = w.ground.route(map, me, to)
+            if way.len() < 2 { return true }
+            let speed = w.pace(k, true, data)
+            let _ = w.go(k, move way, speed)
+            if w.creatures[k].path is .Some(p) { let took = p.took_ms; w.creatures[k].next_ms = w.now_ms + took + 800 + w.rng.next() % 700 }
+            true
+        }
+        .Seek(to) => {
+            if going { return true }
+            if ground.apart(w.creatures[k].at(), to) > 3.0 && w.now_ms >= w.creatures[k].next_ms {
+                w.creatures[k].next_ms = w.now_ms + 3000
+                w.head_for(k, to, true, data)
+                if w.creatures[k].path.is_some() { return true }
+            }
+            // There: whoever is near joins in.
+            w.creatures[k].mind.order = .Stand(w.now_ms + HELP_MS)
+            w.creatures[k].call_ms = 0
+            if w.who(w.creatures[k].target) is .Some(foe) { w.call_kin(k, foe, data) }
+            true
+        }
+        .Stand(until) => { if w.now_ms >= until { w.creatures[k].mind.order = .None; w.creatures[k].next_ms = 0; return false }; true }
+        .Follow(guid, far, angle) => {
+            if w.creatures[k].mode == .Fight { return false }
+            if w.now_ms < w.creatures[k].next_ms { return true }
+            w.creatures[k].next_ms = w.now_ms + 500
+            let .Some(u) = w.who(guid) else { w.creatures[k].mind.order = .None; return false }
+            let p = w.place_of(u)
+            let o = match u { .One(i) => w.players[i].move_.o, .Beast(n) => w.creatures[n].o }
+            if p.0 != w.creatures[k].home.map { return true }
+            let to = engine.Vec3 { x: p.1.x + std.f32.cos(o + angle) * far, y: p.1.y + std.f32.sin(o + angle) * far, z: p.1.z }
+            w.creatures[k].home = content.Place { map: p.0, x: to.x, y: to.y, z: to.z, o: o }
+            if ground.apart(w.creatures[k].at(), p.1) > far + 1.5 { w.head_for(k, to, true, data) }
+            true
+        }
+    }
+}
+
+// ---- Paths
+
+/// Sends a creature along a path. `why` is the player who asked for it, or zero.
+pub fn World.send_along(mut w: World, k: u64, x: Walk, why: u64, data: content.Content) {
+    if w.creatures[k].mind.walk is .Some(o) && o.escort && x.escort { w.end_walk(k, false, false, data) }
+    let points = if x.ours { data.scripts.paths.get_view(x.path) } else { data.routes.get_view(x.path) }
+    if points.is_none() { return }
+    let one = x
+    // Someone who shows the way doesn't stop to talk.
+    if w.player(why).is_some() && x.escort { one.roles = w.creatures[k].roles; w.set_roles(k, 0) }
+    w.halt(k)
+    w.creatures[k].mind.walk = .Some(one)
+    w.creatures[k].next_ms = w.now_ms
+    if x.escort { w.hear(k, PATH_BEGUN, 0, 1, x.path, 0, data) }
+}
+
+pub fn World.set_roles(mut w: World, k: u64, roles: u32) {
+    if w.creatures[k].roles == roles { return }
+    w.creatures[k].roles = roles
+    w.show(k, [(U_NPC_FLAGS, roles)])
+    let guid = w.creatures[k].guid
+    for p in mut w.players { if p.seen.contains(guid) { p.givers_stale = true } }
+}
+
+/// Walks on along its path. True while there is one.
+pub fn World.march(mut w: World, k: u64, data: content.Content) -> bool needs { nav.Ways } {
+    let .Some(x) = w.creatures[k].mind.walk else { return false }
+    let walk = x
+    if walk.escort && w.now_ms >= walk.check_ms {
+        walk.check_ms = w.now_ms + 1000
+        w.creatures[k].mind.walk = .Some(walk)
+        if !w.has_escort(k) {
+            w.end_walk(k, true, true, data)
+            w.hear(k, DIED, w.creatures[k].guid, 0, 0, 0, data)
+            w.dismiss(k, 0, data)
+            return true
+        }
+    }
+    if w.creatures[k].path.is_some() || w.now_ms < walk.waits_ms { return true }
+    let points = if walk.ours { data.scripts.paths.get_view(walk.path) } else { data.routes.get_view(walk.path) }
+    let .Some(all) = points else { w.creatures[k].mind.walk = .None; return false }
+    if walk.at >= all.len() { w.end_walk(k, false, true, data); return true }
+    let to = engine.Vec3 { x: all[walk.at].x, y: all[walk.at].y, z: all[walk.at].z }
+    let far = ground.apart(w.creatures[k].at(), to)
+    if walk.waits_ms != 0 {
+        walk.waits_ms = 0
+        w.creatures[k].mind.walk = .Some(walk)
+        if walk.escort { w.hear(k, PATH_RESUMED, 0, walk.at.to_u32() + if walk.going { 1 } else { 0 }, walk.path, 0, data); return true }
+    }
+    if !walk.going || far > 3.0 {
+        walk.going = true
+        w.creatures[k].mind.walk = .Some(walk)
+        let runs = w.creatures[k].mind.runs && walk.escort || all[walk.at].runs
+        w.head_for(k, to, runs, data)
+        if w.creatures[k].path.is_some() { return true }
+    }
+    // It is there; its script may stop it, or send it elsewhere.
+    let point = walk.at.to_u32() + 1
+    walk.at += 1
+    walk.going = false
+    if !walk.escort && all[walk.at - 1].delay_ms > 0 { walk.waits_ms = w.now_ms + all[walk.at - 1].delay_ms.to_u64() }
+    w.creatures[k].mind.walk = .Some(walk)
+    let c = w.creatures[k]
+    let here = content.Place { map: c.home.map, x: c.x, y: c.y, z: c.z, o: c.o }
+    if walk.escort {
+        w.creatures[k].home = here
+        w.hear(k, PATH_REACHED, 0, point, walk.path, 0, data)
+        w.hear(k, MOVED, 0, BY_ESCORT, point, 0, data)
+    } else {
+        w.hear(k, WAY_REACHED, 0, point, walk.path, 0, data)
+        w.hear(k, MOVED, 0, BY_WAYPOINT, point, 0, data)
+    }
+    true
+}
+
+/// Whether one of those it leads is still near; one that leads nobody needs none.
+priv fn World.has_escort(w: World, k: u64) -> bool {
+    let list = w.creatures[k].mind.stored_at(ESCORTED)
+    if list.is_empty() { return true }
+    let at = w.place_of(.Beast(k))
+    for g in list { if w.player(g) is .Some(i) { for m in w.party(i) { if w.players[m].c.map == at.0 && ground.apart(w.players[m].at(), at.1) <= ESCORT_REACH { return true } } } }
+    false
+}
+
+/// Stops on the way. `ms` zero is until told to go on.
+pub fn World.pause_walk(mut w: World, k: u64, ms: u64, data: content.Content) {
+    let .Some(x) = w.creatures[k].mind.walk else { return }
+    let walk = x
+    if walk.waits_ms != 0 { return }
+    walk.waits_ms = if ms == 0 { w.now_ms + 1 } else { w.now_ms + ms }
+    w.creatures[k].mind.walk = .Some(walk)
+    w.halt(k)
+    if walk.escort { w.hear(k, PATH_PAUSED, 0, walk.at.to_u32(), walk.path, 0, data) }
+}
+
+/// The path is over: `lost` when those it led were, `done` when it came to its end.
+pub fn World.end_walk(mut w: World, k: u64, lost: bool, done: bool, data: content.Content) {
+    let .Some(walk) = w.creatures[k].mind.walk else { return }
+    let x = walk
+    w.creatures[k].mind.walk = .None
+    w.halt(k)
+    let point = x.at.to_u32()
+    if !x.escort {
+        w.hear(k, WAY_ENDED, 0, point, x.path, 0, data)
+        if x.repeats && w.creatures[k].mind.walk.is_none() { w.creatures[k].mind.walk = .Some(Walk { at: 0, going: false, waits_ms: 0, ..x }) }
+        return
+    }
+    if x.roles != 0 { w.set_roles(k, x.roles) }
+    if x.quest != 0 {
+        for g in w.creatures[k].mind.stored_at(ESCORTED) {
+            let .Some(i) = w.player(g) else { continue }
+            if lost { w.fail_quest(i, x.quest, data) } else { let at = w.place_of(.Beast(k)); for m in w.sharers(i, at.0, at.1) { w.happened(m, x.quest, data) } }
+        }
+    }
+    if lost { return }
+    if !done { w.hear(k, PATH_STOPPED, 0, point, x.path, 0, data) }
+    w.hear(k, PATH_ENDED, 0, point, x.path, 0, data)
+    if done && x.repeats && w.creatures[k].mind.walk.is_none() { w.creatures[k].mind.walk = .Some(Walk { at: 0, going: false, waits_ms: 0, ..x }) } else if x.then_ms != 0 { w.creatures[k].mind.leaves_ms = w.now_ms + x.then_ms.to_u64(); w.creatures[k].mind.wake_ms = w.now_ms }
+}
+
+/// What a quest waited for came about.
+pub fn World.happened(mut w: World, i: u64, quest: u32, data: content.Content) {
+    let s = w.seeker(i, data)
+    if !w.players[i].c.quests.explore(quest, s, data.quests) { return }
+    let sid = w.players[i].sid
+    w.send(sid, quest_update_complete(quest))
+    w.players[i].show_quests()
+    w.players[i].givers_stale = true
+}
+
+pub fn World.fail_quest(mut w: World, i: u64, quest: u32, data: content.Content) {
+    if w.players[i].c.quests.status_of(quest, data.quests) != .Open { return }
+    let .Some(n) = w.players[i].c.quests.find(quest) else { return }
+    w.players[i].c.quests.taken[n].state = .Failed
+    let sid = w.players[i].sid
+    w.send(sid, quest_update_failed(quest))
+    w.players[i].show_quests()
+    w.players[i].givers_stale = true
+}
+
+/// Turns someone who stands still.
+pub fn World.turn_to(mut w: World, k: u64, o: f32) {
+    if w.creatures[k].path.is_some() { return }
+    let to = o
+    while to < 0.0 && to > -100.0 { to += 6.2831855 }
+    while to >= 6.2831855 && to < 100.0 { to -= 6.2831855 }
+    w.creatures[k].o = to
+    w.next_path += 1
+    let c = w.creatures[k]
+    let p = face_packet(c.guid, c.at(), w.next_path, to)
+    let guid = c.guid
+    w.around(guid, p, false)
+}

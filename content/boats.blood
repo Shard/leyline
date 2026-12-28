@@ -1,0 +1,195 @@
+/// Ships and zeppelins: where each is at any moment of its round, which clients work out by themselves.
+///
+/// Ported from AzerothCore's `TransportMgr.cpp` and `Transport.cpp` (GPL-2.0-or-later). Not ported:
+/// ships inside dungeons, their crews, and those that a script stops.
+namespace content
+
+/// A point of a round, in the words of `KeyFrame`: times in seconds but for the last three.
+@derive(Copy)
+priv struct Frame {
+    map: u32, x: f32, y: f32, z: f32, stops: bool, wait_s: f32, o: f32
+    /// The next point isn't sailed to; the ship appears there.
+    jumps: bool
+    /// The first and last point of the curve it is part of.
+    from: u64, till: u64
+    dist: f32, next_dist: f32, since: f32, until: f32, time_to: f32, time_from: f32
+    arrive: u64, depart: u64, next: u64
+}
+
+pub struct Boat { pub entry: u32, pub id: u32, pub period_ms: u64, speed: f32, accel: f32, frames: Vec<Frame> }
+
+/// Where a ship is: its map, place and heading, and how many jumps it has made in this round.
+@derive(Copy)
+pub struct Berth { pub place: Place, pub leg: u32 }
+
+priv fn mix(p: (f32, f32, f32), q: (f32, f32, f32), t: f32) -> (f32, f32, f32) { (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t, p.2 + (q.2 - p.2) * t) }
+
+/// A point of a Catmull-Rom curve between `b` and `c`, and its direction there.
+priv fn bend(a: (f32, f32, f32), b: (f32, f32, f32), c: (f32, f32, f32), d: (f32, f32, f32), t: f32) -> ((f32, f32, f32), (f32, f32)) {
+    let t2 = t * t
+    let t3 = t2 * t
+    let w = (-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2)
+    let v = (-1.5 * t2 + 2.0 * t - 0.5, 4.5 * t2 - 5.0 * t, -4.5 * t2 + 4.0 * t + 0.5, 1.5 * t2 - t)
+    ((a.0 * w.0 + b.0 * w.1 + c.0 * w.2 + d.0 * w.3, a.1 * w.0 + b.1 * w.1 + c.1 * w.2 + d.1 * w.3, a.2 * w.0 + b.2 * w.1 + c.2 * w.2 + d.2 * w.3),
+        (a.0 * v.0 + b.0 * v.1 + c.0 * v.2 + d.0 * v.3, a.1 * v.0 + b.1 * v.1 + c.1 * v.2 + d.1 * v.3))
+}
+
+priv fn spot(f: Frame) -> (f32, f32, f32) { (f.x, f.y, f.z) }
+
+/// The curve's four points around the part that begins at `i`.
+priv fn part(k: Vec<Frame>, i: u64) -> ((f32, f32, f32), (f32, f32, f32), (f32, f32, f32), (f32, f32, f32)) {
+    let f = k[i]
+    let b = spot(f)
+    (if i == f.from { (b.0 - 1.0, b.1, b.2) } else { spot(k[i - 1]) }, b, spot(k[std.num.min(i + 1, f.till)]), spot(k[std.num.min(i + 2, f.till)]))
+}
+
+priv fn long(k: Vec<Frame>, i: u64) -> f32 {
+    let c = part(k, i)
+    let sum: f32 = 0.0
+    let last = c.1
+    for n in 1..4u32 {
+        let q = bend(c.0, c.1, c.2, c.3, n.to_f32() / 3.0).0
+        sum += std.f32.sqrt((q.0 - last.0) * (q.0 - last.0) + (q.1 - last.1) * (q.1 - last.1) + (q.2 - last.2) * (q.2 - last.2))
+        last = q
+    }
+    sum
+}
+
+/// Works out the round of a ship from the steps of its path.
+pub fn Boat.new(entry: u32, id: u32, steps: Vec<Step>, speed: f32, accel: f32) -> Option<Boat> {
+    if steps.len() < 4 || speed <= 0.0 || accel <= 0.0 { return .None }
+    // Every step's heading comes from its neighbours; the ends look a little past themselves.
+    let at = [(s.x, s.y, s.z) for s in steps]
+    let n = at.len()
+    let before = mix(at[0], at[1], -0.2)
+    let after = mix(at[n - 1], at[n - 2], -0.2)
+    let k: Vec<Frame> = []
+    let skipped = false
+    for i in 0..n {
+        if skipped { skipped = false; continue }
+        let s = steps[i]
+        if i + 1 != n && (s.flags & 1 != 0 || s.map != steps[i + 1].map) {
+            if k.is_empty() { return .None }
+            let last = k.len() - 1
+            k[last].jumps = true
+            skipped = true
+            continue
+        }
+        let a = if i == 0 { before } else { at[i - 1] }
+        let b = if i + 1 == n { after } else { at[i + 1] }
+        k.push(Frame {
+            map: s.map, x: s.x, y: s.y, z: s.z, stops: s.flags == 2, wait_s: s.wait_s.to_f32(), o: turned(b.0 - a.0, b.1 - a.1), jumps: false, from: 0, till: 0, dist: 0.0, next_dist: 0.0
+            since: 0.0, until: 0.0, time_to: 0.0, time_from: 0.0, arrive: 0, depart: 0, next: 0
+        })
+    }
+    // The first and last only gave the curve its direction.
+    if k.len() < 4 { return .None }
+    k = [k[i] for i in 1..k.len() - 1]
+    let m = k.len()
+    k[m - 1].jumps = true
+    let start: u64 = 0
+    for i in 0..m { if k[i].jumps { for j in start..i + 1 { k[j].from = start; k[j].till = i }; start = i + 1 } }
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..m {
+        if i > 0 && !k[i - 1].jumps { let d = long(k, i - 1); k[i].dist = d; k[i - 1].next_dist = d }
+        if k[i].stops { if first.is_none() { first = .Some(i) }; last = i }
+    }
+    let first_stop = first ?? 0
+    k[m - 1].next_dist = k[0].dist
+    let sum: f32 = 0.0
+    for i in 0..m { let j = (i + last) % m; if k[j].stops || j == last { sum = 0.0 } else { sum += k[j].dist }; k[j].since = sum }
+    sum = 0.0
+    for b in 0..m { let j = (m - 1 - b + first_stop) % m; sum += k[(j + 1) % m].dist; k[j].until = sum; if k[j].stops || j == first_stop { sum = 0.0 } }
+    // Time to the next stop: gathering way, cruising and slowing down.
+    let run_up = 0.5 * speed * speed / accel
+    for i in 0..m {
+        let f = k[i]
+        let whole = f.since + f.until
+        k[i].time_to = if whole < 2.0 * run_up { if f.since < f.until { 2.0 * std.f32.sqrt(whole / accel) - std.f32.sqrt(2.0 * f.since / accel) } else { std.f32.sqrt(2.0 * f.until / accel) } }
+            else if f.since < run_up { whole / speed + speed / accel - std.f32.sqrt(2.0 * f.since / accel) }
+            else if f.until < run_up { std.f32.sqrt(2.0 * f.until / accel) }
+            else { f.until / speed + 0.5 * speed / accel }
+    }
+    let leg: f32 = 0.0
+    for i in 0..m { let j = (i + last) % m; if k[j].stops || j == last { leg = k[j].time_to }; k[j].time_from = leg - k[j].time_to }
+    let t: f32 = 0.0
+    if k[0].stops { t = k[0].wait_s; k[0].depart = ms(t) }
+    for i in 1..m {
+        t += k[i - 1].time_to
+        if k[i].stops { k[i].arrive = ms(t); t += k[i].wait_s; k[i].depart = ms(t) } else { t -= k[i].time_to; k[i].arrive = ms(t); k[i].depart = ms(t) }
+        k[i - 1].next = k[i].arrive
+    }
+    k[m - 1].next = k[m - 1].depart
+    let period = k[m - 1].depart
+    if period == 0 { return .None }
+    .Some(Boat { entry: entry, id: id, period_ms: period, speed: speed, accel: accel, frames: move k })
+}
+priv fn ms(s: f32) -> u64 { std.num.max(s * 1000.0, 0.0).to_u64() }
+/// A ship's bow points against its model's front.
+priv fn turned(x: f32, y: f32) -> f32 { let a = std.f32.atan2(y, x) + 3.1415927; if a >= 6.2831855 { a - 6.2831855 } else { a } }
+
+/// Where it is this many milliseconds into its rounds.
+pub fn Boat.berth(b: Boat, at_ms: u64) -> Berth {
+    let t = at_ms % b.period_ms
+    let i: u64 = 0
+    let leg: u32 = 0
+    while i + 1 < b.frames.len() && t >= b.frames[i].next { if b.frames[i].jumps { leg += 1 }; i += 1 }
+    let f = b.frames[i]
+    if t < f.depart || f.next_dist <= 0.0 || f.jumps { return Berth { place: Place { map: f.map, x: f.x, y: f.y, z: f.z, o: f.o }, leg: leg } }
+    let gone = (t - f.depart).to_f32() / 1000.0
+    let since = f.time_from + gone
+    let until = f.time_to - gone
+    let gather = b.speed / b.accel
+    let run_up = 0.5 * b.speed * b.speed / b.accel
+    // Reckoned from the nearer stop.
+    let s = std.num.min(since, until)
+    let sailed = if s < gather { 0.5 * b.accel * s * s } else { run_up + (s - gather) * b.speed }
+    let along = if since < until { sailed - f.since } else { f.until - sailed }
+    let c = part(b.frames, i)
+    let q = bend(c.0, c.1, c.2, c.3, std.num.clamp(along / f.next_dist, 0.0, 1.0))
+    Berth { place: Place { map: f.map, x: q.0.0, y: q.0.1, z: q.0.2, o: turned(q.1.0, q.1.1) }, leg: leg }
+}
+
+/// The ships of the open world.
+pub fn load_boats(content: str, roads: Roads, things: Things) -> Vec<Boat> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let d = Dir { content: content.clone(), dbc: "" }
+    let v: Vec<Boat> = []
+    let r = d.rows("transports")?
+    let c = (r.col("guid")?, r.col("entry")?)
+    while r.next() {
+        let .Some(k) = things.kinds.get_view(r.u32(c.1)) else { continue }
+        let .Some(steps) = roads.ways.get_view(k.data[0]) else { continue }
+        if Boat.new(k.entry, r.u32(c.0), steps, k.data[1].to_f32(), k.data[2].to_f32()) is .Some(b) { v.push(b) }
+    }
+    v
+}
+
+/// How a thing that goes up and down, or to and fro, by itself moves: its place against where it stands, by the time.
+/// `reach` is how far it ever gets.
+pub struct Ferry { pub period_ms: u64, pub reach: f32, stops: Vec<(u64, f32, f32, f32)> }
+
+pub fn load_ferries(dbc: str) -> Map<u32, Ferry> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let d = Dir { content: "", dbc: dbc.clone() }
+    let t = d.table("TransportAnimation")?
+    let m: Map<u32, Ferry> = Map.new()
+    for i in 0..t.rows {
+        let id = t.u32(i, 1)
+        let s = (t.u32(i, 2).to_u64(), t.f32(i, 3), t.f32(i, 4), t.f32(i, 5))
+        let far = std.f32.sqrt(s.1 * s.1 + s.2 * s.2)
+        if m.index_of_opt(id) is .Some(n) { m.with_value_mut(n) { f => f.stops.push(s); f.period_ms = std.num.max(f.period_ms, s.0); f.reach = std.num.max(f.reach, far) } } else { m.insert(id, Ferry { period_ms: s.0, reach: far, stops: [s] }) }
+    }
+    m
+}
+
+/// Its place against where it stands, before turning.
+pub fn Ferry.offset(f: Ferry, at_ms: u64) -> (f32, f32, f32) {
+    if f.period_ms == 0 { return (0.0, 0.0, 0.0) }
+    let t = at_ms % f.period_ms
+    let i: u64 = 0
+    while i + 2 < f.stops.len() && t >= f.stops[i + 1].0 { i += 1 }
+    let a = f.stops[i]
+    let b = f.stops[std.num.min(i + 1, f.stops.len() - 1)]
+    let s = if b.0 > a.0 { std.num.clamp((t - std.num.min(a.0, t)).to_f32() / (b.0 - a.0).to_f32(), 0.0, 1.0) } else { 0.0 }
+    mix((a.1, a.2, a.3), (b.1, b.2, b.3), s)
+}

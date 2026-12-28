@@ -1,0 +1,156 @@
+/// Ships, zeppelins, lifts and the tram: things that move by themselves and carry players.
+///
+/// Clients work out where such a thing is from its path and the time; the world only tells them how
+/// far into its round it is, and takes those aboard along when a ship goes to another map.
+///
+/// Ported from AzerothCore's `Transport.cpp`, `Map.cpp`, `MovementHandler.cpp` and `Player.cpp`
+/// (GPL-2.0-or-later). Not ported: ships' crews, and lifts that wait for a button.
+namespace game
+
+pub const SHIP_ID: u64 = 0x1FC0_0000_0000_0000
+pub const FERRY_ID: u64 = 0xF120_0000_0000_0000
+/// What a ship is made of: its progress, low id, place and rotation.
+priv const SAILS: u16 = 0x252
+priv const MAX_OFFSET: f32 = 75.0
+priv const BOATS_MS: u64 = 250
+/// Riders cross to another map this much before their ship does: a client whose clock runs ahead
+/// would see it sail off without them.
+priv const LEAD_MS: u64 = 750
+
+priv fn quarter_turn(c: (f32, f32, f32), at: content.Place) -> engine.Vec3 {
+    let cs = std.f32.cos(at.o)
+    let sn = std.f32.sin(at.o)
+    engine.Vec3 { x: at.x + c.0 * cs - c.1 * sn, y: at.y + c.1 * cs + c.0 * sn, z: at.z + c.2 }
+}
+
+/// Where a lift or a tram's car is now.
+pub fn mover_place(t: content.Thing, f: content.Ferry, now_ms: u64) -> content.Place {
+    let o = f.offset(now_ms)
+    let half = std.f32.acos(std.num.clamp(t.roll[1], -1.0, 1.0)) * 2.0
+    let p = quarter_turn(o, content.Place { o: if t.roll[0] >= 0.0 { half } else { -half }, ..t.place })
+    content.Place { x: p.x, y: p.y, z: p.z, ..t.place }
+}
+
+/// What carries a player, as it is now.
+priv fn World.carrier(w: World, map: u32, guid: u64, data: content.Content) -> Option<content.Place> {
+    if guid >> 48 == SHIP_ID >> 48 {
+        let id = (guid & 0xFFFF_FFFF).to_u32()
+        for b in data.boats { if b.id == id { for t in [w.now_ms, w.now_ms + LEAD_MS] { let p = b.berth(t).place; if p.map == map { return .Some(p) } }; return .None } }
+        return .None
+    }
+    if guid >> 48 != FERRY_ID >> 48 { return .None }
+    let .Some(list) = data.things.movers.get_view(ground.land(map)) else { return .None }
+    for n in list { let t = housed(data.things.all[n.to_u64()], map); if thing_guid(t) == guid { return if data.ferries.get_view(t.kind) is .Some(f) { .Some(mover_place(t, f, w.now_ms)) } else { .None } } }
+    .None
+}
+
+/// Whether a player may say they stand there: aboard something that is on their map, and not far off its deck.
+pub fn World.may_ride(w: World, i: u64, m: Movement, data: content.Content) -> bool {
+    for v in [m.off[0], m.off[1], m.off[2]] { if !(v > -MAX_OFFSET && v < MAX_OFFSET) { return false } }
+    m.off[3] > -100.0 && m.off[3] < 100.0 && w.carrier(w.players[i].c.map, m.on, data).is_some()
+}
+
+/// Moves someone who stands still along with what carries them.
+pub fn World.sail(mut w: World, i: u64, data: content.Content) {
+    let m = w.players[i].move_
+    if m.on == 0 { return }
+    let .Some(p) = w.carrier(w.players[i].c.map, m.on, data) else { w.step_off(i); return }
+    let at = quarter_turn((m.off[0], m.off[1], m.off[2]), p)
+    w.players[i].move_.x = at.x; w.players[i].move_.y = at.y; w.players[i].move_.z = at.z
+    w.players[i].fall_z = at.z
+}
+
+pub fn World.step_off(mut w: World, i: u64) {
+    w.players[i].move_.on = 0
+    w.players[i].move_.flags &= ~ON_TRANSPORT
+}
+
+priv fn Updates.create_ship(mut u: Updates, b: content.Boat, k: content.ThingKind, now_ms: u64) {
+    let f: Vec<u32> = Vec.filled(G_END, 0)
+    let guid = SHIP_ID | b.id.to_u64()
+    f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32(); f[O_GUID + 1] = (guid >> 32).to_u32()
+    f[O_TYPE] = 0x21; f[O_ENTRY] = b.entry; f[O_SCALE_X] = k.size.to_bits()
+    f[G_DISPLAYID] = k.display; f[G_FLAGS] = k.flags; f[G_FACTION] = k.faction
+    f[G_PARENTROTATION + 3] = (1.0f32).to_bits()
+    let t = now_ms % b.period_ms
+    f[G_DYNAMIC] = (t * 65535 / b.period_ms).to_u32() << 16
+    f[G_LEVEL] = b.period_ms.to_u32()
+    // Ready, or active for one that can be stopped.
+    f[G_BYTES_1] = (if k.data[8] == 0 { 1u32 } else { 0 }) | k.kind << 8 | 0xFF00_0000
+    let p = b.berth(now_ms + LEAD_MS).place
+    let m = std.bytes.Bytes.new()
+    for v in [p.x, p.y, p.z, p.o] { m.push_u32_le(v.to_bits()) }
+    m.push_u32_le(b.id)
+    m.push_u32_le((now_ms & 0xFFFF_FFFF).to_u32())
+    m.push_u64_le(0)
+    u.create_still(guid, 5, SAILS, m, f)
+}
+
+/// Tells someone new on a map of every ship there, however far off.
+pub fn World.show_boats(mut w: World, i: u64, data: content.Content) {
+    let map = w.players[i].c.map
+    let u = Updates.new()
+    for b in data.boats { if b.berth(w.now_ms + LEAD_MS).place.map == map && data.things.kinds.get_view(b.entry) is .Some(k) { u.create_ship(b, k, w.now_ms) } }
+    if !u.is_empty() { let sid = w.players[i].sid; w.send(sid, u.packet()) }
+}
+
+/// Follows the ships: whoever is aboard one that jumps goes with it.
+pub fn World.tend_boats(mut w: World, data: content.Content) {
+    if data.boats.is_empty() || w.now_ms < w.boats_ms { return }
+    w.boats_ms = w.now_ms + BOATS_MS
+    let now = [b.berth(w.now_ms + LEAD_MS) for b in data.boats]
+    let was = std.mem.replace(mut w.berths, [(b.place.map, b.leg) for b in now])
+    if was.len() != now.len() { return }
+    for n in 0..now.len() {
+        let to = now[n].place
+        if was[n].0 == to.map && was[n].1 == now[n].leg { continue }
+        let guid = SHIP_ID | data.boats[n].id.to_u64()
+        let aboard = [q.guid for q in w.players if q.move_.on == guid && !q.away]
+        if was[n].0 != to.map {
+            let left = Updates.new()
+            left.gone([guid])
+            let p = left.packet()
+            let came = Updates.new()
+            if data.things.kinds.get_view(data.boats[n].entry) is .Some(k) { came.create_ship(data.boats[n], k, w.now_ms) }
+            let q = came.packet()
+            let tell: Vec<(u64, bool)> = []
+            for x in w.players { if !x.away && !aboard.contains(x.guid) { if x.c.map == was[n].0 { tell.push((x.sid, false)) } else if x.c.map == to.map { tell.push((x.sid, true)) } } }
+            for t in tell { w.send(t.0, if t.1 { q.clone() } else { p.clone() }) }
+        }
+        for g in aboard {
+            let .Some(i) = w.player(g) else { continue }
+            if !w.players[i].is_alive() { w.step_off(i); continue }
+            let m = w.players[i].move_
+            let at = quarter_turn((m.off[0], m.off[1], m.off[2]), to)
+            let place = content.Place { map: to.map, x: at.x, y: at.y, z: at.z, o: to.o + m.off[3] }
+            if was[n].0 == to.map { w.teleport(i, place); continue }
+            w.cross(i, place, .Some((data.boats[n].entry, m)))
+        }
+    }
+}
+
+/// What a character aboard a ship remembers: which, and where on it.
+pub fn Player.cabin(p: Player) -> Vec<u32> {
+    if p.move_.on >> 48 != SHIP_ID >> 48 { return [] }
+    let v: Vec<u32> = [(p.move_.on & 0xFFFF_FFFF).to_u32()]
+    for x in p.move_.off { v.push(x.to_bits()) }
+    v
+}
+
+/// Puts a character who left aboard a ship back on its deck, wherever it is by now.
+pub fn Player.go_aboard(mut p: Player, data: content.Content, now_ms: u64) {
+    let v = std.mem.take(mut p.c.cabin)
+    if v.len() != 5 || p.c.ghost { return }
+    for b in data.boats {
+        if b.id != v[0] { continue }
+        let at = b.berth(now_ms + LEAD_MS).place
+        for n in 0..4u64 { p.move_.off[n] = std.f32.from_bits(v[n + 1]) }
+        let q = quarter_turn((p.move_.off[0], p.move_.off[1], p.move_.off[2]), at)
+        p.c.map = at.map
+        p.move_.x = q.x; p.move_.y = q.y; p.move_.z = q.z
+        p.move_.o = at.o + p.move_.off[3]
+        p.move_.on = SHIP_ID | b.id.to_u64()
+        p.move_.flags |= ON_TRANSPORT
+        p.fall_z = q.z
+    }
+}

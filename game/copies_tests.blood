@@ -1,0 +1,123 @@
+namespace game
+
+/// A field with a dungeon beside it, whose door is at its middle.
+priv fn cellar() -> content.Content {
+    let c = plain(5000.0)
+    let k = content.Kind.plain(8, 2)
+    k.harder = [9, 0, 0]
+    c.kinds.insert(8, k)
+    let h = content.Kind.plain(9, 2)
+    h.health = 5.0
+    c.kinds.insert(9, h)
+    let inside = content.Place { map: 36, x: 0.0, y: 0.0, z: 0.0, o: 0.0 }
+    c.put_spawn(50, 8, content.Place { x: 60.0, ..inside }, 0.0)
+    c.put_spawn(51, 8, content.Place { x: 70.0, ..inside }, 0.0)
+    let n = c.spawns.len()
+    c.spawns[n - 2].modes = 3
+    c.spawns[n - 1].modes = 2
+    c.spawns[n - 1].nth = 1
+    c.halls.insert(36, content.Hall { raid: false, door: .None, parent: 0, mounts: false, rigors: [content.Rigor { mode: 0, most: 5, level: 0, needs: [] }, content.Rigor { mode: 1, most: 5, level: 2, needs: [] }] })
+    c.places.triggers.insert(1, content.Trigger { place: content.Place { map: 0, x: 0.0, y: 0.0, z: 0.0, o: 0.0 }, radius: 9.0, size: [0.0f32; 3] })
+    c.places.doors.insert(1, inside)
+    c.places.triggers.insert(2, content.Trigger { place: inside, radius: 9.0, size: [0.0f32; 3] })
+    c.places.doors.insert(2, content.Place { map: 0, x: 4.0, y: 0.0, z: 0.0, o: 0.0 })
+    c.graves.push(content.Grave { zone: 1, place: content.Place { map: 0, x: 40.0, y: 0.0, z: 0.0, o: 0.0 }, team: 0 })
+    c
+}
+priv fn walks_in(mut w: World, c: content.Content, sid: u64, door: u32) { w.receive(c, sid, CMSG_AREATRIGGER.to_u32(), body([door])); w.receive(c, sid, 0xDC, []) }
+
+test "two strangers get a copy each, a party shares its leader's, and a copy goes when it is over" {
+    provide { nav.Ways.None } {
+        let c = cellar()
+        let w = entered(c, 5)
+        joined(mut w, c)
+        run(mut w, c, 500)
+        walks_in(mut w, c, 1, 1)
+        walks_in(mut w, c, 2, 1)
+        run(mut w, c, 1000)
+        let a = w.players[0].c.map
+        let b = w.players[1].c.map
+        assert a & 0xFFFF == 36 && b & 0xFFFF == 36 && a != b && w.copies.len() == 2
+        // The same creature stands in both, under two ids, and nobody sees the other.
+        let mine = [x.guid for x in w.creatures if x.home.map == a]
+        let theirs = [x.guid for x in w.creatures if x.home.map == b]
+        assert mine.len() == 1 && theirs.len() == 1 && mine[0] != theirs[0] && w.creatures.len() == 2
+        assert w.players[0].seen.contains(mine[0]) && !w.players[0].seen.contains(theirs[0]) && !w.players[0].seen.contains(2)
+        let .Some(k) = w.by_guid.lookup(mine[0]) else { assert false; return }
+        w.hurt_creature(k, 0, 1000, c)
+        assert w.creatures[k].mode == .Dead
+        run(mut w, c, 1000)
+        assert w.by_guid.lookup(theirs[0]) is .Some(n) && w.creatures[n].mode != .Dead
+        // Out and in again is the same copy.
+        walks_in(mut w, c, 1, 2)
+        assert w.players[0].c.map == 0
+        run(mut w, c, 1000)
+        walks_in(mut w, c, 1, 1)
+        assert w.players[0].c.map == a && w.copies.len() == 2
+        // Someone inside: it can't be made anew. Then it can.
+        w.receive(c, 1, 0x31D, [])
+        assert times_sent(w, 0x31F) == 1 && times_sent(w, 0x396) == 1
+        walks_in(mut w, c, 1, 2)
+        walks_in(mut w, c, 2, 2)
+        w.receive(c, 1, 0x31D, [])
+        assert times_sent(w, 0x31E) == 1 && w.copies.len() == 1 && !w.creatures.any({ x => x.home.map == a && x.mode != .Gone })
+        // Now together: the second follows the first.
+        w.receive(c, 1, 0x6E, named("Other"))
+        w.receive(c, 2, 0x72, body([0]))
+        assert w.group_of(1).is_some() && w.copies.len() == 1 && w.copies[0].bound.is_empty()
+        run(mut w, c, 2000)
+        assert w.copies.is_empty()
+        walks_in(mut w, c, 2, 1)
+        walks_in(mut w, c, 1, 1)
+        run(mut w, c, 1000)
+        assert w.players[0].c.map == w.players[1].c.map && w.players[0].c.map > 0xFFFF && w.players[0].seen.contains(2)
+        // Places in the list of creatures are used again.
+        assert w.creatures.len() == 2
+        // One goes; both are strangers there now, and have a minute.
+        w.receive(c, 2, 0x7B, [])
+        assert times_sent(w, 0x286) == 2 && w.players[1].evict_ms > 0
+        run(mut w, c, 62000)
+        assert w.players[1].c.map == 0 && w.players[1].move_.x == 40.0
+    }
+}
+
+test "the dead go in by the door and live, who left inside comes back to their copy, and heroic is harder" {
+    provide { nav.Ways.None } {
+        let c = cellar()
+        let w = entered(c, 5)
+        walks_in(mut w, c, 1, 1)
+        run(mut w, c, 1000)
+        let a = w.players[0].c.map
+        w.leave(1)
+        assert w.characters.get_cloned(1) is .Some(s) && s.map == 36
+        run(mut w, c, 5000)
+        w.receive(c, 1, CMSG_PLAYER_LOGIN.to_u32(), body([1, 0]))
+        assert w.players[0].c.map == a && w.copies.len() == 1
+        w.hurt_player(0, 10000)
+        w.receive(c, 1, 0x15A, [0])
+        assert w.players[0].c.ghost && w.players[0].c.map == 0 && w.players[0].move_.x == 40.0
+        w.receive(c, 1, 0xDC, [])
+        w.players[0].move_.x = 0.0
+        walks_in(mut w, c, 1, 1)
+        assert !w.players[0].c.ghost && w.players[0].is_alive() && w.players[0].c.map == a
+        // Nobody inside for half an hour, and it is gone; whoever left there then stands at the door.
+        w.leave(1)
+        for _t in 0..190 { let t = w.now_ms + 10_000; w.step(c, t) }
+        assert w.copies.is_empty()
+        w.receive(c, 1, CMSG_PLAYER_LOGIN.to_u32(), body([1, 0]))
+        assert w.players[0].c.map == 0 && w.players[0].move_.x == 4.0
+        // Heroic asks for the second level, and has harder creatures and more of them.
+        w.receive(c, 1, 0x329, body([1]))
+        assert w.players[0].c.rigor == 1
+        w.players[0].move_.x = 0.0
+        walks_in(mut w, c, 1, 1)
+        assert w.players[0].c.map == 0 && times_sent(w, 0x2B8) == 1
+        w.players[0].c.level = 2
+        walks_in(mut w, c, 1, 1)
+        run(mut w, c, 1000)
+        let here = [x.clone() for x in w.creatures if x.home.map > 0xFFFF && x.mode != .Gone]
+        assert here.len() == 2 && here.any({ x => x.max_health == 150 && x.kind == 9 && x.entry() == 8 })
+        // A map that is no dungeon is itself.
+        assert w.rigor_of(0) == 0
+    }
+}
