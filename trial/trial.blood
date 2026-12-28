@@ -23,6 +23,10 @@ pub struct Troop {
     pub mend: Vec<u32> = []
     /// How near they go to what they fight.
     pub reach: f32 = 3.0
+    /// Pages of talents, filled from the top one after the other for as long as there are points.
+    pub trees: Vec<u32> = []
+    /// Cast on themselves before it begins: stances, auras, blessings, a pet.
+    pub wears: Vec<u32> = []
 }
 
 @derive(std.Json)
@@ -40,7 +44,9 @@ pub struct Scenario {
 
 priv struct Fighter {
     sid: u64, prey: u64, prey_at: u64, at: engine.Vec3, way: Vec<engine.Vec3>, swinging: bool, give_up_ms: u64
-    harm: Vec<u32>, mend: Vec<u32>, reach: f32, turn: u64, cast_ms: u64, shunned: Vec<u64>, kills: u64, falls: u64
+    harm: Vec<u32>, mend: Vec<u32>, reach: f32, turn: u64, cast_ms: u64, shunned: Vec<u64>, kills: u64, falls: u64, tried: Vec<Tried>
+    /// Plays its spells in earnest: tries again the one that came too soon, and keeps the distance a shot needs.
+    keen: bool
 }
 
 priv const RUN: f32 = 0.7
@@ -77,6 +83,27 @@ priv fn cast(mut w: game.World, c: content.Content, sid: u64, spell: u32, at: u6
     w.receive(c, sid, 0x12E, p.into_vec())
 }
 
+/// What became of the spells they tried: how often each went off or was begun, and was refused, and the
+/// last reason for that. One that isn't known is dropped without a word, as by AzerothCore: 255.
+priv struct Tried { spell: u32, went: u64, refused: u64, why: u8 }
+priv fn count_cast(mut all: Vec<Tried>, w: game.World, sid: u64, spell: u32, from: u64) {
+    let why: Option<u8> = .Some(255)
+    for n in from..w.out.len() {
+        let op = w.out[n].packet.op
+        let b = w.out[n].packet.body.view_of()
+        if op == 0x131 || op == 0x132 { why = .None }
+        if w.out[n].sid == sid && op == 0x130 && b.len() > 5 { why = .Some(b[5]) }
+    }
+    let at = match all.find_index({ x => x.spell == spell }) { .Some(n) => n, .None => { all.push(Tried { spell: spell, went: 0, refused: 0, why: 0 }); all.len() - 1 } }
+    if why is .Some(r) { all[at].refused += 1; all[at].why = r } else { all[at].went += 1 }
+}
+
+/// Whether the last cast was refused because one is still under way.
+priv fn too_soon(w: game.World, sid: u64, from: u64) -> bool {
+    for n in from..w.out.len() { let b = w.out[n].packet.body.view_of(); if w.out[n].sid == sid && w.out[n].packet.op == 0x130 && b.len() > 5 && b[5] == 105 { return true } }
+    false
+}
+
 /// The nearest creature somebody may fight and hasn't given up on.
 priv fn pick(w: game.World, f: Fighter, i: u64, c: content.Content) -> Option<(u64, u64)> {
     let best = NEAR
@@ -104,7 +131,7 @@ priv fn act(mut f: Fighter, mut w: game.World, c: content.Content, lead: Option<
             let h = p.fields[game.U_HEALTH].to_f32() / std.num.max(p.stats.health, 1).to_f32()
             if h < worst { worst = h; who = p.guid }
         }
-        if who != 0 { cast(mut w, c, f.sid, f.mend[f.turn % f.mend.len()], who); f.turn += 1; f.cast_ms = w.now_ms + 1600 }
+        if who != 0 { let n = w.out.len(); let x = f.mend[f.turn % f.mend.len()]; cast(mut w, c, f.sid, x, who); count_cast(mut f.tried, w, f.sid, x, n); f.turn += 1; f.cast_ms = w.now_ms + 1600 }
     }
     if f.prey == 0 {
         let m = w.players[i].move_
@@ -132,6 +159,13 @@ priv fn act(mut f: Fighter, mut w: game.World, c: content.Content, lead: Option<
     if w.now_ms > f.give_up_ms && first && w.creatures[k].mode == .Rest { f.shunned.push(f.prey); f.prey = 0; return }
     let d = ground.apart(f.at, p)
     let o = game.facing(f.at.x, f.at.y, p.x, p.y)
+    if f.keen && w.players[i].c.class == 3 && d < 9.0 {
+        // Straight away from it, if there is ground.
+        let k = 14.0 / std.f32.max(d, 0.5)
+        let back = if d < 0.5 { engine.Vec3 { x: p.x + 14.0, y: p.y, z: p.z } } else { engine.Vec3 { x: p.x + (f.at.x - p.x) * k, y: p.y + (f.at.y - p.y) * k, z: f.at.z } }
+        let way = w.ground.route(w.players[i].c.map, f.at, back)
+        if !way.is_empty() { f.at = way[way.len() - 1]; walk(mut w, c, f, guid, o, true); f.swinging = false }
+    }
     if d > f.reach {
         if f.way.is_empty() { f.way = w.ground.route(w.players[i].c.map, f.at, p); if f.way.is_empty() { f.way = [p] } }
         let to = f.way[0]
@@ -152,7 +186,11 @@ priv fn act(mut f: Fighter, mut w: game.World, c: content.Content, lead: Option<
     }
     if w.now_ms >= f.cast_ms && f.harm.len() > 0 {
         walk(mut w, c, f, guid, o, false)
-        cast(mut w, c, f.sid, f.harm[f.turn % f.harm.len()], f.prey)
+        let n = w.out.len()
+        let x = f.harm[f.turn % f.harm.len()]
+        cast(mut w, c, f.sid, x, f.prey)
+        if f.keen && too_soon(w, f.sid, n) { f.cast_ms = w.now_ms + 200; return }
+        count_cast(mut f.tried, w, f.sid, x, n)
         f.turn += 1
         f.cast_ms = w.now_ms + 1600
     }
@@ -172,10 +210,10 @@ priv fn heard(h: u64, w: game.World) -> u64 {
     x
 }
 
-priv struct Tally { digest: u64, step_ns: u64, play_ns: u64, worst_ns: u64, packets: u64, bytes: u64, late: u64, kills: u64, falls: u64, left: u32 }
+priv struct Tally { digest: u64, step_ns: u64, play_ns: u64, worst_ns: u64, packets: u64, bytes: u64, late: u64, kills: u64, falls: u64, left: u32, tried: Vec<Tried> }
 
 priv fn play(mut w: game.World, mut team: Vec<Fighter>, c: content.Content, data: str, s: Scenario, seconds: u64) -> Tally needs { nav.Ways, nav.Detour, std.sys.Fs } {
-    let t = Tally { digest: 14695981039346656037, step_ns: 0, play_ns: 0, worst_ns: 0, packets: 0, bytes: 0, late: 0, kills: 0, falls: 0, left: 0 }
+    let t = Tally { digest: 14695981039346656037, step_ns: 0, play_ns: 0, worst_ns: 0, packets: 0, bytes: 0, late: 0, kills: 0, falls: 0, left: 0, tried: [] }
     for n in 0..seconds * 20 {
         let a = std.perf.now_ns()
         let to = w.now_ms + 50
@@ -198,7 +236,9 @@ priv fn play(mut w: game.World, mut team: Vec<Fighter>, c: content.Content, data
         arrive(mut w, c)
         w.out.clear()
     }
-    for f in team { if !s.together || f.sid == 1 { t.kills += f.kills }; t.falls += f.falls }
+    for f in team { if !s.together || f.sid == 1 { t.kills += f.kills }; t.falls += f.falls
+        for x in f.tried { if t.tried.find_index({ y => y.spell == x.spell }) is .Some(n) { t.tried[n].went += x.went; t.tried[n].refused += x.refused; t.tried[n].why = x.why } else { t.tried.push(x.clone()) } }
+    }
     if w.by_guid.lookup(team[0].prey) is .Some(k) { t.left = w.creatures[k].health * 100 / std.num.max(w.creatures[k].max_health, 1) }
     t
 }
@@ -222,6 +262,31 @@ priv fn arrive(mut w: game.World, c: content.Content) {
     for sid in who { w.receive(c, sid, 0x0DC, []) }
 }
 
+/// One talent up to its top, by the client's own request; how many points went into it.
+priv fn learn(mut w: game.World, c: content.Content, sid: u64, id: u32) -> u32 {
+    let .Some(t) = c.kits.talents.lookup(id) else { return 0 }
+    let before = if w.player_of(sid) is .Some(i) { w.players[i].c.points_left() } else { 0u32 }
+    for rank in 0..5u32 {
+        if t.ranks[rank.to_u64()] == 0 { break }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(id); b.push_u32_le(rank)
+        w.receive(c, sid, 0x251, b.into_vec())
+    }
+    before - if w.player_of(sid) is .Some(i) { w.players[i].c.points_left() } else { 0u32 }
+}
+
+/// Puts points into a page of talents: down the page first, no more a row than the last one asks for,
+/// what is cast and what it builds on before the others; then into the rest from the top.
+priv fn study(mut w: game.World, c: content.Content, sid: u64, tree: u32) {
+    let rows: Vec<(u32, u32, u32)> = []
+    let bases: Vec<u32> = []
+    for id in c.kits.talents.keys() { if c.kits.talents.lookup(id) is .Some(t) { if t.tab == tree && t.in_book && t.needs != 0 { bases.push(t.needs) } } }
+    for id in c.kits.talents.keys() { if c.kits.talents.lookup(id) is .Some(t) { if t.tab == tree { rows.push((t.row, if t.in_book || bases.contains(id) { 0 } else { 1 }, id)) } } }
+    rows.sort()
+    let spent = 0u32
+    for pass in 0..2u64 { for r in rows { if pass > 0 || r.1 == 0 || spent < (r.0 + 1) * 5 + 2 { spent += learn(mut w, c, sid, r.2) } } }
+}
+
 /// Brings everybody in, and into one group when they play together.
 priv fn muster(mut w: game.World, c: content.Content, data: str, s: Scenario) -> Vec<Fighter> needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let team: Vec<Fighter> = []
@@ -235,8 +300,11 @@ priv fn muster(mut w: game.World, c: content.Content, data: str, s: Scenario) ->
             w.receive(c, sid, game.CMSG_CHAR_CREATE.to_u32(), b.into_vec())
             let guid = w.next_character.to_u64()
             w.receive(c, sid, game.CMSG_PLAYER_LOGIN.to_u32(), guid_body(guid))
-            if t.level > 1 { say(mut w, c, sid, ".levelup ${t.level - 1}"); say(mut w, c, sid, ".learnall") }
-            team.push(Fighter { sid: sid, prey: 0, prey_at: 0, at: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, way: [], swinging: false, give_up_ms: 0, harm: t.harm.clone(), mend: t.mend.clone(), reach: t.reach, turn: 0, cast_ms: 0, shunned: [], kills: 0, falls: 0 })
+            if t.level > 1 { let now = if w.player_of(sid) is .Some(i) { w.players[i].c.level } else { 1u32 }; if t.level > now { say(mut w, c, sid, ".levelup ${t.level - now}") }; say(mut w, c, sid, ".learnall") }
+            for tree in t.trees { study(mut w, c, sid, tree) }
+            // Trainers teach the higher ranks of what talents gave.
+            if !t.trees.is_empty() { say(mut w, c, sid, ".learnall") }
+            team.push(Fighter { sid: sid, prey: 0, prey_at: 0, at: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, way: [], swinging: false, give_up_ms: 0, harm: t.harm.clone(), mend: t.mend.clone(), reach: t.reach, turn: 0, cast_ms: 0, shunned: [], kills: 0, falls: 0, tried: [], keen: !t.trees.is_empty() })
         }
     }
     wait(mut w, c, data, 1000)
@@ -251,6 +319,22 @@ priv fn muster(mut w: game.World, c: content.Content, data: str, s: Scenario) ->
     }
     let k = 0u64
     for t in s.troops { for _n in 0..t.count { k += 1; for x in t.commands { say(mut w, c, k, x) } } }
+    // One after the other, as each has to be over before the next.
+    let most = 0u64
+    for t in s.troops { most = std.num.max(most, t.wears.len()) }
+    for n in 0..most {
+        let k = 0u64
+        for t in s.troops { for _n in 0..t.count {
+            k += 1
+            if n >= t.wears.len() { continue }
+            let .Some(i) = w.player_of(k) else { continue }
+            let from = w.out.len()
+            let me = w.players[i].guid
+            cast(mut w, c, k, t.wears[n], me)
+            count_cast(mut team[k - 1].tried, w, k, t.wears[n], from)
+        } }
+        wait(mut w, c, data, 2000)
+    }
     wait(mut w, c, data, s.settle * 1000)
     team
 }
@@ -293,6 +377,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
         std.sys.Stdio.write_out("${s.name}: ${team.len()} players, $seconds s in ${spent / 1_000_000} ms, ${seconds * 1_000_000_000 / std.num.max(spent, 1)}x; ${spent / 1000 / seconds} us a second (${r.step_ns / 1000 / seconds} steps, ${r.play_ns / 1000 / seconds} players), slowest step ${r.worst_ns / 1000} us\n")?
         std.sys.Stdio.write_out("  ${r.packets / seconds} packets and ${r.bytes / 1024 / seconds} KiB a second; ${w.creatures.len()} creatures awake, $live near someone; a moment takes ${saved / 1000} us; ground was late ${runs[0].late}, ${runs[1].late}, ${runs[2].late} times\n")?
         std.sys.Stdio.write_out("  ${r.kills} killed, ${r.falls} fell, what the first fights has ${r.left}% left; levels sum to ${levels}, on map ${ground.land(w.players[0].c.map)}\n  digest ${r.digest}${if runs[0].digest == r.digest { "" } else { ", the first try another" }}\n")?
+        let went = 0u64
+        let refused = 0u64
+        let never = ""
+        for x in r.tried { went += x.went; refused += x.refused; if x.went == 0 { never = "$never ${x.spell} (${x.why})" } }
+        let spare = 0u32
+        for p in w.players { spare += p.c.points_left() }
+        std.sys.Stdio.write_out("  $went casts, $refused refused${if never.is_empty() { "" } else { "; never went (why):$never" }}; $spare talent points left\n")?
         if runs[1].digest != runs[2].digest { std.sys.Stdio.eprintln("trial: ${s.name}: two tries from one moment differ"); return 1 }
     }
     0

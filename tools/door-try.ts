@@ -509,7 +509,7 @@ async function road() {
 
 /** Before a shed whose floor is a piece of the mesh of its own: from its opening the way leads on, not in for good. */
 async function shed() {
-  const c = await made("sheds", 1, 2, 5);
+  const c = await made("vines", 1, 2, 5);
   const raw = walker(c);
   await c.order(".go -8938.253 -252 76.7", 2500);
   // Someone inside is walked up to, as far as the opening.

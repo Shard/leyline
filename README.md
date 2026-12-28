@@ -36,6 +36,8 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 
 `trial/scenarios` holds short files that say who is where, with what, and for how long: one player questing, forty in Molten Core. `tools/trial` plays them without a network, much faster than life, and says what each cost and one number for all that came of it. Keep a result (`tools/trial keep`), change something for speed, run it again: the cost should fall and the number stay. The rules are the same ones the server runs, so what is made faster there is faster for everyone.
 
+`raid` is the one to believe about raids: ten classes with their talents, stances, auras, pets and four or five spells each, on a pack of core hounds, which get up again unless all die at once, so the fight never ends. `lucifron` and `moltencore` are forty with a spell or two and no talents; they cost less than a tenth as much. Every scenario says how many casts were refused and names the spells that never went off, so that one that stopped doing its work shows.
+
 ## Mods
 
 Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has two to copy, and `script/README.md` explains the language's limits. `mods/mods.blood` lists what mods hear, may ask and may do.
