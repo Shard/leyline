@@ -1,0 +1,182 @@
+/// What auras do when something happens to their bearer.
+///
+/// Ported from AzerothCore's `SpellMgr::CanSpellTriggerProcOnEvent`, `SpellMgr::LoadSpellProcs`,
+/// `Aura::GetProcEffectMask` and `AuraEffect::CheckEffectProc` (GPL-2.0-or-later). Not ported: the
+/// conditions table's rows for procs, and a lower chance past level 60.
+namespace game
+
+/// Something that happened to a unit, as its auras hear of it.
+pub struct Event {
+    /// `PROC_FLAG_` bits, and `SET_OFF` when a triggered spell was behind it.
+    pub flags: u32
+    /// How a blow or spell fared: 1 hit, 2 critical, 4 missed, 8 resisted, 16 dodged, 32 parried, 64 blocked, 1024 absorbed.
+    pub hits: u32 = 1
+    /// 1 as the spell is cast, 2 as it hits, 4 when it is done with.
+    pub phase: u32 = 2
+    /// 1 damage, 2 healing, 4 neither.
+    pub types: u32 = 7
+    /// Damage or healing.
+    pub amount: u32 = 0
+    /// How long the spell took to cast.
+    pub cast_ms: u32 = 0
+}
+
+priv const KILLS: u32 = 0x100_0003
+priv const OF_SPELLS: u32 = 0x2F_FFF0
+priv const ON_DONE: u32 = 0xE5_5554
+priv const ON_TAKEN: u32 = 0x1A_AAA8
+priv const AUTO: u32 = 0xCC
+priv const PERIODIC: u32 = 0xC_0000
+priv const HITS_TAKEN: u32 = 0x1A_AAA8
+
+priv const NEEDS_XP: u32 = 1
+priv const EVEN_SET_OFF: u32 = 2
+priv const NEEDS_COST: u32 = 4
+priv const NEEDS_CHANGE: u32 = 8
+priv const BY_STACKS: u32 = 16
+
+pub fn blow_hits(b: Blow) -> u32 {
+    match b.outcome { .Miss => 4, .Dodge => 0x10, .Parry => 0x20, .Crit => 2, _ => 1 } | if b.blocked > 0 || b.outcome is .Block { 0x40 } else { 0 }
+}
+
+/// The kinds of aura that something can set off, and whether a triggered spell may.
+priv fn is_set_off(kind: u32) -> bool {
+    match kind { 4 | 5 | 7 | 10 | 12 | 13 | 14 | 16 | 22 | 26 | 28 | 40 | 42 | 43 | 56 | 57 | 65 | 72 | 73 | 74 | 87 | 99 | 107 | 108 | 112 | 138 | 184 | 223 | 225 | 231 | 262 => true, _ => false }
+}
+priv fn holds_still(kind: u32) -> bool { match kind { 5 | 7 | 12 | 26 | 56 => true, _ => false } }
+
+/// The rule an aura goes by: its row, or what its own numbers say. None if nothing sets it off.
+pub fn proc_rule(spells: content.Spells, sp: content.Spell) -> Option<content.Proc> {
+    if spells.proc(sp.id) is .Some(r) { return .Some(r) }
+    if sp.proc_flags == 0 { return .None }
+    let r = content.Proc { school: 0, family: 0, mask: [0u32; 3], flags: sp.proc_flags, types: 0, phases: 2, hits: 0, attributes: 0, disabled: 0, per_minute: 0.0, chance: sp.proc_chance.to_f32(), cooldown_ms: 0, charges: sp.charges }
+    let found = false
+    for n in 0..3u64 {
+        let e = sp.effects[n]
+        if !e.is_aura() { continue }
+        if !is_set_off(e.aura) { r.disabled |= 1u32 << n.to_u32(); continue }
+        found = true
+        r.types |= if holds_still(e.aura) { 1 } else if e.aura == content.AURA_MOD_STEALTH { 5 } else { 7 }
+        if holds_still(e.aura) || e.aura == content.AURA_MOD_STEALTH || e.aura == CLASS_SCRIPTS || sp.proc_flags & HITS_TAKEN != 0 && (e.aura == content.AURA_PROC_TRIGGER_SPELL || e.aura == content.AURA_PROC_TRIGGER_DAMAGE) { r.attributes |= EVEN_SET_OFF }
+        if e.aura == content.AURA_REFLECT_SPELLS || e.aura == content.AURA_REFLECT_SPELLS_SCHOOL { r.hits = 0x800 }
+        if sp.charges > 0 && (e.aura == content.AURA_ADD_FLAT_MODIFIER || e.aura == content.AURA_ADD_PCT_MODIFIER) { r.attributes |= NEEDS_CHANGE }
+        for k in 0..3u64 { r.mask[k] |= e.mask[k] }
+    }
+    if !found { return .None }
+    if r.mask[0] | r.mask[1] | r.mask[2] != 0 { r.family = sp.family }
+    if sp.proc_flags & 2 != 0 { r.attributes |= NEEDS_XP }
+    .Some(r)
+}
+priv const CLASS_SCRIPTS: u32 = 112
+
+/// Whether an event is of the kind a rule asks for.
+pub fn answers_to(r: content.Proc, e: Event, by: Option<content.Spell>) -> bool {
+    if e.flags & r.flags == 0 { return false }
+    if r.attributes & NEEDS_COST != 0 && !(by is .Some(b) && (b.cost > 0 || b.cost_percent > 0)) { return false }
+    if e.flags & KILLS != 0 { return true }
+    let school = if by is .Some(b) { b.school } else { 1 }
+    if r.school != 0 && r.school & school == 0 { return false }
+    if e.flags & OF_SPELLS != 0 && r.family != 0 && by is .Some(b) && !b.is_affected(r.family, r.mask) { return false }
+    if e.flags & (OF_SPELLS | PERIODIC) != 0 && r.types != 0 && r.types & e.types == 0 { return false }
+    if e.flags & OF_SPELLS & ON_DONE != 0 && r.phases & e.phase == 0 { return false }
+    if e.flags & ON_TAKEN != 0 || e.flags & ON_DONE != 0 && (e.phase & 1 == 0 || r.hits != 0) {
+        let want = if r.hits != 0 { r.hits } else if e.flags & ON_TAKEN != 0 { 3 } else { 0x403 }
+        if want & e.hits == 0 { return false }
+    }
+    true
+}
+
+/// The same for what one of the aura's parts asks.
+priv fn part_answers(p: AuraPart, e: Event, by: Option<content.Spell>) -> bool {
+    if holds_still(p.kind) { return e.amount > 0 }
+    match p.kind {
+        content.AURA_MOD_CASTING_SPEED_NOT_STACK => by.is_some() && e.cast_ms > 0
+        content.AURA_MOD_POWER_COST_SCHOOL | content.AURA_MOD_POWER_COST_SCHOOL_PCT => by is .Some(b) && b.school & p.misc.to_u32() != 0 && (b.cost > 0 || b.cost_percent > 0)
+        content.AURA_REFLECT_SPELLS_SCHOOL => by is .Some(b) && b.school & p.misc.to_u32() != 0
+        _ => true
+    }
+}
+
+/// A plain hit between two units.
+pub fn World.answer(mut w: World, v: Who, other: Who, flags: u32, crit: bool, by: Option<content.Spell>, data: content.Content) { w.hears(v, .Some(other), Event { flags: flags, hits: if crit { 2 } else { 1 } }, by, data) }
+
+/// Something happened to `v`, and `other` was the other side of it: whatever auras answer do.
+pub fn World.hears(mut w: World, v: Who, other: Option<Who>, e: Event, by: Option<content.Spell>, data: content.Content) {
+    if w.depth > 2 { return }
+    let list = w.auras_of(v).list
+    let me = w.guid_of(v)
+    for x in list {
+        let .Some(sp) = data.spells.get(x.spell) else { continue }
+        let .Some(r) = proc_rule(data.spells, sp) else { continue }
+        if !answers_to(r, e, by) { continue }
+        // What was itself set off sets nothing off, unless one of the two says it may.
+        if e.flags & SET_OFF != 0 && e.flags & (AUTO | KILLS) == 0 && !sp.has(PROCS_FROM_PROCS) && r.attributes & EVEN_SET_OFF == 0 { continue }
+        if by is .Some(b) && b.id == x.spell && e.phase & 2 != 0 { continue }
+        let counts = x.charges > 0 || r.attributes & BY_STACKS != 0
+        if sp.charges > 0 && x.charges == 0 && r.attributes & BY_STACKS == 0 { continue }
+        if counts && r.attributes & NEEDS_CHANGE != 0 && !(by is .Some(b) && changes(x, b)) { continue }
+        if r.attributes & NEEDS_XP != 0 && v is .One(i) && other is .Some(.Beast(k)) && w.creatures[k].level <= gray(w.players[i].c.level) { continue }
+        let parts = 0u32
+        for k in 0..3u64 { if x.parts[k].kind != 0 && r.disabled >> k.to_u32() & 1 == 0 && is_set_off(x.parts[k].kind) && part_answers(x.parts[k], e, by) { parts |= 1u32 << k.to_u32() } }
+        if parts == 0 || w.waits_until(me, x.spell) > w.now_ms { continue }
+        let own = kit_answers(x) || talent_answers(x)
+        // Nothing would come of it, so nothing is said to have.
+        if !counts && !own && !(x.parts[0].sets_off() || x.parts[1].sets_off() || x.parts[2].sets_off()) { continue }
+        let from = w.who(x.caster) ?? v
+        let chance = if r.per_minute > 0.0 { r.per_minute * w.actor(from, data).main.swing_ms.to_f32() / 600.0 } else { r.chance }
+        if chance < 100.0 { chance = w.auras_of(from).tuned(sp, content.SPELLMOD_CHANCE_OF_SUCCESS, chance) }
+        if (w.rng.next() % 10000).to_f32() / 100.0 >= chance { continue }
+        if r.cooldown_ms > 0 { w.rests.push((me, x.spell, w.now_ms + r.cooldown_ms.to_u64())) }
+        if counts {
+            let a = w.lift_auras(v)
+            let gone = if r.attributes & BY_STACKS != 0 { a.unstack(x.spell, x.caster) } else { a.spend(x.spell, x.caster) }
+            let left: Option<Aura> = if a.find(x.spell, x.caster) is .Some(n) { .Some(a.list[n]) } else { .None }
+            w.put_auras(v, a)
+            if gone is .Some(g) { w.lost_auras(v, [g], data) }
+            if left is .Some(l) { if l.slot != NO_SLOT { w.around(me, aura_update(me, l, w.now_ms), true) } }
+        }
+        w.depth += 1
+        if talent_answers(x) { w.talent_answer(v, other ?? v, x, sp, e, by, data) }
+        else if kit_answers(x) { w.kit_answer(v, other ?? v, x, sp, e.flags, data) }
+        else { for k in 0..3u64 { if parts >> k.to_u32() & 1 != 0 { w.part_acts(v, other ?? v, x, k, sp, data) } } }
+        w.depth -= 1
+    }
+}
+/// Whether an aura makes something else of a spell.
+priv fn changes(x: Aura, by: content.Spell) -> bool { x.parts.any({ p => (p.kind == content.AURA_ADD_FLAT_MODIFIER || p.kind == content.AURA_ADD_PCT_MODIFIER) && x.touches(p, by) || p.kind == content.AURA_MOD_SPELL_CRIT_CHANCE }) }
+priv fn AuraPart.sets_off(p: AuraPart) -> bool { p.kind == content.AURA_PROC_TRIGGER_SPELL || p.kind == content.AURA_PROC_TRIGGER_DAMAGE || p.kind == WITH_VALUE }
+priv const WITH_VALUE: u32 = 231
+
+priv fn World.part_acts(mut w: World, v: Who, other: Who, x: Aura, k: u64, sp: content.Spell, data: content.Content) {
+    let e = sp.effects[k]
+    let p = x.parts[k]
+    if (p.kind == content.AURA_PROC_TRIGGER_SPELL || p.kind == WITH_VALUE) && e.trigger != 0 {
+        let .Some(t) = data.spells.get(e.trigger) else { return }
+        // With nobody on the other side, it is for whom they have chosen.
+        let _ = w.set_off(v, e.trigger, if t.is_positive() { w.guid_of(v) } else if other == v { 0 } else { w.guid_of(other) }, if p.kind == WITH_VALUE { .Some(p.amount) } else { .None }, data)
+    } else if p.kind == content.AURA_PROC_TRIGGER_DAMAGE && v != other {
+        let h = harm(sp, k, std.num.max(p.amount, 0).to_u32(), w.actor(v, data), w.auras_of(v), w.actor(other, data), w.auras_of(other), .Blow, mut w.rng)
+        let _ = w.deal(.Some(v), w.guid_of(v), other, h, sp, .None, data)
+    }
+}
+priv fn World.waits_until(w: World, guid: u64, spell: u32) -> u64 { let t = 0u64; for x in w.rests { if x.0 == guid && x.1 == spell { t = std.num.max(t, x.2) } }; t }
+
+/// Under which name a spell goes on its caster's side, and on its target's.
+priv fn spell_flags(sp: content.Spell, good: bool) -> (u32, u32) {
+    match sp.defense { 2 => (0x10, 0x20), 3 => if sp.is_auto_repeat() { (0x40, 0x80) } else { (0x100, 0x200) }, 1 => if good { (0x4000, 0x8000) } else { (0x1_0000, 0x2_0000) }, _ => if good { (0x400, 0x800) } else { (0x1000, 0x2000) } }
+}
+priv fn set_off_bit(sp: content.Spell, triggered: bool) -> u32 { if triggered && !sp.is_auto_repeat() && !sp.has(NOT_A_PROC) { SET_OFF } else { 0 } }
+
+/// A spell of `u` reached `v`: both hear of it.
+pub fn World.answer_spell(mut w: World, u: Who, v: Who, sp: content.Spell, hostile: bool, hits: u32, types: u32, amount: u32, triggered: bool, data: content.Content) {
+    let f = spell_flags(sp, !hostile)
+    let how = set_off_bit(sp, triggered)
+    // A strike is one of the hand that made it.
+    let hand = if sp.defense == 2 { 0x40_0000 } else { 0 }
+    w.hears(u, .Some(v), Event { flags: f.0 | how | hand, hits: hits, types: types, amount: amount }, .Some(sp), data)
+    if u != v && w.lives(v) { w.hears(v, .Some(u), Event { flags: f.1 | how | if types & 1 != 0 && amount > 0 { 0x10_0000 } else { 0 }, hits: hits, types: types, amount: amount }, .Some(sp), data) }
+}
+/// A spell is being cast (`phase` 1), or done with (4).
+pub fn World.answer_cast(mut w: World, u: Who, sp: content.Spell, phase: u32, triggered: bool, cast_ms: u32, data: content.Content) {
+    w.hears(u, .None, Event { flags: spell_flags(sp, sp.is_positive()).0 | set_off_bit(sp, triggered), phase: phase, amount: 1, cast_ms: cast_ms }, .Some(sp), data)
+}

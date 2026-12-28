@@ -1,0 +1,126 @@
+/// Points and what they buy, and what auras answer to.
+namespace game
+
+priv fn schooled() -> content.Content fails { std.sys.IoError, content.BadContent } {
+    let c = arena([
+        // Two ranks of a talent that takes half a second off spell 700, and one that builds on it.
+        (701, [(4, 0x40), (28, 1), (40, 3), (71, 6), (95, 107), (80, 0xFFFF_FE0B), (74, 1), (86, 1), (110, 10), (122, 1), (208, 3)])
+        (702, [(4, 0x40), (28, 1), (40, 3), (71, 6), (95, 107), (80, 0xFFFF_FC17), (74, 1), (86, 1), (110, 10), (122, 1), (208, 3)])
+        (703, [(28, 1), (46, 2), (71, 2), (80, 9), (74, 1), (86, 6)])
+    ], [])?
+    let one = content.Talent { tab: 1, row: 0, ranks: [701, 702, 0, 0, 0], needs: 0, needs_rank: 0, in_book: false, classes: 1 }
+    c.kits.talents.insert(1, one)
+    c.kits.talents.insert(2, content.Talent { ranks: [703, 0, 0, 0, 0], needs: 1, needs_rank: 1, in_book: true, ..one })
+    c.kits.talents.insert(3, content.Talent { row: 1, ..one })
+    c.kits.talents.insert(4, content.Talent { classes: 2, ..one })
+    c
+}
+
+test "points come from the tenth level on, and buy what the tree allows" {
+    provide { nav.Ways.None } {
+        let c = schooled()?
+        let w = begun(c)
+        assert !w.learn_talent(0, 1, 0, c)
+        w.players[0].c.level = 13
+        assert w.players[0].c.points_left() == 4
+        // Neither another class's, nor a deeper row, nor what builds on something not there.
+        assert !w.learn_talent(0, 4, 0, c) && !w.learn_talent(0, 3, 0, c) && !w.learn_talent(0, 2, 0, c) && !w.learn_talent(0, 9, 0, c)
+        assert !w.learn_talent(0, 1, 2, c) && !w.learn_talent(0, 1, 0xFFFF_FFFF, c)
+        assert w.learn_talent(0, 1, 0, c) && w.players[0].magic.auras.has_spell(701)
+        assert w.learn_talent(0, 1, 1, c) && !w.learn_talent(0, 1, 1, c)
+        assert w.players[0].magic.auras.has_spell(702) && !w.players[0].magic.auras.has_spell(701)
+        assert w.learn_talent(0, 2, 0, c) && w.players[0].c.spells.contains(703)
+        assert w.players[0].c.points_left() == 1 && times_sent(w, 0x266) > 1
+        // Back in the world it is all there again.
+        w.players[0].magic.auras = Auras.new()
+        w.wake_spells(0, c)
+        assert w.players[0].magic.auras.has_spell(702)
+    }
+}
+
+test "forgetting talents costs gold, more each time" {
+    provide { nav.Ways.None } {
+        let c = schooled()?
+        let w = begun(c)
+        w.players[0].c.level = 13
+        assert !w.wipe_talents(0, false, c)
+        assert w.learn_talent(0, 1, 1, c) && w.learn_talent(0, 2, 0, c)
+        assert !w.wipe_talents(0, false, c)
+        w.give_money(0, 70000)
+        assert w.wipe_talents(0, false, c)
+        assert w.players[0].c.money == 60000 && w.players[0].c.points_left() == 4
+        assert !w.players[0].c.spells.contains(703) && !w.players[0].magic.auras.has_spell(702)
+        assert w.wipe_cost(0) == 50000
+        w.players[0].c.wipe_cost = 200000
+        assert w.wipe_cost(0) == 250000
+        w.now_ms += 65u64 * 86400 * 1000
+        assert w.wipe_cost(0) == 100000
+    }
+}
+
+test "what an aura answers to goes by flags, family, phase and outcome" {
+    let c = arena([
+        (710, [(4, 0x40), (28, 1), (34, 0x1_0000), (35, 100), (71, 6), (95, 42), (116, 711), (86, 1), (208, 3), (122, 4)])
+        (711, [(28, 1), (71, 2), (86, 6)])
+        (712, [(28, 1), (213, 1), (71, 2), (86, 6), (208, 3), (209, 4)])
+        (713, [(28, 1), (213, 1), (71, 2), (86, 6), (208, 3), (209, 8)])
+        (714, [(28, 1), (71, 6), (95, 4)])
+    ], [])?
+    let .Some(sp) = c.spells.get(710) else { assert false; return }
+    let .Some(r) = proc_rule(c.spells, sp) else { assert false; return }
+    let hit = Event { flags: 0x1_0000 }
+    let ours = c.spells.get(712)
+    assert answers_to(r, hit, ours)
+    assert !answers_to(r, hit, c.spells.get(713))
+    assert !answers_to(r, Event { flags: 0x4 }, .None)
+    assert !answers_to(r, Event { flags: 0x1_0000, phase: 1 }, ours)
+    assert !answers_to(r, Event { flags: 0x1_0000, hits: 4 }, ours)
+    let picky = content.Proc { hits: 2, ..r }
+    assert !answers_to(picky, hit, ours) && answers_to(picky, Event { flags: 0x1_0000, hits: 2 }, ours)
+    // A blow has no family to ask for.
+    assert answers_to(content.Proc { flags: 4, ..r }, Event { flags: 0x4 }, .None)
+    assert (if c.spells.get(714) is .Some(x) { proc_rule(c.spells, x).is_none() } else { false })
+}
+
+test "a critical fire spell keeps burning, on top of what burns already" {
+    provide { nav.Ways.None } {
+        let c = arena([
+            (11119, [(4, 0x40), (28, 1), (34, 0x1_0000), (35, 100), (71, 6), (95, 4), (86, 1), (208, 3)])
+            (12654, [(28, 1), (40, 2), (46, 3), (71, 6), (95, 3), (98, 2000), (80, 0xFFFF_FFFF), (74, 1), (86, 6), (208, 3), (225, 4)])
+            (133, [(28, 1), (46, 3), (213, 1), (71, 2), (86, 6), (225, 4), (208, 3)])
+        ], [11119])?
+        let w = begun(c)
+        let at = Event { flags: 0x1_0000, hits: 2, types: 1, amount: 100 }
+        w.hears(.One(0), .Some(.Beast(0)), at, c.spells.get(133), c)
+        let burns = [x.parts[0].amount for x in w.creatures[0].magic.auras.list if x.spell == 12654]
+        assert burns == [4]
+        w.hears(.One(0), .Some(.Beast(0)), at, c.spells.get(133), c)
+        let more = [x.parts[0].amount for x in w.creatures[0].magic.auras.list if x.spell == 12654]
+        assert more == [8]
+        // A blow that missed lights nothing.
+        w.hears(.One(0), .Some(.Beast(0)), Event { hits: 4, amount: 0, ..at }, c.spells.get(133), c)
+        assert [x.parts[0].amount for x in w.creatures[0].magic.auras.list if x.spell == 12654] == [8]
+    }
+}
+
+test "a spell's own charge is spent by the spells it changes" {
+    provide { nav.Ways.None } {
+        let c = arena([
+            // The next spell of the kind is free.
+            (740, [(28, 1), (40, 3), (34, 0x1_0000), (35, 100), (36, 1), (71, 6), (95, 108), (80, 0xFFFF_FF9B), (74, 1), (110, 14), (122, 1), (86, 1), (208, 3)])
+            (741, [(28, 1), (46, 3), (213, 1), (41, 1), (42, 50), (71, 2), (80, 1), (86, 6), (208, 3), (209, 2)])
+            (742, [(28, 1), (46, 3), (213, 1), (41, 1), (42, 50), (71, 2), (80, 1), (86, 6), (208, 3), (209, 1)])
+        ], [740, 741, 742])?
+        let w = begun(c)
+        w.players[0].set_power(100)
+        assert w.casts(c, 740, false)
+        assert w.players[0].magic.auras.has_spell(740)
+        assert w.casts(c, 741, true)
+        assert w.players[0].power() < 100 && w.players[0].magic.auras.has_spell(740)
+        w.players[0].set_power(100)
+        assert w.casts(c, 742, true)
+        assert w.players[0].power() == 100
+        assert !w.players[0].magic.auras.has_spell(740)
+        assert w.casts(c, 742, true) && w.players[0].power() < 100
+    }
+}

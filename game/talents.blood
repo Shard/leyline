@@ -1,0 +1,273 @@
+/// Talents: how many points there are, what may be learned with them, and forgetting it all again;
+/// then what single talents do that no rule covers, by class.
+///
+/// Ported from AzerothCore's `Player::LearnTalent`, `Player::resetTalents`, `Player::AddSpellMod`,
+/// `SkillHandler.cpp`, `Spell::DoTriggersOnSpellHit` and the `spell_*.cpp` scripts (GPL-2.0-or-later).
+/// Not ported: a second set of talents, glyphs, talents of pets, points from death knights' quests, and
+/// the talents that only a fourth row of points opens, unless a rule covers them.
+namespace game
+
+priv const CMSG_LEARN_TALENT: u16 = 0x251
+priv const CMSG_LEARN_PREVIEW_TALENTS: u16 = 0x4C1
+priv const MSG_TALENT_WIPE_CONFIRM: u16 = 0x2AA
+priv const TALENTS_AT_MOST: u32 = 150
+pub const PICK_UNLEARN: u32 = 16
+priv const GOLD: u32 = 10000
+priv const MONTH_S: u64 = 30 * 86400
+
+/// A talent someone has, and how many points are in it, less one.
+@derive(Copy, std.Json)
+pub struct Chosen { pub id: u32, pub rank: u32 }
+
+pub fn Character.talent_points(c: Character) -> u32 { if c.level < 10 { 0 } else { c.level - 9 } }
+pub fn Character.points_left(c: Character) -> u32 {
+    let spent = 0u32
+    for t in c.talents { spent += t.rank + 1 }
+    std.num.max(c.talent_points(), spent) - spent
+}
+
+/// Which talents a character has and how many points are left, as its client is told.
+pub fn talents_info(c: Character) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_TALENTS_INFO)
+    p.u8(0); p.u32(c.points_left()); p.u8(1); p.u8(0)
+    let n = std.num.min(c.talents.len(), 255)
+    p.u8(n.to_u8())
+    for k in 0..n { p.u32(c.talents[k].id); p.u8(c.talents[k].rank.to_u8()) }
+    p.u8(6); p.zeros(12)
+    p
+}
+pub fn World.show_talents(mut w: World, i: u64) {
+    w.players[i].set(P_CHARACTER_POINTS1, w.players[i].c.points_left())
+    let sid = w.players[i].sid
+    w.send(sid, talents_info(w.players[i].c))
+}
+
+/// Puts points into a talent up to `rank`, if there are enough and what it builds on is there.
+pub fn World.learn_talent(mut w: World, i: u64, id: u32, rank: u32, data: content.Content) -> bool {
+    let .Some(t) = data.kits.talents.lookup(id) else { return false }
+    if rank > 4 || t.ranks[rank.to_u64()] == 0 { return false }
+    let c = w.players[i].c.clone()
+    if c.class == 0 || c.class > 31 || t.classes >> (c.class - 1) & 1 == 0 { return false }
+    let at = c.talents.find_index { x => x.id == id }
+    let had = if at is .Some(n) { c.talents[n].rank + 1 } else { 0 }
+    if had > rank || c.points_left() < rank + 1 - had { return false }
+    if t.needs != 0 && !c.talents.any({ x => x.id == t.needs && x.rank >= t.needs_rank }) { return false }
+    let spent = 0u32
+    for x in c.talents { if data.kits.talents.lookup(x.id) is .Some(o) && o.tab == t.tab { spent += x.rank + 1 } }
+    if spent < t.row * 5 { return false }
+    let spell = t.ranks[rank.to_u64()]
+    let .Some(sp) = data.spells.get(spell) else { return false }
+    if had > 0 { w.drop_talent(i, t.ranks[(had - 1).to_u64()], data) }
+    if at is .Some(n) { w.players[i].c.talents[n].rank = rank } else { w.players[i].c.talents.push(Chosen { id: id, rank: rank }) }
+    let sid = w.players[i].sid
+    if t.in_book && !sp.is_passive() && !sp.has_effect(content.EFFECT_LEARN_SPELL) { w.teach(i, spell, data) } else { w.send(sid, learned_spell(spell)); w.take_up(i, sp, data) }
+    w.reckon(.One(i), data)
+    if w.players[i].c.class == 3 || w.players[i].c.class == 9 { if w.pet(i) is .Some(k) { w.fit(k, i, data) } }
+    w.report("talent", w.players[i].guid, [.Num(id.to_f64()), .Num(rank.to_f64())])
+    true
+}
+
+/// What a talent that isn't a spell to cast gives by itself.
+priv fn World.take_up(mut w: World, i: u64, sp: content.Spell, data: content.Content) {
+    if sp.has_effect(content.EFFECT_LEARN_SPELL) { for e in sp.effects { if e.kind == content.EFFECT_LEARN_SPELL && e.trigger != 0 { w.teach(i, e.trigger, data) } } }
+    if sp.is_passive() || sp.has(HIDDEN) && sp.stances != 0 { w.apply_own(i, sp.id, data) }
+}
+priv const HIDDEN: u32 = 7
+
+priv fn World.drop_talent(mut w: World, i: u64, spell: u32, data: content.Content) {
+    let .Some(sp) = data.spells.get(spell) else { return }
+    let me = w.players[i].guid
+    w.take_auras(.One(i), { x => x.spell == spell && x.caster == me || sp.effects.any({ e => e.trigger != 0 && e.trigger == x.spell }) }, data)
+    for e in sp.effects { if e.kind == content.EFFECT_LEARN_SPELL && e.trigger != 0 { w.forget(i, e.trigger, data) } }
+    if w.players[i].c.spells.contains(spell) { w.forget(i, spell, data) } else { let sid = w.players[i].sid; w.send(sid, removed_spell(spell)) }
+}
+
+/// Takes a spell and its higher ranks out of a player's book.
+pub fn World.forget(mut w: World, i: u64, spell: u32, data: content.Content) {
+    let first = data.spells.first(spell)
+    let gone = [s for s in w.players[i].c.spells if s == spell || data.spells.first(s) == first && data.spells.rank(s) >= data.spells.rank(spell)]
+    let sid = w.players[i].sid
+    w.players[i].c.spells.retain { s => !gone.contains(s) }
+    w.take_auras(.One(i), { x => gone.contains(x.spell) && (x.passive || x.parts[0].kind == content.AURA_MOD_SHAPESHIFT) }, data)
+    for s in gone { w.send(sid, removed_spell(s)) }
+}
+
+/// The spells of a player's talents, for coming into the world and for changing shape.
+pub fn Character.talent_spells(c: Character, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for t in c.talents { if data.kits.talents.lookup(t.id) is .Some(x) && t.rank < 5 && x.ranks[t.rank.to_u64()] != 0 && !c.spells.contains(x.ranks[t.rank.to_u64()]) { v.push(x.ranks[t.rank.to_u64()]) } }
+    v
+}
+
+/// What forgetting them costs this time: more each time, and less again with the months.
+pub fn World.wipe_cost(w: World, i: u64) -> u32 {
+    let was = w.players[i].c.wipe_cost
+    if was < GOLD { return GOLD }
+    if was < 5 * GOLD { return 5 * GOLD }
+    if was < 10 * GOLD { return 10 * GOLD }
+    let now = w.clock_s()
+    let months = (std.num.max(now, w.players[i].c.wiped_s) - w.players[i].c.wiped_s) / MONTH_S
+    if months > 0 { let less = std.num.min(months, 100).to_u32() * 5 * GOLD; return std.num.max(std.num.max(was, less) - less, 10 * GOLD) }
+    std.num.min(was, 45 * GOLD) + 5 * GOLD
+}
+
+/// Every point back, for its price unless `free`.
+pub fn World.wipe_talents(mut w: World, i: u64, free: bool, data: content.Content) -> bool {
+    if w.players[i].c.talents.is_empty() { return false }
+    if !free {
+        let cost = w.wipe_cost(i)
+        if !w.pay(i, cost) { let p = wire.Packet.new(SMSG_BUY_FAILED); p.u64(0); p.u32(0); p.u8(2); let sid = w.players[i].sid; w.send(sid, p); return false }
+        w.players[i].c.wipe_cost = cost
+        w.players[i].c.wiped_s = w.clock_s()
+    }
+    if w.players[i].c.class == 3 || w.players[i].c.class == 9 { w.put_pet_by(i, false) }
+    let had = std.mem.replace(mut w.players[i].c.talents, [])
+    for t in had { if data.kits.talents.lookup(t.id) is .Some(x) && t.rank < 5 { w.drop_talent(i, x.ranks[t.rank.to_u64()], data) } }
+    w.reckon(.One(i), data)
+    // A second weapon nobody can swing any more goes to the bags.
+    if !w.players[i].has_two_hands() { w.lower_off_hand(i, data) }
+    true
+}
+priv fn World.lower_off_hand(mut w: World, i: u64, data: content.Content) {
+    let .Some(n) = w.players[i].c.item_at(16) else { return }
+    if !(data.items.lookup(w.players[i].c.items[n].entry) is .Some(it) && (it.slot == 13 || it.slot == 22 || it.slot == 21)) { return }
+    if w.players[i].c.free_place(data) is .Some(s) { w.players[i].c.items[n].slot = s; w.show_things(i, data); w.players[i].show_level(data) }
+}
+
+/// Offers to take the talents back.
+pub fn World.offer_wipe(mut w: World, i: u64, guid: u64) {
+    let p = wire.Packet.new(MSG_TALENT_WIPE_CONFIRM)
+    p.u64(guid); p.u32(w.wipe_cost(i))
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+pub fn World.handle_talents(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_LEARN_TALENT => { let id = r.u32()?; let rank = r.u32()?; let _ = w.learn_talent(i, id, rank, data); w.show_talents(i) }
+        CMSG_LEARN_PREVIEW_TALENTS => {
+            let n = std.num.min(r.u32()?, TALENTS_AT_MOST)
+            for _k in 0..n { let id = r.u32()?; let rank = r.u32()?; let _ = w.learn_talent(i, id, rank, data) }
+            w.show_talents(i)
+        }
+        MSG_TALENT_WIPE_CONFIRM => {
+            let guid = r.u64()?
+            let .Some(g) = w.giver(i, guid, NPC_TRAINER, data) else { return true }
+            if w.players[i].c.level < 10 || trainer_id(g.entry, w.seeker(i, data), data.npcs).is_none() { return true }
+            if w.wipe_talents(i, false, data) {
+                w.show_talents(i)
+                if w.who(guid) is .Some(k) { let _ = w.set_off(k, 14867, w.players[i].guid, .None, data) }
+            } else { let p = wire.Packet.new(MSG_TALENT_WIPE_CONFIRM); p.zeros(12); let sid = w.players[i].sid; w.send(sid, p) }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Tells the client what talents and the like now make of its spells, where that changed: one message
+/// for each bit of a family's mask, with the sum of all that touch it.
+pub fn World.tell_tuning(mut w: World, i: u64) {
+    let now: Vec<(u32, i32)> = []
+    for x in w.players[i].magic.auras.list {
+        for p in x.parts {
+            let percent = p.kind == content.AURA_ADD_PCT_MODIFIER
+            if !percent && p.kind != content.AURA_ADD_FLAT_MODIFIER || p.misc < 0 || p.misc > 63 { continue }
+            for b in 0..96u32 {
+                if p.mask[(b >> 5).to_u64()] >> (b & 31) & 1 == 0 { continue }
+                let key = if percent { 0x1_0000u32 } else { 0 } | p.misc.to_u32() << 8 | b
+                if now.find_index({ y => y.0 == key }) is .Some(n) { now[n] = (key, now[n].1.wrapping_add(p.amount)) } else { now.push((key, p.amount)) }
+            }
+        }
+    }
+    if now == w.players[i].tuned { return }
+    let sid = w.players[i].sid
+    let had = std.mem.replace(mut w.players[i].tuned, now.clone())
+    for y in had { if !now.any({ z => z.0 == y.0 }) { w.send(sid, spell_modifier(y.0 >> 16 != 0, (y.0 & 255).to_u8(), (y.0 >> 8 & 255).to_u8(), 0)) } }
+    for y in now { if !had.contains(y) { w.send(sid, spell_modifier(y.0 >> 16 != 0, (y.0 & 255).to_u8(), (y.0 >> 8 & 255).to_u8(), y.1)) } }
+}
+
+/// Talents that add something to a spell that hits, such as a chance to freeze.
+pub fn World.adds_to_hit(mut w: World, u: Who, v: Who, sp: content.Spell, data: content.Content) {
+    let ca = w.auras_of(u)
+    if !ca.has(content.AURA_ADD_TARGET_TRIGGER) { return }
+    for x in ca.list {
+        for k in 0..3u64 {
+            if x.parts[k].kind != content.AURA_ADD_TARGET_TRIGGER || !x.touches(x.parts[k], sp) { continue }
+            let .Some(own) = data.spells.get(x.spell) else { continue }
+            let chance = w.worth(u, own, k, data)
+            if (w.rng.next() % 100).to_i32() >= chance { continue }
+            let .Some(t) = data.spells.get(own.effects[k].trigger) else { continue }
+            let _ = w.set_off(u, t.id, w.guid_of(if t.is_positive() { u } else { v }), .None, data)
+        }
+    }
+}
+
+// ---- What single ones do
+
+/// Whether a talent's aura answers in a way of its own.
+pub fn talent_answers(x: Aura) -> bool { match x.first { 11119 | 11185 | 29441 | 20335 | 20210 | 16180 | 47230 | 18094 => true, _ => false } }
+
+pub fn World.talent_answer(mut w: World, v: Who, other: Who, x: Aura, sp: content.Spell, e: Event, by: Option<content.Spell>, data: content.Content) {
+    let me = w.guid_of(v)
+    let them = w.guid_of(other)
+    let rank = std.num.max(sp.rank, 1).to_u32()
+    match x.first {
+        // Ignite: part of a fire spell's critical damage again, over four seconds, on top of what still burns.
+        11119 => if v != other && e.amount > 0 && w.lives(other) && !(by is .Some(b) && b.family_flags[1] & 8 != 0) {
+            let n = (e.amount.to_u64() * 8 * rank.to_u64() / 200).to_i32()
+            for y in w.auras_of(other).list { if y.spell == IGNITE && y.caster == me { n += y.parts[0].amount * (2 - std.num.min(y.parts[0].ticks, 2)).to_i32() / 2 } }
+            let _ = w.set_off(v, IGNITE, them, .Some(n), data)
+        }
+        // Blizzard chills.
+        11185 => if v != other { let _ = w.set_off(v, 12483 + rank, them, .None, data) }
+        29441 => if v is .One(i) && w.players[i].stats.mana > 0 { let _ = w.set_off(v, 29442, me, .Some((w.players[i].stats.mana.to_u64() * std.num.max(x.parts[1].amount, 0).to_u64() / 100).to_i32()), data) }
+        20335 => { let _ = w.set_off(v, data.spells.at_rank(21183, rank), them, .None, data) }
+        // Illumination: a critical heal gives back part of what it costs.
+        20210 => if v is .One(i) && by is .Some(b) {
+            let cost = b.cost.to_u64() + w.players[i].stats.base.mana.to_u64() * b.cost_percent.to_u64() / 100
+            let _ = w.set_off(v, 20272, me, .Some((cost * std.num.max(sp.effects[1].least(), 0).to_u64() / 100).to_i32()), data)
+        }
+        16180 => if by is .Some(b) {
+            let chance = if b.family_flags[0] & 0x80 != 0 { 60u64 } else if b.family_flags[0] & 0x100 != 0 { 30 } else { 100 }
+            if w.rng.next() % 100 >= chance { return }
+            for y in w.auras_of(v).list { if data.spells.get(y.spell) is .Some(s) && s.family == content.FAMILY_SHAMAN && s.family_flags[1] & 0x20 != 0 { for f in s.effects { if f.trigger != 0 { let _ = w.set_off(v, f.trigger, me, .None, data); return } } } }
+        }
+        47230 => if v is .One(i) && w.pet(i) is .Some(k) && e.amount > 0 { let _ = w.set_off(v, 54181, w.creatures[k].guid, .Some((e.amount.to_u64() * std.num.max(x.parts[0].amount, 0).to_u64() / 100).to_i32()), data) }
+        18094 => { let _ = w.set_off(v, 17941, me, .None, data) }
+        _ => ()
+    }
+}
+priv const IGNITE: u32 = 12654
+
+/// Talents that act when their owner takes on a shape, after its power was reset.
+pub fn World.talent_shape(mut w: World, i: u64, form: u32, was_energy: u32, data: content.Content) {
+    let me = w.players[i].guid
+    for x in w.players[i].magic.auras.list {
+        if x.first != 17056 { continue }
+        let n = std.num.max(x.parts[0].amount, 0).to_u32()
+        if form == 1 { let _ = w.set_off(.One(i), 17099, me, .Some(std.num.min(was_energy, n).to_i32()), data) }
+        else if (form == 5 || form == 8) && w.rng.next() % 100 < n.to_u64() { let _ = w.set_off(.One(i), 17057, me, .None, data) }
+        return
+    }
+}
+
+/// What a talent's spell that has only a dummy effect does.
+pub fn World.talent_script(mut w: World, u: Who, sp: content.Spell, data: content.Content) -> bool {
+    let me = w.guid_of(u)
+    match sp.first {
+        // Last Stand: more health for a while.
+        12975 => { let n = w.worth(u, sp, 0, data); if u is .One(i) { let _ = w.set_off(u, 12976, me, .Some((w.players[i].stats.health.to_u64() * std.num.max(n, 0).to_u64() / 100).to_i32()), data) }; true }
+        _ => false
+    }
+}
+/// The same for an aura that was put on, or came off.
+pub fn World.talent_on(mut w: World, v: Who, by: Who, sp: content.Spell, data: content.Content) {
+    if sp.first == 61336 && v is .One(i) { let n = sp.effects[0].least(); let _ = w.set_off(v, 50322, w.guid_of(v), .Some((w.players[i].stats.health.to_u64() * std.num.max(n, 0).to_u64() / 100).to_i32()), data) }
+}
+pub fn World.talent_off(mut w: World, v: Who, x: Aura, data: content.Content) {
+    if x.first == 61336 { w.take_aura(v, 50322, 0, data) }
+    // A fear that ends leaves a nightmare behind.
+    if x.family == content.FAMILY_WARLOCK && x.parts.any({ p => p.kind == content.AURA_MOD_FEAR }) && w.who(x.caster) is .Some(u) && w.lives(v) && data.spells.get(x.spell) is .Some(sp) && sp.family_flags[1] & 0x400 != 0 {
+        for y in w.auras_of(u).list { if y.first == 53754 { let _ = w.set_off(u, if y.spell == 53759 { 60947 } else { 60946 }, w.guid_of(v), .None, data); return } }
+    }
+}
