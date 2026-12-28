@@ -507,7 +507,7 @@ async function road() {
   }
 }
 
-/** Before a shed whose floor is a piece of the mesh of its own: from its opening the way leads on, not in for good. */
+/** At a shed whose floor lies a yard over the bare ground: one stands on it, not in it, or no way leads on. */
 async function shed() {
   const c = await made("vines", 1, 2, 5);
   const raw = walker(c);
@@ -515,6 +515,7 @@ async function shed() {
   // Someone inside is walked up to, as far as the opening.
   const to = await raw({ x: -8938.2525, y: -242.12729, z: 78.45684 });
   check("up to the shed", to.end.status === "arrived" && to.end.pos.y < -243.5, to.end);
+  check("onto its floor, as on AzerothCore", Math.abs(to.end.pos.z - 80.2239) < 0.01, to.end.pos.z);
   const on = await raw({ x: -8850.29, y: -224.03, z: 81.7778 });
   check("and on from it", on.end.status === "arrived", on.end);
 }
