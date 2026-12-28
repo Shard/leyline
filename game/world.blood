@@ -28,6 +28,10 @@ pub struct World {
     /// Wall time when `now_ms` was zero, in seconds since 1970; what clients are shown.
     pub epoch_s: u64
     pub motd: str
+    /// Seconds clients' clocks are ahead of UTC.
+    pub zone_s: i64
+    /// Whether chat takes commands; see `commands.blood`.
+    pub commands: bool
     pub rng: engine.Rng
     pub sessions: Vec<Session>
     pub players: Vec<Player>
@@ -61,7 +65,7 @@ pub struct World {
 
 pub fn World.new(seed: u64, epoch_s: u64, motd: str) -> World {
     World {
-        now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), rng: engine.Rng.new(seed), sessions: [], players: [], creatures: [], by_guid: Map.new(), grid: Map.new()
+        now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), zone_s: 0, commands: false, rng: engine.Rng.new(seed), sessions: [], players: [], creatures: [], by_guid: Map.new(), grid: Map.new()
         woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
     }
 }
@@ -197,7 +201,14 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
             w.send(sid, p)
         }
         MSG_MOVE_TELEPORT_ACK | CMSG_FORCE_MOVE_ROOT_ACK | CMSG_FORCE_MOVE_UNROOT_ACK => ()
-        CMSG_MESSAGECHAT => w.chat(i, mut r)?
+        CMSG_MESSAGECHAT => w.chat(i, mut r, data)?
+        CMSG_JOIN_CHANNEL => w.join_channel(i, mut r)?
+        CMSG_LEAVE_CHANNEL => w.leave_channel(i, mut r)?
+        CMSG_SET_ACTIONBAR_TOGGLES => { let b = r.u8()?.to_u32(); w.players[i].set(PF_BYTES, w.players[i].fields[PF_BYTES] & 0xFF00_FFFF | b << 16) }
+        CMSG_REQUEST_RAID_INFO => { let p = wire.Packet.new(SMSG_RAID_INSTANCE_INFO); p.u32(0); w.send(sid, p) }
+        // No ticket is open.
+        CMSG_GMTICKET_GETTICKET => { let p = wire.Packet.new(SMSG_GMTICKET_GETTICKET); p.u32(10); w.send(sid, p) }
+        CMSG_COMPLETE_CINEMATIC | CMSG_KEEP_ALIVE => ()
         CMSG_TEXT_EMOTE => w.text_emote(i, data, mut r)?
         CMSG_LOGOUT_REQUEST => {
             let p = wire.Packet.new(SMSG_LOGOUT_RESPONSE)
@@ -442,7 +453,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     p.u32(0)
     w.send(sid, p)
     let p = wire.Packet.new(SMSG_LOGIN_SETTIMESPEED)
-    p.u32(packed_time(w.clock_s())); p.f32(0.01666667); p.u32(0)
+    p.u32(packed_time((w.clock_s().to_i64() + w.zone_s).to_u64())); p.f32(0.01666667); p.u32(0)
     w.send(sid, p)
     let p = wire.Packet.new(SMSG_SET_FORCED_REACTIONS)
     p.u32(0)
@@ -552,6 +563,7 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) needs { nav.Ways 
         if q.guid != me && q.c.map == map && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, SIGHT) { let _ = now.insert(q.guid); if !w.players[i].seen.contains(q.guid) { new.push(q.guid) } }
     }
     w.look_at_things(data, map, x, y, w.players[i].seen, mut now, mut u)
+    w.look_at_corpses(map, x, y, w.players[i].seen, mut now, mut u, data)
     let lost: Vec<u64> = []
     for g in w.players[i].seen.items_view() { if !now.contains(g) { lost.push(g) } }
     u.gone(lost)
@@ -587,7 +599,7 @@ priv fn chat_packet(kind: u8, language: u32, from: u64, to: u64, text: str) -> w
 /// A line in the player's own chat window, from the server.
 pub fn World.tell(mut w: World, sid: u64, text: str) { w.send(sid, chat_packet(0, 0, 0, 0, text)) }
 
-pub fn World.chat(mut w: World, i: u64, mut r: wire.Reader) fails { wire.Short } {
+pub fn World.chat(mut w: World, i: u64, mut r: wire.Reader, data: content.Content) fails { wire.Short } {
     let kind = r.u32()?
     let language = r.u32()?
     let guid = w.players[i].guid
@@ -608,9 +620,16 @@ pub fn World.chat(mut w: World, i: u64, mut r: wire.Reader) fails { wire.Short }
         w.send(sid, chat_packet(9, language, other, other, text))
         return
     }
+    if kind == 17 {
+        let name = r.text()?
+        let text = r.text()?
+        if !text.is_empty() && text.len() <= 255 { w.channel_line(i, language, name, text) }
+        return
+    }
     let reach = match kind { 1 | 10 => SAY, 6 => YELL, _ => return }
     let text = r.text()?
     if text.is_empty() || text.len() > 255 { return }
+    if kind == 1 && w.command(i, text, data) { return }
     let p = chat_packet(kind.to_u8(), language, guid, guid, text)
     let x = w.players[i].move_.x
     let y = w.players[i].move_.y
