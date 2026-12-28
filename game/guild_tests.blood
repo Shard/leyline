@@ -1,0 +1,191 @@
+namespace game
+
+priv fn words(list: [str]) -> Vec<u8> { let b = std.bytes.Bytes.new(); for t in list { b.push_str(t); b.push_byte(0) }; b.into_vec() }
+priv fn said_as(kind: u32, language: u32, list: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(kind); b.push_u32_le(language)
+    for t in list { b.push_str(t); b.push_byte(0) }
+    b.into_vec()
+}
+/// How many messages of a kind a session got, and the first byte of the last.
+priv fn got(w: World, sid: u64, op: u16) -> (u64, u8) {
+    let n = 0u64
+    let last = 0u8
+    for o in w.out { if o.sid == sid && o.packet.op == op { n += 1; let b = o.packet.body.clone().into_vec(); if b.len() > 0 { last = b[0] } } }
+    (n, last)
+}
+priv fn two_folk() -> (World, content.Content) {
+    let c = plain(5000.0)
+    let w = entered(c, 5)
+    joined(mut w, c)
+    for k in 0..2u64 { w.players[k].c.skills.push(Known { id: 98, value: 300, max: 300, step: 0 }) }
+    w.out.clear()
+    (w, c)
+}
+priv fn ask(low: u32, zones: [u32], w_: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(low); b.push_u32_le(100); b.push_byte(0); b.push_byte(0); b.push_u32_le(0xFFFF_FFFF); b.push_u32_le(0xFFFF_FFFF)
+    b.push_u32_le(zones.len().to_u32())
+    for z in zones { b.push_u32_le(z) }
+    b.push_u32_le(w_.len().to_u32())
+    for t in w_ { b.push_str(t); b.push_byte(0) }
+    b.into_vec()
+}
+priv const WHISPER: u32 = 7
+
+test "friends hear of each other, and a list keeps whom one doesn't listen to" {
+    provide { nav.Ways.None } {
+        let (w, c) = two_folk()
+        w.receive(c, 1, 0x069, words(["other", "from the mines"]))
+        assert got(w, 1, 0x068) == (1, 6) && w.players[0].c.friends[0].note == "from the mines"
+        w.receive(c, 1, 0x069, words(["other", ""]))
+        assert got(w, 1, 0x068) == (2, 8)
+        w.receive(c, 1, 0x069, words(["hero", ""]))
+        assert got(w, 1, 0x068) == (3, 9)
+        w.receive(c, 1, 0x069, words(["nobody", ""]))
+        assert got(w, 1, 0x068) == (4, 4)
+        w.leave(2)
+        assert got(w, 1, 0x068) == (5, 3)
+        w.receive(c, 2, CMSG_PLAYER_LOGIN.to_u32(), id_of(2))
+        assert got(w, 1, 0x068) == (6, 2)
+        w.receive(c, 1, 0x06C, words(["other"]))
+        assert w.players[0].c.shuns(2) && w.players[0].c.friends.len() == 1
+        w.receive(c, 1, 0x06A, id_of(2))
+        assert w.players[0].c.friends.len() == 1 && w.players[0].c.friends[0].flags == IGNORED
+        w.receive(c, 1, 0x06D, id_of(2))
+        assert w.players[0].c.friends.is_empty()
+        // One who is deleted is forgotten.
+        w.receive(c, 1, 0x069, words(["other", ""]))
+        w.leave(2)
+        w.receive(c, 2, CMSG_CHAR_DELETE.to_u32(), id_of(2))
+        assert w.players[0].c.friends.is_empty()
+    }
+}
+
+test "whispers are understood by all, words need their language, and one who is away says so" {
+    provide { nav.Ways.None } {
+        let (w, c) = two_folk()
+        w.receive(c, 1, CMSG_MESSAGECHAT.to_u32(), said_as(1, 1, ["zug"]))
+        assert got(w, 2, SMSG_MESSAGECHAT).0 == 0
+        w.receive(c, 1, CMSG_MESSAGECHAT.to_u32(), said_as(1, 7, ["hello"]))
+        assert got(w, 2, SMSG_MESSAGECHAT) == (1, 1)
+        w.receive(c, 2, CMSG_MESSAGECHAT.to_u32(), said_as(SAY_AWAY, 0, ["at lunch"]))
+        assert w.tag_of(1) == 1 && w.players[1].excuse == "at lunch"
+        w.receive(c, 1, CMSG_MESSAGECHAT.to_u32(), said_as(WHISPER, 7, ["other", "hello"]))
+        assert got(w, 2, SMSG_MESSAGECHAT) == (2, 7) && got(w, 1, SMSG_MESSAGECHAT).1 == 23
+        w.receive(c, 2, CMSG_MESSAGECHAT.to_u32(), said_as(SAY_BUSY, 0, [""]))
+        assert w.tag_of(1) == 2
+        w.receive(c, 2, CMSG_MESSAGECHAT.to_u32(), said_as(SAY_BUSY, 0, [""]))
+        assert w.tag_of(1) == 0
+    }
+}
+
+test "the list of who is about can be narrowed" {
+    provide { nav.Ways.None } {
+        let (w, c) = two_folk()
+        c.places.names.insert(12, "Elwynn Forest")
+        w.players[1].c.zone = 12
+        w.receive(c, 1, CMSG_WHO.to_u32(), ask(0, [], []))
+        assert got(w, 1, SMSG_WHO).1 == 2
+        w.receive(c, 1, CMSG_WHO.to_u32(), ask(0, [12], []))
+        assert got(w, 1, SMSG_WHO).1 == 1
+        w.receive(c, 1, CMSG_WHO.to_u32(), ask(0, [], ["elwynn"]))
+        assert got(w, 1, SMSG_WHO).1 == 1
+        w.receive(c, 1, CMSG_WHO.to_u32(), ask(5, [], []))
+        assert got(w, 1, SMSG_WHO).1 == 0
+    }
+}
+
+test "a guild is founded, grows, raises, lets go, and is kept" {
+    provide { nav.Ways.None } {
+        let (w, c) = two_folk()
+        assert !w.found_guild(0, "x9") && w.found_guild(0, "The Old Guard") && !w.found_guild(0, "Another")
+        assert w.players[0].fields[P_GUILD] == 1 && w.players[0].fields[P_GUILD_RANK] == 0
+        assert !w.found_guild(1, "the old guard")
+        w.receive(c, 1, 0x082, words(["other"]))
+        w.receive(c, 2, 0x084, [])
+        assert w.guilds[0].mates.len() == 2 && w.players[1].fields[P_GUILD_RANK] == 4 && w.players[1].fields[P_GUILD] == 1
+        let heard = got(w, 1, SMSG_MESSAGECHAT).0
+        w.receive(c, 2, CMSG_MESSAGECHAT.to_u32(), said_as(4, 7, ["hail"]))
+        assert got(w, 1, SMSG_MESSAGECHAT) == (heard + 1, 4)
+        // Officers' talk isn't for the newest.
+        w.receive(c, 2, CMSG_MESSAGECHAT.to_u32(), said_as(5, 7, ["hail"]))
+        assert got(w, 1, SMSG_MESSAGECHAT).0 == heard + 1
+        w.receive(c, 2, 0x08B, words(["hero"]))
+        w.receive(c, 2, 0x091, words(["mine now"]))
+        assert w.guilds[0].motd != "mine now" && w.guilds[0].mates[0].rank == 0
+        for _k in 0..5 { w.receive(c, 1, 0x08B, words(["other"])) }
+        assert w.players[1].fields[P_GUILD_RANK] == 1
+        w.receive(c, 2, 0x091, words(["mine now"]))
+        assert w.guilds[0].motd == "mine now"
+        // The leader can't go while others stay, but may hand it over.
+        w.receive(c, 1, 0x08D, [])
+        assert w.guilds[0].mates.len() == 2
+        w.receive(c, 1, 0x090, words(["other"]))
+        assert w.guilds[0].leader() == 2 && w.players[0].fields[P_GUILD_RANK] == 1
+        // It is there again after a restart.
+        let kept = std.json.encode(w.guilds)
+        let old: Result<Vec<Guild>, std.json.Bad> = try std.json.decode<Vec<Guild>>(kept)
+        let .Ok(back) = old else { assert false; return }
+        let other = World.new(1, 0, "")
+        other.restore_characters(w.keep())
+        other.restore_guilds(back)
+        assert other.guild_of(2) == .Some(0) && other.guilds[0].mates.len() == 2 && other.next_guild == 1
+        w.receive(c, 2, 0x08E, words(["hero"]))
+        assert w.guilds[0].mates.len() == 1 && w.players[0].fields[P_GUILD] == 0
+        w.receive(c, 2, 0x08D, [])
+        assert w.guilds.is_empty() && w.players[1].fields[P_GUILD] == 0
+    }
+}
+
+test "ranks are the leader's to make, and a lost leader is replaced" {
+    provide { nav.Ways.None } {
+        let (w, c) = two_folk()
+        assert w.found_guild(0, "Night Shift")
+        w.receive(c, 1, 0x082, words(["other"]))
+        w.receive(c, 2, 0x084, [])
+        w.receive(c, 2, 0x232, words(["Upstart"]))
+        assert w.guilds[0].ranks.len() == 5
+        w.receive(c, 1, 0x232, words(["Trial"]))
+        w.receive(c, 1, 0x08C, words(["other"]))
+        assert w.guilds[0].ranks.len() == 6 && w.guilds[0].mates[1].rank == 5
+        w.receive(c, 1, 0x233, [])
+        assert w.guilds[0].ranks.len() == 5 && w.guilds[0].mates[1].rank == 4 && w.players[1].fields[P_GUILD_RANK] == 4
+        w.receive(c, 1, 0x233, [])
+        assert w.guilds[0].ranks.len() == 5
+        w.receive(c, 1, 0x089, [])
+        w.receive(c, 1, 0x3FF, [])
+        w.leave(1)
+        w.receive(c, 1, CMSG_CHAR_DELETE.to_u32(), id_of(1))
+        assert w.guilds[0].leader() == 2 && w.players[0].fields[P_GUILD_RANK] == 0
+    }
+}
+
+test "no message stops a world with a guild, a raid and a duel in it" {
+    provide { nav.Ways.None } {
+        let c = field_of_honor()
+        let rng = engine.Rng.new(78)
+        for round in 0..12u64 {
+            let w = facing_off(c)
+            for op in 1..0x520u32 {
+                if w.players.len() < 2 { break }
+                let _ = w.found_guild(round & 1, "Guild ${op}")
+                if op % 32 == 0 { w.challenge(0, 1, 21680, c) }
+                for _k in 0..6 {
+                    let b = std.bytes.Bytes.new()
+                    if rng.next() % 3 == 0 { b.push_str("other"); b.push_byte(0) }
+                    if rng.next() % 3 == 0 { b.push_str("hero"); b.push_byte(0) }
+                    for _i in 0..rng.next() % 9 {
+                        match rng.next() % 7 {
+                            0 => b.push_u32_le(0), 1 => b.push_u32_le(0xFFFF_FFFF), 2 => b.push_u32_le((rng.next() % 12).to_u32()), 3 => b.push_u64_le(1), 4 => b.push_u64_le(2)
+                            5 => b.push_byte((rng.next() & 255).to_u8()), _ => b.push_u32_le((rng.next() & 0xFFFF_FFFF).to_u32())
+                        }
+                    }
+                    w.receive(c, 1 + (rng.next() & 1), op, b.into_vec())
+                }
+                if op % 64 == 0 { run(mut w, c, 100) }
+                w.out.clear()
+            }
+        }
+    }
+}
