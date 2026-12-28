@@ -242,6 +242,7 @@ pub struct Spells {
     /// What every other cell holds.
     priv common: [u32; 166]
     priv more: Vec<Derived>
+    priv marked: Vec<(u32, u32)>
     priv radii: Vec<Radius>
     priv durations: Vec<[i32; 3]>
     priv ranges: Vec<Range>
@@ -331,6 +332,9 @@ priv fn Spells.effect(s: Spells, c: [u32; 166], i: u64) -> SpellEffect {
     }
 }
 
+/// Physical and something else at once: then it is the something else, and marked.
+priv fn mixed(school: u32) -> bool { school & 1 != 0 && school & 0x7E != 0 }
+
 priv fn Spells.build(s: Spells, row: u64, c: [u32; 166]) -> Spell {
     let d = s.more[row]
     let known = s.categories.lookup(c[1])
@@ -354,7 +358,7 @@ priv fn Spells.build(s: Spells, row: u64, c: [u32; 166]) -> Spell {
         duration_ms: at_or(s.durations, c[40], [0i32; 3]), power: c[41], cost: c[42], cost_per_level: c[43], cost_per_second: c[44], cost_percent: c[136]
         runes: at_or(s.runes, c[158], [0u32; 4]), range: at_or(s.ranges, c[46], NO_RANGE), speed: f(c[47]), stack: c[49], totems: [c[50], c[51]], totem_categories: [c[154], c[155]]
         reagents: reagents, item_class: c[68].to_i32(), item_subclasses: c[69], item_slots: c[70], effects: e, visual: c[131], icon: c[133], family: c[140]
-        family_flags: [c[141], c[142], c[143]], max_targets: c[144], max_target_level: c[139], defense: c[145], prevention: c[146], area: c[156], school: c[157]
+        family_flags: [c[141], c[142], c[143]], max_targets: c[144], max_target_level: c[139], defense: c[145], prevention: c[146], area: c[156], school: if mixed(c[157]) { c[157] & 0x7E } else { c[157] }
         custom: d.custom, target_mask: d.target_mask, specific: d.specific, state: d.state, rank: d.rank, keeps_ranks: d.keeps_ranks, can_crit: crits, first: d.first, next: d.next, before: d.before
     }
 }
@@ -431,7 +435,7 @@ pub fn load_spells(exported: str, dbc: str) -> Spells needs { std.sys.Fs } fails
     let ct = spell_table(dbc, "SpellCategory")?
     for i in 0..ct.rows { categories.insert(ct.u32(i, 0), ct.u32(i, 1)) }
     let s = Spells {
-        at: [], ids: [], masks: [], starts: [], values: [], common: [0u32; 166], more: [], radii: [], durations: [], ranges: [], cast_times: [], runes: []
+        at: [], ids: [], masks: [], starts: [], values: [], common: [0u32; 166], more: [], marked: [], radii: [], durations: [], ranges: [], cast_times: [], runes: []
         bonuses: Map.new(), threats: Map.new(), procs: Map.new(), forms: move forms, categories: move categories, required: Map.new(), linked: Map.new(), places: Map.new()
         groups: Map.new(), rules: Map.new(), nested: Set.new(), shared: Map.new(), lessons: Map.new(), fits: Map.new()
         creature_mana: spell_table(dbc, "gtNPCManaCostScaler")?, crit: spell_table(dbc, "gtChanceToSpellCrit")?, crit_base: spell_table(dbc, "gtChanceToSpellCritBase")?
@@ -468,13 +472,14 @@ priv fn Spells.add_indexed(mut s: Spells, dbc: str) needs { std.sys.Fs } fails {
     for i in 0..u.rows { grown(mut s.runes, u.u32(i, 0), [u.u32(i, 1), u.u32(i, 2), u.u32(i, 3), u.u32(i, 4)], [0u32; 4]) }
 }
 
-/// AzerothCore's corrections as `id << 8 | cell` and value, sorted; none without the file.
+/// AzerothCore's corrections as `id << 8 | cell` and value, sorted; cell 255 is its own mark on the
+/// spell. None without the file, which `oracle-spell fixes` writes.
 priv fn fixes(exported: str) -> Vec<(u64, u32)> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
     let v: Vec<(u64, u32)> = []
     if !std.sys.Fs.exists("$exported/spell_fixes.tsv")? { return v }
     let r = spell_rows(exported, "spell_fixes")?
     let c = (r.col("spell")?, r.col("column")?, r.col("value")?)
-    while r.next() { v.push((r.u32(c.0).to_u64() << 8 | cell_at(r.u32(c.1).to_u64()), r.u32(c.2))) }
+    while r.next() { v.push((r.u32(c.0).to_u64() << 8 | std.num.min(cell_at(r.u32(c.1).to_u64()), 255), r.u32(c.2))) }
     v.sort_by_key { x => x.0 }
     v
 }
@@ -518,7 +523,11 @@ priv fn Spells.add_rows(mut s: Spells, raw: Dbc, move own: Rows, changed: [(u64,
             for k in 0..CELLS { cells[k] = if is_float(columns[k]) { own.f32(columns[k]).to_bits() } else { own.u32(columns[k]) } }
         }
         while next_fix < changed.len() && changed[next_fix].0 >> 8 < spell { next_fix += 1 }
-        while next_fix < changed.len() && changed[next_fix].0 >> 8 == spell { cells[changed[next_fix].0 & 255] = changed[next_fix].1; next_fix += 1 }
+        while next_fix < changed.len() && changed[next_fix].0 >> 8 == spell {
+            let k = changed[next_fix].0 & 255
+            if k < CELLS { cells[k] = changed[next_fix].1 } else { s.marked.push((spell, changed[next_fix].1)) }
+            next_fix += 1
+        }
         adjust(spell, mut cells)
         if waits.lookup(spell) is .Some(x) { cells[29] = x.0; cells[30] = x.1 }
         s.at[spell.to_u64()] = row.to_u32()
@@ -624,13 +633,14 @@ priv fn Spells.derive_all(mut s: Spells, move marks: Rows, visuals: Dbc, trades:
         }
         s.more[row].custom = v
     }
+    for m in s.marked { if s.row(m.0) is .Some(row) { s.more[row].custom |= m.1 } }
     let arrows: Set<u32> = Set.new()
     for i in 0..visuals.rows { let m = visuals.u32(i, 8).to_i32(); if visuals.u32(i, 7) != 0 && (m == -4 || m == -5) { let _ = arrows.insert(visuals.u32(i, 0)) } }
 
     for row in 0..s.ids.len() {
         let sp = s.build(row, s.cells(row))
         let custom = sp.custom | marks_of(sp)
-        if sp.school & 1 != 0 && sp.school & 0x7E != 0 { custom |= CUSTOM_NORMAL_WITH_MAGIC }
+        if mixed(s.cells(row)[157]) { custom |= CUSTOM_NORMAL_WITH_MAGIC }
         for i in 0..3u64 { if !s.positive_effect(sp, i, false) { custom |= CUSTOM_NEGATIVE_EFFECT << i.to_u32() } }
         if sp.speed > 0.0 && arrows.contains(sp.visual) { custom |= CUSTOM_NEEDS_AMMO }
         let specific = specific_of(sp)
