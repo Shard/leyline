@@ -76,6 +76,8 @@ pub struct Aura {
     pub breakable: bool
     /// Its first tick comes as it is put on.
     pub early: bool = false
+    /// Its bearer hands it on to those near.
+    pub spreads: bool = false
     /// Nothing that happens ever sets it off.
     pub deaf: bool = false
 }
@@ -108,7 +110,27 @@ pub struct Auras {
     priv kinds: [u64; 5]
     /// When something next ticks or ends.
     priv due_ms: u64
+    /// Where the parts of each kind are, in the order of the list: what is asked about, then the place
+    /// in the list, then the part. A raider carries a hundred parts and is asked a dozen things about
+    /// them for every blow. Amounts are read from the list, so they may change without this.
+    priv index: Vec<u32>
 }
+/// Beside its own kind, a part that alters spells is found by what it alters, and one that alters speed
+/// with all others that do.
+priv const BY_OP: u32 = 512
+priv const BY_SPEED: u32 = 1000
+priv fn alters_speed(k: u32) -> bool { k == content.AURA_MOD_MELEE_RANGED_HASTE || k == content.AURA_MOD_RANGED_HASTE || k == content.AURA_MOD_MELEE_HASTE || k == content.AURA_MOD_ATTACKSPEED || k == content.AURA_MOD_CASTING_SPEED_NOT_STACK || k == MELEE_SLOW || k == HASTE_SPELLS || k == HASTE_RANGED }
+priv fn op_key(op: u32) -> u32 { BY_OP + std.num.min(op, 255) }
+
+/// The first entry of the index about `key` or a later one.
+priv fn Auras.entry(a: Auras, key: u32) -> u64 {
+    let lo = 0u64
+    let hi = a.index.len()
+    while lo < hi { let m = (lo + hi) / 2; if a.index[m] >> 20 < key { lo = m + 1 } else { hi = m } }
+    lo
+}
+priv fn entry_aura(e: u32) -> u64 { (e >> 2 & 0x3_FFFF).to_u64() }
+priv fn entry_part(e: u32) -> u64 { (e & 3).to_u64() }
 
 @derive(Copy, Eq)
 pub enum Landing { New, Refreshed, Refused }
@@ -122,7 +144,7 @@ pub enum AuraEvent { Tick(Aura, u64), Ended(Aura) }
 
 priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-pub fn Auras.new() -> Auras { Auras { list: [], kinds: [0u64; 5], due_ms: NEVER } }
+pub fn Auras.new() -> Auras { Auras { list: [], kinds: [0u64; 5], due_ms: NEVER, index: [] } }
 
 pub fn Auras.has(a: Auras, kind: u32) -> bool { a.kinds[(kind >> 6).to_u64()] >> (kind & 63) & 1 != 0 }
 /// Whether a spell's aura is on, whoever cast it.
@@ -175,13 +197,29 @@ priv const STOLEN_MS: u32 = 120_000
 
 /// Bookkeeping after the list changed.
 pub fn Auras.settle(mut a: Auras) {
+    a.settle_time()
     a.kinds = [0u64; 5]
+    a.index.clear()
+    for i in 0..a.list.len() {
+        for k in 0..3u64 {
+            let kind = a.list[i].parts[k].kind
+            if kind == 0 { continue }
+            a.kinds[(kind >> 6).to_u64()] |= 1u64 << (kind & 63)
+            let at = i.to_u32() << 2 | k.to_u32()
+            a.index.push(kind << 20 | at)
+            if kind == content.AURA_ADD_FLAT_MODIFIER || kind == content.AURA_ADD_PCT_MODIFIER { a.index.push(op_key(a.list[i].parts[k].misc.to_u32()) << 20 | at) }
+            if alters_speed(kind) { a.index.push(BY_SPEED << 20 | at) }
+        }
+    }
+    a.index.sort()
+}
+/// The same where only times have changed.
+priv fn Auras.settle_time(mut a: Auras) {
     a.due_ms = NEVER
     for x in a.list {
         if x.max_ms >= 0 { a.due_ms = std.num.min(a.due_ms, x.ends_ms) }
         for p in x.parts {
             if p.kind == 0 { continue }
-            a.kinds[(p.kind >> 6).to_u64()] |= 1u64 << (p.kind & 63)
             if p.period_ms != 0 && (x.max_ms < 0 || p.ticks < x.ticks_of(p)) { a.due_ms = std.num.min(a.due_ms, p.next_ms) }
         }
     }
@@ -201,7 +239,13 @@ pub fn Aura.touches(x: Aura, p: AuraPart, sp: content.Spell) -> bool { sp.is_aff
 pub fn Auras.sum(a: Auras, kind: u32, keep: (Aura, AuraPart) -> bool) -> i32 {
     let t: i32 = 0
     if !a.has(kind) { return t }
-    for x in a.list { for p in x.parts { if p.kind == kind && keep(x, p) && a.counts(x, p, keep) { t += p.amount } } }
+    for n in a.entry(kind)..a.index.len() {
+        let e = a.index[n]
+        if e >> 20 != kind { break }
+        let i = entry_aura(e)
+        let k = entry_part(e)
+        if keep(a.list[i], a.list[i].parts[k]) && a.counts(n, keep) { t += a.list[i].parts[k].amount }
+    }
     t
 }
 
@@ -209,24 +253,37 @@ pub fn Auras.sum(a: Auras, kind: u32, keep: (Aura, AuraPart) -> bool) -> i32 {
 pub fn Auras.product(a: Auras, kind: u32, keep: (Aura, AuraPart) -> bool) -> f32 {
     let t: f32 = 1.0
     if !a.has(kind) { return t }
-    for x in a.list { for p in x.parts { if p.kind == kind && p.group == 0 && keep(x, p) { t += t * p.amount.to_f32() / 100.0 } } }
-    for x in a.list { for p in x.parts { if p.kind == kind && p.group != 0 && keep(x, p) && a.counts(x, p, keep) { t += t * p.amount.to_f32() / 100.0 } } }
+    let first = a.entry(kind)
+    for grouped in [false, true] {
+        for n in first..a.index.len() {
+            let e = a.index[n]
+            if e >> 20 != kind { break }
+            let i = entry_aura(e)
+            let k = entry_part(e)
+            if a.list[i].parts[k].group != 0 != grouped || !keep(a.list[i], a.list[i].parts[k]) || grouped && !a.counts(n, keep) { continue }
+            t += t * a.list[i].parts[k].amount.to_f32() / 100.0
+        }
+    }
     t
 }
 
-/// Whether no other part of its group is stronger; of equals the first counts.
-priv fn Auras.counts(a: Auras, x: Aura, p: AuraPart, keep: (Aura, AuraPart) -> bool) -> bool {
-    if p.group == 0 { return true }
-    let mine = p.amount.to_i64().abs()
-    let before = true
-    for y in a.list {
-        for q in y.parts {
-            if q.kind != p.kind || q.group != p.group { continue }
-            if before && y.spell == x.spell && y.caster == x.caster && y.item == x.item && q.misc == p.misc && q.amount == p.amount { before = false; continue }
-            if !keep(y, q) { continue }
-            let other = q.amount.to_i64().abs()
-            if other > mine || other == mine && before { return false }
-        }
+/// Whether no other part of the group of the one that entry `n` is about is stronger; of equals the
+/// first counts.
+priv fn Auras.counts(a: Auras, n: u64, keep: (Aura, AuraPart) -> bool) -> bool {
+    let e = a.index[n]
+    let group = a.list[entry_aura(e)].parts[entry_part(e)].group
+    if group == 0 { return true }
+    let kind = a.list[entry_aura(e)].parts[entry_part(e)].kind
+    let mine = a.list[entry_aura(e)].parts[entry_part(e)].amount.to_i64().abs()
+    let at = e & 0xF_FFFF
+    for m in a.entry(kind)..a.index.len() {
+        let o = a.index[m]
+        if o >> 20 != kind { break }
+        let i = entry_aura(o)
+        let k = entry_part(o)
+        if o & 0xF_FFFF == at || a.list[i].parts[k].group != group || !keep(a.list[i], a.list[i].parts[k]) { continue }
+        let other = a.list[i].parts[k].amount.to_i64().abs()
+        if other > mine || other == mine && o & 0xF_FFFF < at { return false }
     }
     true
 }
@@ -244,7 +301,13 @@ pub fn Auras.extremes(a: Auras, kind: u32, keep: (Aura, AuraPart) -> bool) -> (i
     let most: i32 = 0
     let least: i32 = 0
     if !a.has(kind) { return (0, 0) }
-    for x in a.list { for p in x.parts { if p.kind == kind && keep(x, p) { most = std.num.max(most, p.amount); least = std.num.min(least, p.amount) } } }
+    for n in a.entry(kind)..a.index.len() {
+        let e = a.index[n]
+        if e >> 20 != kind { break }
+        let i = entry_aura(e)
+        let k = entry_part(e)
+        if keep(a.list[i], a.list[i].parts[k]) { most = std.num.max(most, a.list[i].parts[k].amount); least = std.num.min(least, a.list[i].parts[k].amount) }
+    }
     (most, least)
 }
 pub fn Auras.most(a: Auras, kind: u32) -> i32 { a.extremes(kind, { _, _ => true }).0 }
@@ -256,20 +319,22 @@ pub fn Auras.tuned(a: Auras, sp: content.Spell, op: u32, value: f32) -> f32 {
     let flat: i32 = 0
     let times: f32 = 1.0
     let casting = op == content.SPELLMOD_CASTING_TIME
-    for x in a.list {
-        for p in x.parts {
-            let adds = p.kind == content.AURA_ADD_FLAT_MODIFIER
-            if !adds && p.kind != content.AURA_ADD_PCT_MODIFIER || p.misc != op.to_i32() || !x.touches(p, sp) { continue }
-            // One that is free or instant already spends nothing on it.
-            if (casting || op == content.SPELLMOD_COST) && value * times + flat.to_f32() <= 0.0 { continue }
-            if adds {
-                flat += if op == content.SPELLMOD_THREAT { p.amount / 100 } else { p.amount }
-            } else {
-                // Long casts aren't made instant.
-                if value == 0.0 || times == 0.0 || casting && value >= 10000.0 && p.amount <= -100 { continue }
-                let f = p.amount.to_f32() / 100.0
-                if op == content.SPELLMOD_DAMAGE || op == content.SPELLMOD_DOT { times *= 1.0 + f } else { times += f }
-            }
+    let key = op_key(op)
+    for n in a.entry(key)..a.index.len() {
+        let e = a.index[n]
+        if e >> 20 != key { break }
+        let i = entry_aura(e)
+        let p = a.list[i].parts[entry_part(e)]
+        if p.misc != op.to_i32() || !a.list[i].touches(p, sp) { continue }
+        // One that is free or instant already spends nothing on it.
+        if (casting || op == content.SPELLMOD_COST) && value * times + flat.to_f32() <= 0.0 { continue }
+        if p.kind == content.AURA_ADD_FLAT_MODIFIER {
+            flat += if op == content.SPELLMOD_THREAT { p.amount / 100 } else { p.amount }
+        } else {
+            // Long casts aren't made instant.
+            if value == 0.0 || times == 0.0 || casting && value >= 10000.0 && p.amount <= -100 { continue }
+            let f = p.amount.to_f32() / 100.0
+            if op == content.SPELLMOD_DAMAGE || op == content.SPELLMOD_DOT { times *= 1.0 + f } else { times += f }
         }
     }
     if casting || op == content.SPELLMOD_DURATION { return if value + flat.to_f32() > 0.0 { (value + flat.to_f32()) * times } else { 0.0 } }
@@ -359,27 +424,37 @@ priv const POWER_OF_ARMOR: u32 = 285
 /// How long a swing takes against normal: above one is slower.
 pub fn Auras.swing_time(a: Auras, ranged: bool) -> f32 {
     let t: f32 = 1.0
-    for x in a.list {
-        for p in x.parts {
-            if p.amount == 0 { continue }
-            let mine = p.kind == content.AURA_MOD_MELEE_RANGED_HASTE || p.kind == if ranged { content.AURA_MOD_RANGED_HASTE } else { content.AURA_MOD_MELEE_HASTE } || !ranged && p.kind == content.AURA_MOD_ATTACKSPEED || p.kind == MELEE_SLOW || ranged && p.kind == HASTE_RANGED
-            if !mine || !a.counts(x, p, { _, _ => true }) { continue }
-            t = hastened(t, p.amount)
-        }
+    for n in a.entry(BY_SPEED)..a.index.len() {
+        let e = a.index[n]
+        let p = a.list[entry_aura(e)].parts[entry_part(e)]
+        if p.amount == 0 { continue }
+        let mine = p.kind == content.AURA_MOD_MELEE_RANGED_HASTE || p.kind == if ranged { content.AURA_MOD_RANGED_HASTE } else { content.AURA_MOD_MELEE_HASTE } || !ranged && p.kind == content.AURA_MOD_ATTACKSPEED || p.kind == MELEE_SLOW || ranged && p.kind == HASTE_RANGED
+        if !mine || !a.counts(n, { _, _ => true }) { continue }
+        t = hastened(t, p.amount)
     }
     t
 }
 /// The same from one kind alone.
 pub fn Auras.pace(a: Auras, kind: u32) -> f32 {
     let t: f32 = 1.0
-    if a.has(kind) { for x in a.list { for p in x.parts { if p.kind == kind && p.amount != 0 && a.counts(x, p, { _, _ => true }) { t = hastened(t, p.amount) } } } }
+    if !a.has(kind) { return t }
+    for n in a.entry(kind)..a.index.len() {
+        let e = a.index[n]
+        if e >> 20 != kind { break }
+        let amount = a.list[entry_aura(e)].parts[entry_part(e)].amount
+        if amount != 0 && a.counts(n, { _, _ => true }) { t = hastened(t, amount) }
+    }
     t
 }
 /// How long a cast takes against normal.
 pub fn Auras.cast_time(a: Auras) -> f32 {
     let t: f32 = 1.0
     if !a.has(content.AURA_MOD_CASTING_SPEED_NOT_STACK) && !a.has(HASTE_SPELLS) && !a.has(MELEE_SLOW) { return t }
-    for x in a.list { for p in x.parts { if (p.kind == content.AURA_MOD_CASTING_SPEED_NOT_STACK || p.kind == HASTE_SPELLS || p.kind == MELEE_SLOW) && p.amount != 0 && a.counts(x, p, { _, _ => true }) { t = hastened(t, p.amount) } } }
+    for n in a.entry(BY_SPEED)..a.index.len() {
+        let e = a.index[n]
+        let p = a.list[entry_aura(e)].parts[entry_part(e)]
+        if (p.kind == content.AURA_MOD_CASTING_SPEED_NOT_STACK || p.kind == HASTE_SPELLS || p.kind == MELEE_SLOW) && p.amount != 0 && a.counts(n, { _, _ => true }) { t = hastened(t, p.amount) }
+    }
     t
 }
 /// The first slows whatever one does, by its name only blows.
@@ -508,7 +583,7 @@ pub fn Auras.apply(mut a: Auras, spells: content.Spells, sp: content.Spell, plan
         item_class: sp.item_class, item_subclasses: sp.item_subclasses, item_slots: sp.item_slots, state: sp.state, specific: sp.specific, passive: sp.is_passive(), channeled: sp.is_channeled()
         timed: !sp.has(content.ATTR5_DO_NOT_DISPLAY_DURATION), stackable: sp.stack != 0, by_charge: sp.has(content.ATTR7_DISPEL_REMOVES_CHARGES), held: sp.has(content.ATTR0_NO_IMMUNITIES)
         shape_bound: sp.stances != 0 && !sp.has(content.ATTR2_ALLOW_WHILE_NOT_SHAPESHIFTED) && !sp.has(content.ATTR0_NOT_SHAPESHIFTED)
-        breakable: sp.proc_flags != 0 && !sp.has_aura(content.AURA_PROC_TRIGGER_SPELL), early: sp.has(content.ATTR5_EXTRA_INITIAL_PERIOD), deaf: proc_rule(spells, sp).is_none()
+        breakable: sp.proc_flags != 0 && !sp.has_aura(content.AURA_PROC_TRIGGER_SPELL), early: sp.has(content.ATTR5_EXTRA_INITIAL_PERIOD), spreads: spread_effects(sp) != 0, deaf: proc_rule(spells, sp).is_none()
     })
     a.settle()
     Applied { landing: .New, slot: slot, gone: move gone }
@@ -734,6 +809,7 @@ pub fn Auras.shorten(mut a: Auras, spell: u32, caster: u64, by_ms: u32) {
 pub fn Auras.step(mut a: Auras, now_ms: u64) -> Vec<AuraEvent> {
     let events: Vec<AuraEvent> = []
     if now_ms < a.due_ms { return events }
+    let ended = false
     let i = 0u64
     while i < a.list.len() {
         let x = a.list[i]
@@ -749,9 +825,9 @@ pub fn Auras.step(mut a: Auras, now_ms: u64) -> Vec<AuraEvent> {
                 events.push(.Tick(a.list[i], k))
             }
         }
-        if x.max_ms >= 0 && now_ms >= x.ends_ms { events.push(.Ended(a.pull(i))) } else { i += 1 }
+        if x.max_ms >= 0 && now_ms >= x.ends_ms { events.push(.Ended(a.pull(i))); ended = true } else { i += 1 }
     }
-    a.settle()
+    if ended { a.settle() } else { a.settle_time() }
     events
 }
 
