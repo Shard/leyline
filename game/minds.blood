@@ -3,8 +3,7 @@
 /// Ported from AzerothCore's `SmartScript.cpp`, `SmartAI.cpp`, `SmartScriptMgr.h` and
 /// `ConditionMgr.cpp` (GPL-2.0-or-later). What lines do and to whom is in `minds_deeds.blood`, where
 /// they send creatures in `orders.blood`, what they say in `speech.blood`.
-/// Not ported: scripts of objects and areas, events about vehicles, charms, transports, instances,
-/// objects and the calendar, creatures noticing other creatures by script, and conditions other than
+/// Not ported: events about vehicles, charms, transports and the calendar, creatures noticing other creatures by script, and conditions other than
 /// those in `holds_for`; a line with one of these doesn't come up.
 ///
 /// A creature's script costs nothing until something happens to it or one of its times comes:
@@ -138,6 +137,8 @@ pub struct Mind {
     pub leaves_ms: u64
     pub back_s: u32
     pub look: u32
+    /// What a script in Blood keeps of it.
+    pub part: Part = Part {}
 }
 
 pub fn Mind.new(k: content.Kind) -> Mind {
@@ -177,8 +178,17 @@ pub fn World.begin_mind(mut w: World, k: u64, data: content.Content) {
     let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
     w.creatures[k].mind.wary = is_wary(kind, w.creatures[k].faction, data)
     let id = data.spawns[w.creatures[k].spawn.to_u64()].id
-    if kind.ai == "SmartAI" {
-        let of = data.scripts.of(id, kind)
+    // One that is scripted in C++ there follows that and not the table.
+    let role = w.role_of(w.creatures[k].kind, w.creatures[k].spawn, data)
+    w.creatures[k].mind.part.role = role
+    if role != 0 && w.book.roles[role.to_u64() - 1].sees { w.creatures[k].mind.hears[0] |= 1u64 << SEEN_AT_REST.to_u64() | 1u64 << SEEN_FIGHTING.to_u64() }
+    if role == 0 && kind.ai == "SmartAI" { w.learn_lines(k, data.scripts.of(id, kind), data) }
+    if !data.plots.ranks.is_empty() { w.fall_in(k, data) }
+    w.wake_up(k, data)
+}
+
+/// Gives it the lines from `of.0` on, `of.1` of them, as new.
+pub fn World.learn_lines(mut w: World, k: u64, of: (u32, u32), data: content.Content) {
         let beats: Vec<Beat> = Vec.with_capacity(of.1.to_u64())
         let hears = [0u64; 2]
         let far: f32 = 0.0
@@ -198,7 +208,10 @@ pub fn World.begin_mind(mut w: World, k: u64, data: content.Content) {
         w.creatures[k].mind.keep = far
         w.creatures[k].mind.reach = far
         w.creatures[k].mind.wake_ms = if of.1 > 0 { w.now_ms } else { NO_TIME }
-    }
+}
+
+/// Lets it know that it is there.
+pub fn World.wake_up(mut w: World, k: u64, data: content.Content) {
     w.put_lasting(k, data)
     w.hear(k, BEGAN, 0, 0, 0, 0, data)
     w.hear(k, MADE, 0, 0, 0, 0, data)
@@ -207,6 +220,7 @@ pub fn World.begin_mind(mut w: World, k: u64, data: content.Content) {
 }
 
 pub fn World.put_lasting(mut w: World, k: u64, data: content.Content) {
+    if w.creatures[k].is_spirit() { return }
     let id = data.spawns[w.creatures[k].spawn.to_u64()].id
     for s in data.scripts.auras_of(id, w.creatures[k].kind) { if !w.creatures[k].magic.auras.has_spell(s) { w.give_aura(.Beast(k), s, .Beast(k), data) } }
 }
@@ -261,6 +275,7 @@ pub fn World.set_phase(mut w: World, k: u64, phase: u32, data: content.Content) 
 
 /// Runs whatever has come due.
 pub fn World.think(mut w: World, k: u64, data: content.Content) {
+    if w.creatures[k].mind.part.role != 0 { w.keep_time(k, data) }
     if w.now_ms < w.creatures[k].mind.wake_ms { return }
     let leaves = w.creatures[k].mind.leaves_ms
     if leaves != 0 && w.now_ms >= leaves { w.creatures[k].mind.leaves_ms = 0; let back = w.creatures[k].mind.back_s; w.dismiss(k, back, data); return }
@@ -431,6 +446,7 @@ pub fn World.all_near(w: World, k: u64, reach: f32) -> Vec<Who> { w.nearby(w.cre
 /// zero, `a` and `b` numbers that depend on the event, `spell` the one it is about.
 pub fn World.hear(mut w: World, k: u64, event: u32, by: u64, a: u32, b: u32, spell: u32, data: content.Content) {
     if !w.creatures[k].mind.begun { w.begin_mind(k, data) }
+    if w.creatures[k].mind.part.role != 0 { w.play(k, event, by, a, b, spell, data) }
     if !w.creatures[k].mind.asks(event) || w.creatures[k].mind.deep >= DEEPEST { return }
     w.settle(k, data)
     w.creatures[k].mind.deep += 1
@@ -478,7 +494,9 @@ priv fn World.is_meant(w: World, k: u64, l: content.Line, by: u64, a: u32, b: u3
         DATA_SET => (e[0] == a && e[1] == b, (e[2], e[3]))
         TIME_CAME => (e[0] == a, never)
         LINE_PICKED => (e[0] == a && e[1] == b, never)
-        GREETED => (e[0] != 2, never)
+        GREETED => (e[0] == 0 || e[0] == a + 1, never)
+        STATE_CHANGED => (e[0] == a, never)
+        EVENT_BEGUN | WALKED_IN => (e[0] == 0 || e[0] == a, never)
         PHASE_CHANGED => (is_phase(w.creatures[k].mind.phase, e[0]), never)
         TOLD => (e[0] == a, (e[1], e[2]))
         COUNTED => (e[0] == a && w.creatures[k].mind.count_of(a) == e[1], (e[2], e[3]))
@@ -593,9 +611,13 @@ priv fn World.agrees(mut w: World, k: u64, needs: u32, by: u64, data: content.Co
 }
 
 priv fn World.holds_for(w: World, k: u64, x: content.Need, by: u64, data: content.Content) -> bool {
-    // About no unit in particular. Nothing of the calendar goes on, and nothing in an instance has begun.
+    // About no unit in particular. Nothing of the calendar goes on.
     if x.kind == 0 || x.kind == 12 { return (x.kind == 0) != x.not }
-    if x.kind == 13 { return (x.b == 0) != x.not }
+    if x.kind == 13 {
+        let map = w.creatures[k].home.map
+        let is = match x.c { 0 => w.fact(map, x.a) == x.b, 1 => w.named_in(map, x.a, data) == x.b.to_u64(), 2 => w.encounter(map, x.a) == x.b, _ => false }
+        return is != x.not
+    }
     let u: Option<Who> = if x.of_npc { .Some(.Beast(k)) } else { w.who(by) }
     let .Some(v) = u else { return false }
     let yes = match x.kind {
@@ -610,6 +632,7 @@ priv fn World.holds_for(w: World, k: u64, x: content.Need, by: u64, data: conten
             for t in w.nearby(at.0, at.1, std.num.min(x.b.to_f32(), 250.0) + 1.5) { if t is .Beast(i) && t != v { if w.creatures[i].kind == x.a && w.lives(t) != dead { found = true } } }
             found
         }
+        30 => { let at = w.place_of(v); !w.things_near(at.0, at.1, x.b.to_f32(), x.a, data).is_empty() }
         31 => match v { .One(_) => x.a == 4, .Beast(i) => x.a == 3 && (x.b == 0 || w.creatures[i].kind == x.b) && (x.c == 0 || (w.creatures[i].guid & 0xFF_FFFF).to_u32() == x.c) }
         36 => w.lives(v)
         38 => { let h = w.health_of(v); compares((h.0.to_u64() * 100 / std.num.max(h.1, 1).to_u64()).to_u32(), x.a, x.b) }
