@@ -1,0 +1,337 @@
+/// Whether a spell may be cast now, and what still cools down.
+///
+/// `may_cast` answers with the number the client knows a refusal by, or nothing when it may. Ask it
+/// when a cast begins, and again with `ending` set when its time is up.
+///
+/// Ported from AzerothCore's `Spell.cpp`, `SpellInfo.cpp`, `Unit.cpp` and `Player.cpp`
+/// (GPL-2.0-or-later). Not ported: vehicles, conditions from the database, arenas and battlegrounds,
+/// places a spell is tied to, glyphs, pets, locks, trade windows, and checks of effects this
+/// package doesn't carry out yet. Whether items, reagents and tools are there is the world's to say.
+namespace game
+
+/// What the world knows about one attempt to cast.
+@derive(Copy)
+pub struct Attempt {
+    pub now_ms: u64
+    /// Time the cast takes, from `cast_time`.
+    pub cast_ms: u32
+    /// The cast's time is up; it is asked again, a little less strictly.
+    pub ending: bool
+    /// Set off by another spell: costs nothing and waits for nothing.
+    pub triggered: bool
+    pub known: bool
+    /// Whether it points at a unit, and what that one is to the caster.
+    pub aimed: bool
+    pub hostile: bool
+    pub friendly: bool
+    /// Whether nothing solid is between them.
+    pub in_sight: bool
+    /// A place on the ground, when it points at one.
+    pub ground: Option<engine.Vec3>
+    pub outdoors: bool
+    /// An item or object is pointed at.
+    pub thing: bool
+    pub has_weapon: bool
+    pub has_reagents: bool
+    pub has_tools: bool
+    /// The anvil, fire or altar that `Spell.focus` asks for is near.
+    pub has_focus: bool
+}
+
+// What a spell must be pointed at, from its effects' targets: enemies, friends, the party or raid.
+priv const AT_ENEMY: u32 = 0x80
+priv const AT_FRIEND: u32 = 0x10C
+/// Those that say more than "a unit", companions and passengers among them.
+priv const AT_SOME: u32 = 0x11_018C
+/// Every unit, object or corpse.
+priv const AT_ANY: u32 = 0x11_CF8E
+
+/// Whether a shape or stance allows a spell.
+pub fn form_allows(spells: content.Spells, sp: content.Spell, form: u32) -> Option<u8> {
+    // A talent that teaches a spell names the stance only for the client to show.
+    if sp.is_talent && sp.has_effect(content.EFFECT_LEARN_SPELL) { return .None }
+    let bit = if form > 0 && form < 33 { 1u32 << (form - 1) } else { 0 }
+    if bit & sp.stances_not != 0 { return .Some(content.FAIL_NOT_SHAPESHIFT) }
+    if bit & sp.stances != 0 { return .None }
+    let f = spells.forms.lookup(form)
+    if form > 0 && f.is_none() { return .None }
+    // A stance leaves its bearer itself; a shape doesn't.
+    let flags = if f is .Some(x) { x.flags } else { 1u32 }
+    if flags & 1 == 0 {
+        if sp.has(content.ATTR0_NOT_SHAPESHIFTED) { return .Some(content.FAIL_NOT_SHAPESHIFT) }
+        if sp.stances != 0 { return .Some(content.FAIL_ONLY_SHAPESHIFT) }
+    } else if !sp.has(content.ATTR2_ALLOW_WHILE_NOT_SHAPESHIFTED) && sp.stances != 0 { return .Some(content.FAIL_ONLY_SHAPESHIFT) }
+    if form > 0 && flags & 0x400 != 0 { return .Some(content.FAIL_ONLY_SHAPESHIFT) }
+    .None
+}
+
+/// Whether it may be cast on this unit, whatever the distance.
+pub fn may_target(sp: content.Spell, c: Actor, v: Actor, va: Auras) -> Option<u8> {
+    let own = c.guid == v.guid
+    if sp.has(content.ATTR1_EXCLUDE_CASTER) && own { return .Some(content.FAIL_BAD_TARGETS) }
+    if sp.has(content.ATTR1_ONLY_PEACEFUL_TARGETS) && v.fighting { return .Some(content.FAIL_TARGET_AFFECTING_COMBAT) }
+    let corpses = sp.has(content.ATTR2_ALLOW_DEAD_TARGET) || sp.targets & 0x8600 != 0
+    if sp.has(content.ATTR3_ONLY_ON_GHOSTS) {
+        if !va.has(content.AURA_GHOST) { return .Some(content.FAIL_TARGET_NOT_GHOST) }
+        if !sp.has(content.ATTR3_ALLOW_AURA_WHILE_DEAD) && !corpses { return .Some(content.FAIL_BAD_TARGETS) }
+    }
+    if v.is_player && sp.has(content.ATTR5_NOT_ON_PLAYER) { return .Some(content.FAIL_TARGET_IS_PLAYER) }
+    if !v.is_player && sp.has(content.ATTR3_ONLY_ON_PLAYER) { return .Some(content.FAIL_TARGET_NOT_PLAYER) }
+    if !v.alive && !corpses { return .Some(content.FAIL_TARGETS_DEAD) }
+    // One curse is for creatures only.
+    let fits = if sp.family == content.FAMILY_WARLOCK && sp.category == 1179 { !v.is_player } else { sp.creature_types == 0 || v.kind == 0 || v.kind & sp.creature_types != 0 }
+    if !fits { return .Some(if v.is_player { content.FAIL_TARGET_IS_PLAYER } else { content.FAIL_BAD_TARGETS }) }
+    if sp.target_state != 0 && !in_state(sp.target_state, c, v, va) || sp.target_state_not != 0 && in_state(sp.target_state_not, c, v, va) { return .Some(content.FAIL_TARGET_AURASTATE) }
+    if sp.target_aura != 0 && !va.has_spell(sp.target_aura) || sp.target_aura_not != 0 && va.has_spell(sp.target_aura_not) { return .Some(content.FAIL_TARGET_AURASTATE) }
+    if va.has(content.AURA_PREVENT_RESURRECTION) && !sp.has(content.ATTR7_BYPASS_NO_RESURRECTION_AURA) && raises(sp) { return .Some(content.FAIL_TARGET_CANNOT_BE_RESURRECTED) }
+    if sp.max_target_level > 0 && v.level > sp.max_target_level { return .Some(content.FAIL_HIGHLEVEL) }
+    .None
+}
+priv fn raises(sp: content.Spell) -> bool { sp.has_effect(content.EFFECT_SELF_RESURRECT) || sp.has_effect(content.EFFECT_RESURRECT) || sp.has_effect(content.EFFECT_RESURRECT_NEW) }
+
+/// Whether a unit is in one of the states that spells ask for: from its health, or an aura. What a
+/// fight leaves for a moment, a dodge or a parry, is for the world to add as an aura of its own.
+pub fn in_state(state: u32, c: Actor, v: Actor, va: Auras) -> bool {
+    let share = if v.max_health > 0 { v.health.to_u64() * 100 / v.max_health.to_u64() } else { 100 }
+    match state {
+        2 => v.alive && share < 20
+        13 => v.alive && share < 35
+        23 => v.alive && share > 75
+        _ => va.in_state(state, c.guid)
+    }
+}
+
+/// The least and most distance between two units for a spell, in yards from middle to middle.
+/// Nothing means that any distance does.
+pub fn span(sp: content.Spell, c: Actor, ca: Auras, v: Actor, hostile: bool, ending: bool) -> Option<(f32, f32)> {
+    let r = sp.range
+    if r.most[0] == 0.0 && r.most[1] == 0.0 && r.least[0] == 0.0 && r.flags == 0 { return .None }
+    let side = if hostile { 0u64 } else { 1 }
+    let least = r.least[side]
+    let most = ca.tuned(sp, content.SPELLMOD_RANGE, r.most[side])
+    let close = std.num.max(c.reach + v.reach + 4.0 / 3.0, 5.0)
+    let shooter = least > 0.0 && !c.is_player && least <= 6.0
+    let melee = r.flags & 1 != 0 && !shooter
+    let far = r.flags & 2 != 0 || shooter
+    // Two that run get a little more.
+    let leeway = if c.moving && v.moving && (c.is_player || v.is_player) { 2.66f32 } else { 0.0 }
+    let longest = if melee { std.num.max(most - if leeway > 0.0 { 2.0 } else { 4.0 }, 0.0) + close + leeway } else { most + if ending { std.num.min(3.0, most * 0.1) } else { 0.0 } + c.reach + v.reach }
+    let shortest = if far { least + close } else if least > 0.0 { least + c.reach + v.reach } else { 0.0 }
+    .Some((shortest, longest))
+}
+
+priv fn apart(a: engine.Vec3, b: engine.Vec3) -> f32 { std.f32.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z)) }
+
+/// Whether distance and facing allow it.
+pub fn in_range(sp: content.Spell, c: Actor, ca: Auras, v: Actor, t: Attempt) -> Option<u8> {
+    // Something instant was checked when it began.
+    if t.ending && t.cast_ms == 0 { return .None }
+    if t.aimed && c.guid != v.guid {
+        if span(sp, c, ca, v, t.hostile, t.ending) is .Some(s) {
+            let d = apart(c.at, v.at)
+            if d >= s.1 { return .Some(content.FAIL_OUT_OF_RANGE) }
+            if c.is_player && sp.facing & 1 != 0 && !in_front(c, v) && d > 2.0 { return .Some(content.FAIL_UNIT_NOT_INFRONT) }
+            if s.0 > 0.0 && d <= s.0 { return .Some(content.FAIL_TOO_CLOSE) }
+        }
+    }
+    if t.ground is .Some(g) && sp.range.most[0] > 0.0 {
+        let d = apart(c.at, g)
+        let most = ca.tuned(sp, content.SPELLMOD_RANGE, std.num.max(sp.range.most[0], sp.range.most[1]))
+        if d > most + if t.ending { std.num.min(3.0, most * 0.1) } else { 0.0 } { return .Some(content.FAIL_OUT_OF_RANGE) }
+        if sp.range.least[0] > 0.0 && d < sp.range.least[0] { return .Some(content.FAIL_TOO_CLOSE) }
+    }
+    .None
+}
+
+/// What the caster's own state forbids: stuns, fear, silence and the like.
+pub fn held(sp: content.Spell, ca: Auras) -> Option<u8> {
+    if sp.has(content.ATTR6_NOT_AN_ATTACK) { return .None }
+    let c = ca.control()
+    let why: Option<u8> = if c.stunned && !(sp.has(content.ATTR5_ALLOW_WHILE_STUNNED) && only_stuns(ca)) { .Some(content.FAIL_STUNNED) }
+        else if !c.stunned && c.confused && !sp.has(content.ATTR5_ALLOW_WHILE_CONFUSED) { .Some(content.FAIL_CONFUSED) }
+        else if !c.stunned && !c.confused && c.fleeing && !sp.has(content.ATTR5_ALLOW_WHILE_FLEEING) { .Some(content.FAIL_FLEEING) }
+        else if c.silenced && sp.prevention == 1 { .Some(content.FAIL_SILENCED) }
+        else if c.pacified && sp.prevention == 2 { .Some(content.FAIL_PACIFIED) }
+        else { .None }
+    if why.is_none() || !sp.has(content.ATTR1_IMMUNITY_PURGES_EFFECT) { return why }
+    // It frees its caster from what holds it, if that is all that does.
+    let schools = 0u32
+    let mechanics = 0u64
+    let dispels = 0u32
+    for e in sp.effects {
+        if e.aura == content.AURA_SCHOOL_IMMUNITY { schools |= e.misc.to_u32() }
+        if e.aura == content.AURA_MECHANIC_IMMUNITY { mechanics |= 1u64 << (e.misc.to_u32() & 63) }
+        if e.aura == content.AURA_DISPEL_IMMUNITY { dispels |= dispel_mask(e.misc.to_u32()) }
+    }
+    if schools == 0 && mechanics == 0 && dispels == 0 { return why }
+    for x in ca.list {
+        if x.mechanics & mechanics != 0 || x.school & schools != 0 || x.dispel != 0 && dispels >> x.dispel & 1 != 0 { continue }
+        for p in x.parts {
+            match p.kind {
+                content.AURA_MOD_STUN => return .Some(content.FAIL_STUNNED)
+                content.AURA_MOD_CONFUSE => if !sp.has(content.ATTR5_ALLOW_WHILE_CONFUSED) { return .Some(content.FAIL_CONFUSED) }
+                content.AURA_MOD_FEAR => if !sp.has(content.ATTR5_ALLOW_WHILE_FLEEING) { return .Some(content.FAIL_FLEEING) }
+                content.AURA_MOD_SILENCE | content.AURA_MOD_PACIFY | content.AURA_MOD_PACIFY_SILENCE => if sp.prevention == 1 { return .Some(content.FAIL_SILENCED) } else if sp.prevention == 2 { return .Some(content.FAIL_PACIFIED) }
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+/// Whether every stun is one that some spells work through, and not sleep or the like.
+priv fn only_stuns(ca: Auras) -> bool {
+    let m = 1u64 << content.MECHANIC_STUN | 1u64 << content.MECHANIC_FREEZE | 1u64 << content.MECHANIC_HORROR
+    for x in ca.list { for p in x.parts { if p.kind == content.AURA_MOD_STUN && x.mechanics != 0 && x.mechanics & m == 0 { return false } } }
+    true
+}
+
+/// Whether the caster can pay `price`. Runes aren't looked at.
+pub fn can_pay(sp: content.Spell, c: Actor, price: u32) -> Option<u8> {
+    if sp.power == content.POWER_HEALTH { return if c.health <= price { .Some(content.FAIL_CASTER_AURASTATE) } else { .None } }
+    if sp.power > POWER_RUNIC { return .Some(content.FAIL_UNKNOWN) }
+    if sp.power != POWER_RUNE && c.power[sp.power.to_u64()] < price { .Some(content.FAIL_NO_POWER) } else { .None }
+}
+
+/// Everything that can stand in the way of a cast, in the order in which AzerothCore looks. For a
+/// spell without a target `v` and `va` are the caster's own.
+pub fn may_cast(spells: content.Spells, sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras, waits: Cooldowns, t: Attempt) -> Option<u8> {
+    if !t.known && !t.triggered { return .Some(content.FAIL_NOT_KNOWN) }
+    if sp.is_passive() && !t.triggered { return .Some(content.FAIL_NOT_KNOWN) }
+    if !c.alive && !sp.has(content.ATTR0_ALLOW_CAST_WHILE_DEAD) && !t.triggered { return .Some(content.FAIL_CASTER_DEAD) }
+    if !t.triggered {
+        if waits.left(sp, t.now_ms) > 0 || !t.ending && waits.global_left(sp, t.now_ms) > 0 { return .Some(content.FAIL_NOT_READY) }
+    }
+    if c.is_player {
+        if sp.has(content.ATTR0_ONLY_OUTDOORS) && !t.outdoors { return .Some(content.FAIL_ONLY_OUTDOORS) }
+        if sp.has(content.ATTR0_ONLY_INDOORS) && t.outdoors { return .Some(content.FAIL_ONLY_INDOORS) }
+    }
+    let now = ca.control()
+    if !t.ending && !t.triggered {
+        if ca.sum(content.AURA_MOD_IGNORE_SHAPESHIFT, { x, p => x.touches(p, sp) }) == 0 {
+            if form_allows(spells, sp, now.form) is .Some(e) { return .Some(e) }
+            if sp.has(content.ATTR0_ONLY_STEALTHED) && !now.stealthed { return .Some(content.FAIL_ONLY_STEALTHED) }
+        }
+    }
+    if !t.triggered {
+        let free = ca.sum(content.AURA_ABILITY_IGNORE_AURASTATE, { x, p => x.touches(p, sp) }) != 0
+        if !free && (sp.caster_state != 0 && !in_state(sp.caster_state, c, c, ca) || sp.caster_state_not != 0 && in_state(sp.caster_state_not, c, c, ca)) { return .Some(content.FAIL_CASTER_AURASTATE) }
+        if sp.caster_aura != 0 && !ca.has_spell(sp.caster_aura) || sp.caster_aura_not != 0 && ca.has_spell(sp.caster_aura_not) { return .Some(content.FAIL_CASTER_AURASTATE) }
+        if c.fighting && sp.has(content.ATTR0_NOT_IN_COMBAT_ONLY_PEACEFUL) { return .Some(content.FAIL_AFFECTING_COMBAT) }
+        if c.is_player && c.moving && (sp.is_auto_repeat() || sp.aura_interrupts & content.AURA_INTERRUPT_NOT_SEATED != 0) { return .Some(content.FAIL_MOVING) }
+        // One that takes time can't begin on the run.
+        if c.is_player && c.moving && !t.ending && (t.cast_ms > 0 || sp.is_channeled() && !sp.has(content.ATTR5_ALLOW_ACTION_DURING_CHANNEL)) && sp.interrupts & content.INTERRUPT_MOVEMENT != 0 { return .Some(content.FAIL_MOVING) }
+    }
+
+    if t.aimed {
+        let m = sp.target_mask
+        if m & AT_SOME != 0 && !(m & AT_ENEMY != 0 && t.hostile || m & AT_FRIEND != 0 && t.friendly) { return .Some(content.FAIL_BAD_TARGETS) }
+        if may_target(sp, c, v, va) is .Some(e) { return .Some(e) }
+        if c.guid != v.guid {
+            if sp.is_custom(content.CUSTOM_BEHIND_TARGET) && in_front(v, c) { return .Some(content.FAIL_NOT_BEHIND) }
+            if sp.is_custom(content.CUSTOM_TARGET_FACING) && !in_front(v, c) { return .Some(content.FAIL_NOT_INFRONT) }
+            if !t.in_sight && !sp.has(content.ATTR2_IGNORE_LINE_OF_SIGHT) && !sp.has(content.ATTR5_ALWAYS_AOE_LINE_OF_SIGHT) { return .Some(content.FAIL_LINE_OF_SIGHT) }
+        }
+    } else if sp.target_mask & AT_ANY != 0 && !(t.thing && sp.target_mask & 0x4000 != 0) { return .Some(content.FAIL_BAD_TARGETS) }
+
+    if now.mounted && c.is_player && !t.triggered && !sp.has(content.ATTR0_ALLOW_WHILE_MOUNTED) { return .Some(content.FAIL_NOT_MOUNTED) }
+    if sp.focus != 0 && !t.has_focus { return .Some(content.FAIL_REQUIRES_SPELL_FOCUS) }
+    if c.is_player {
+        if !t.has_weapon { return .Some(content.FAIL_EQUIPPED_ITEM_CLASS) }
+        if !t.triggered && !t.has_reagents { return .Some(content.FAIL_REAGENTS) }
+        if !t.has_tools { return .Some(content.FAIL_TOTEMS) }
+    } else if now.disarmed && (sp.defense == 2 || sp.defense == 3) { return .Some(content.FAIL_EQUIPPED_ITEM_CLASS) }
+    if in_range(sp, c, ca, v, t) is .Some(e) { return .Some(e) }
+    if !t.triggered {
+        if can_pay(sp, c, cost(spells, sp, c, ca)) is .Some(e) { return .Some(e) }
+        if held(sp, ca) is .Some(e) { return .Some(e) }
+        if sp.is_finisher() && c.is_player && c.combo == 0 { return .Some(content.FAIL_NO_COMBO_POINTS) }
+    }
+    if t.aimed { return effects_allow(sp, c, ca, v, va, t) }
+    .None
+}
+
+/// What single effects ask of their target.
+priv fn effects_allow(sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras, t: Attempt) -> Option<u8> {
+    let dispels = 0u32
+    let other = false
+    for e in sp.effects {
+        match e.kind {
+            0 => ()
+            content.EFFECT_DISPEL => if e.is_area() || sp.has(content.ATTR1_INITIATE_COMBAT) { other = true } else { dispels |= dispel_mask(e.misc.to_u32()) }
+            _ => other = true
+        }
+        if (e.kind == content.EFFECT_POWER_BURN || e.kind == content.EFFECT_POWER_DRAIN) && c.is_player && c.guid != v.guid && v.uses != e.misc.to_u32() { return .Some(content.FAIL_BAD_TARGETS) }
+        if e.kind == content.EFFECT_CHARGE && ca.has(content.AURA_MOD_ROOT) { return .Some(content.FAIL_ROOTED) }
+        if e.aura == content.AURA_MOUNTED && !t.outdoors && c.is_player { return .Some(content.FAIL_NO_MOUNTS_ALLOWED) }
+    }
+    if !other && dispels != 0 && !t.triggered && va.dispellable(dispels, !t.hostile, sp.has(content.ATTR0_NO_IMMUNITIES)).is_empty() { return .Some(content.FAIL_NOTHING_TO_DISPEL) }
+    .None
+}
+
+/// Whether an item in hand is of the kind a spell or an aura asks for: `class`, `subclass` and
+/// `slot` are the item's class, kind and place of wear.
+pub fn item_fits(sp: content.Spell, class: u32, subclass: u32, slot: u32) -> bool {
+    if sp.item_class < 0 { return true }
+    sp.item_class.to_u32() == class && (sp.item_subclasses == 0 || sp.item_subclasses >> subclass & 1 != 0) && (sp.item_slots == 0 || sp.item_slots >> slot & 1 != 0)
+}
+
+/// One thing that has to wait: a spell, or a category within a family of spells.
+@derive(Copy)
+pub struct Wait { pub spell: u32, pub category: u32, pub family: u32, pub ends_ms: u64 }
+
+/// What a unit may not cast yet.
+pub struct Cooldowns {
+    pub list: Vec<Wait>
+    pub global_category: u32
+    pub global_ms: u64
+    /// Until when each school is locked by an interruption.
+    pub locked: [u64; 7]
+}
+
+pub fn Cooldowns.new() -> Cooldowns { Cooldowns { list: [], global_category: 0, global_ms: 0, locked: [0u64; 7] } }
+
+/// How long until the spell may be cast again, leaving the global cooldown out.
+pub fn Cooldowns.left(w: Cooldowns, sp: content.Spell, now_ms: u64) -> u32 {
+    let until = 0u64
+    for x in w.list { if x.spell == sp.id || x.category != 0 && x.category == sp.category && x.family == sp.family { until = std.num.max(until, x.ends_ms) } }
+    if sp.prevention == 1 { for s in 0..7u32 { if sp.school >> s & 1 != 0 { until = std.num.max(until, w.locked[s.to_u64()]) } } }
+    if until > now_ms { (until - now_ms).to_u32() } else { 0 }
+}
+pub fn Cooldowns.global_left(w: Cooldowns, sp: content.Spell, now_ms: u64) -> u32 { if sp.global_ms > 0 && w.global_category == sp.global_category && w.global_ms > now_ms { (w.global_ms - now_ms).to_u32() } else { 0 } }
+
+pub fn Cooldowns.start_global(mut w: Cooldowns, sp: content.Spell, ca: Auras, now_ms: u64) {
+    let ms = global_cooldown(sp, ca)
+    if ms > 0 { w.global_category = sp.global_category; w.global_ms = now_ms + ms.to_u64() }
+}
+/// A cast broken off gives its global cooldown back.
+pub fn Cooldowns.cancel_global(mut w: Cooldowns, sp: content.Spell) { if w.global_category == sp.global_category { w.global_ms = 0 } }
+
+/// The spell's own wait and its category's, after talents. `ranged_ms` is the ranged weapon's speed.
+pub fn cooldown(sp: content.Spell, ca: Auras, ranged_ms: u32) -> (u32, u32) {
+    let own = sp.cooldown_ms.to_i32()
+    let shared = sp.category_cooldown_ms.to_i32()
+    if own <= 0 && shared <= 0 && (sp.category == 76 || sp.is_auto_repeat() && sp.id != 75) { own = ranged_ms.to_i32() }
+    if own > 0 { own = ca.tuned_int(sp, content.SPELLMOD_COOLDOWN, own) }
+    if shared > 0 && !sp.has(content.ATTR6_NO_CATEGORY_COOLDOWN_MODS) { shared = ca.tuned_int(sp, content.SPELLMOD_COOLDOWN, shared) }
+    own += ca.total(content.AURA_MOD_COOLDOWN) * 1000
+    (std.num.max(own, 0).to_u32(), std.num.max(shared, 0).to_u32())
+}
+
+/// Starts a spell's waits once it is cast. One that begins with its aura's end is started by the caller then.
+pub fn Cooldowns.start(mut w: Cooldowns, sp: content.Spell, ca: Auras, ranged_ms: u32, now_ms: u64) {
+    let d = cooldown(sp, ca, ranged_ms)
+    w.list.retain { x => x.ends_ms > now_ms && x.spell != sp.id }
+    let own = if d.0 > 0 { d.0 } else { d.1 }
+    if own > 0 { w.list.push(Wait { spell: sp.id, category: 0, family: 0, ends_ms: now_ms + own.to_u64() }) }
+    if sp.category != 0 && d.1 > 0 {
+        w.list.retain { x => x.category != sp.category || x.family != sp.family || x.ends_ms > now_ms + d.1.to_u64() }
+        w.list.push(Wait { spell: 0, category: sp.category, family: sp.family, ends_ms: now_ms + d.1.to_u64() })
+    }
+}
+/// The spell may be cast again at once.
+pub fn Cooldowns.clear(mut w: Cooldowns, sp: content.Spell) { w.list.retain { x => x.spell != sp.id && (x.category == 0 || x.category != sp.category || x.family != sp.family) } }
+
+/// An interrupted cast locks its schools.
+pub fn Cooldowns.lock(mut w: Cooldowns, school: u32, ms: u32, now_ms: u64) {
+    for s in 0..7u32 { if school >> s & 1 != 0 { w.locked[s.to_u64()] = std.num.max(w.locked[s.to_u64()], now_ms + ms.to_u64()) } }
+}

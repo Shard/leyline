@@ -1,0 +1,689 @@
+/// The auras on one unit: what they add up to, how long they last, which of them get on.
+///
+/// `Auras` is plain data to keep with the unit. `apply` puts one on, `step` says what ticks or ends
+/// by a given time, the removers hand back what went, and `total` and its like answer what the
+/// rest of the rules ask. Nothing here changes health, power or the unit's fields: the caller does.
+///
+/// Ported from AzerothCore's `SpellAuras.cpp`, `SpellAuraEffects.cpp` and `Unit.cpp`
+/// (GPL-2.0-or-later). Not ported: area auras' lists of targets, vehicles, auras of places, procs
+/// other than crowd control breaking on damage, and everything written for one named spell.
+namespace game
+
+/// One effect of an aura.
+@derive(Copy)
+pub struct AuraPart {
+    /// An `AURA_` number, zero for none.
+    pub kind: u32
+    /// What it does now, all stacks together. A shield counts it down.
+    pub amount: i32
+    pub misc: i32
+    pub misc_b: i32
+    pub mask: [u32; 3]
+    /// Only the strongest of a group counts; zero for none.
+    pub group: u32
+    pub mechanic: u32
+    /// Zero for one that doesn't tick.
+    pub period_ms: u32
+    pub next_ms: u64
+    pub ticks: u32
+    /// Mana a shield draws for a point, health a leech gives back for one.
+    pub rate: f32
+}
+
+@derive(Copy)
+pub struct Aura {
+    pub spell: u32
+    /// The first of the spell's ranks.
+    pub first: u32
+    pub caster: u64
+    /// The item it comes from, or zero.
+    pub item: u64
+    pub caster_level: u32
+    /// Place on the client's bar; `NO_SLOT` for one it isn't told about.
+    pub slot: u8
+    pub stacks: u8
+    pub charges: u8
+    pub positive: bool
+    /// -1 for good.
+    pub max_ms: i32
+    pub ends_ms: u64
+    pub parts: [AuraPart; 3]
+    pub family: u32
+    pub school: u32
+    pub dispel: u32
+    pub mechanics: u64
+    pub interrupts: u32
+    /// Weapons it needs in hand to count: item class or -1, kinds and slots.
+    pub item_class: i32
+    pub item_subclasses: u32
+    pub item_slots: u32
+    pub state: u8
+    pub specific: u8
+    pub passive: bool
+    pub channeled: bool
+    /// The client may show how long it lasts.
+    pub timed: bool
+    pub stackable: bool
+    /// Goes at a dispel charge by charge instead of stack by stack.
+    pub by_charge: bool
+    /// Nothing but its own end takes it off.
+    pub held: bool
+    /// Goes with the shape it was cast in.
+    pub shape_bound: bool
+    /// Damage wears its crowd control down.
+    pub breakable: bool
+}
+
+pub const NO_SLOT: u8 = 255
+
+/// What a cast works out for the aura it leaves; `aura_plan` makes one.
+@derive(Copy)
+pub struct AuraPlan {
+    /// By effect, for one stack.
+    pub amounts: [i32; 3]
+    /// Effects that land on this unit, a bit each.
+    pub effects: u32
+    pub max_ms: i32
+    pub charges: u32
+    /// Length of the ticks against normal.
+    pub haste: f32
+    pub caster: u64
+    pub caster_level: u32
+    pub item: u64
+    /// Cast by a friend other than the unit itself.
+    pub by_friend: bool
+}
+
+pub struct Auras {
+    pub list: Vec<Aura>
+    /// Kinds that are present, a bit each, so that most questions end at once.
+    priv kinds: [u64; 5]
+    /// When something next ticks or ends.
+    priv due_ms: u64
+}
+
+@derive(Copy, Eq)
+pub enum Landing { New, Refreshed, Refused }
+
+/// What an application did: `gone` are the auras that had to give way.
+pub struct Applied { pub landing: Landing, pub slot: u8, pub gone: Vec<Aura> }
+
+/// Something whose time came. A tick carries the aura as it was and which part of it.
+@derive(Copy)
+pub enum AuraEvent { Tick(Aura, u64), Ended(Aura) }
+
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub fn Auras.new() -> Auras { Auras { list: [], kinds: [0u64; 5], due_ms: NEVER } }
+
+pub fn Auras.has(a: Auras, kind: u32) -> bool { a.kinds[(kind >> 6).to_u64()] >> (kind & 63) & 1 != 0 }
+/// Whether a spell's aura is on, whoever cast it.
+pub fn Auras.has_spell(a: Auras, spell: u32) -> bool { a.find(spell, 0).is_some() }
+/// Place of a spell's aura in `list`; `caster` zero for anyone's.
+pub fn Auras.find(a: Auras, spell: u32, caster: u64) -> Option<u64> {
+    for i in 0..a.list.len() { if a.list[i].spell == spell && (caster == 0 || a.list[i].caster == caster) { return .Some(i) } }
+    .None
+}
+/// Whether an aura puts the unit in a state; three of them count for their caster only.
+pub fn Auras.in_state(a: Auras, state: u32, caster: u64) -> bool {
+    let own = state == content.STATE_CONFLAGRATE.to_u32() || state == content.STATE_DEADLY_POISON.to_u32()
+    for x in a.list { if x.state.to_u32() == state && (!own || x.caster == caster) { return true } }
+    false
+}
+
+/// Bookkeeping after the list changed.
+priv fn Auras.settle(mut a: Auras) {
+    a.kinds = [0u64; 5]
+    a.due_ms = NEVER
+    for x in a.list {
+        if x.max_ms >= 0 { a.due_ms = std.num.min(a.due_ms, x.ends_ms) }
+        for p in x.parts {
+            if p.kind == 0 { continue }
+            a.kinds[(p.kind >> 6).to_u64()] |= 1u64 << (p.kind & 63)
+            if p.period_ms != 0 && (x.max_ms < 0 || p.ticks < x.ticks_of(p)) { a.due_ms = std.num.min(a.due_ms, p.next_ms) }
+        }
+    }
+}
+
+/// How often a part ticks before its aura ends.
+priv fn Aura.ticks_of(x: Aura, p: AuraPart) -> u32 { if x.max_ms < 0 || p.period_ms == 0 { 0 } else { x.max_ms.to_u32() / p.period_ms } }
+
+pub fn Aura.left_ms(x: Aura, now_ms: u64) -> i32 { if x.max_ms < 0 { -1 } else if now_ms >= x.ends_ms { 0 } else { (x.ends_ms - now_ms).to_i32() } }
+
+/// Whether a part is one that the spell given is subject to, for talents and set bonuses.
+pub fn Aura.touches(x: Aura, p: AuraPart, sp: content.Spell) -> bool { sp.is_affected(x.family, p.mask) }
+
+// What the auras add up to.
+
+/// Adds up a kind over the parts that `keep` takes. Of parts that share a group only the strongest counts.
+pub fn Auras.sum(a: Auras, kind: u32, keep: (Aura, AuraPart) -> bool) -> i32 {
+    let t: i32 = 0
+    if !a.has(kind) { return t }
+    for x in a.list { for p in x.parts { if p.kind == kind && keep(x, p) && a.counts(x, p, keep) { t += p.amount } } }
+    t
+}
+
+/// As `sum`, for percentages that multiply.
+pub fn Auras.product(a: Auras, kind: u32, keep: (Aura, AuraPart) -> bool) -> f32 {
+    let t: f32 = 1.0
+    if !a.has(kind) { return t }
+    for x in a.list { for p in x.parts { if p.kind == kind && p.group == 0 && keep(x, p) { t += t * p.amount.to_f32() / 100.0 } } }
+    for x in a.list { for p in x.parts { if p.kind == kind && p.group != 0 && keep(x, p) && a.counts(x, p, keep) { t += t * p.amount.to_f32() / 100.0 } } }
+    t
+}
+
+/// Whether no other part of its group is stronger; of equals the first counts.
+priv fn Auras.counts(a: Auras, x: Aura, p: AuraPart, keep: (Aura, AuraPart) -> bool) -> bool {
+    if p.group == 0 { return true }
+    let mine = p.amount.to_i64().abs()
+    let before = true
+    for y in a.list {
+        for q in y.parts {
+            if q.kind != p.kind || q.group != p.group { continue }
+            if before && y.spell == x.spell && y.caster == x.caster && y.item == x.item && q.misc == p.misc && q.amount == p.amount { before = false; continue }
+            if !keep(y, q) { continue }
+            let other = q.amount.to_i64().abs()
+            if other > mine || other == mine && before { return false }
+        }
+    }
+    true
+}
+
+pub fn Auras.total(a: Auras, kind: u32) -> i32 { a.sum(kind) { _, _ => true } }
+/// Those about one thing, such as a stat or a mechanic.
+pub fn Auras.total_of(a: Auras, kind: u32, misc: i32) -> i32 { a.sum(kind) { _, p => p.misc == misc } }
+/// Those whose misc value shares a bit with `mask`, such as schools or creature types.
+pub fn Auras.total_in(a: Auras, kind: u32, mask: u32) -> i32 { a.sum(kind) { _, p => p.misc.to_u32() & mask != 0 } }
+pub fn Auras.times(a: Auras, kind: u32) -> f32 { a.product(kind) { _, _ => true } }
+pub fn Auras.times_in(a: Auras, kind: u32, mask: u32) -> f32 { a.product(kind) { _, p => p.misc.to_u32() & mask != 0 } }
+
+/// The largest above zero and the smallest below it, of the parts that `keep` takes.
+pub fn Auras.extremes(a: Auras, kind: u32, keep: (Aura, AuraPart) -> bool) -> (i32, i32) {
+    let most: i32 = 0
+    let least: i32 = 0
+    if !a.has(kind) { return (0, 0) }
+    for x in a.list { for p in x.parts { if p.kind == kind && keep(x, p) { most = std.num.max(most, p.amount); least = std.num.min(least, p.amount) } } }
+    (most, least)
+}
+pub fn Auras.most(a: Auras, kind: u32) -> i32 { a.extremes(kind, { _, _ => true }).0 }
+pub fn Auras.least(a: Auras, kind: u32) -> i32 { a.extremes(kind, { _, _ => true }).1 }
+
+/// A value of a spell after its caster's talents and the like; `op` is a `SPELLMOD_` number.
+pub fn Auras.tuned(a: Auras, sp: content.Spell, op: u32, value: f32) -> f32 {
+    if !a.has(content.AURA_ADD_FLAT_MODIFIER) && !a.has(content.AURA_ADD_PCT_MODIFIER) || sp.has(content.ATTR3_IGNORE_CASTER_MODIFIERS) { return value }
+    let flat: i32 = 0
+    let times: f32 = 1.0
+    let casting = op == content.SPELLMOD_CASTING_TIME
+    for x in a.list {
+        for p in x.parts {
+            let adds = p.kind == content.AURA_ADD_FLAT_MODIFIER
+            if !adds && p.kind != content.AURA_ADD_PCT_MODIFIER || p.misc != op.to_i32() || !x.touches(p, sp) { continue }
+            // One that is free or instant already spends nothing on it.
+            if (casting || op == content.SPELLMOD_COST) && value * times + flat.to_f32() <= 0.0 { continue }
+            if adds {
+                flat += if op == content.SPELLMOD_THREAT { p.amount / 100 } else { p.amount }
+            } else {
+                // Long casts aren't made instant.
+                if value == 0.0 || times == 0.0 || casting && value >= 10000.0 && p.amount <= -100 { continue }
+                let f = p.amount.to_f32() / 100.0
+                if op == content.SPELLMOD_DAMAGE || op == content.SPELLMOD_DOT { times *= 1.0 + f } else { times += f }
+            }
+        }
+    }
+    if casting || op == content.SPELLMOD_DURATION { return if value + flat.to_f32() > 0.0 { (value + flat.to_f32()) * times } else { 0.0 } }
+    value * times + flat.to_f32()
+}
+/// As `tuned`, for whole numbers.
+pub fn Auras.tuned_int(a: Auras, sp: content.Spell, op: u32, value: i32) -> i32 { if a.has(content.AURA_ADD_FLAT_MODIFIER) || a.has(content.AURA_ADD_PCT_MODIFIER) { a.tuned(sp, op, value.to_f32()).to_i32() } else { value } }
+
+/// What auras stop a unit from doing, or make of it.
+@derive(Copy)
+pub struct Control {
+    pub stunned: bool, pub rooted: bool, pub silenced: bool, pub pacified: bool, pub fleeing: bool, pub confused: bool, pub charmed: bool
+    pub stealthed: bool, pub invisible: bool, pub disarmed: bool, pub mounted: bool, pub ghost: bool
+    /// Polymorphed or otherwise looking like something else: the model's creature, or zero.
+    pub model: u32
+    /// The shape or stance, or zero.
+    pub form: u32
+}
+
+pub fn Auras.control(a: Auras) -> Control {
+    let both = a.has(content.AURA_MOD_PACIFY_SILENCE)
+    let c = Control {
+        stunned: a.has(content.AURA_MOD_STUN), rooted: a.has(content.AURA_MOD_ROOT), silenced: both || a.has(content.AURA_MOD_SILENCE), pacified: both || a.has(content.AURA_MOD_PACIFY)
+        fleeing: a.has(content.AURA_MOD_FEAR), confused: a.has(content.AURA_MOD_CONFUSE), charmed: a.has(content.AURA_MOD_CHARM) || a.has(content.AURA_AOE_CHARM) || a.has(content.AURA_MOD_POSSESS)
+        stealthed: a.has(content.AURA_MOD_STEALTH), invisible: a.has(content.AURA_MOD_INVISIBILITY), disarmed: a.has(content.AURA_MOD_DISARM), mounted: a.has(content.AURA_MOUNTED), ghost: a.has(content.AURA_GHOST)
+        model: 0, form: 0
+    }
+    if a.has(content.AURA_TRANSFORM) || a.has(content.AURA_MOD_SHAPESHIFT) {
+        for x in a.list {
+            for p in x.parts {
+                if p.kind == content.AURA_TRANSFORM { c.model = p.misc.to_u32() }
+                if p.kind == content.AURA_MOD_SHAPESHIFT { c.form = p.misc.to_u32() }
+            }
+        }
+    }
+    c
+}
+
+/// Running speed against the unit's own. A creature is also slowed by wounds, which isn't here.
+pub fn Auras.speed(a: Auras, mounted: bool) -> f32 {
+    let k = if mounted { (content.AURA_MOD_INCREASE_MOUNTED_SPEED, content.AURA_MOD_MOUNTED_SPEED_ALWAYS, content.AURA_MOD_MOUNTED_SPEED_NOT_STACK) } else { (content.AURA_MOD_INCREASE_SPEED, content.AURA_MOD_SPEED_ALWAYS, content.AURA_MOD_SPEED_NOT_STACK) }
+    let v = std.num.max(a.times(k.1), 1.0 + a.most(k.2).to_f32() / 100.0)
+    v += v * a.most(k.0).to_f32() / 100.0
+    v += v * a.least(content.AURA_MOD_DECREASE_SPEED).to_f32() / 100.0
+    std.num.max(v, a.most(content.AURA_MOD_MINIMUM_SPEED).to_f32() / 100.0)
+}
+
+/// A stat, 0 strength to 4 spirit: `own` by race, class and level, `worn` from items.
+pub fn Auras.stat(a: Auras, stat: u32, own: f32, worn: f32) -> f32 {
+    let s = stat.to_i32()
+    let v = own * a.product(content.AURA_MOD_PERCENT_STAT) { _, p => p.misc == s || p.misc == -1 }
+    v += worn + a.sum(content.AURA_MOD_STAT, { _, p => p.misc == s || p.misc < 0 }).to_f32()
+    v * a.product(content.AURA_MOD_TOTAL_STAT_PERCENTAGE) { _, p => p.misc == s || p.misc == -1 }
+}
+
+/// Armor, or the resistance to one school; `school` is its bit, `extra` what agility gives.
+pub fn Auras.resistance(a: Auras, school: u32, own: f32, extra: f32) -> i32 {
+    let base = own + a.extremes(content.AURA_MOD_RESISTANCE_EXCLUSIVE, { _, p => p.misc.to_u32() & school != 0 }).0.to_f32()
+    let v = base * a.times_in(content.AURA_MOD_BASE_RESISTANCE_PCT, school) + extra + a.total_in(content.AURA_MOD_RESISTANCE, school).to_f32()
+    (v * a.times_in(content.AURA_MOD_RESISTANCE_PCT, school)).to_i32()
+}
+
+/// How long a swing takes against normal: above one is slower.
+pub fn Auras.swing_time(a: Auras, ranged: bool) -> f32 {
+    let t: f32 = 1.0
+    for x in a.list {
+        for p in x.parts {
+            if p.amount == 0 { continue }
+            let mine = p.kind == content.AURA_MOD_MELEE_RANGED_HASTE || p.kind == if ranged { content.AURA_MOD_RANGED_HASTE } else { content.AURA_MOD_MELEE_HASTE } || !ranged && p.kind == content.AURA_MOD_ATTACKSPEED
+            if !mine || !a.counts(x, p, { _, _ => true }) { continue }
+            t = hastened(t, p.amount)
+        }
+    }
+    t
+}
+/// How long a cast takes against normal.
+pub fn Auras.cast_time(a: Auras) -> f32 {
+    let t: f32 = 1.0
+    if !a.has(content.AURA_MOD_CASTING_SPEED_NOT_STACK) { return t }
+    for x in a.list { for p in x.parts { if p.kind == content.AURA_MOD_CASTING_SPEED_NOT_STACK && a.counts(x, p, { _, _ => true }) { t = hastened(t, p.amount) } } }
+    t
+}
+/// Haste shortens by what it divides, slowness lengthens by what it multiplies.
+priv fn hastened(t: f32, percent: i32) -> f32 { if percent >= 0 { t * 100.0 / (100.0 + percent.to_f32()) } else { t * (100.0 - percent.to_f32()) / 100.0 } }
+
+// Coming and going.
+
+/// Whether a kind of aura does something every so often.
+pub fn ticks(kind: u32) -> bool {
+    match kind {
+        content.AURA_OBS_MOD_POWER | content.AURA_PERIODIC_DAMAGE | content.AURA_PERIODIC_HEAL | content.AURA_OBS_MOD_HEALTH | content.AURA_PERIODIC_TRIGGER_SPELL | content.AURA_PERIODIC_TRIGGER_SPELL_FROM_CLIENT
+            | content.AURA_PERIODIC_ENERGIZE | content.AURA_PERIODIC_LEECH | content.AURA_PERIODIC_HEALTH_FUNNEL | content.AURA_PERIODIC_MANA_LEECH | content.AURA_PERIODIC_DAMAGE_PERCENT | content.AURA_POWER_BURN
+            | content.AURA_PERIODIC_DUMMY | content.AURA_PERIODIC_TRIGGER_SPELL_WITH_VALUE => true
+        _ => false
+    }
+}
+
+priv fn exclusive_specific(s: u8, other: u8) -> bool {
+    match s {
+        content.SPECIFIC_TRACKER | content.SPECIFIC_WARLOCK_ARMOR | content.SPECIFIC_MAGE_ARMOR | content.SPECIFIC_ELEMENTAL_SHIELD | content.SPECIFIC_MAGE_POLYMORPH | content.SPECIFIC_PRESENCE | content.SPECIFIC_CHARM
+            | content.SPECIFIC_SCROLL | content.SPECIFIC_MAGE_INTELLECT | content.SPECIFIC_PRIEST_SPIRIT => s == other
+        content.SPECIFIC_FOOD | content.SPECIFIC_DRINK => other == s || other == content.SPECIFIC_FOOD_AND_DRINK
+        content.SPECIFIC_FOOD_AND_DRINK => other == s || other == content.SPECIFIC_FOOD || other == content.SPECIFIC_DRINK
+        _ => false
+    }
+}
+priv fn exclusive_by_caster(s: u8) -> bool {
+    match s {
+        content.SPECIFIC_SEAL | content.SPECIFIC_HAND | content.SPECIFIC_AURA | content.SPECIFIC_STING | content.SPECIFIC_CURSE | content.SPECIFIC_ASPECT | content.SPECIFIC_JUDGEMENT | content.SPECIFIC_WARLOCK_CORRUPTION => true
+        _ => false
+    }
+}
+
+/// Whether a new aura of `sp` leaves an aura that is there alone.
+pub fn gets_on(spells: content.Spells, sp: content.Spell, caster: u64, item: u64, there: Aura) -> bool {
+    let same_caster = caster == there.caster
+    let other_items = item != 0 && there.item != 0 && item != there.item
+    let same_line = sp.first == there.first
+    if sp.is_passive() && same_caster && same_line && (sp.id != there.spell || item == 0) && !other_items { return false }
+    let .Some(old) = spells.get(there.spell) else { return true }
+    // One that sets the other off mustn't end it.
+    for i in 0..3u64 { if old.effects[i].trigger == sp.id || sp.effects[i].trigger == old.id { return true } }
+    if exclusive_specific(sp.specific, there.specific) || same_caster && sp.specific == there.specific && exclusive_by_caster(sp.specific) { return false }
+    match spells.rule(sp.id, there.spell) { 1 | 4 => return false, 2 => if same_caster { return false }, _ => () }
+    if sp.family != there.family { return true }
+    if !same_caster {
+        if there.channeled || sp.has(content.ATTR3_DOT_STACKING_RULE) { return true }
+        for i in 0..3u64 {
+            let e = sp.effects[i]
+            if ticks(e.aura) && e.aura != content.AURA_PERIODIC_TRIGGER_SPELL_FROM_CLIENT && e.aura != content.AURA_PERIODIC_HEALTH_FUNNEL && e.aura != content.AURA_PERIODIC_DAMAGE_PERCENT
+                && !e.is_area() && !old.effects[i].is_area() { return true }
+        }
+    }
+    if same_line && !(sp.family == content.FAMILY_HUNTER && sp.family_flags[1] & 0x8000_0000 != 0) {
+        let area = false
+        for e in sp.effects { if e.is_area_aura() { area = true } }
+        return sp.is_passive() && (!area || other_items)
+    }
+    true
+}
+
+/// Puts a spell's aura on, refreshes the one that is there, or refuses it for a stronger one.
+pub fn Auras.apply(mut a: Auras, spells: content.Spells, sp: content.Spell, plan: AuraPlan, now_ms: u64) -> Applied {
+    let parts: [AuraPart; 3] = [AuraPart { kind: 0, amount: 0, misc: 0, misc_b: 0, mask: [0u32; 3], group: 0, mechanic: 0, period_ms: 0, next_ms: 0, ticks: 0, rate: 0.0 }; 3]
+    for i in 0..3u64 {
+        let e = sp.effects[i]
+        if plan.effects >> i.to_u32() & 1 == 0 || !e.is_aura() { continue }
+        let period = if ticks(e.aura) { std.num.max((std.num.max(e.period_ms, if e.period_ms == 0 { 1000u32 } else { 1 }).to_f32() * plan.haste).to_u32(), 1) } else { 0u32 }
+        parts[i] = AuraPart { kind: e.aura, amount: plan.amounts[i], misc: e.misc, misc_b: e.misc_b, mask: e.mask, group: spells.shares(sp.id, e.aura), mechanic: e.mechanic, period_ms: period, next_ms: now_ms + period.to_u64(), ticks: 0, rate: e.multiplier }
+    }
+    let ends = if plan.max_ms < 0 { NEVER } else { now_ms + plan.max_ms.to_u64() }
+    let charges = std.num.min(plan.charges, 255).to_u8()
+
+    // The same spell again: another stack, or the old one from its start.
+    if !sp.is_passive() {
+        let there = a.find(sp.id, if sp.is_custom(content.CUSTOM_SINGLE_STACK) { 0 } else { plan.caster })
+        if there is .Some(i) {
+            let same = true
+            for k in 0..3u64 { if a.list[i].parts[k].kind != parts[k].kind { same = false } }
+            if same {
+                let old = a.list[i].stacks.to_u32()
+                let stacks = if sp.stack == 0 { 1u32 } else { std.num.min(old + 1, sp.stack) }
+                if stacks >= old && (sp.stack != 0 || !sp.has(content.ATTR1_AURA_UNIQUE)) {
+                    a.list[i].max_ms = plan.max_ms
+                    a.list[i].ends_ms = ends
+                    a.list[i].charges = charges
+                    for k in 0..3u64 {
+                        // Damage goes on in its own rhythm; anything else starts over.
+                        let running = parts[k].kind == content.AURA_PERIODIC_DAMAGE || parts[k].kind == content.AURA_PERIODIC_DAMAGE_PERCENT
+                        a.list[i].parts[k].ticks = 0
+                        a.list[i].parts[k].period_ms = parts[k].period_ms
+                        if !running { a.list[i].parts[k].next_ms = parts[k].next_ms }
+                    }
+                }
+                a.list[i].stacks = stacks.to_u8()
+                a.list[i].item = plan.item
+                for k in 0..3u64 { a.list[i].parts[k].amount = stacked(plan.amounts[k], stacks) }
+                a.settle()
+                return Applied { landing: .Refreshed, slot: a.list[i].slot, gone: [] }
+            }
+        }
+    }
+
+    if !a.is_strongest(spells, sp, parts) { return Applied { landing: .Refused, slot: NO_SLOT, gone: [] } }
+    let gone = a.take { x => !gets_on(spells, sp, plan.caster, plan.item, x) }
+
+    let shown = !sp.is_passive()
+    let bad = false
+    let good = false
+    for i in 0..3u64 {
+        if sp.effects[i].is_area_aura() || parts[i].kind == content.AURA_ABILITY_IGNORE_AURASTATE { shown = true }
+        if plan.effects >> i.to_u32() & 1 != 0 { if sp.is_effect_positive(i) { good = true } else { bad = true } }
+    }
+    let slot = if shown { a.free_slot() } else { NO_SLOT }
+    a.list.push(Aura {
+        spell: sp.id, first: sp.first, caster: plan.caster, item: plan.item, caster_level: plan.caster_level, slot: slot, stacks: 1, charges: charges
+        // From a friend one good effect makes it good; from anyone else one bad one makes it bad.
+        positive: if plan.by_friend { good } else { !bad }
+        max_ms: plan.max_ms, ends_ms: ends, parts: parts, family: sp.family, school: sp.school, dispel: sp.dispel, mechanics: sp.mechanics(plan.effects), interrupts: sp.aura_interrupts
+        item_class: sp.item_class, item_subclasses: sp.item_subclasses, item_slots: sp.item_slots, state: sp.state, specific: sp.specific, passive: sp.is_passive(), channeled: sp.is_channeled()
+        timed: !sp.has(content.ATTR5_DO_NOT_DISPLAY_DURATION), stackable: sp.stack != 0, by_charge: sp.has(content.ATTR7_DISPEL_REMOVES_CHARGES), held: sp.has(content.ATTR0_NO_IMMUNITIES)
+        shape_bound: sp.stances != 0 && !sp.has(content.ATTR2_ALLOW_WHILE_NOT_SHAPESHIFTED) && !sp.has(content.ATTR0_NOT_SHAPESHIFTED)
+        breakable: sp.proc_flags != 0 && !sp.has_aura(content.AURA_PROC_TRIGGER_SPELL)
+    })
+    a.settle()
+    Applied { landing: .New, slot: slot, gone: move gone }
+}
+
+priv fn stacked(amount: i32, stacks: u32) -> i32 { std.num.clamp(amount.to_i64() * stacks.to_i64(), -0x8000_0000, 0x7FFF_FFFF).to_i32() }
+
+/// Of a group where the strongest stays, whether the new one is at least as strong as what is there.
+priv fn Auras.is_strongest(a: Auras, spells: content.Spells, sp: content.Spell, parts: [AuraPart; 3]) -> bool {
+    let count = 0u32
+    for p in parts { if p.kind != 0 { count += 1 } }
+    for p in parts {
+        if p.kind == 0 || !a.has(p.kind) { continue }
+        for x in a.list {
+            for q in x.parts {
+                if q.kind != p.kind || spells.rule(sp.id, x.spell) != 4 { continue }
+                let lead = p.amount.to_i64().abs() - q.amount.to_i64().abs()
+                let others = 0u32
+                for o in x.parts { if o.kind != 0 { others += 1 } }
+                if lead < 0 || lead == 0 && count < others { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn Auras.free_slot(a: Auras) -> u8 {
+    let used: [u64; 4] = [0u64; 4]
+    for x in a.list { if x.slot != NO_SLOT { used[(x.slot >> 6).to_u64()] |= 1u64 << (x.slot & 63).to_u32() } }
+    for s in 0..255u32 { if used[(s >> 6).to_u64()] >> (s & 63) & 1 == 0 { return s.to_u8() } }
+    NO_SLOT
+}
+
+priv fn Auras.pull(mut a: Auras, i: u64) -> Aura {
+    let x = a.list[i]
+    a.list.remove(i) ?? x
+}
+
+/// Takes off every aura that `which` names, and hands them back.
+pub fn Auras.take(mut a: Auras, which: Aura -> bool) -> Vec<Aura> {
+    let gone: Vec<Aura> = []
+    let i = 0u64
+    while i < a.list.len() { if which(a.list[i]) { gone.push(a.pull(i)) } else { i += 1 } }
+    if !gone.is_empty() { a.settle() }
+    gone
+}
+/// By spell; `caster` zero for anyone's.
+pub fn Auras.take_spell(mut a: Auras, spell: u32, caster: u64) -> Vec<Aura> { a.take { x => x.spell == spell && (caster == 0 || x.caster == caster) } }
+pub fn Auras.take_kind(mut a: Auras, kind: u32) -> Vec<Aura> {
+    if !a.has(kind) { return [] }
+    a.take { x => x.parts[0].kind == kind || x.parts[1].kind == kind || x.parts[2].kind == kind }
+}
+/// What something the unit does or suffers ends, by `AURA_INTERRUPT_` bits; `except` is the spell that does it.
+pub fn Auras.interrupt(mut a: Auras, flags: u32, except: u32) -> Vec<Aura> { a.take { x => x.interrupts & flags != 0 && x.spell != except } }
+/// What goes when its bearer dies: all but what outlasts death.
+pub fn Auras.die(mut a: Auras, spells: content.Spells) -> Vec<Aura> {
+    a.take { x => !x.passive && !(if spells.get(x.spell) is .Some(sp) { sp.has(content.ATTR3_ALLOW_AURA_WHILE_DEAD) } else { false }) }
+}
+/// Adds what a unit has without a spell, such as a creature's own immunity; it stays for good and
+/// the client isn't told.
+pub fn Auras.give(mut a: Auras, kind: u32, amount: i32, misc: i32) {
+    let none = AuraPart { kind: 0, amount: 0, misc: 0, misc_b: 0, mask: [0u32; 3], group: 0, mechanic: 0, period_ms: 0, next_ms: 0, ticks: 0, rate: 0.0 }
+    let part = none
+    part.kind = kind
+    part.amount = amount
+    part.misc = misc
+    a.list.push(Aura {
+        spell: 0, first: 0, caster: 0, item: 0, caster_level: 0, slot: NO_SLOT, stacks: 1, charges: 0, positive: true, max_ms: -1, ends_ms: NEVER, parts: [part, none, none], family: 0, school: 0, dispel: 0
+        mechanics: 0, interrupts: 0, item_class: -1, item_subclasses: 0, item_slots: 0, state: 0, specific: 0, passive: true, channeled: false, timed: false, stackable: false, by_charge: false, held: true, shape_bound: false, breakable: false
+    })
+    a.settle()
+}
+
+/// What goes with a shape or stance; `now` is the new one or zero.
+pub fn Auras.leave_form(mut a: Auras, spells: content.Spells, now: u32) -> Vec<Aura> {
+    a.take { x => x.shape_bound && (if spells.get(x.spell) is .Some(sp) { now == 0 || sp.stances >> (now - 1) & 1 == 0 } else { true }) }
+}
+
+/// What the player may click away: not harm, and not what is passive. A channel is stopped at its caster instead.
+pub fn Auras.cancel(mut a: Auras, spells: content.Spells, spell: u32) -> Vec<Aura> {
+    let .Some(sp) = spells.get(spell) else { return [] }
+    if sp.has(content.ATTR0_NO_AURA_CANCEL) || sp.is_passive() { return [] }
+    if !sp.is_positive() { return [] }
+    a.take_spell(spell, 0)
+}
+
+/// Damage that got through wears crowd control down; ends what breaks. Call `interrupt` for the rest.
+pub fn Auras.strain(mut a: Auras, damage: u32, by: u32) -> Vec<Aura> {
+    let broken: Set<u32> = Set.new()
+    for i in 0..a.list.len() {
+        if !a.list[i].breakable || a.list[i].spell == by { continue }
+        for k in 0..3u64 {
+            let p = a.list[i].parts[k]
+            if p.kind != content.AURA_MOD_CONFUSE && p.kind != content.AURA_MOD_FEAR && p.kind != content.AURA_MOD_STUN && p.kind != content.AURA_MOD_ROOT && p.kind != content.AURA_TRANSFORM { continue }
+            let left = p.amount.to_i64() - damage.to_i64()
+            if left <= 0 { let _ = broken.insert(a.list[i].spell) } else { a.list[i].parts[k].amount = left.to_i32() }
+        }
+    }
+    if broken.is_empty() { return [] }
+    a.take { x => broken.contains(x.spell) }
+}
+
+/// Uses up a charge; the aura comes back when that was its last.
+pub fn Auras.spend(mut a: Auras, spell: u32, caster: u64) -> Option<Aura> {
+    let .Some(i) = a.find(spell, caster) else { return .None }
+    if a.list[i].charges == 0 { return .None }
+    a.list[i].charges -= 1
+    if a.list[i].charges > 0 { return .None }
+    let x = a.pull(i)
+    a.settle()
+    .Some(x)
+}
+
+/// What a dispel may choose from: places in `list` and how often each can be taken. `mask` has a
+/// bit for each kind; `helping` when the caster is the unit's friend. `strong` breaks banishment.
+pub fn Auras.dispellable(a: Auras, mask: u32, helping: bool, strong: bool) -> Vec<(u64, u32)> {
+    let v: Vec<(u64, u32)> = []
+    for i in 0..a.list.len() {
+        let x = a.list[i]
+        if x.passive || x.slot == NO_SLOT || x.dispel == 0 || mask >> x.dispel & 1 == 0 { continue }
+        if x.dispel == 1 && x.positive == helping { continue }
+        if x.mechanics >> content.MECHANIC_BANISH & 1 != 0 && !strong { continue }
+        let n = if x.by_charge { x.charges } else { x.stacks }
+        if n > 0 { v.push((i, n.to_u32())) }
+    }
+    v
+}
+
+/// The kinds of a dispel, as `dispellable` wants them; 7 is all of magic, curse, disease and poison.
+pub fn dispel_mask(kind: u32) -> u32 { if kind == 7 { 0b1_1110 } else if kind < 32 { 1u32 << kind } else { 0 } }
+
+/// One dispel's rolls: `count` tries, each at one of the auras. Hands back what came off whole and
+/// the spells that resisted.
+pub fn Auras.dispel(mut a: Auras, mask: u32, count: u32, helping: bool, strong: bool, mut rng: engine.Rng) -> (Vec<Aura>, Vec<u32>) {
+    let list = a.dispellable(mask, helping, strong)
+    let resist = if helping { 0i32 } else { std.num.clamp(a.total(content.AURA_MOD_DISPEL_RESIST), 0, 100) }
+    let failed: Vec<u32> = []
+    let left: Vec<u32> = Vec.filled(a.list.len(), 0)
+    let hit: Vec<bool> = Vec.filled(a.list.len(), false)
+    if resist == 100 { return ([], failed) }
+    let n = 0u32
+    while n < count && !list.is_empty() {
+        let k = rng.next() % list.len()
+        let at = list[k].0
+        if (rng.next() % 100).to_i32() < 100 - resist {
+            hit[at] = true
+            left[at] += 1
+            list[k].1 -= 1
+            if list[k].1 == 0 { let _ = list.remove(k) ?? (0, 0) }
+        } else { failed.push(a.list[at].spell) }
+        n += 1
+    }
+    let gone: Vec<Aura> = []
+    let i = left.len()
+    while i > 0 {
+        i -= 1
+        if !hit[i] { continue }
+        let x = a.list[i]
+        let have = if x.by_charge { x.charges } else { x.stacks }.to_u32()
+        if left[i] >= have { gone.push(a.pull(i)); continue }
+        if x.by_charge { a.list[i].charges = (have - left[i]).to_u8(); continue }
+        for k in 0..3u64 { a.list[i].parts[k].amount = x.parts[k].amount / have.to_i32() * (have - left[i]).to_i32() }
+        a.list[i].stacks = (have - left[i]).to_u8()
+    }
+    a.settle()
+    (move gone, move failed)
+}
+
+/// A channel's aura is cut short by as much as its caster was set back.
+pub fn Auras.shorten(mut a: Auras, spell: u32, caster: u64, by_ms: u32) {
+    let .Some(i) = a.find(spell, caster) else { return }
+    if a.list[i].max_ms < 0 { return }
+    a.list[i].ends_ms -= std.num.min(by_ms.to_u64(), a.list[i].ends_ms)
+    a.settle()
+}
+
+/// Everything that ticked or ended up to `now_ms`, in the order of the list; ended auras are off already.
+///
+/// Give each its due in turn, and leave out ticks of an aura that something earlier took off.
+pub fn Auras.step(mut a: Auras, now_ms: u64) -> Vec<AuraEvent> {
+    let events: Vec<AuraEvent> = []
+    if now_ms < a.due_ms { return events }
+    let i = 0u64
+    while i < a.list.len() {
+        let x = a.list[i]
+        for k in 0..3u64 {
+            let p = x.parts[k]
+            if p.period_ms == 0 { continue }
+            let most = x.ticks_of(p)
+            // One that lasts for good may have slept through many; each counts.
+            while p.next_ms <= now_ms && (x.max_ms < 0 || p.ticks < most) {
+                p.ticks += 1
+                p.next_ms += p.period_ms.to_u64()
+                a.list[i].parts[k] = p
+                events.push(.Tick(a.list[i], k))
+            }
+        }
+        if x.max_ms >= 0 && now_ms >= x.ends_ms { events.push(.Ended(a.pull(i))) } else { i += 1 }
+    }
+    a.settle()
+    events
+}
+
+@derive(Copy)
+pub struct Absorbed {
+    /// Damage kept off, and what is left of it.
+    pub absorbed: u32
+    pub left: u32
+    /// Mana that shields drew.
+    pub mana: u32
+}
+
+priv fn spent_shield(x: Aura) -> bool {
+    for p in x.parts { if (p.kind == content.AURA_SCHOOL_ABSORB || p.kind == content.AURA_MANA_SHIELD) && p.amount <= 0 { return true } }
+    false
+}
+
+/// Runs damage through the shields that take its school, and hands back those used up.
+pub fn Auras.absorb(mut a: Auras, damage: u32, school: u32, mana: u32) -> (Absorbed, Vec<Aura>) {
+    let r = Absorbed { absorbed: 0, left: damage, mana: 0 }
+    if damage == 0 || !a.has(content.AURA_SCHOOL_ABSORB) && !a.has(content.AURA_MANA_SHIELD) { return (r, []) }
+    let empty: Set<u32> = Set.new()
+    for by_mana in [false, true] {
+        // Shields against a single school go first.
+        let order: Vec<(u32, u64, u64)> = []
+        for i in 0..a.list.len() {
+            for k in 0..3u64 {
+                let p = a.list[i].parts[k]
+                if p.kind == if by_mana { content.AURA_MANA_SHIELD } else { content.AURA_SCHOOL_ABSORB } && p.misc.to_u32() & school != 0 && p.amount > 0 {
+                    order.push((if by_mana { 0 } else { p.misc.to_u32().popcount() }, i, k))
+                }
+            }
+        }
+        order.sort()
+        for o in order {
+            if r.left == 0 { break }
+            let p = a.list[o.1].parts[o.2]
+            let take = std.num.min(p.amount.to_u32(), r.left)
+            if by_mana {
+                // As far as the mana goes; a rate of zero is none.
+                let cost = (take.to_f32() * if p.rate == 0.0 { 1.0 } else { p.rate }).to_u32()
+                if cost > mana - r.mana {
+                    take = (take.to_f32() * ((mana - r.mana).to_f32() / cost.to_f32())).to_u32()
+                    cost = mana - r.mana
+                }
+                r.mana += cost
+            }
+            r.absorbed += take
+            r.left -= take
+            a.list[o.1].parts[o.2].amount = p.amount - take.to_i32()
+            if p.amount.to_u32() == take { let _ = empty.insert(a.list[o.1].spell) }
+        }
+    }
+    let gone = if empty.is_empty() { [] } else { a.take { x => empty.contains(x.spell) && spent_shield(x) } }
+    (r, move gone)
+}

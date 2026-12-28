@@ -74,6 +74,8 @@ template <class T> struct Store {
         std::ifstream in(dbcDir + "/" + name, std::ios::binary); std::string s((std::istreambuf_iterator<char>(in)), {});
         if (s.size() < 20 || size(fmt) != sizeof(T)) { fprintf(stderr, "cannot read %s (%zu, %zu)\n", name, size(fmt), sizeof(T)); exit(1); }
         uint32 h[5]; memcpy(h, s.data(), 20);
+        // The client's `gt` files hold one column; AzerothCore has the row numbers in its own database.
+        if (*fmt == 'd' && h[2] + 1 == strlen(fmt)) ++fmt;
         for (uint32 r = 0; r < h[1]; ++r) {
             char const* p = s.data() + 20 + size_t(r) * h[3]; char* o = new char[sizeof(T)]; char* w = o; uint32 id = r;
             for (char const* f = fmt; *f; ++f) switch (*f) {
@@ -154,7 +156,7 @@ bool IsPartOfSkillLine(uint32, uint32);
 struct CreatureTemplate { uint32 flags_extra = 0, expansion = 0; };
 struct CreatureBaseStats { float BaseDamage[3]; };
 struct { CreatureBaseStats s; CreatureBaseStats const* GetCreatureBaseStats(uint8 level, uint8) { for (auto& d : s.BaseDamage) d = 10.0f + level; return &s; } } static objects, *sObjectMgr = &objects;
-struct { bool getBoolConfig(int) { return true; } int32 getRate(int) { return 7; } } static world, *sWorld = &world;
+struct { bool getBoolConfig(int) { return true; } int32 getRate(int r) { return r == 1 ? 7 : 11; } } static world, *sWorld = &world;
 enum { CONFIG_MISS_CHANCE_MULTIPLIER_ONLY_FOR_PLAYERS, RATE_MISS_CHANCE_MULTIPLIER_TARGET_PLAYER, RATE_MISS_CHANCE_MULTIPLIER_TARGET_CREATURE, CREATURE_FLAG_EXTRA_NO_DODGE = 1, CREATURE_FLAG_EXTRA_NO_PARRY = 4, CREATURE_FLAG_EXTRA_NO_BLOCK = 16, UNIT_MOD_CAST_SPEED = 0, UNIT_FIELD_POWER_COST_MODIFIER = 100, UNIT_FIELD_POWER_COST_MULTIPLIER = 200, WORLD_TRIGGER = 12999, CR_HIT_TAKEN_SPELL = 0, CR_ARMOR_PENETRATION = 1 };
 struct AuraBase { bool IsUsingCharges() const { return false; } };
 class AuraEffect { public: int32 GetAmount() const { return 0; } int32 GetMiscValue() const { return 0; } bool IsAffectedOnSpell(SpellInfo const*) const { return false; } uint32 GetId() const { return 0; } SpellInfo const* GetSpellInfo() const { return nullptr; } bool HasSpellClassMask() const { return false; } AuraBase* GetBase() const { return nullptr; } };
@@ -239,12 +241,12 @@ static void rules() {
         Unit a, v; a.level = levels[k]; a.player = k != 5; a.skill = a.level * 5; a.combo = k % 3 * 2; a.castSpeed = k == 3 ? 0.8f : 1.0f; a.speed = 1500 + k * 400;
         v.level = a.level + k; v.player = k % 2 == 1; v.front = k != 2; v.stunned = k == 4; v.armor = 40 * v.level; v.resistance = k * 15; if (k == 1) a.auras[-1] = -5; if (k == 3) a.auras[-2] = -20;
         dice = uint64(s->Id) << 8 | k; leastRoll = false;
-        int32 cost = s->CalcPowerCost(&a, s->GetSchoolMask()); uint32 cast = s->CalcCastTime(&a); int32 lasts = a.CalcSpellDuration(s); uint64 h = 14695981039346656037ull;
-        for (auto& e : s->Effects) { h = mix(h, uint32(e.CalcValue(&a))); h = mix(h, bits(e.CalcRadius(&a))); }
-        h = mix(h, bits(a.CalculateDefaultCoefficient(s, SPELL_DIRECT_DAMAGE))); h = mix(h, bits(a.CalculateDefaultCoefficient(s, DOT))); h = mix(h, bits(a.CalculateLevelPenalty(s)));
-        h = mix(h, bits(Unit::GetEffectiveResistChance(&a, s->GetSchoolMask(), &v, s))); h = mix(h, Unit::CalcArmorReducedDamage(&a, &v, 100 + s->Id % 900, s)); h = mix(h, s->CheckShapeshift(k == 3 ? 17 : k));
+        int32 cost = s->CalcPowerCost(&a, s->GetSchoolMask()); uint32 cast = s->CalcCastTime(&a); int32 lasts = a.CalcSpellDuration(s); std::vector<uint32> all;
+        for (auto& e : s->Effects) { all.push_back(uint32(e.CalcValue(&a))); all.push_back(bits(e.CalcRadius(&a))); }
+        all.push_back(bits(a.CalculateDefaultCoefficient(s, SPELL_DIRECT_DAMAGE))); all.push_back(bits(a.CalculateDefaultCoefficient(s, DOT))); all.push_back(bits(a.CalculateLevelPenalty(s)));
+        all.push_back(bits(Unit::GetEffectiveResistChance(&a, s->GetSchoolMask(), &v, s))); all.push_back(Unit::CalcArmorReducedDamage(&a, &v, 100 + s->Id % 900, s)); all.push_back(s->CheckShapeshift(k == 3 ? 17 : k));
         uint32 magic = a.MagicSpellHitResult(&v, s), melee = a.MeleeSpellHitResult(&v, s);
-        printf("%u %u %d %u %d %u %u %lu\n", s->Id, a.level, cost, cast, lasts, magic, melee, (unsigned long)h);
+        printf("%u %u %d %u %d %u %u", s->Id, a.level, cost, cast, lasts, magic, melee); for (auto n : all) printf(" %u", n); printf("\n");
         leastRoll = true;
     }
     // Which of two spells' auras gives way: every pair that shares a group.
