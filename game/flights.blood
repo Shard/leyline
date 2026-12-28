@@ -1,0 +1,411 @@
+/// Flight masters: the points a character knows, the map of them, and the ride.
+///
+/// Ported from AzerothCore's `TaxiHandler.cpp`, `PlayerTaxi.cpp`, `Player.cpp`, `Spline.cpp`,
+/// `MovementPacketBuilder.cpp` and `FlightPathMovementGenerator` in `WaypointMovementGenerator.cpp`
+/// (GPL-2.0-or-later). Not ported: what happens at points along the way, and spells that send one flying.
+namespace game
+
+priv const CMSG_TAXINODE_STATUS_QUERY: u16 = 0x1AA
+priv const SMSG_TAXINODE_STATUS: u16 = 0x1AB
+priv const CMSG_TAXIQUERYAVAILABLENODES: u16 = 0x1AC
+priv const SMSG_SHOWTAXINODES: u16 = 0x1A9
+priv const CMSG_ACTIVATETAXI: u16 = 0x1AD
+priv const SMSG_ACTIVATETAXIREPLY: u16 = 0x1AE
+priv const SMSG_NEW_TAXI_PATH: u16 = 0x1AF
+priv const CMSG_ACTIVATETAXIEXPRESS: u16 = 0x312
+priv const CMSG_MOVE_SPLINE_DONE: u16 = 0x2C9
+
+priv const OK: u32 = 0
+priv const NO_SUCH_PATH: u32 = 2
+priv const TOO_POOR_TO_FLY: u32 = 3
+priv const NO_MASTER_NEAR: u32 = 4
+priv const NOT_VISITED: u32 = 6
+priv const BUSY_NOW: u32 = 7
+priv const ON_A_MOUNT: u32 = 8
+priv const SHAPESHIFTED: u32 = 9
+
+/// The horde as races are marked; the alliance is 7.
+pub const HORDE: u32 = 1
+pub const NPC_FLIGHTS: u32 = 0x2000
+/// Can't move by itself, and is on a flight.
+pub const ALOFT: u32 = 0x4 | 0x10_0000
+priv const MOUNTED: u32 = 0x800_0000
+priv const NOT_ON_A_FLIGHT: u8 = 65
+priv const KNOWN_WORDS: u64 = 14
+/// Yards a second.
+priv const FLIGHT_SPEED: f32 = 32.0
+/// Where two paths of one ride meet, points this close to the stop are left out, so that the ride goes past it.
+priv const BEND: f32 = 40.0
+priv const FLYING_SPLINE: u32 = 0x2000
+
+/// A stop along the way: how many points of the ride lie before it, and the fare from there on.
+@derive(Copy)
+pub struct Stop { pub at: u64, pub node: u32, pub fare: u32 }
+
+/// Someone on their way through the air.
+pub struct Ride {
+    /// The way over this map, with the time each point is reached; the last part on another map waits in `later`.
+    pub points: Vec<engine.Vec3>
+    pub at_ms: Vec<u64>
+    pub start_ms: u64
+    pub id: u32
+    pub later: Vec<content.Step>
+    /// The stops still ahead, and how many points of the whole ride lay before this part of it.
+    pub stops: Vec<Stop>
+    pub passed: u64
+    pub from: u32
+}
+
+// ---- The curve
+
+/// A point of a Catmull-Rom curve between `b` and `c`.
+priv fn curve(a: engine.Vec3, b: engine.Vec3, c: engine.Vec3, d: engine.Vec3, t: f32) -> engine.Vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let w = (-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2)
+    engine.Vec3 { x: a.x * w.0 + b.x * w.1 + c.x * w.2 + d.x * w.3, y: a.y * w.0 + b.y * w.1 + c.y * w.2 + d.y * w.3, z: a.z * w.0 + b.z * w.1 + c.z * w.2 + d.z * w.3 }
+}
+
+/// The curve's four points around the part that begins at `i`; the ends have none beyond them.
+priv fn around_part(p: Vec<engine.Vec3>, i: u64) -> (engine.Vec3, engine.Vec3, engine.Vec3, engine.Vec3) {
+    let first = p[0]
+    (if i == 0 { engine.Vec3 { x: first.x - 1.0, y: first.y, z: first.z } } else { p[i - 1] }, p[i], p[i + 1], p[std.num.min(i + 2, p.len() - 1)])
+}
+
+/// When each point is reached: each part measured in three pieces, as the client does.
+priv fn times(p: Vec<engine.Vec3>) -> Vec<u64> {
+    let v: Vec<u64> = [0]
+    let far: f32 = 0.0
+    for i in 0..p.len() - 1 {
+        let c = around_part(p, i)
+        let last = p[i]
+        for n in 1..4u32 { let q = curve(c.0, c.1, c.2, c.3, n.to_f32() / 3.0); far += ground.apart(last, q); last = q }
+        v.push(std.num.max((far / FLIGHT_SPEED * 1000.0).to_u64(), v[i] + 1))
+    }
+    v
+}
+
+pub fn Ride.took_ms(r: Ride) -> u64 { r.at_ms[r.at_ms.len() - 1] }
+
+/// Where the rider is, which way they face, and how many points lie behind them.
+pub fn Ride.place(r: Ride, now_ms: u64) -> (engine.Vec3, f32, u64) {
+    let gone = std.num.min(now_ms - r.start_ms, r.took_ms())
+    let i: u64 = 0
+    while i + 2 < r.points.len() && r.at_ms[i + 1] <= gone { i += 1 }
+    let part = (r.at_ms[i + 1] - r.at_ms[i]).to_f32()
+    let t = std.num.min((gone - r.at_ms[i]).to_f32() / part, 1.0)
+    let c = around_part(r.points, i)
+    let p = curve(c.0, c.1, c.2, c.3, t)
+    let ahead = curve(c.0, c.1, c.2, c.3, std.num.min(t + 0.05, 1.0))
+    let o = if ground.apart(p, ahead) > 0.01 { facing(p.x, p.y, ahead.x, ahead.y) } else { facing(c.1.x, c.1.y, c.2.x, c.2.y) }
+    (p, o, if gone >= r.took_ms() { r.points.len() - 1 } else { i })
+}
+
+priv fn Ride.packet(r: Ride, guid: u64) -> wire.Packet {
+    let o = wire.Packet.new(SMSG_MONSTER_MOVE)
+    o.packed(guid); o.u8(0)
+    for v in [r.points[0].x, r.points[0].y, r.points[0].z] { o.f32(v) }
+    o.u32(r.id); o.u8(0); o.u32(FLYING_SPLINE); o.u32(r.took_ms().to_u32())
+    o.u32((r.points.len() - 1).to_u32())
+    for i in 1..r.points.len() { let v = r.points[i]; o.f32(v.x); o.f32(v.y); o.f32(v.z) }
+    o
+}
+
+/// A player's part of a create update, with the ride they are on.
+pub fn Player.shape(p: Player, now_ms: u64) -> std.bytes.Bytes {
+    let .Some(r) = p.ride else { return p.move_.block(p.speeds()) }
+    if r.points.is_empty() { return p.move_.block(p.speeds()) }
+    let m = p.move_
+    m.flags = FORWARD | SPLINE
+    let b = m.block(p.speeds())
+    b.push_u32_le(FLYING_SPLINE); b.push_u32_le(std.num.min(now_ms - r.start_ms, r.took_ms()).to_u32()); b.push_u32_le(r.took_ms().to_u32()); b.push_u32_le(r.id)
+    b.push_u32_le((1.0f32).to_bits()); b.push_u32_le((1.0f32).to_bits()); b.push_u32_le(0); b.push_u32_le(0)
+    let n = r.points.len()
+    b.push_u32_le(n.to_u32() + 2)
+    for i in 0..n + 2 { let v = r.points[if i == 0 { 0 } else if i > n { n - 1 } else { i - 1 }]; b.push_u32_le(v.x.to_bits()); b.push_u32_le(v.y.to_bits()); b.push_u32_le(v.z.to_bits()) }
+    b.push_byte(1)
+    let v = r.points[n - 1]
+    b.push_u32_le(v.x.to_bits()); b.push_u32_le(v.y.to_bits()); b.push_u32_le(v.z.to_bits())
+    b
+}
+
+// ---- Points one knows
+
+pub fn Character.knows_perch(c: Character, id: u32) -> bool {
+    if id == 0 { return false }
+    let w = ((id - 1) / 32).to_u64()
+    w < c.perches.len() && c.perches[w] >> ((id - 1) % 32) & 1 == 1
+}
+
+/// Marks a point as known; false when it was already, or is none.
+pub fn Character.learn_perch(mut c: Character, id: u32) -> bool {
+    if id == 0 || id > 448 || c.knows_perch(id) { return false }
+    while c.perches.len() < KNOWN_WORDS { c.perches.push(0) }
+    c.perches[((id - 1) / 32).to_u64()] |= 1u32 << ((id - 1) % 32)
+    true
+}
+
+/// The points everyone of a race and class knows from the start.
+priv fn Character.first_perches(mut c: Character, horde: bool, data: content.Content) {
+    if c.class == 6 { for p in data.roads.perches { if p.listed && (p.place.map < 2 || p.id == 82 || p.id == 83 || p.id == 93 || p.id == 94) { let _ = c.learn_perch(p.id) } } }
+    let own: (u32, u32) = match c.race { 1 => (2, 0), 2 | 8 => (23, 0), 3 | 7 => (6, 0), 4 => (26, 27), 5 => (11, 0), 6 => (22, 0), 10 => (82, 0), 11 => (94, 0), _ => (0, 0) }
+    let _ = c.learn_perch(own.0)
+    let _ = c.learn_perch(own.1)
+    let _ = c.learn_perch(if horde { 99 } else { 100 })
+    if c.level >= 68 { let _ = c.learn_perch(213) }
+}
+
+priv fn World.is_horde(w: World, i: u64, data: content.Content) -> bool { team_of(w.players[i], data) == HORDE }
+
+priv fn World.perch_of(w: World, i: u64, guid: u64, data: content.Content) -> Option<content.Perch> {
+    let .Some(k) = w.by_guid.lookup(guid) else { return .None }
+    let c = w.creatures[k]
+    data.roads.nearest(content.Place { map: c.home.map, x: c.x, y: c.y, z: c.z, o: 0.0 }, w.is_horde(i, data))
+}
+
+priv fn perch_status(guid: u64, known: bool) -> wire.Packet { let p = wire.Packet.new(SMSG_TAXINODE_STATUS); p.u64(guid); p.u8(if known { 1 } else { 0 }); p }
+
+/// Opens the flight map; the first time at a flight master only its own point is learnt.
+pub fn World.show_flights(mut w: World, i: u64, guid: u64, data: content.Content) {
+    if w.giver(i, guid, NPC_FLIGHTS, data).is_none() { return }
+    let .Some(here) = w.perch_of(i, guid, data) else { return }
+    let sid = w.players[i].sid
+    if w.players[i].c.learn_perch(here.id) {
+        w.send(sid, wire.Packet.new(SMSG_NEW_TAXI_PATH))
+        w.send(sid, perch_status(guid, true))
+        return
+    }
+    let p = wire.Packet.new(SMSG_SHOWTAXINODES)
+    p.u32(1); p.u64(guid); p.u32(here.id)
+    for n in 0..KNOWN_WORDS { p.u32(if n < w.players[i].c.perches.len() { w.players[i].c.perches[n] } else { 0 }) }
+    w.send(sid, p)
+}
+
+// ---- The ride
+
+priv fn near_by(a: content.Step, b: content.Step) -> bool { a.map == b.map && near(a.x, a.y, b.x, b.y, BEND) }
+priv fn flight_reply(n: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_ACTIVATETAXIREPLY); p.u32(n); p }
+
+/// Every point of a ride by way of `nodes`, with its stops. Nothing when some part has no path.
+priv fn route_through(nodes: [u32], fares: [u32], data: content.Content) -> Option<(Vec<content.Step>, Vec<Stop>)> {
+    let way: Vec<content.Step> = []
+    let stops: Vec<Stop> = []
+    for n in 1..nodes.len() {
+        let .Some(path) = data.roads.paths.lookup(content.road(nodes[n - 1], nodes[n])) else { return .None }
+        let .Some(steps) = data.roads.ways.get_view(path.0) else { return .None }
+        let first = n == 1
+        let last = n == nodes.len() - 1
+        let bent = false
+        let had = way.len()
+        for k in 0..steps.len() {
+            let s = steps[k]
+            if bent || first || way.is_empty() || !near_by(way[way.len() - 1], s) {
+                if (first || !near_by(steps[0], s) && k >= 2) && (last || !near_by(steps[steps.len() - 1], s) && k + 1 < steps.len()) { bent = true; way.push(s) }
+            } else if way.len() > 1 { way.truncate(way.len() - 1); if had > way.len() { had = way.len() } }
+        }
+        if way.len() <= had && !bent || way.is_empty() { return .None }
+        stops.push(Stop { at: way.len() - 1, node: nodes[n], fare: if n < fares.len() { fares[n] } else { 0 } })
+    }
+    // A stop can't lie beyond what a bend took off.
+    for k in 0..stops.len() { stops[k].at = std.num.min(stops[k].at, way.len() - 1) }
+    .Some((way, stops))
+}
+
+/// Sets off along `way` from where the player stands. The part on another map comes later.
+priv fn World.take_off(mut w: World, i: u64, way: Vec<content.Step>, stops: Vec<Stop>, passed: u64, from: u32) {
+    let map = w.players[i].c.map
+    let points: Vec<engine.Vec3> = [w.players[i].at()]
+    let n: u64 = 0
+    while n < way.len() && way[n].map == map {
+        let p = engine.Vec3 { x: way[n].x, y: way[n].y, z: way[n].z }
+        // Two points in one place would take no time.
+        if ground.apart(p, points[points.len() - 1]) > 0.1 || n + 1 == way.len() { points.push(p) } else { points[points.len() - 1] = p }
+        n += 1
+    }
+    if points.len() < 2 { points.push(points[0]) }
+    w.next_path += 1
+    let r = Ride { at_ms: times(points), points: points, start_ms: w.now_ms, id: w.next_path, later: [way[k] for k in n..way.len()], stops: stops.clone(), passed: passed, from: from }
+    let guid = w.players[i].guid
+    let p = r.packet(guid)
+    w.players[i].ride = .Some(move r)
+    w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | ALOFT | MOUNTED)
+    w.tell_changes()
+    w.around(guid, p, true)
+}
+
+priv fn World.saddle(mut w: World, i: u64, from: u32, data: content.Content) -> bool {
+    let .Some(p) = data.roads.perch(from) else { return false }
+    let own = if w.is_horde(i, data) { p.mounts.0 } else { p.mounts.1 }
+    let kind = if own != 0 { own } else if p.mounts.0 != 0 { p.mounts.0 } else { p.mounts.1 }
+    let .Some(k) = data.kinds.get_view(kind) else { return false }
+    if k.models.is_empty() { return false }
+    w.players[i].set(U_MOUNTDISPLAYID, k.models[0].0)
+    true
+}
+
+priv fn World.board(mut w: World, i: u64, guid: u64, nodes: Vec<u32>, data: content.Content) {
+    let sid = w.players[i].sid
+    let .Some(g) = w.giver(i, guid, NPC_FLIGHTS, data) else { w.send(sid, flight_reply(NO_MASTER_NEAR)); return }
+    if w.players[i].ride.is_some() || nodes.len() < 2 { return }
+    for n in nodes { if !w.players[i].c.knows_perch(n) { w.send(sid, flight_reply(NOT_VISITED)); return } }
+    let f = w.players[i].fields[U_FLAGS]
+    if w.players[i].leave_at_ms.is_some() || f & IN_COMBAT != 0 || w.players[i].held || w.players[i].magic.flags != 0 || w.players[i].magic.cast.is_some() { w.send(sid, flight_reply(BUSY_NOW)); return }
+    if w.players[i].fields[U_MOUNTDISPLAYID] != 0 { w.send(sid, flight_reply(ON_A_MOUNT)); return }
+    // A warrior's stance is no other shape.
+    let form = w.players[i].magic.auras.control().form
+    let shaped = form != 0 && if data.spells.forms.get_view(form) is .Some(f) { f.flags & 1 == 0 } else { true }
+    if shaped { w.send(sid, flight_reply(SHAPESHIFTED)); return }
+    // One starts from where one is, whatever the client says.
+    let .Some(here) = w.perch_of(i, guid, data) else { return }
+    let share = discount(g, w.seeker(i, data), data)
+    let fares: Vec<u32> = [0]
+    let total: u64 = 0
+    for n in 1..nodes.len() {
+        let .Some(path) = data.roads.paths.lookup(content.road(nodes[n - 1], nodes[n])) else { w.send(sid, flight_reply(NO_SUCH_PATH)); return }
+        let fare = round_up(path.1.to_f32() * share)
+        fares.push(fare); total += fare.to_u64()
+    }
+    if nodes[0] != here.id { w.send(sid, flight_reply(NO_SUCH_PATH)); return }
+    if total > w.players[i].c.money.to_u64() { w.send(sid, flight_reply(TOO_POOR_TO_FLY)); return }
+    let .Some(r) = route_through(nodes, fares, data) else { w.send(sid, flight_reply(NO_SUCH_PATH)); return }
+    if !w.saddle(i, nodes[0], data) { w.send(sid, flight_reply(NO_SUCH_PATH)); return }
+    w.end_trade(i, 3)
+    if w.players[i].attacking != 0 { let t = w.players[i].attacking; w.stop_attack(i, t) }
+    if w.players[i].fields[U_BYTES_1] & 255 != 0 { w.stand(i, 0) }
+    let _ = w.pay(i, fares[1])
+    w.send(sid, flight_reply(OK))
+    w.report("flight", w.players[i].guid, [.Num(nodes[0].to_f64()), .Num(nodes[nodes.len() - 1].to_f64())])
+    w.take_off(i, r.0, r.1, 0, nodes[0])
+}
+priv fn round_up(v: f32) -> u32 { let n = std.num.max(v, 0.0).to_u32(); if n.to_f32() < v { n + 1 } else { n } }
+
+/// Puts a rider back on their feet, wherever they are.
+pub fn World.end_ride(mut w: World, i: u64) {
+    if w.players[i].ride.is_none() { return }
+    w.players[i].ride = .None
+    w.players[i].c.flight = []
+    w.players[i].set(U_MOUNTDISPLAYID, 0)
+    w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] & ~(ALOFT | MOUNTED))
+    w.players[i].fall_z = w.players[i].move_.z
+}
+
+/// One step of everyone's rides.
+pub fn World.fly(mut w: World, i: u64) {
+    let now = w.now_ms
+    let at: Option<(engine.Vec3, f32, u64, bool)> = .None
+    if w.players[i].ride is .Some(r) { if !r.points.is_empty() { let p = r.place(now); at = .Some((p.0, p.1, p.2, now >= r.start_ms + r.took_ms())) } }
+    let .Some(a) = at else { return }
+    let m = Movement.at(content.Place { map: 0, x: a.0.x, y: a.0.y, z: a.0.z, o: a.1 })
+    m.time = (now & 0xFFFF_FFFF).to_u32()
+    w.players[i].move_ = m
+    // Past a stop, the fare for the next part is due.
+    let due: u32 = 0
+    let later: Vec<content.Step> = []
+    let stops: Vec<Stop> = []
+    let count: u64 = 0
+    let from: u32 = 0
+    if w.players[i].ride is .Some(r) {
+        count = r.passed + a.2
+        from = r.from
+        for n in 0..r.stops.len() {
+            if r.stops[n].at < count { from = r.stops[n].node; if n + 1 < r.stops.len() { due += r.stops[n + 1].fare } } else { stops.push(r.stops[n]) }
+        }
+        if a.3 { later = r.later.clone() }
+        if stops.len() != r.stops.len() { let q = Ride { stops: stops.clone(), from: from, points: r.points.clone(), at_ms: r.at_ms.clone(), start_ms: r.start_ms, id: r.id, later: r.later.clone(), passed: r.passed }; w.players[i].ride = .Some(move q) }
+    }
+    if due > 0 { let n = std.num.min(due, w.players[i].c.money); let _ = w.pay(i, n) }
+    if !a.3 { return }
+    if later.is_empty() { w.end_ride(i); return }
+    // The rest lies on another map: it goes on once the client has that.
+    let next = later[0]
+    w.players[i].ride = .None
+    w.move_to(i, content.Place { map: next.map, x: next.x, y: next.y, z: next.z, o: a.1 })
+    w.players[i].ride = .Some(Ride { points: [], at_ms: [], start_ms: now, id: 0, later: later, stops: stops, passed: count, from: from })
+}
+
+/// Goes on with a ride that led to this map.
+pub fn World.fly_on(mut w: World, i: u64) {
+    let next: Option<(Vec<content.Step>, Vec<Stop>, u64, u32)> = .None
+    if w.players[i].ride is .Some(r) { if r.points.is_empty() { next = .Some((r.later.clone(), r.stops.clone(), r.passed, r.from)) } }
+    if next is .Some(n) { w.take_off(i, n.0, n.1, n.2, n.3) }
+}
+
+/// What a character who leaves in the air remembers: where from, and each stop still ahead with its fare.
+pub fn Player.itinerary(p: Player) -> Vec<u32> {
+    let v: Vec<u32> = []
+    if p.ride is .Some(r) { v.push(r.from); for s in r.stops { v.push(s.node); v.push(s.fare) } }
+    v
+}
+
+/// Takes a character who left in the air back to it, from the nearest part of the way.
+pub fn World.resume_ride(mut w: World, i: u64, data: content.Content) {
+    let f = std.mem.take(mut w.players[i].c.flight)
+    if f.len() < 3 || !w.players[i].is_alive() { return }
+    let nodes: Vec<u32> = [f[0]]
+    let fares: Vec<u32> = [0]
+    for n in 0..(f.len() - 1) / 2 { nodes.push(f[1 + n * 2]); fares.push(f[2 + n * 2]) }
+    let .Some(r) = route_through(nodes, fares, data) else { return }
+    let me = w.players[i].at()
+    let map = w.players[i].c.map
+    let start: Option<u64> = .None
+    let least: f32 = 1.0e9
+    for k in 0..r.0.len() {
+        let s = r.0[k]
+        if s.map != map { continue }
+        let d = ground.apart(me, engine.Vec3 { x: s.x, y: s.y, z: s.z })
+        if d < least { least = d; start = .Some(k) }
+    }
+    let .Some(k) = start else { return }
+    // On from the nearest point, unless the next one is already ahead.
+    if k + 1 < r.0.len() && r.0[k + 1].map == map {
+        let a = r.0[k]
+        let b = r.0[k + 1]
+        if (b.x - a.x) * (me.x - a.x) + (b.y - a.y) * (me.y - a.y) + (b.z - a.z) * (me.z - a.z) > 0.0 { k += 1 }
+    }
+    if !w.saddle(i, nodes[0], data) { return }
+    w.take_off(i, [r.0[n] for n in k..r.0.len()], [s for s in r.1 if s.at >= k], k, nodes[0])
+}
+
+// ---- What the client asks
+
+/// What someone in the air can't do; true when the message ends here.
+pub fn World.is_aloft(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if w.players[i].ride.is_none() { return false }
+    match op {
+        CMSG_CAST_SPELL => { let q = read_cast(mut r)?; if data.spells.get(q.spell) is .Some(sp) { let sid = w.players[i].sid; w.send(sid, cast_failed(sp, q.count, NOT_ON_A_FLIGHT, 0)) }; true }
+        CMSG_ATTACKSWING | CMSG_GAMEOBJ_USE | CMSG_USE_ITEM | CMSG_LOOT | CMSG_GOSSIP_HELLO | CMSG_QUESTGIVER_HELLO | CMSG_AREATRIGGER | CMSG_STANDSTATECHANGE | CMSG_ACTIVATETAXI | CMSG_ACTIVATETAXIEXPRESS | CMSG_MOVE_SPLINE_DONE | 0x116 => true
+        _ => false
+    }
+}
+
+/// Messages about flights. False when it is about something else.
+pub fn World.handle_flights(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_TAXINODE_STATUS_QUERY => {
+            let guid = r.u64()?
+            let .Some(k) = w.by_guid.lookup(guid) else { return true }
+            let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return true }
+            if w.creatures[k].npc_flags(kind, data.spawns[w.creatures[k].spawn.to_u64()]) & NPC_FLIGHTS == 0 || w.is_enemy(i, kind.faction, data) { return true }
+            if w.perch_of(i, guid, data) is .Some(p) { let sid = w.players[i].sid; w.send(sid, perch_status(guid, w.players[i].c.knows_perch(p.id))) }
+        }
+        CMSG_TAXIQUERYAVAILABLENODES => w.show_flights(i, r.u64()?, data)
+        CMSG_ACTIVATETAXI => { let guid = r.u64()?; let a = r.u32()?; let b = r.u32()?; w.board(i, guid, [a, b], data) }
+        CMSG_ACTIVATETAXIEXPRESS => {
+            let guid = r.u64()?
+            let n = r.u32()?
+            if n < 2 || n > 64 { return true }
+            let nodes: Vec<u32> = []
+            for _k in 0..n { nodes.push(r.u32()?) }
+            w.board(i, guid, nodes, data)
+        }
+        CMSG_MOVE_SPLINE_DONE => ()
+        _ => return false
+    }
+    true
+}
+
+/// On entering the world: the points known from the start, and a ride that was broken off.
+pub fn World.wake_flights(mut w: World, i: u64, data: content.Content) {
+    if w.players[i].c.perches.is_empty() { let horde = w.is_horde(i, data); w.players[i].c.first_perches(horde, data) }
+    if !w.players[i].c.flight.is_empty() { w.resume_ride(i, data) }
+}
