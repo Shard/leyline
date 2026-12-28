@@ -1,0 +1,557 @@
+/// What a character amounts to: the numbers of the character sheet, from level, race and class, what is
+/// worn, and auras.
+///
+/// Worn things are reckoned once, as `Gear`, and again only when they change. Auras come on top each time.
+/// Percentages apply in two steps: one raises what level and items give, the other everything with what
+/// enchantments and auras add.
+///
+/// Ported from AzerothCore's `StatSystem.cpp`, `Player.cpp`, `PlayerUpdates.cpp`, `PlayerStorage.cpp` and
+/// `Unit.cpp` (GPL-2.0-or-later); `out/lab sheet` compares it with them. Not ported: the limits of
+/// `Stats.Limits`, which are off by default.
+namespace game
+
+/// A weapon as worn; `there` when it is one that can be struck with.
+@derive(Copy)
+pub struct Arm {
+    pub there: bool, pub min: f32, pub max: f32
+    /// A second kind of harm it does besides.
+    pub min_too: f32, pub max_too: f32
+    pub ms: u32, pub subclass: u8, pub slot: u8
+    /// Harm that enchantments add to each blow.
+    pub plus: f32
+}
+priv fn Arm.none() -> Arm { Arm { there: false, min: 0.0, max: 0.0, min_too: 0.0, max_too: 0.0, ms: 0, subclass: 0, slot: 0, plus: 0.0 } }
+
+/// What is worn, added up. `own` is what items are made with, `added` what was put on them.
+@derive(Copy)
+pub struct Gear {
+    pub key: u64
+    pub own: [i32; 5], pub added: [i32; 5]
+    pub health: i32, pub mana: i32
+    pub armor: i32, pub armor_added: i32
+    /// By school.
+    pub resist: [i32; 7], pub resist_added: [i32; 7]
+    pub block: i32
+    pub attack: i32, pub ranged: i32
+    pub spell: i32, pub harm: i32, pub heal: i32
+    /// Combat ratings in the client's order.
+    pub ratings: [i32; 25]
+    /// Mana and health every five seconds.
+    pub refresh: (i32, i32)
+    /// Resistance that its owner's spells overlook.
+    pub pierce: i32
+    /// Attack power that weapons give to claws, and what the one in the main hand is worth to Predatory Strikes.
+    pub feral: i32, pub claw: i32
+    /// Main hand, off hand, and what shoots.
+    pub arms: [Arm; 3]
+    /// What an arrow does a second.
+    pub dart: f32
+}
+pub fn Gear.none() -> Gear {
+    Gear {
+        key: 0, own: [0i32; 5], added: [0i32; 5], health: 0, mana: 0, armor: 0, armor_added: 0, resist: [0i32; 7], resist_added: [0i32; 7], block: 0, attack: 0, ranged: 0, spell: 0, harm: 0, heal: 0
+        ratings: [0i32; 25], refresh: (0, 0), pierce: 0, feral: 0, claw: 0, arms: [Arm.none(), Arm.none(), Arm.none()], dart: 0.0
+    }
+}
+
+priv fn stir(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(1099511628211) }
+
+/// A number that changes when anything does that `gear_of` looks at.
+pub fn Character.gear_key(ch: Character, c: content.Content) -> u64 {
+    let h = stir(stir(14695981039346656037, ch.level.to_u64()), ch.ammo.to_u64())
+    let shoots = false
+    for x in ch.items {
+        if x.slot > 18 { continue }
+        if x.slot == 17 { shoots = true }
+        h = stir(stir(h, x.slot.to_u64()), x.entry.to_u64() << 1 | if ch.is_broken(x, c) { 1 } else { 0 })
+        if x.random != 0 { h = stir(stir(h, unsigned(x.random).to_u64()), x.seed.to_u64()) }
+        for w in x.works { h = stir(stir(h, w.at.to_u64() << 32 | w.id.to_u64()), if c.trades.works.lookup(w.id) is .Some(e) && e.skill.0 != 0 && ch.skill_of(e.skill.0) < e.skill.1 { 1 } else { 0 }) }
+    }
+    if shoots && ch.ammo == 0 { for x in ch.items { if x.slot > 18 && !is_banked(x.slot) { h = stir(h, x.entry.to_u64()) } } }
+    if h == 0 { 1 } else { h }
+}
+pub fn Character.skill_of(ch: Character, id: u32) -> u32 { for k in ch.skills { if k.id == id { return k.value } }; 0 }
+
+/// What an item is made with: kinds of bonus as `ItemModType` numbers them, and how much. One that grows with
+/// its owner has the level's points; those are the third column on of `scale`.
+priv fn made_with(r: content.Rows, own: Option<content.Scale>, scale: Option<[u32; 24]>, mask: u32) -> Vec<(u32, i32)> {
+    let v: Vec<(u32, i32)> = []
+    if scale is .Some(p) {
+        let .Some(s) = own else { return v }
+        // By where it is worn.
+        let points = if mask & 1 != 0 { p[2] } else if mask & 2 != 0 { p[3] } else if mask & 4 != 0 { p[4] } else if mask & 8 != 0 { p[17] } else if mask & 16 != 0 { p[5] } else if mask & 0x4_0000 != 0 { p[18] } else { 0 }
+        for i in 0..10u64 { if s.kinds[i] >= 0 { let n = (points * s.shares[i] / 10000).to_i32(); if n != 0 { v.push((s.kinds[i].to_u32(), n)) } } }
+        return v
+    }
+    for i in 1..11u64 {
+        let .Ok(k) = try r.col("stat_type$i") else { break }
+        let .Ok(n) = try r.col("stat_value$i") else { break }
+        if r.i64(n) != 0 { v.push((r.u32(k), std.num.clamp(r.i64(n), -1_000_000, 1_000_000).to_i32())) }
+    }
+    v
+}
+priv fn cell(r: content.Rows, name: str) -> i64 { let .Ok(k) = try r.col(name) else { return 0 }; r.i64(k) }
+priv fn fraction(r: content.Rows, name: str) -> f32 { let .Ok(k) = try r.col(name) else { return 0.0 }; r.f32(k) }
+priv fn small(v: i64) -> i32 { std.num.clamp(v, -10_000_000, 10_000_000).to_i32() }
+
+/// Armor that grows with its owner, by what it is; the same for a weapon's harm a second, and whether that takes both hands.
+priv fn grown_armor(p: [u32; 24], mask: u32) -> u32 {
+    for x in [(0x20u32, 6u64), (0x40, 7), (0x80, 8), (0x100, 9), (0x8_0000, 19), (0x10_0000, 20), (0x20_0000, 21), (0x40_0000, 22), (0x80_0000, 23)] { if mask & x.0 != 0 { return p[x.1] } }
+    0
+}
+priv fn grown_harm(p: [u32; 24], mask: u32) -> (u32, bool) {
+    for x in [(0x200u32, 10u64, false), (0x400, 11, true), (0x800, 12, false), (0x1000, 13, true), (0x2000, 14, false), (0x4000, 15, false)] { if mask & x.0 != 0 { return (p[x.1], x.2) } }
+    (0, false)
+}
+
+/// Adds one bonus. What enchantments give differs in places: stats come after the percentages of items, and
+/// a few kinds do nothing.
+priv fn Gear.gain(mut g: Gear, kind: u32, n: i32, enchants: bool) {
+    match kind {
+        0 => g.mana += n, 1 => g.health += n
+        3 | 4 | 5 | 6 | 7 => { let k: u64 = match kind { 3 => 1, 4 => 0, 5 => 3, 6 => 4, _ => 2 }; if enchants { g.added[k] += n } else { g.own[k] += n } }
+        38 => { g.attack += n; g.ranged += n }, 39 => g.ranged += n
+        41 => g.heal += n, 42 => g.harm += n, 45 => g.spell += n
+        43 => g.refresh.0 += n, 46 => g.refresh.1 += n, 47 => g.pierce += n, 48 => g.block += n
+        _ => {
+            if enchants && (kind >= 22 && kind <= 28 || kind == 33 || kind == 34) { return }
+            let m = rated(kind)
+            for k in 0..25u64 { if m >> k.to_u32() & 1 != 0 { g.ratings[k] += n } }
+        }
+    }
+}
+/// Which ratings a kind of bonus raises, a bit each.
+priv fn rated(kind: u32) -> u32 {
+    match kind {
+        n if n >= 12 && n <= 30 => 1u32 << (n - 11), 31 => 0xE0, 32 => 0x700, 33 => 0x3800, 34 | 35 => 0x1_C000, 36 => 0xE_0000, 37 => 0x80_0000, 44 => 0x100_0000, _ => 0
+    }
+}
+
+/// Attack power that a weapon's harm a second is worth to a druid's claws.
+priv fn feral_of(it: content.Item, second: (f32, f32), more: u32) -> i32 {
+    if it.class != 2 || it.slot != 13 && it.slot != 17 && it.slot != 21 && it.slot != 22 { return 0 }
+    let each = if it.delay == 0 { 0.0f32 } else { (it.min + it.max + second.0 + second.1) * 500.0 / it.delay.to_f32() }
+    std.num.max(((more.to_f32() + each) * 14.0).to_i32() - 767, 0)
+}
+
+/// What the weapon in the main hand is worth to Predatory Strikes, all of it.
+priv fn claw_of(it: content.Item, c: content.Content) -> i32 {
+    let r = c.item_row(it)
+    let n = feral_of(it, (fraction(r, "dmg_min2"), fraction(r, "dmg_max2")), 0)
+    for b in made_with(r, .None, .None, 0) { if b.0 == 38 { n += b.1 } }
+    for u in c.uses(it) { if u.trigger == 1 && c.spells.get(u.spell) is .Some(sp) { for e in sp.effects { if e.aura == content.AURA_MOD_ATTACK_POWER { n += e.base + e.sides } } } }
+    n
+}
+
+/// Adds up everything worn.
+pub fn gear_of(ch: Character, c: content.Content) -> Gear {
+    let g = Gear.none()
+    g.key = ch.gear_key(c)
+    let colors: Option<[u32; 4]> = .None
+    for h in ch.items {
+        if h.slot > 18 { continue }
+        let .Some(it) = c.items.lookup(h.entry) else { continue }
+        // Even a broken weapon serves Predatory Strikes.
+        if h.slot == 15 && ch.class == 11 { g.claw = claw_of(it, c) }
+        if ch.is_broken(h, c) { continue }
+        let r = c.item_row(it)
+        let mask = (cell(r, "ScalingStatValue") & 0xFFFF_FFFF).to_u32()
+        let own = c.trades.scales.lookup((cell(r, "ScalingStatDistribution") & 0xFFFF_FFFF).to_u32())
+        // It grows no further than its last level.
+        let scale: Option<[u32; 24]> = if mask != 0 { c.trades.scale_points.lookup(if own is .Some(s) { std.num.min(ch.level, s.most) } else { ch.level }) } else { .None }
+        for b in made_with(r, own, scale, mask) { g.gain(b.0, b.1, false) }
+        let armor = it.armor.to_i32()
+        let more = small(cell(r, "ArmorDamageModifier"))
+        let grown = false
+        let edge = (0u32, false)
+        if scale is .Some(p) {
+            if mask & 0x8000 != 0 { g.spell += p[16].to_i32() }
+            let a = grown_armor(p, mask)
+            if a > 0 { armor = a.to_i32(); grown = true }
+            edge = grown_harm(p, mask)
+        }
+        if !grown && armor > 0 && more != 0 && scale.is_none() { armor -= more }
+        // Only real armor is raised by what raises armor.
+        if it.class == 4 && (it.subclass >= 1 && it.subclass <= 4 || it.subclass == 6) { g.armor += armor } else { g.armor_added += armor }
+        if more > 0 { g.armor_added += more }
+        g.block += it.block.to_i32()
+        for x in [("holy_res", 1u64), ("fire_res", 2), ("nature_res", 3), ("frost_res", 4), ("shadow_res", 5), ("arcane_res", 6)] { g.resist[x.1] += small(cell(r, x.0)) }
+        let second = (0.0f32, 0.0f32)
+        if it.class == 2 { second = (fraction(r, "dmg_min2"), fraction(r, "dmg_max2")) }
+        if ch.class == 11 { g.feral += feral_of(it, second, edge.0) }
+        let hand: u64 = if h.slot >= 15 && h.slot <= 17 && it.class == 2 { (h.slot - 15).to_u64() } else { 3 }
+        if hand < 3 {
+            let a = Arm { there: true, min: it.min, max: it.max, min_too: second.0, max_too: second.1, ms: it.delay, subclass: it.subclass, slot: it.slot, plus: 0.0 }
+            if edge.0 > 0 {
+                let mean = edge.0.to_f32() * it.delay.to_f32() / 1000.0
+                let part = if edge.1 { 0.2f32 } else { 0.3 }
+                a.min = (1.0 - part) * mean; a.max = (1.0 + part) * mean
+            }
+            g.arms[hand] = a
+        }
+        if h.works.is_empty() && h.random == 0 { continue }
+        for w in h.at_work(c) {
+            let .Some(e) = c.trades.works.lookup(w.1) else { continue }
+            // More harm comes from an enchantment whatever it asks.
+            if hand < 3 { for b in e.boons { if b.kind == 2 { g.arms[hand].plus += b.amount.to_f32() } else if b.kind == 6 && ch.class == 7 { g.arms[hand].plus += b.amount.to_f32() * it.delay.to_f32() / 1000.0 } } }
+            if !ch.may_work(h, w.0, e, r, c, mut colors) { continue }
+            for b in e.boons {
+                let n = small((if b.amount == 0 { w.2 } else { b.amount }).to_i64())
+                if b.kind == 4 { if b.with == 0 { g.armor_added += n } else if b.with < 7 { g.resist_added[b.with.to_u64()] += n } } else if b.kind == 5 { g.gain(b.with, n, true) }
+            }
+        }
+    }
+    if g.arms[2].there { g.dart = ch.dart(g.arms[2].subclass, c) }
+    g
+}
+
+/// Whether what was put on an item does anything for its wearer; `r` is the item's row.
+priv fn Character.may_work(ch: Character, h: Held, at: u32, e: content.Working, r: content.Rows, c: content.Content, mut colors: Option<[u32; 4]>) -> bool {
+    if e.level > ch.level || e.skill.0 != 0 && ch.skill_of(e.skill.0) < e.skill.1 { return false }
+    if e.asks != 0 && !gems_suit(e.asks, ch, c, mut colors) { return false }
+    // A gem where the item has no socket of its own needs the added one.
+    if at >= WORK_GEMS && at < WORK_BONUS && cell(r, "socketColor_${at - WORK_GEMS + 1}") == 0 {
+        let .Some(s) = c.trades.works.lookup(h.bears(WORK_SOCKET)) else { return false }
+        return s.skill.0 == 0 || ch.skill_of(s.skill.0) >= s.skill.1
+    }
+    true
+}
+
+/// Whether the gems worn are what one of them asks for. They are counted once, into `colors`.
+priv fn gems_suit(asks: u32, ch: Character, c: content.Content, mut colors: Option<[u32; 4]>) -> bool {
+    let .Some(g) = c.trades.gem_asks.lookup(asks) else { return true }
+    if colors.is_none() { colors = .Some(ch.gem_colors(c)) }
+    let n = colors ?? [0u32; 4]
+    for i in 0..5u64 {
+        if g.color[i] == 0 || g.color[i] > 4 { continue }
+        let have = n[(g.color[i] - 1).to_u64()]
+        let want = if g.other[i] > 0 && g.other[i] < 5 { n[(g.other[i] - 1).to_u64()] } else { g.count[i] }
+        let good = match g.how[i] { 2 => have < want, 3 => have > want, 5 => have >= want, _ => true }
+        if !good { return false }
+    }
+    true
+}
+/// How many gems of each color are worn: meta, red, yellow, blue. One of two colors counts for both.
+priv fn Character.gem_colors(ch: Character, c: content.Content) -> [u32; 4] {
+    let n: [u32; 4] = [0u32; 4]
+    for h in ch.items {
+        if h.slot > 18 || ch.is_broken(h, c) { continue }
+        for w in h.works {
+            if w.at < WORK_GEMS || w.at > WORK_SOCKET || w.at == WORK_BONUS { continue }
+            let m = gem_color(w.id, c)
+            for k in 0..4u64 { if m >> k.to_u32() & 1 != 0 { n[k] += 1 } }
+        }
+    }
+    n
+}
+
+/// What an arrow or a bullet adds a second. Without a choice made, the better of what is carried counts.
+priv fn Character.dart(ch: Character, shooter: u8, c: content.Content) -> f32 {
+    let want: u8 = match shooter { 2 | 18 => 2, 3 => 3, _ => return 0.0 }
+    if ch.ammo != 0 { return if c.items.lookup(ch.ammo) is .Some(it) && it.class == 6 && it.subclass == want { (it.min + it.max) / 2.0 } else { 0.0 } }
+    let best = 0.0f32
+    for h in ch.items { if h.slot > 18 && !is_banked(h.slot) && c.items.lookup(h.entry) is .Some(it) && it.class == 6 && it.subclass == want { best = std.num.max(best, (it.min + it.max) / 2.0) } }
+    best
+}
+
+/// The numbers a character's level, race, class, gear and auras give.
+@derive(Copy)
+pub struct Stats {
+    pub base: content.ClassLevel
+    pub stats: [u32; 5]
+    /// What was added to and taken from each, green and red on the sheet.
+    pub up: [f32; 5], pub down: [f32; 5]
+    pub health: u32
+    pub mana: u32
+    pub power: u32
+    /// How much of it there can be, but for mana.
+    pub most: u32
+    pub armor: u32
+    /// What a shield stops of one blow.
+    pub block: u32
+    pub attack: u32
+    pub ranged: u32
+    /// Attack power as the client has it, near and far: from level and stats, what is added, and how much more all of it is.
+    pub power_parts: [(i32, i32, f32); 2]
+    pub min: f32
+    pub max: f32
+    pub swing_ms: u32
+    /// The weapon in the other hand; no speed for none.
+    pub off_min: f32
+    pub off_max: f32
+    pub off_ms: u32
+    pub ranged_min: f32
+    pub ranged_max: f32
+    pub ranged_ms: u32
+    /// Spell power that gear gives, and by school what gear for harm, stats and attack power add to it.
+    pub spell_power: u32
+    pub spell_more: [i32; 7]
+    pub heal_more: i32
+    pub resist: [u32; 7]
+    /// Combat ratings in the client's order.
+    pub ratings: [u32; 25]
+    /// Mana and health that gear brings back every five seconds.
+    pub refresh: (u32, u32)
+    /// Resistance that its spells overlook.
+    pub pierce: i32
+    /// Skill with the weapon in each hand and the one that shoots, and at defending.
+    pub skills: [u32; 3]
+    pub defense: u32
+    /// Chances in percent. The first three are what the sheet shows; what counts in a fight grows slower the more there is.
+    pub dodge: f32, pub parry: f32, pub block_chance: f32
+    pub real_dodge: f32, pub real_parry: f32
+    /// How much more often than by skill alone blows miss, from defense.
+    pub elusive: f32
+    /// By hand, and the one that shoots.
+    pub crit: [f32; 3]
+    /// With spells of every school, before auras for some.
+    pub spell_crit: f32
+    /// Near, far, and with spells.
+    pub hit: [f32; 3]
+    pub expertise: [f32; 2]
+    /// How long a cast takes against normal.
+    pub cast_time: f32
+    /// Armor overlooked, in percent, from rating.
+    pub armor_pen: f32
+    /// Fewer critical strikes taken near, far and from spells, in percent, from resilience.
+    pub resilience: [f32; 3]
+}
+
+/// Full mana or energy; rage and runic power begin empty.
+pub fn Stats.full_power(s: Stats) -> u32 { match s.power { 0 => s.mana, 3 => s.most, _ => 0 } }
+pub fn Stats.max_power(s: Stats) -> u32 { if s.power == 0 { s.mana } else { s.most } }
+
+priv fn over_twenty(v: u32, each: u32) -> u32 { if v < 20 { v } else { 20 + (v - 20) * each } }
+priv fn floored(v: i64) -> u32 { if v < 0 { 0 } else { v.to_u32() } }
+
+/// Whether an aura that asks for a weapon has it in that hand.
+priv fn Aura.suits(x: Aura, w: Arm) -> bool {
+    if x.item_class == -1 { return true }
+    if !w.there || x.item_class != 2 || x.item_subclasses != 0 && x.item_subclasses >> w.subclass.to_u32() & 1 == 0 { return false }
+    x.item_slots == 0 || w.slot == 13 && x.item_slots & 0x60_0000 != 0 || x.item_slots >> w.slot.to_u32() & 1 != 0
+}
+
+/// By class: how slowly more dodging, parrying and evading pays, and what dodging and parrying never reach.
+priv const SLOWS: [f32; 12] = [0.0, 0.9560, 0.9560, 0.9880, 0.9880, 0.9830, 0.9560, 0.9880, 0.9830, 0.9830, 0.0, 0.9720]
+priv const DODGE_CAP: [f32; 12] = [0.0, 88.129021, 88.129021, 145.560408, 145.560408, 150.375940, 88.129021, 145.560408, 150.375940, 150.375940, 0.0, 116.890707]
+priv const PARRY_CAP: [f32; 12] = [0.0, 47.003525, 47.003525, 145.560408, 145.560408, 0.0, 47.003525, 145.560408, 0.0, 0.0, 0.0, 0.0]
+priv const MISS_CAP: f32 = 16.0
+/// What a part that pays less the more there is comes to.
+priv fn slowed(v: f32, cap: f32, k: f32) -> f32 { let d = v + cap * k; if d == 0.0 { 0.0 } else { v * cap / d } }
+/// By class: dodge without agility, and how much of the crit from agility also dodges.
+priv const DODGE: [(f32, f32); 12] = [(0.0, 0.0), (0.036640, 0.739130), (0.034943, 0.869565), (-0.040873, 0.965217), (0.020957, 1.739130), (0.034178, 0.869565)
+    (0.036640, 0.739130), (0.021080, 1.391304), (0.036587, 0.869565), (0.024211, 0.843478), (0.0, 0.0), (0.056097, 1.739130)]
+
+/// Attack power from level and stats alone; `form` is a druid's shape and `fierce` what its talents and weapon add.
+priv fn own_power(class: u32, form: u32, l: f32, str_: f32, agi: f32, fierce: f32) -> f32 {
+    match class {
+        1 | 2 | 6 => l * 3.0 + str_ * 2.0 - 20.0
+        3 | 4 | 7 => l * 2.0 + str_ + agi - 20.0
+        11 => str_ * 2.0 - 20.0 + if form == 1 { agi + fierce } else if form == 5 || form == 8 || form == 31 { fierce } else { 0.0 }
+        _ => str_ - 10.0
+    }
+}
+
+/// Everything about a character at once, from `g`, which has to be what it wears.
+pub fn reckoned(ch: Character, c: content.Content, g: Gear, a: Auras) -> Stats {
+    let b = c.class_levels.lookup(content.pair(ch.class, ch.level)) ?? content.ClassLevel { health: 1, mana: 0, stats: [0u32; 5] }
+    let race = c.race_stats.lookup(ch.race) ?? [0i32; 5]
+    let form = if a.has(content.AURA_MOD_SHAPESHIFT) { a.control().form } else { 0 }
+    let feral = form == 1 || form == 5 || form == 8 || form == GHOST_WOLF
+    let l = ch.level.to_f32()
+    let cv = c.curves
+
+    let v: [u32; 5] = [0u32; 5]
+    let up: [f32; 5] = [0.0f32; 5]
+    let down: [f32; 5] = [0.0f32; 5]
+    let agile = 0.0f32
+    for i in 0..5u64 {
+        let k = i.to_i32()
+        let born = floored(b.stats[i].to_i64() + race[i].to_i64()).to_f32()
+        v[i] = whole(a.stat(i.to_u32(), born + g.own[i].to_f32(), g.added[i].to_f32()))
+        if i == 1 { agile = born * a.product(content.AURA_MOD_PERCENT_STAT) { _, p => p.misc == 1 || p.misc == -1 } }
+        let times = a.product(content.AURA_MOD_PERCENT_STAT) { _, p => p.misc == k || p.misc == -1 } * a.product(content.AURA_MOD_TOTAL_STAT_PERCENTAGE) { _, p => p.misc == k || p.misc == -1 }
+        up[i] = (std.num.max(g.own[i], 0) + a.sum(content.AURA_MOD_STAT) { _, p => (p.misc < 0 || p.misc == k) && p.amount > 0 }).to_f32() * times
+        down[i] = (std.num.min(g.own[i], 0) + a.sum(content.AURA_MOD_STAT) { _, p => (p.misc < 0 || p.misc == k) && p.amount < 0 }).to_f32() * times
+    }
+    let str_ = v[0].to_f32()
+    let agi = v[1].to_f32()
+
+    let armor = floored(a.resistance(1, g.armor.to_f32(), agi * 2.0 + (g.armor_added + g.resist_added[0] + a.total_in(AURA_BASE_RESISTANCE, 1)).to_f32() + a.of_stats(AURA_RESISTANCE_OF_STAT, 1, v, false)).to_i64())
+    let resist: [u32; 7] = [0u32; 7]
+    // The schools an aura of the one kind names are one place off here, as they are in AzerothCore.
+    for i in 1..7u64 { let s = 1u32 << i.to_u32(); resist[i] = floored(a.resistance(s, g.resist[i].to_f32(), (g.resist_added[i] + a.total_in(AURA_BASE_RESISTANCE, s)).to_f32() + a.of_stats(AURA_RESISTANCE_OF_STAT, s >> 1, v, true)).to_i64()) }
+
+    let ratings: [u32; 25] = [0u32; 25]
+    let worth: [f32; 25] = [0.0f32; 25]
+    let more = a.has(AURA_RATING) || a.has(AURA_RATING_OF_STAT)
+    for k in 0..25u64 {
+        let n = g.ratings[k]
+        if more { let bit = 1u32 << k.to_u32(); n += a.total_in(AURA_RATING, bit) + a.of_stats(AURA_RATING_OF_STAT, bit, v, true).to_i32() }
+        if n > 0 { ratings[k] = n.to_u32(); worth[k] = cv.rating(ch.class, ch.level, k, ratings[k]) }
+    }
+
+    // Attack power.
+    let fierce = 0.0f32
+    if ch.class == 11 && (feral || form == 31) {
+        fierce = g.feral.to_f32()
+        if feral && a.has(content.AURA_DUMMY) {
+            for x in a.list { if x.first == PREDATORY_STRIKES { fierce += l * x.parts[0].amount.to_f32() / 100.0 + g.claw.to_f32() * x.parts[1].amount.to_f32() / 100.0 } }
+        }
+    }
+    let near = own_power(ch.class, form, l, str_, agi, fierce).to_i32()
+    let near_more = (g.attack + a.total(content.AURA_MOD_ATTACK_POWER)).to_f32() + a.of_stats(AURA_POWER_OF_STAT, 0, v, false) + a.of_armor(armor).to_f32()
+    let near_times = a.times(AURA_POWER_PERCENT)
+    let wand = ch.class == 5 || ch.class == 8 || ch.class == 9
+    let far = match ch.class { 3 => l * 2.0 + agi - 10.0, 1 | 4 => l + agi - 10.0, 11 if form == 1 || form == 5 || form == 8 => 0.0, _ => agi - 10.0 }.to_i32()
+    let far_more = g.ranged.to_f32() + if wand { 0.0 } else { a.total(AURA_RANGED_POWER).to_f32() + a.of_stats(AURA_RANGED_POWER_OF_STAT, 0, v, false) }
+    let far_times = if wand { 1.0f32 } else { a.times(AURA_RANGED_POWER_PERCENT) }
+    let attack = std.num.max(near + near_more.to_i32(), 0).to_f32() * near_times
+    let ranged = std.num.max(far + far_more.to_i32(), 0).to_f32() * far_times
+
+    // The three weapons. Claws and teeth have a pace and an edge of their own.
+    let held = [(a.has(content.AURA_MOD_DISARM), 1.0f32, 2.0f32), (a.has(AURA_DISARM_LEFT), 0.0, 0.0), (a.has(AURA_DISARM_SHOT), 0.0, 0.0)]
+    let claws = if form != 0 && c.spells.forms.lookup(form) is .Some(f) { f.attack_ms } else { 0 }
+    let slow = a.pace(AURA_SLOW)
+    let quick = a.swing_time(false) * slow * 100.0 / (100.0 + worth[MELEE_HASTE])
+    // What speeds up attacks by that name leaves the other hand alone.
+    let quick_left = quick / a.pace(content.AURA_MOD_ATTACKSPEED)
+    let quick_far = a.swing_time(true) * slow * a.pace(AURA_QUIVER) * 100.0 / (100.0 + worth[RANGED_HASTE])
+    let hits: [(f32, f32, u32); 3] = [(0.0f32, 0.0f32, 0u32); 3]
+    let skills: [u32; 3] = [0u32; 3]
+    let crit: [f32; 3] = [0.0f32; 3]
+    let all_crit = 100.0 * (cv.crit_start(ch.class) + agi * cv.crit_ratio(ch.class, ch.level)) + a.total(content.AURA_MOD_CRIT_PCT).to_f32()
+    let top = ch.level * 5
+    for i in 0..3u64 {
+        let w = g.arms[i]
+        // In a feral shape no weapon counts, nor one that can't be used, and none fits what asks for one.
+        let grip = if feral || held[i].0 { Arm.none() } else { w }
+        skills[i] = if i > 0 && !grip.there { 0 } else if feral { top } else {
+            ch.skilled(if grip.there { weapon_skill(w.subclass) } else { 162 }, a) + worth[0].to_u32() + worth[20 + i].to_u32()
+        }
+        crit[i] = std.num.max(all_crit + worth[if i == 2 { 9u64 } else { 8 }] + a.sum(AURA_WEAPON_CRIT) { x, _ => x.suits(grip) }.to_f32() + (skills[i].to_f32() - top.to_f32()) * 0.04, 0.0)
+        if i == 1 && !grip.there { continue }
+        let ms: u32 = if claws > 0 { if i == 2 { 2000 } else { claws } } else if feral || held[i].0 || !w.there || w.ms == 0 { 2000 } else { w.ms }
+        let pace = ms.to_f32() / 1000.0
+        let power = if i == 2 { ranged } else { attack }
+        let lo = if i == 0 { 1.0f32 } else { 0.0 }
+        let hi = if i == 0 { 2.0f32 } else { 0.0 }
+        if w.there { if w.min > 0.0 { lo = w.min }; if w.max > 0.0 { hi = w.max } }
+        if claws > 0 { let edge = std.num.min(ch.level, 60).to_f32(); lo = edge * 0.85 * pace; hi = edge * 1.25 * pace } else if held[i].0 {
+            lo = held[i].1; hi = held[i].2
+            if i > 0 { hits[i] = (0.0, 0.0, std.num.max((ms.to_f32() * quick_far).to_u32(), 100)); continue }
+        } else if i == 2 { lo += g.dart * pace; hi += g.dart * pace }
+        let plus = a.sum(content.AURA_MOD_DAMAGE_DONE) { x, p => p.misc.to_u32() & 1 != 0 && x.suits(grip) }.to_f32() + grip.plus
+        let times = a.product(content.AURA_MOD_DAMAGE_PERCENT_DONE) { x, p => p.misc.to_u32() & 1 != 0 && x.suits(grip) }
+        if i == 1 { times *= 0.5 * a.product(AURA_OFF_HAND_PERCENT) { x, _ => x.suits(grip) } }
+        let bonus = power / 14.0 * pace
+        lo = (lo + bonus + plus) * times
+        hi = (hi + bonus + plus) * times
+        // Beyond all reason is none.
+        if lo < 0.0 || lo > 1000000000.0 { lo = 0.0 }
+        if hi < 0.0 || hi > 1000000000.0 { hi = 0.0 }
+        lo = std.num.min(lo, hi)
+        if !feral && !held[i].0 && w.there { lo += w.min_too; hi += w.max_too }
+        hits[i] = (lo, hi, std.num.max((ms.to_f32() * if i == 2 { quick_far } else if i == 1 { quick_left } else { quick }).to_u32(), 100))
+    }
+
+    // Keeping clear of blows.
+    let class = ch.class.to_u64()
+    let own_defense = ch.skilled(DEFENSE, a)
+    let defense = own_defense + worth[1].to_u32()
+    let guard = (own_defense.to_f32() - top.to_f32()) * 0.04
+    let guard_more = std.f32.floor(worth[1]) * 0.04
+    let k = SLOWS[class]
+    let d = DODGE[class]
+    let ratio = cv.crit_ratio(ch.class, ch.level) * d.1 * 100.0
+    let dodge_own = 100.0 * d.0 + agile * ratio + guard + a.total(content.AURA_MOD_DODGE_PERCENT).to_f32()
+    let dodge_more = (agi - agile) * ratio + guard_more + worth[2]
+    let parry_own = 5.0 + guard + a.total(AURA_PARRY).to_f32()
+    let parry_more = worth[3] + guard_more
+    // Something that makes one parry better teaches it, too.
+    let parries = (ch.spells.contains(3127) || a.has(AURA_PARRY)) && PARRY_CAP[class] > 0.0
+    let blocks = ch.spells.contains(107)
+
+    // Spells.
+    let spell_more: [i32; 7] = [0i32; 7]
+    if g.harm != 0 || a.has(AURA_SPELL_OF_STAT) || a.has(AURA_SPELL_OF_POWER) {
+        for i in 1..7u64 { let s = 1u32 << i.to_u32(); spell_more[i] = g.harm + a.of_stats(AURA_SPELL_OF_STAT, s, v, true).to_i32() + (attack * a.total_in(AURA_SPELL_OF_POWER, s).to_f32() / 100.0).to_i32() }
+    }
+    let heal_more = g.heal + a.of_stats(AURA_HEAL_OF_STAT, 0, v, true).to_i32() + (attack * a.total_in(AURA_HEAL_OF_POWER, 127).to_f32() / 100.0).to_i32()
+    let touch = a.total(content.AURA_MOD_HIT_CHANCE).to_f32()
+    let sharp = worth[23]
+    let expertise = [std.num.max(sharp + a.sum(content.AURA_MOD_EXPERTISE) { x, _ => x.suits(if feral || held[0].0 { Arm.none() } else { g.arms[0] }) }.to_f32(), 0.0), std.num.max(sharp + a.sum(content.AURA_MOD_EXPERTISE) { x, _ => x.suits(if feral || held[1].0 { Arm.none() } else { g.arms[1] }) }.to_f32(), 0.0)]
+
+    let power = c.powers.lookup(ch.class) ?? 0
+    let uses = if form != 0 { form_power(form, power) } else { power }
+    let most: i32 = match uses { 1 | 6 => 1000, 3 => 100, _ => 0 }
+    let health = (b.health.to_i32() + g.health).to_f32() * a.times(AURA_BASE_HEALTH_PERCENT) + (a.total(AURA_MORE_HEALTH) + a.total(AURA_MORE_HEALTH_TOO) + a.total(AURA_MORE_HEALTH_THREE)).to_f32() + over_twenty(v[2], 10).to_f32()
+    let mana = if b.mana > 0 { whole(((b.mana.to_i32() + g.mana + a.total_of(AURA_MORE_ENERGY, 0)).to_f32() + over_twenty(v[3], 15).to_f32()) * a.product(AURA_ENERGY_PERCENT) { _, p => p.misc == 0 }) } else { 0 }
+    let shield = ((g.block + a.total(AURA_BLOCK_VALUE)).to_f32() + str_ * 0.5 - 10.0) * (1.0 + a.total(AURA_BLOCK_VALUE_PERCENT).to_f32() / 100.0)
+    Stats {
+        base: b, stats: v, up: up, down: down, health: std.num.max(whole(health * a.times(AURA_MORE_HEALTH_PERCENT)), 1), mana: mana, power: uses
+        most: whole((most + a.total_of(AURA_MORE_ENERGY, uses.to_i32())).to_f32() * a.product(AURA_ENERGY_PERCENT) { _, p => p.misc == uses.to_i32() }), armor: armor, block: whole(shield)
+        attack: whole(attack), ranged: whole(ranged), power_parts: [(near, near_more.to_i32(), near_times - 1.0), (far, far_more.to_i32(), far_times - 1.0)]
+        min: hits[0].0, max: hits[0].1, swing_ms: hits[0].2, off_min: hits[1].0, off_max: hits[1].1, off_ms: hits[1].2, ranged_min: hits[2].0, ranged_max: hits[2].1, ranged_ms: hits[2].2
+        spell_power: floored(g.spell.to_i64()), spell_more: spell_more, heal_more: heal_more, resist: resist, ratings: ratings, refresh: (floored(g.refresh.0.to_i64()), floored(g.refresh.1.to_i64())), pierce: g.pierce
+        skills: skills, defense: defense
+        dodge: std.num.max(dodge_own + dodge_more, 0.0), real_dodge: std.num.max(dodge_own + slowed(dodge_more, DODGE_CAP[class], k), 0.0)
+        parry: if parries { std.num.max(parry_own + parry_more, 0.0) } else { 0.0 }, real_parry: if parries { std.num.max(parry_own + slowed(parry_more, PARRY_CAP[class], k), 0.0) } else { 0.0 }
+        block_chance: if blocks { std.num.max(5.0 + (defense.to_f32() - top.to_f32()) * 0.04 + a.total(AURA_BLOCK).to_f32() + worth[4], 0.0) } else { 0.0 }, elusive: guard + slowed(guard_more, MISS_CAP, k)
+        crit: crit, spell_crit: c.spells.crit_chance(ch.class, ch.level, v[3]) + worth[10], hit: [touch + worth[5], touch + worth[6], a.total(content.AURA_MOD_SPELL_HIT_CHANCE).to_f32() + worth[7]], expertise: expertise
+        cast_time: a.cast_time() * slow * 100.0 / (100.0 + worth[19]), armor_pen: worth[24], resilience: [worth[14], worth[15], worth[16]]
+    }
+}
+
+/// As `reckoned`, for one whose gear wasn't added up yet.
+pub fn stats(ch: Character, c: content.Content, a: Auras) -> Stats { reckoned(ch, c, gear_of(ch, c), a) }
+
+/// A skill with what auras add to it.
+priv fn Character.skilled(ch: Character, id: u32, a: Auras) -> u32 {
+    let n = ch.skill_of(id)
+    if n == 0 || !a.has(AURA_SKILL) && !a.has(AURA_SKILL_TALENT) { return n }
+    floored(n.to_i64() + a.total_of(AURA_SKILL, id.to_i32()).to_i64() + a.total_of(AURA_SKILL_TALENT, id.to_i32()).to_i64())
+}
+
+pub const MELEE_HASTE: u64 = 17
+pub const RANGED_HASTE: u64 = 18
+priv const GHOST_WOLF: u32 = 16
+priv const PREDATORY_STRIKES: u32 = 16972
+priv const DEFENSE: u32 = 95
+
+/// A bear has rage and a cat energy.
+priv fn form_power(form: u32, own: u32) -> u32 { match form { 1 | 7 => 3, 5 | 8 => 1, _ => own } }
+
+pub const AURA_MORE_HEALTH: u32 = 34
+/// Blood Pact and Commanding Shout.
+pub const AURA_MORE_HEALTH_TOO: u32 = 230
+priv const AURA_MORE_HEALTH_THREE: u32 = 250
+priv const AURA_BASE_HEALTH_PERCENT: u32 = 282
+pub const AURA_MORE_HEALTH_PERCENT: u32 = 133
+priv const AURA_MORE_ENERGY: u32 = 35
+priv const AURA_ENERGY_PERCENT: u32 = 132
+priv const AURA_WEAPON_CRIT: u32 = 52
+priv const AURA_RANGED_POWER: u32 = 124
+priv const AURA_POWER_PERCENT: u32 = 166
+priv const AURA_RANGED_POWER_PERCENT: u32 = 167
+priv const AURA_POWER_OF_STAT: u32 = 268
+priv const AURA_RANGED_POWER_OF_STAT: u32 = 212
+priv const AURA_OFF_HAND_PERCENT: u32 = 122
+priv const AURA_BLOCK_VALUE: u32 = 158
+priv const AURA_BLOCK_VALUE_PERCENT: u32 = 150
+priv const AURA_RATING: u32 = 189
+priv const AURA_RATING_OF_STAT: u32 = 220
+priv const AURA_BASE_RESISTANCE: u32 = 83
+priv const AURA_RESISTANCE_OF_STAT: u32 = 182
+priv const AURA_SPELL_OF_STAT: u32 = 174
+priv const AURA_HEAL_OF_STAT: u32 = 175
+priv const AURA_SPELL_OF_POWER: u32 = 237
+priv const AURA_HEAL_OF_POWER: u32 = 238
+/// Everything one does takes longer, as `MELEE_SLOW` has it.
+priv const AURA_SLOW: u32 = 252
+/// What a quiver adds to the speed of shots.
+priv const AURA_QUIVER: u32 = 141
+priv const AURA_DISARM_LEFT: u32 = 254
+priv const AURA_DISARM_SHOT: u32 = 278
+priv const AURA_PARRY: u32 = 47
+priv const AURA_BLOCK: u32 = 51
