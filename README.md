@@ -22,7 +22,7 @@ tools/play                     # in another terminal: opens the game
 tools/play agent claude 17990  # an account without a window, for an agent to play through that port
 ```
 
-The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, and `LEYLINE_SEASONS=0` turns holidays off. The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
+The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, and `LEYLINE_SEASONS=0` turns holidays off. The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
 ## Mods
 
@@ -47,7 +47,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 
 ## What it can't do yet
 
-Many class spells and talents above level 20, a stable and talents for hunters' pets, glyphs, mounts, achievements, honor, battlegrounds and arenas, vehicles, the dungeon finder, guild banks and charters, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
+Many class spells and talents above level 20, a stable and talents for hunters' pets, glyphs, mounts, achievements, Alterac Valley, Strand of the Ancients and Isle of Conquest, vehicles, the dungeon finder, guild banks and charters, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
 
 ## Working on it
 

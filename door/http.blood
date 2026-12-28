@@ -1,0 +1,113 @@
+/// The little of HTTP/1.1 and of WebSocket (RFC 6455) that the door speaks: small JSON requests on
+/// connections that stay open, and one stream of events out.
+namespace door
+
+priv const HEAD_MOST: u64 = 8192
+priv const BODY_MOST: u64 = 65536
+/// A frame from a listener above this many bytes ends its connection; none has anything to say.
+priv const FRAME_MOST: u64 = 4096
+
+pub struct Request { pub method: str, pub path: str, pub query: str, pub bearer: str, pub upgrade: str, pub body: Vec<u8>, pub stay: bool }
+pub enum Heard { Wait, Bad { status: u64, why: str }, Got { it: Request } }
+
+/// One header, by its name in small letters.
+priv fn header(lines: [str], name: str) -> str {
+    for l in lines {
+        let at = l.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(l[0..at].clone(), name) { return l[at + 1..l.len()].trim().clone() }
+    }
+    ""
+}
+
+/// Takes the next whole request off the front of what came.
+pub fn request(mut inbox: std.bytes.Bytes) -> Heard {
+    let head = inbox.len()
+    for i in 0..std.num.min(inbox.len(), HEAD_MOST + 4) { if inbox.byte(i) == 13 && i + 3 < inbox.len() && inbox.byte(i + 1) == 10 && inbox.byte(i + 2) == 13 && inbox.byte(i + 3) == 10 { head = i; break } }
+    if head > HEAD_MOST || head == inbox.len() && head >= HEAD_MOST { return .Bad { status: 431, why: "header_too_large" } }
+    if head == inbox.len() { return .Wait }
+    let text = std.bytes.Bytes.from_vec(inbox.view_range(0, head).to_vec()).into_str_lossy()
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return .Bad { status: 400, why: "bad_request" } }
+    if !header(lines, "transfer-encoding").is_empty() { return .Bad { status: 400, why: "bad_request" } }
+    let size: u64 = 0
+    let length = header(lines, "content-length")
+    if !length.is_empty() {
+        let n: Option<u64> = try std.num.parse_u64(length)
+        let .Some(v) = n else { return .Bad { status: 400, why: "bad_request" } }
+        size = v
+    }
+    if size > BODY_MOST { return .Bad { status: 413, why: "body_too_large" } }
+    if inbox.len() < head + 4 + size { return .Wait }
+    let body = inbox.view_range(head + 4, head + 4 + size).to_vec()
+    inbox.consume(head + 4 + size)
+    let target = first[1].clone()
+    let cut: Option<u64> = try target.find("?")
+    let bearer = header(lines, "authorization")
+    bearer = if bearer.starts_with("Bearer ") || bearer.starts_with("bearer ") { bearer[7..bearer.len()].trim().clone() } else { "" }
+    let upgrade = if std.text.eq_ignore_ascii_case(header(lines, "upgrade"), "websocket") { header(lines, "sec-websocket-key") } else { "" }
+    .Got { it: Request {
+        method: first[0].clone(), path: if cut is .Some(q) { target[0..q].clone() } else { target.clone() }, query: if cut is .Some(q) { target[q + 1..target.len()].clone() } else { "" }
+        bearer: bearer, upgrade: upgrade, body: move body, stay: !std.text.eq_ignore_ascii_case(header(lines, "connection"), "close")
+    } }
+}
+
+/// The value of one name in a query, or nothing.
+pub fn asked(query: str, name: str) -> str {
+    for part in query.split("&") {
+        let at = part.find("=") ?? continue
+        if part[0..at] == name {
+            let v: Option<Vec<u8>> = try std.enc.percent_decode_bytes(std.bytes.of_str(part[at + 1..part.len()]))
+            return if v is .Some(b) { std.bytes.Bytes.from_vec(b).into_str_lossy() } else { "" }
+        }
+    }
+    ""
+}
+
+priv fn reason(status: u64) -> str {
+    match status { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 410 => "Gone", 413 => "Content Too Large", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 502 => "Bad Gateway", _ => "Error" }
+}
+
+pub fn answer(status: u64, body: [u8], stay: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(160 + body.len())
+    b.push_str("HTTP/1.1 "); b.push_u64(status); b.push_str(" "); b.push_str(reason(status))
+    b.push_str("\r\nContent-Type: application/json\r\nContent-Length: "); b.push_u64(body.len())
+    b.push_str(if stay { "\r\nConnection: keep-alive\r\n\r\n" } else { "\r\nConnection: close\r\n\r\n" })
+    b.push_bytes(body)
+    b
+}
+
+pub fn handshake(key: str) -> std.bytes.Bytes {
+    let sum = std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+    let b = std.bytes.Bytes.with_capacity(160)
+    b.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    b.push_str(std.enc.base64_str(sum, .Standard)); b.push_str("\r\n\r\n")
+    b
+}
+
+/// A whole frame to a listener; `kind` 1 is text, 8 the end, 10 an answer to a ping.
+pub fn frame(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(10 + body.len())
+    b.push_byte(0x80 | kind)
+    if body.len() < 126 { b.push_byte(body.len().to_u8()) } else if body.len() < 65536 { b.push_byte(126); b.push_u16_be(body.len().to_u16()) } else { b.push_byte(127); b.push_u64_be(body.len()) }
+    b.push_bytes(body)
+    b
+}
+
+pub enum Said { Wait, End, Ping { body: Vec<u8> }, Nothing }
+
+/// Takes one frame from a listener.
+pub fn said(mut inbox: std.bytes.Bytes) -> Said {
+    if inbox.len() < 2 { return .Wait }
+    let kind = inbox.byte(0) & 15
+    if inbox.byte(1) & 0x80 == 0 { return .End }
+    let n = (inbox.byte(1) & 127).to_u64()
+    let at: u64 = 2
+    if n == 126 { if inbox.len() < 4 { return .Wait }; n = inbox.byte(2).to_u64() << 8 | inbox.byte(3).to_u64(); at = 4 }
+    if n == 127 || n > FRAME_MOST { return .End }
+    if inbox.len() < at + 4 + n { return .Wait }
+    let body: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { body.push(inbox.byte(at + 4 + i) ^ inbox.byte(at + i % 4)) }
+    inbox.consume(at + 4 + n)
+    match kind { 8 => .End, 9 => if n > 125 { .End } else { .Ping { body: move body } }, _ => .Nothing }
+}

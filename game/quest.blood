@@ -25,6 +25,9 @@ pub struct Taken {
     pub ends_s: u32 = 0
 }
 
+@derive(Copy, std.Json)
+pub struct Feast { pub quest: u32, pub at_s: u64 }
+
 @derive(std.Json)
 pub struct QuestLog {
     pub taken: Vec<Taken> = []
@@ -34,6 +37,10 @@ pub struct QuestLog {
     pub today: Vec<u32> = []
     pub this_week: Vec<u32> = []
     pub this_month: Vec<u32> = []
+    /// The day, week and month those three are of.
+    pub counted: Vec<u32> = []
+    /// Done for this year's event: the quest and when, which is until the event begins again.
+    pub feasts: Vec<Feast> = []
 }
 
 pub const QUEST_LOG_SIZE: u32 = 25
@@ -59,6 +66,9 @@ pub struct Seeker {
     pub now_s: u32 = 0
     /// In a raid, where only quests made for raids get anywhere.
     pub raid: bool = false
+    /// The events that are on, and how far the server's clock is ahead of UTC.
+    pub seasons: Vec<u32> = []
+    pub zone_s: i64 = 0
 }
 
 pub fn seeker(c: Character, now_s: u32) -> Seeker {
@@ -87,7 +97,7 @@ priv fn in_mask(mask: u32, id: u32) -> bool { id > 0 && mask & (1 << (id - 1)) !
 pub fn QuestLog.find(l: QuestLog, id: u32) -> Option<u64> { l.taken.find_index { t => t.id == id } }
 pub fn QuestLog.at_slot(l: QuestLog, slot: u32) -> Option<u64> { l.taken.find_index { t => t.slot == slot } }
 /// Whether it was ever handed in, even if it can be done again.
-pub fn QuestLog.was_done(l: QuestLog, id: u32) -> bool { (try l.done.binary_search(id)).is_ok() }
+pub fn QuestLog.was_done(l: QuestLog, id: u32) -> bool { (try l.done.binary_search(id)).is_ok() || l.feasts.any { f => f.quest == id } }
 pub fn QuestLog.is_full(l: QuestLog) -> bool { l.taken.len() >= QUEST_LOG_SIZE.to_u64() }
 
 pub fn QuestLog.status(l: QuestLog, q: content.Quest) -> QuestStatus {
@@ -182,6 +192,7 @@ pub fn refusal(q: content.Quest, l: QuestLog, s: Seeker, all: content.Quests) ->
     if q.seconds != 0 { for t in l.taken { if t.ends_s != 0 { return .Some(REFUSED_TIMED) } } }
     if !chain_allows(q, l, all) { return .Some(REFUSED) }
     if too_soon(q, l) is .Some(why) { return .Some(why) }
+    if !has_turn(q, s, all) { return .Some(REFUSED) }
     if !meets(q.needs, s, l, all) { return .Some(REFUSED) }
     .None
 }
@@ -193,10 +204,33 @@ pub fn can_see(q: content.Quest, l: QuestLog, s: Seeker, all: content.Quests) ->
     if q.classes != 0 && !in_mask(q.classes, s.class) || q.races != 0 && !in_mask(q.races, s.race) { return false }
     if q.skill.0 != 0 && s.skill(q.skill.0) < q.skill.1 { return false }
     if !group_allows(q, l, all) || !standing_allows(q, s) || !after_allows(q, l, all) || !chain_allows(q, l, all) { return false }
-    too_soon(q, l).is_none() && s.level + 7 >= q.min_level
+    too_soon(q, l).is_none() && has_turn(q, s, all) && s.level + 7 >= q.min_level
 }
 
-/// Whether a list of conditions holds. Ones about auras, events, instances, achievements, what stands
+/// The number of a day, of the week it is in and of its month. They begin at six in the morning, weeks on Thursday.
+pub fn day_numbers(now_s: u64, zone_s: i64) -> Vec<u32> {
+    let day = std.num.max((now_s.to_i64() + zone_s - 6 * 3600) / 86400, 0)
+    let d = content.date_of(day)
+    [day.to_u32(), (day / 7).to_u32(), std.num.max(d.0 * 12 + d.1, 0).to_u32()]
+}
+
+/// Whether a quest that takes turns with others is on offer now. The same quests on the same day
+/// whatever happened before, so nothing about it needs keeping.
+priv fn has_turn(q: content.Quest, s: Seeker, all: content.Quests) -> bool {
+    let .Some(n) = all.rota_of.lookup(q.id) else { return true }
+    let r = all.rotas[n]
+    let t = day_numbers(s.now_s.to_u64(), s.zone_s)
+    let dice = engine.Rng.new((n + 1) * 1_000_003 + if q.is_weekly() { t[1] } else { t[0] }.to_u64())
+    let left = r.quests.clone()
+    for _k in 0..std.num.min(r.most.to_u64(), left.len()) {
+        let at = dice.next() % left.len()
+        if left[at] == q.id { return true }
+        let _ = try left.swap_remove(at)
+    }
+    false
+}
+
+/// Whether a list of conditions holds. Ones about auras, instances, achievements, what stands
 /// nearby and the creature itself count as not so, since none of those exist here yet.
 pub fn meets(needs: Vec<content.Need>, s: Seeker, l: QuestLog, all: content.Quests) -> bool {
     if needs.is_empty() { return true }
@@ -219,6 +253,7 @@ priv fn holds(n: content.Need, s: Seeker, l: QuestLog, all: content.Quests) -> b
         7 => s.skill(n.a) > 0 && s.skill(n.a) >= n.b
         8 => l.status_of(n.a, all) == .Done
         9 => l.status_of(n.a, all) == .Open
+        content.NEED_EVENT => s.seasons.contains(n.a)
         14 => l.status_of(n.a, all) == .None
         15 => in_mask(n.a, s.class)
         16 => in_mask(n.a, s.race)
@@ -577,14 +612,26 @@ pub fn quest_reward(q: content.Quest, choice: u32, l: QuestLog, s: Seeker, all: 
     r
 }
 
-/// Marks the quest as handed in and empties its slot.
-pub fn QuestLog.finish(mut l: QuestLog, q: content.Quest) {
+/// Marks the quest as handed in and empties its slot. `yearly` is when, for one that comes back with its event.
+pub fn QuestLog.finish(mut l: QuestLog, q: content.Quest, yearly: Option<u64> = .None) {
     let id = q.id
     l.taken.retain { t => t.id != id }
+    if yearly is .Some(at) { l.feasts.push(Feast { quest: id, at_s: at }); return }
     if !l.was_done(id) { l.done.push(id); l.done.sort() }
     if q.is_daily() || q.special & content.QUEST_FINDER != 0 { l.today.push(id) }
     else if q.is_weekly() { l.this_week.push(id) }
     else if q.is_monthly() { l.this_month.push(id) }
+}
+
+/// Forgets the quests of days, weeks and months gone by. True when that changed something.
+pub fn QuestLog.turn_page(mut l: QuestLog, now: Vec<u32>) -> bool {
+    if l.counted == now { return false }
+    if l.counted.len() != 3 { l.counted = [0u32, 0, 0] }
+    if l.counted[0] != now[0] { l.new_day() }
+    if l.counted[1] != now[1] { l.new_week() }
+    if l.counted[2] != now[2] { l.new_month() }
+    l.counted = now.clone()
+    true
 }
 
 pub fn QuestLog.new_day(mut l: QuestLog) { l.today.clear() }

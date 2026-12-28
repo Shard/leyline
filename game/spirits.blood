@@ -1,0 +1,407 @@
+/// Things and places that act: their scripts, traps, what a button sets off, and the steps of events.
+///
+/// Ported from AzerothCore's `SmartAI.cpp` (its parts for objects and area triggers), `SmartScript.cpp`,
+/// `GameObject.cpp` and `MapScripts.cpp` (GPL-2.0-or-later). Not ported: traps that players lay,
+/// destructible buildings, and the steps of events that no row uses.
+///
+/// Scripts of things run in the same interpreter as creatures' (`minds.blood`). For that a thing with a
+/// script has a spirit: an entry in `World.creatures` under the thing's own id, that is in no cell's
+/// list, so nobody sees or fights it, but that can think, call and cast. `World.soul` finds it.
+namespace game
+
+/// What a thing's state changed to, as event 70 has it: 1 ready, 2 working, 3 done.
+pub const STATE_CHANGED: u32 = 70
+pub const EVENT_BEGUN: u32 = 71
+pub const WALKED_IN: u32 = 46
+pub const WORKING: u32 = 2
+priv const TRAP: u32 = 6
+/// Places that act have ids of their own: the copy's number, then the trigger's.
+priv const PLACE_ID: u64 = 0xF1FE_0000_0000_0000
+/// A step that takes a thing away, besides those of the tables.
+priv const TAKE_AWAY: u32 = 1000
+priv const SMSG_THING_PLAYS: u16 = 0x0B3
+
+/// A step of an event on its way.
+@derive(Copy)
+pub struct Due { pub at_ms: u64, pub step: content.Deed, pub from: u64, pub to: u64, pub map: u32 }
+
+pub fn Creature.is_spirit(c: Creature) -> bool { c.kind == 0 }
+
+/// The creature with an id, or the spirit of the thing with it.
+pub fn World.soul(w: World, guid: u64) -> Option<u64> { let k = w.by_guid.lookup(guid); if k.is_some() { k } else { w.spirits.lookup(guid) } }
+
+// ---- Finding things
+
+/// The thing with an id, as it is on its map; whether it is there now is another question.
+pub fn World.thing_of(w: World, guid: u64, data: content.Content) -> Option<content.Thing> {
+    if guid >> 48 != THING_ID >> 48 { return .None }
+    if w.placed_at(guid) is .Some(n) { return .Some(w.placed[n].thing) }
+    let id = (guid & 0xFF_FFFF).to_u32()
+    let t: Option<content.Thing> = .None
+    if id & 0x80_0000 == 0 { if data.things.find(id) is .Some(n) { t = .Some(data.things.all[n]) } } else {
+        for c in w.copies {
+            if c.map >> 16 != id >> 12 & 0x7FF { continue }
+            if data.things.on.get_view(ground.land(c.map)) is .Some(v) && (id & 0xFFF).to_u64() < v.len() { t = .Some(housed(data.things.all[v[(id & 0xFFF).to_u64()].to_u64()], c.map)) }
+        }
+    }
+    if t is .Some(x) && thing_guid(x) == guid { t } else { .None }
+}
+
+/// A thing of the tables as it is for someone on `map`: one of a dungeon is their copy's own.
+pub fn World.own_thing(_w: World, n: u64, map: u32, data: content.Content) -> content.Thing { let t = data.things.all[n]; if ground.land(map) == t.place.map { housed(t, map) } else { t } }
+
+/// Things of one kind within reach, nearest first; of any when `kind` is zero.
+pub fn World.things_near(w: World, map: u32, at: engine.Vec3, reach: f32, kind: u32, data: content.Content) -> Vec<content.Thing> {
+    let far = std.num.min(reach, 250.0)
+    let v: Vec<(f32, content.Thing)> = []
+    let cx = (content.cell_index(at.x - far), content.cell_index(at.x + far))
+    let cy = (content.cell_index(at.y - far), content.cell_index(at.y + far))
+    for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
+        let .Some(list) = data.things.cells.get_view(content.cell_of(ground.land(map), a, b)) else { continue }
+        for n in list {
+            let t = data.things.all[n.to_u64()]
+            if kind != 0 && t.kind != kind { continue }
+            let d = ground.apart(at, engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z })
+            if d <= far && t.modes.to_u32() >> w.rigor_of(map) & 1 != 0 && w.is_out(housed(t, map)) { v.push((d, housed(t, map))) }
+        }
+    } }
+    for p in w.placed {
+        let t = p.thing
+        let d = ground.apart(at, engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z })
+        if t.place.map == map && d <= far && (kind == 0 || t.kind == kind) { v.push((d, t)) }
+    }
+    v.sort_by { a, b => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    [x.1 for x in v]
+}
+
+/// All of a kind in a copy of a dungeon, near or far.
+pub fn World.fittings(w: World, map: u32, kind: u32, data: content.Content) -> Vec<content.Thing> {
+    let v: Vec<content.Thing> = []
+    if data.things.on.get_view(ground.land(map)) is .Some(list) { for n in list { let t = data.things.all[n.to_u64()]; if t.kind == kind && t.modes.to_u32() >> w.rigor_of(map) & 1 != 0 { v.push(housed(t, map)) } } }
+    for p in w.placed { if p.thing.place.map == map && p.thing.kind == kind { v.push(p.thing) } }
+    v
+}
+
+// ---- Spirits
+
+/// The spirit of a thing, made when there is none yet.
+pub fn World.conjure(mut w: World, t: content.Thing, data: content.Content) -> Option<u64> {
+    let guid = thing_guid(t)
+    if w.spirits.lookup(guid) is .Some(k) { return .Some(k) }
+    let of: (u32, u32) = (0, 0)
+    let faction = 0u32
+    if data.things.kinds.get_view(t.kind) is .Some(o) {
+        faction = o.faction
+        if o.smart { of = data.scripts.things.lookup(t.kind) ?? (0, 0); if w.first_id(guid, data) is .Some(id) && data.scripts.thing_spawns.lookup(id) is .Some(x) { of = x } }
+    }
+    let role = if data.plots.thing_parts.get_view(t.kind) is .Some(n) { w.book.role_named(n) } else { 0 }
+    w.embody(guid, t.place, faction, of, role, data)
+}
+/// The id in the tables of a thing in a copy.
+priv fn World.first_id(w: World, guid: u64, data: content.Content) -> Option<u32> {
+    let id = (guid & 0xFF_FFFF).to_u32()
+    if id & 0x80_0000 == 0 { return .Some(id) }
+    for c in w.copies {
+        if c.map >> 16 != id >> 12 & 0x7FF { continue }
+        if data.things.on.get_view(ground.land(c.map)) is .Some(v) && (id & 0xFFF).to_u64() < v.len() { return .Some(data.things.all[v[(id & 0xFFF).to_u64()].to_u64()].id) }
+    }
+    .None
+}
+
+priv fn World.embody(mut w: World, guid: u64, at: content.Place, faction: u32, of: (u32, u32), role: u32, data: content.Content) -> Option<u64> {
+    let s = content.Spawn { id: 0, kind: 0, place: at, ..content.Spawn.none() }
+    let .Some(c) = Creature.of(s, 0, data, mut w.rng, w.now_ms) else { return .None }
+    c.guid = guid; c.born_ms = 0
+    // What it does harms whoever it is meant for.
+    c.faction = if faction == 0 { 14 } else { faction }
+    c.mind.begun = true; c.mind.last_ms = w.now_ms; c.mind.part.role = role
+    let k = w.creatures.len()
+    let cell = c.cell
+    if w.vacant.len() > 0 { k = w.vacant[w.vacant.len() - 1].to_u64(); w.vacant.truncate(w.vacant.len() - 1); w.creatures[k] = c } else { w.creatures.push(c) }
+    w.spirits.insert(guid, k)
+    w.haunts.push_entry(cell, k.to_u32())
+    w.learn_lines(k, of, data)
+    w.wake_up(k, data)
+    .Some(k)
+}
+
+priv fn World.lay(mut w: World, guid: u64) {
+    let .Some(k) = w.spirits.remove(guid) else { return }
+    let cell = w.creatures[k].cell
+    if w.haunts.index_of_opt(cell) is .Some(i) { w.haunts.with_value_mut(i) { v => v.retain { e => e.to_u64() != k } } }
+    w.creatures[k].mode = .Gone
+    w.creatures[k].active = false
+    w.creatures[k].magic = Magic.new()
+    w.active.retain { e => e.to_u64() != k }
+    w.vacant.push(k.to_u32())
+}
+/// A thing that was put there is gone, and what it was with it.
+pub fn World.forget_thing(mut w: World, guid: u64) { w.lay(guid); let _ = w.marks.remove(guid); let _ = w.cooled.remove(guid) }
+
+/// Takes from a copy what is this file's.
+pub fn World.raze_things(mut w: World, map: u32) {
+    let gone = [g for g in w.spirits.keys_view() if w.spirits.lookup(g) is .Some(k) && w.creatures[k].home.map == map]
+    gone.sort()
+    for g in gone { w.lay(g) }
+    let slot = (map >> 16).to_u64()
+    let own = [g for g in w.marks.keys_view() if g & 0x80_0000 != 0 && (g & 0xFF_FFFF).to_u32() < 0xF0_0000 && g >> 12 & 0x7FF == slot]
+    for g in own { let _ = w.marks.remove(g) }
+    let put = [thing_guid(p.thing) for p in w.placed if p.thing.place.map == map]
+    for g in put { w.lift_one(g) }
+    w.due.retain { d => d.map != map }
+}
+
+/// The things of a cell that act by themselves begin to.
+pub fn World.wake_things(mut w: World, cell: u64, data: content.Content) {
+    let map = (cell >> 32).to_u32()
+    let .Some(list) = data.things.cells.get_view(cell & 0xFFFF_FFFF_FFFF) else { return }
+    for n in list {
+        let t = data.things.all[n.to_u64()]
+        let .Some(k) = data.things.kinds.get_view(t.kind) else { continue }
+        if !k.smart && !(data.plots.thing_parts.get_view(t.kind) is .Some(p) && w.book.role_named(p) != 0) { continue }
+        if t.modes.to_u32() >> w.rigor_of(map) & 1 == 0 || !w.is_chosen(map, content.member_key(content.POOL_THING, n.to_u64()), data) { continue }
+        let _ = w.conjure(housed(t, map), data)
+    }
+}
+
+/// Someone is near: things that act go on, and traps go off.
+pub fn World.haunt(mut w: World, i: u64, data: content.Content) {
+    let map = w.players[i].c.map
+    let at = w.players[i].at()
+    if !w.haunts.is_empty() {
+        let near: Vec<u32> = []
+        for a in content.cell_index(at.x - SIGHT)..content.cell_index(at.x + SIGHT) + 1 { for b in content.cell_index(at.y - SIGHT)..content.cell_index(at.y + SIGHT) + 1 {
+            if w.haunts.get_view(content.cell_of(map, a, b)) is .Some(v) { for k in v { near.push(k) } }
+        } }
+        for k in near { w.stir(k.to_u64()) }
+    }
+    if !w.players[i].is_alive() || data.things.traps.is_empty() && w.placed.is_empty() { return }
+    let sprung: Vec<content.Thing> = []
+    for a in content.cell_index(at.x - 50.0)..content.cell_index(at.x + 50.0) + 1 { for b in content.cell_index(at.y - 50.0)..content.cell_index(at.y + 50.0) + 1 {
+        let .Some(v) = data.things.traps.get_view(content.cell_of(ground.land(map), a, b)) else { continue }
+        for n in v { let t = housed(data.things.all[n.to_u64()], map); if t.modes.to_u32() >> w.rigor_of(map) & 1 != 0 && w.is_out(t) && w.is_chosen(map, content.member_key(content.POOL_THING, n.to_u64()), data) { sprung.push(housed(t, map)) } }
+    } }
+    for p in w.placed { if p.thing.place.map == map { sprung.push(p.thing) } }
+    for t in sprung { if data.things.kinds.get_view(t.kind) is .Some(k) && k.waits_for_someone() && ground.apart(at, engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }) <= k.data[2].to_f32() / 2.0 { w.trip(t, k, .One(i), data) } }
+}
+
+/// A trap goes off at someone, unless it did just now.
+priv fn World.trip(mut w: World, t: content.Thing, k: content.ThingKind, u: Who, data: content.Content) {
+    let guid = thing_guid(t)
+    if w.cooled.lookup(guid) is .Some(ms) && ms > w.now_ms { return }
+    w.cooled.insert(guid, w.now_ms + (if k.data[5] == 0 { 4 } else { std.num.min(k.data[5], 86400) }).to_u64() * 1000)
+    w.thing_casts(t, k.data[3], w.guid_of(u), data)
+    w.hear_thing(t, STATE_CHANGED, w.guid_of(u), WORKING, 0, data)
+    if k.data[4] != 0 { w.take_thing(t, 0, data) }
+}
+
+/// A thing casts at someone, by its spirit. What is for the caster alone they cast at themselves.
+pub fn World.thing_casts(mut w: World, t: content.Thing, spell: u32, to: u64, data: content.Content) {
+    let .Some(sp) = data.spells.get(spell) else { return }
+    if sp.effects.any({ e => e.kind != 0 && e.target_a == 1 }) { if w.who(to) is .Some(u) { let _ = w.cast_freely(u, spell, to, data) }; return }
+    if w.conjure(t, data) is .Some(k) { let _ = w.cast_freely(.Beast(k), spell, to, data) }
+}
+
+/// Casts at once, for nothing and whatever else goes on.
+pub fn World.cast_freely(mut w: World, u: Who, spell: u32, to: u64, data: content.Content) -> bool {
+    let .Some(sp) = data.spells.get(spell) else { return false }
+    if w.depth > 4 { return false }
+    let c = Cast.of(spell, 0, if sp.target_mask & (0x11_018E | 0x8200) != 0 { Targets.unit(to) } else { Targets.none() })
+    if sp.target_mask & AT_GROUND != 0 { if w.who(to) is .Some(v) { c.targets.mask |= AT_GROUND; c.targets.ground.at = w.place_of(v).1 } }
+    c.triggered = true
+    w.depth += 1
+    let ok = w.begin_cast(u, move c, data)
+    w.depth -= 1
+    ok
+}
+
+/// Sets off the trap that is linked to a thing.
+pub fn World.spring(mut w: World, t: content.Thing, k: content.ThingKind, u: Who, data: content.Content) {
+    let trap = match k.kind { 1 => k.data[3], 3 => k.data[7], 8 => k.data[2], 10 => k.data[12], _ => 0 }
+    if trap == 0 { return }
+    let .Some(o) = data.things.kinds.get_view(trap) else { return }
+    if o.kind == TRAP && o.data[3] != 0 { w.thing_casts(t, o.data[3], w.guid_of(u), data) }
+}
+
+/// Something happened to a thing: its script hears of it, when it has one.
+pub fn World.hear_thing(mut w: World, t: content.Thing, event: u32, by: u64, a: u32, b: u32, data: content.Content) { w.hear_spell_on(t, event, by, a, b, 0, data) }
+pub fn World.hear_spell_on(mut w: World, t: content.Thing, event: u32, by: u64, a: u32, b: u32, spell: u32, data: content.Content) {
+    let guid = thing_guid(t)
+    if w.spirits.lookup(guid) is .Some(k) { w.hear(k, event, by, a, b, spell, data); return }
+    let .Some(o) = data.things.kinds.get_view(t.kind) else { return }
+    if !o.smart && !data.plots.thing_parts.contains(t.kind) { return }
+    if w.conjure(t, data) is .Some(k) { w.hear(k, event, by, a, b, spell, data) }
+}
+
+/// A player walked into a place that has a script. It starts anew for each who does.
+pub fn World.enter_place(mut w: World, i: u64, id: u32, data: content.Content) {
+    if !w.players[i].is_alive() { return }
+    let of = data.scripts.areas.lookup(id) ?? (0, 0)
+    let role = if data.plots.area_parts.get_view(id) is .Some(n) { w.book.role_named(n) } else { 0 }
+    if of.1 == 0 && role == 0 { return }
+    let map = w.players[i].c.map
+    let m = w.players[i].move_
+    let guid = PLACE_ID | (map >> 16 & 0x7FF).to_u64() << 24 | (id & 0xFF_FFFF).to_u64()
+    let me = w.players[i].guid
+    let at = content.Place { map: map, x: m.x, y: m.y, z: m.z, o: m.o }
+    let k = if w.spirits.lookup(guid) is .Some(k) { k } else { let .Some(k) = w.embody(guid, at, 14, of, role, data) else { return }; k }
+    if !w.creatures[k].mind.summons.is_empty() || w.creatures[k].mind.list.1 != 0 { w.creatures[k].x = at.x; w.creatures[k].y = at.y; w.creatures[k].z = at.z } else { w.creatures[k].x = at.x; w.creatures[k].y = at.y; w.creatures[k].z = at.z; w.learn_lines(k, of, data) }
+    w.stir(k)
+    w.hear(k, WALKED_IN, me, id, 0, 0, data)
+}
+
+// ---- What scripts do to things
+
+/// Does what a line says to the things among `all`. True when the line is about things and nothing else.
+pub fn World.do_to_things(mut w: World, k: u64, l: content.Line, all: Vec<u64>, by: u64, data: content.Content) -> bool {
+    let those: Vec<content.Thing> = []
+    for g in all { if w.thing_of(g, data) is .Some(t) { those.push(t) } }
+    if those.is_empty() { return false }
+    let a = l.a
+    let who = if by != 0 { by } else { w.creatures[k].mind.invoker }
+    for t in those {
+        let .Some(o) = data.things.kinds.get_view(t.kind) else { continue }
+        let guid = thing_guid(t)
+        match l.action {
+            9 => {
+                if o.kind != 0 { let _ = w.rest_thing(t, o, data) }
+                if o.kind == TRAP { if w.who(who) is .Some(u) { w.trip(t, o, u, data) } } else { w.work_thing(t, o, who, data) }
+            }
+            32 => { let _ = w.rest_thing(t, o, data) }
+            41 => if a[0] == 0 { w.take_thing(t, a[1], data) } else { w.due.push(Due { at_ms: w.now_ms + a[0].to_u64(), step: content.Deed { after_s: 0, deed: TAKE_AWAY, a: a[1], b: 0, c: 0, at: [0.0f32; 4] }, from: guid, to: 0, map: t.place.map }) }
+            70 => w.bring_thing(t, data)
+            93 => w.thing_moves(guid, a[0])
+            99 => match a[0] {
+                1 => if !w.rest_thing(t, o, data) { w.hear_thing(t, STATE_CHANGED, who, 1, 0, data) }
+                2 => if o.kind == TRAP { if w.who(who) is .Some(u) { w.trip(t, o, u, data) } } else { w.hear_thing(t, STATE_CHANGED, who, 2, 0, data) }
+                3 => if !w.rest_thing(t, o, data) { w.take_thing(t, 0, data); w.hear_thing(t, STATE_CHANGED, who, 3, 0, data) }
+                _ => w.hear_thing(t, STATE_CHANGED, who, a[0], 0, data)
+            }
+            104 => w.mark_thing(t, o, 0xFFFF_FFFF, a[0], data)
+            105 => w.mark_thing(t, o, 0, a[0], data)
+            106 => w.mark_thing(t, o, a[0], 0, data)
+            118 => w.set_state(t, a[0], data)
+            _ => return false
+        }
+    }
+    true
+}
+
+/// Puts a thing in a state for good: 0 open, 1 shut, 2 open in another way.
+pub fn World.set_state(mut w: World, t: content.Thing, state: u32, data: content.Content) {
+    let guid = thing_guid(t)
+    let m = w.marks.lookup(guid) ?? Mark {}
+    if state > 2 || w.thing_state(t) == state { return }
+    m.state = .Some(state)
+    w.marks.insert(guid, m)
+    if data.things.kinds.get_view(t.kind) is .Some(o) { w.show_thing(t, o) }
+}
+/// Opens or shuts all doors of a kind in a copy.
+pub fn World.door(mut w: World, map: u32, kind: u32, open: bool, data: content.Content) { for t in w.fittings(map, kind, data) { w.set_state(t, if open { 0 } else { 1 }, data) } }
+
+/// Takes flags from a thing and gives it others.
+pub fn World.mark_thing(mut w: World, t: content.Thing, o: content.ThingKind, less: u32, more: u32, _data: content.Content) {
+    let guid = thing_guid(t)
+    let m = w.marks.lookup(guid) ?? Mark {}
+    m.on = m.on & ~less | more
+    m.off = (m.off | less) & ~more
+    w.marks.insert(guid, m)
+    w.show_thing(t, o)
+}
+
+/// A thing plays one of its movements.
+pub fn World.thing_moves(mut w: World, guid: u64, which: u32) {
+    let p = wire.Packet.new(SMSG_THING_PLAYS)
+    p.u64(guid); p.u32(which)
+    w.around(guid, p, false)
+}
+
+/// Takes a thing away, for `back_s` seconds or its own time when that is zero.
+pub fn World.take_thing(mut w: World, t: content.Thing, back_s: u32, data: content.Content) {
+    let guid = thing_guid(t)
+    if w.placed_at(guid).is_some() { w.lift_one(guid); return }
+    w.use_up_thing(content.Thing { respawn_s: if back_s != 0 { back_s } else { t.respawn_s }, ..t }, data)
+}
+/// Brings back one that was taken away.
+pub fn World.bring_thing(mut w: World, t: content.Thing, data: content.Content) {
+    let guid = thing_guid(t)
+    if !(w.used.get_view(guid) is .Some(u) && u.gone) { return }
+    let _ = w.used.remove(guid)
+    for p in mut w.players { if p.c.map == t.place.map { p.look_at_ms = 0 } }
+    w.hear_thing(t, RESPAWNED, 0, 0, 0, data)
+}
+
+/// Puts a thing into the world, for good when `ms` is zero.
+pub fn World.set_up(mut w: World, kind: u32, at: content.Place, turn: Option<u64>, by: u64, ms: u64, data: content.Content) -> Option<u64> {
+    if !data.things.kinds.contains(kind) || w.placed.len() > 20_000 { return .None }
+    w.next_thing = (w.next_thing + 1) % 0xF_0000
+    let t = content.Thing { id: 0xF0_0000 + w.next_thing, kind: kind, place: at, turn: turn ?? content.packed_turn(0.0, 0.0, std.f32.sin(at.o / 2.0), std.f32.cos(at.o / 2.0)), respawn_s: 0, progress: 100, state: 1 }
+    let guid = thing_guid(t)
+    w.placed.push(Placed { thing: t, by: by, spell: 0, until_ms: if ms == 0 { NEVER_MS } else { w.now_ms + ms } })
+    for q in mut w.players { if q.c.map == at.map { q.look_at_ms = 0 } }
+    if data.things.kinds.get_view(kind) is .Some(k) && k.smart || data.plots.thing_parts.contains(kind) { let _ = w.conjure(t, data) }
+    .Some(guid)
+}
+
+/// The things of a group that a creature or a thing calls.
+pub fn World.set_up_group(mut w: World, k: u64, group: u32, data: content.Content) {
+    let c = w.creatures[k]
+    let mine = c.guid
+    let map = c.home.map
+    let key = if c.is_spirit() { content.prop_key((mine >> 24 & 0xFF_FFFF).to_u32(), 1, group) } else { content.prop_key(c.kind, 0, group) }
+    if data.plots.props.get_view(key) is .Some(v) { for p in v { let _ = w.set_up(p.kind, content.Place { map: map, ..p.place }, .Some(p.turn), mine, p.ms.to_u64(), data) } }
+}
+
+// ---- Events: rows of steps, each after so many seconds
+
+/// Sets off an event. `from` and `to` are whom its steps are about.
+pub fn World.start_event(mut w: World, id: u32, from: u64, to: u64, map: u32, data: content.Content) {
+    if w.copy_plan(map) is .Some(n) { w.tell_plan(n, .Event(id, from), data) }
+    let .Some(steps) = data.plots.steps.get_view(id) else { return }
+    if w.due.len() > 10_000 { return }
+    for s in steps { w.due.push(Due { at_ms: w.now_ms + std.num.min(s.after_s, 86400).to_u64() * 1000, step: s, from: from, to: to, map: map }) }
+}
+
+pub fn World.tend_events(mut w: World, data: content.Content) {
+    if w.due.is_empty() { return }
+    let now = w.now_ms
+    let ripe = [d for d in w.due if d.at_ms <= now]
+    if ripe.is_empty() { return }
+    w.due.retain { d => d.at_ms > now }
+    for d in ripe { w.take_step(d, data) }
+}
+
+priv fn World.take_step(mut w: World, d: Due, data: content.Content) {
+    let s = d.step
+    // Whichever of the two is a player.
+    let i: Option<u64> = if w.player(d.to) is .Some(n) { .Some(n) } else { w.player(d.from) }
+    match s.deed {
+        7 => if i is .Some(n) { w.happened(n, s.a, data) }
+        8 => if i is .Some(n) && data.kinds.get_view(s.a) is .Some(o) { let at = w.place_of(.One(n)); let all: Vec<u64> = if s.b & 1 != 0 { w.sharers(n, at.0, at.1) } else { [n] }; for m in all { w.credit_kill(m, 0, o, data) } }
+        9 => if data.things.find(s.a) is .Some(n) {
+            // One that is of the dungeon is the copy's own.
+            let t = w.own_thing(n, d.map, data)
+            if w.is_out(t) { return }
+            w.bring_thing(t, data)
+            w.due.push(Due { at_ms: w.now_ms + std.num.max(s.b, 5).to_u64() * 1000, step: content.Deed { deed: TAKE_AWAY, a: 0, ..s }, from: thing_guid(t), to: 0, map: d.map })
+        }
+        10 => {
+            let at = content.Place { map: d.map, x: s.at[0], y: s.at[1], z: s.at[2], o: s.at[3] }
+            if s.c != 0 { for u in w.nearby(d.map, engine.Vec3 { x: at.x, y: at.y, z: at.z }, 60.0) { if u is .Beast(n) { if w.creatures[n].kind == s.a && w.lives(u) { return } } } }
+            let _ = w.summon(s.a, at, d.from, TIMED_OR_DEAD, s.b.to_u64(), data)
+        }
+        11 | 12 => if data.things.find(s.a) is .Some(n) {
+            let t = w.own_thing(n, d.map, data)
+            if data.things.kinds.get_view(t.kind) is .Some(o) && o.kind == 0 && (w.thing_state(t) == 1) == (s.deed == 11) { w.work_thing(t, o, d.from, data) }
+        }
+        13 => if w.player(d.from) is .Some(n) && w.thing_of(d.to, data) is .Some(t) && data.things.kinds.get_view(t.kind) is .Some(o) { w.do_thing(n, t, o, data) }
+        14 => if w.who(if s.b != 0 { d.from } else { d.to }) is .Some(u) { w.strip_auras(u, s.a, data) }
+        15 => {
+            let x = match s.b { 1 => (d.from, d.from), 2 => (d.to, d.to), 3 => (d.to, d.from), _ => (d.from, d.to) }
+            if w.who(x.0) is .Some(u) { let _ = w.cast_freely(u, s.a, x.1, data) }
+        }
+        16 => if w.who(d.from) is .Some(u) { w.sound(u, s.a, s.b & 2 != 0, if s.b & 1 != 0 { d.to } else { 0 }) }
+        TAKE_AWAY => if w.thing_of(d.from, data) is .Some(t) && w.is_out(t) { w.take_thing(t, s.a, data) }
+        _ => ()
+    }
+}
