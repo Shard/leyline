@@ -32,6 +32,9 @@ priv fn errand_id(g: u64) -> Vec<u8> { let p = wire.Packet.new(0); p.u64(g); p.b
 priv fn errand_wait(mut w: World, c: content.Content, ms: u64) needs { nav.Ways } { for _i in 0..ms / 50 { let t = w.now_ms + 50; w.step(c, t) } }
 priv fn errand_count(w: World, quest: u32, goal: u64) -> u32 { let l = w.players[0].c.quests; if l.find(quest) is .Some(n) { l.taken[n].counts[goal] } else { 99 } }
 
+/// Has a scripted kind be a friend who talks.
+priv fn errand_friend(mut c: content.Content, kind: u32) { let k = content.Kind.plain(kind, 1); k.ai = "SmartAI"; k.npc_flags = NPC_GOSSIP; c.kinds.insert(kind, k) }
+
 /// Puts a thing of a new kind on the plain and gives its id.
 priv fn errand_thing(mut c: content.Content, entry: u32, sort: u32, data: [u32; 24], x: f32) -> u64 {
     c.things.kinds.insert(entry, content.ThingKind { entry: entry, kind: sort, display: 1, name: "thing", icon: "", caption: "", note: "", size: 1.0, data: data, faction: 0, flags: 0, money: (0, 0) })
@@ -152,5 +155,80 @@ test "a spell finishes what a quest waits for" {
         errand_wait(mut w, c, 1500)
         errand_cast(mut w, c, 604, 0)
         assert w.players[0].c.quests.taken[0].explored
+    }
+}
+
+test "a script counts a kill of another kind than its own, and gives and shows what it says" {
+    provide { nav.Ways.None } {
+        let c = errand_plain([content.Quest { id: 1, goals: [(9, 1), (7, 1), (0, 0), (0, 0)] }])
+        c.put_spawn(1, 7, content.Place { map: 0, x: 4.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+        c = scripted_on(c, [
+            Row { who: 7, id: 0, link: 1, event: 64, action: 33, a: [9, 0, 0, 0, 0, 0], target: 7 }
+            Row { who: 7, id: 1, link: 2, event: 61, action: 98, a: [77, 78, 0, 0, 0, 0], target: 7 }
+            Row { who: 7, id: 2, event: 61, action: 7, a: [2, 0, 0, 0, 0, 0], target: 7 }
+            Row { who: 7, id: 3, event: 62, e: [77, 4, 0, 0, 0, 0], action: 7, a: [2, 1, 0, 0, 0, 0], target: 7 }
+        ], "", "")?
+        errand_friend(mut c, 7)
+        c.npcs.menus.insert(77, content.Menu { texts: [], choices: [content.Choice { id: 4, icon: 0, kind: 1, flags: 1, text: ("go on", "go on"), box: ("", "") }] })
+        let w = errand_world(c)
+        c.quests.all.insert(2, content.Quest { id: 2, goals: [(9, 1), (0, 0), (0, 0), (0, 0)] })
+        errand_wait(mut w, c, 1500)
+        w.out.clear()
+        let it = w.creatures[0].guid
+        w.receive(c, 1, CMSG_GOSSIP_HELLO.to_u32(), errand_id(it))
+        assert errand_count(w, 1, 0) == 1 && errand_count(w, 1, 1) == 0
+        assert w.players[0].menu == 77 && w.out.any({ o => o.packet.op == SMSG_QUESTGIVER_QUEST_DETAILS })
+        assert errand_count(w, 2, 0) == 99
+        let p = wire.Packet.new(0)
+        p.u64(it); p.u32(77); p.u32(4)
+        w.receive(c, 1, CMSG_GOSSIP_SELECT_OPTION.to_u32(), p.body.into_vec())
+        assert errand_count(w, 2, 0) == 0
+    }
+}
+
+test "someone who follows a player is brought where they belong, and goes when left behind" {
+    provide { nav.Ways.None } {
+        let c = errand_plain([content.Quest { id: 1, special: content.QUEST_EXPLORE, goals: [(0, 0), (0, 0), (0, 0), (0, 0)] }])
+        c.put_spawn(1, 7, content.Place { map: 0, x: 4.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+        c.put_spawn(2, 8, content.Place { map: 0, x: 40.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+        c = scripted_on(c, [
+            Row { who: 7, id: 0, event: 64, action: 29, a: [1, 1, 8, 1, 1, 0], target: 7 }
+            Row { who: 7, id: 1, event: 65, action: 45, a: [3, 4, 0, 0, 0, 0], target: 1 }
+        ], "", "")?
+        errand_friend(mut c, 7)
+        errand_friend(mut c, 8)
+        for far in [38.0f32, 200.0] {
+            let w = errand_world(c)
+            errand_wait(mut w, c, 1500)
+            let k = w.creatures.find_index({ x => x.kind == 7 }) ?? 0
+            let it = w.creatures[k].guid
+            w.receive(c, 1, CMSG_GOSSIP_HELLO.to_u32(), errand_id(it))
+            errand_wait(mut w, c, 3000)
+            assert !w.players[0].c.quests.taken[0].explored && w.lives(.Beast(k))
+            w.players[0].move_.x = far
+            errand_wait(mut w, c, 12_000)
+            assert w.players[0].c.quests.taken[0].explored == (far < 50.0)
+            errand_wait(mut w, c, 6000)
+            assert w.creatures[k].mode == .Gone || w.creatures[k].guid != it
+        }
+    }
+}
+
+test "one told to give up without a fight goes home and starts afresh" {
+    provide { nav.Ways.None } {
+        let c = errand_plain([])
+        c.put_spawn(1, 7, content.Place { map: 0, x: 4.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+        c = scripted_on(c, [
+            Row { who: 7, id: 0, event: 64, action: 24 }
+            Row { who: 7, id: 1, event: 21, action: 45, a: [3, 4, 0, 0, 0, 0], target: 1 }
+        ], "", "")?
+        errand_friend(mut c, 7)
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        assert w.creatures[0].mind.facts.is_empty()
+        let it = w.creatures[0].guid
+        w.receive(c, 1, CMSG_GOSSIP_HELLO.to_u32(), errand_id(it))
+        errand_wait(mut w, c, 2000)
+        assert w.creatures[0].mode == .Rest && w.creatures[0].mind.facts.len() == 1
     }
 }
