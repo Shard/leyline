@@ -11,6 +11,7 @@ namespace door
 /// The account of whoever names none.
 priv const HOUSE: str = "RUNNER"
 priv const SECRET_LEAST: u64 = 32
+priv const RETELL_MS: u64 = 3000
 priv const LEASES_MOST: u64 = 1024
 priv const EARS_MOST: u64 = 4
 /// Session ids of the door's own players; those of game clients count up from one.
@@ -34,9 +35,12 @@ pub struct Agent {
     pub gm: bool
     /// Number of the next event.
     pub seq: u64 = 0
-    /// Lines that listen, and while one is being told everything again, that one alone.
+    /// Lines that listen, and while some are told everything again, those alone.
     ears: Vec<u64>
-    only: Option<u64> = .None
+    only: Vec<u64> = []
+    /// Lines that asked to be told everything again, and when that was last done.
+    asking: Vec<u64> = []
+    retold_ms: Option<u64> = .None
     pub seen: Seen
     pub entered: bool = false
     /// What the last list of characters and the last tries to make and to enter one said.
@@ -341,7 +345,7 @@ priv fn Door.enter(mut d: Door, token: str, f: Fact, boss: bool, mut w: game.Wor
         if d.agents[k].account == account && d.agents[k].name == tidy && w.player_of(d.agents[k].sid).is_some() {
             d.agents[k].gm = gm
             let r = d.entered(k)
-            d.tell_state(k, false, w, data)
+            d.tell_state(k, false, w)
             return r
         }
     }
@@ -472,19 +476,34 @@ priv fn Door.listen(mut d: Door, peer: u64, r: Request, holds: str, boss: bool, 
     let .Some(k) = d.agents.find_index({ a => a.token == token }) else { return }
     d.agents[k].ears.push(peer)
     if w.player_of(d.agents[k].sid).is_none() { return }
-    if asked(r.query, "replay") != "1" { d.tell_state(k, false, w, data); return }
-    // Everything a client holds, for this listener alone.
-    d.agents[k].only = .Some(peer)
-    d.tell_state(k, true, w, data)
-    let sid = d.agents[k].sid
-    w.retell(sid, data)
-    d.drain(mut w, data)
-    let n = if w.player_of(sid) is .Some(i) { w.players[i].seen.len() } else { 0 }
-    d.tell_flight(k, w)
-    d.emit(k, "WB_REPLAY_DONE", 0xFF0B, wall_ms(w), { j => j.field_u64("objects", n) })
-    d.agents[k].only = .None
-    d.agents[k].ways_out = "?"
-    d.agents[k].look_ms = 0
+    if asked(r.query, "replay") != "1" { d.tell_state(k, false, w); return }
+    d.agents[k].asking.push(peer)
+}
+
+/// Tells everything a client holds to those who asked for it, and to them alone: all that asked
+/// since the last time at once, and not too often, for it is a lot.
+pub fn Door.retell(mut d: Door, mut w: game.World, data: content.Content) {
+    for k in 0..d.agents.len() {
+        if d.agents[k].asking.is_empty() || !d.held && d.agents[k].retold_ms is .Some(t) && w.now_ms < t + RETELL_MS { continue }
+        let sid = d.agents[k].sid
+        if w.player_of(sid) is .Some(i) && w.players[i].away { continue }
+        let asking = std.mem.take(mut d.agents[k].asking)
+        // Whoever has gone since is owed nothing.
+        asking.retain { p => d.lines.contains(p) }
+        if asking.is_empty() { continue }
+        d.drain(mut w, data)
+        d.agents[k].retold_ms = .Some(w.now_ms)
+        d.agents[k].only = asking
+        d.tell_state(k, true, w)
+        w.retell(sid, data)
+        d.drain(mut w, data)
+        let n = if w.player_of(sid) is .Some(i) { w.players[i].seen.len() } else { 0 }
+        d.tell_flight(k, w)
+        d.emit(k, "WB_REPLAY_DONE", 0xFF0B, wall_ms(w), { j => j.field_u64("objects", n) })
+        d.agents[k].only = []
+        d.agents[k].ways_out = "?"
+        d.agents[k].look_ms = 0
+    }
 }
 
 /// One of the door's own events.
@@ -503,20 +522,28 @@ pub fn Door.post(mut d: Door, k: u64, move j: std.json.Writer) {
     let x = move j
     x.end_object(); x.end_object()
     d.agents[k].seq += 1
-    if d.agents[k].only is .Some(p) { d.out.push((p, frame(1, x.view_of()))); return }
-    if d.agents[k].ears.is_empty() { return }
+    let to = if d.agents[k].only.is_empty() { d.agents[k].ears.clone() } else { d.agents[k].only.clone() }
+    if to.is_empty() { return }
     let b = frame(1, x.view_of())
-    let n = d.agents[k].ears.len()
-    for i in 1..n { d.out.push((d.agents[k].ears[i], b.clone())) }
-    d.out.push((d.agents[k].ears[0], b))
+    for i in 1..to.len() { d.out.push((to[i], b.clone())) }
+    d.out.push((to[0], b))
 }
 
-/// The zone and the area someone stands in; the zone is the area itself when it is no part of one.
-priv fn where_is(w: game.World, i: u64, data: content.Content) -> (u32, u32) {
-    let area = w.ground.area(w.players[i].c.map, w.players[i].move_.x, w.players[i].move_.y)
-    if area == 0 { return (w.players[i].c.zone, w.players[i].c.zone) }
-    let zone = if data.places.areas.get_view(area) is .Some(a) && a.zone != 0 { a.zone } else { area }
-    (zone, area)
+/// The zone and the area someone stands in: the building's part, if they are in one that has a name,
+/// else the ground's. The zone is the area itself when it is no part of one.
+/// Follows AzerothCore's `Map::GetAreaId` (GPL-2.0-or-later).
+priv fn Door.where_is(d: Door, w: game.World, i: u64) -> (u32, u32) {
+    let map = w.players[i].c.map
+    let at = w.players[i].at()
+    let area: u32 = 0
+    if w.ground.sight.place(ground.land(map), (at.x, at.y, at.z)) is .Some(p) {
+        let h = w.ground.height(map, at.x, at.y) ?? -100000.0
+        if at.z >= p.floor - 0.05 && (at.z < h - 0.05 || p.floor > h) { area = d.lore.hall(p) }
+    }
+    if area == 0 { area = w.ground.area(map, at.x, at.y) }
+    if area == 0 { area = d.lore.linked(ground.land(map)) }
+    let zone = d.lore.zone(area)
+    (if zone == 0 { area } else { zone }, area)
 }
 
 priv fn Door.write_area(d: Door, mut j: std.json.Writer, map: u32, zone: u32, area: u32) {
@@ -524,11 +551,11 @@ priv fn Door.write_area(d: Door, mut j: std.json.Writer, map: u32, zone: u32, ar
     j.field_u64("zoneId", zone.to_u64()); j.field_str("zoneName", d.lore.area(zone)); j.field_u64("areaId", area.to_u64()); j.field_str("areaName", d.lore.area(area))
 }
 
-priv fn Door.tell_state(mut d: Door, k: u64, again: bool, w: game.World, data: content.Content) {
+priv fn Door.tell_state(mut d: Door, k: u64, again: bool, w: game.World) {
     let .Some(i) = w.player_of(d.agents[k].sid) else { return }
     let m = w.players[i].move_
     let map = ground.land(w.players[i].c.map)
-    let at = where_is(w, i, data)
+    let at = d.where_is(w, i)
     let j = opening(d.agents[k].seq, "WB_SESSION_STATE", 0xFF03, wall_ms(w))
     j.field_str("character", d.agents[k].name); id(mut j, "guid", d.agents[k].guid); j.field_bool("inWorld", true); j.field_u64("map", map.to_u64())
     number(mut j, "x", m.x); number(mut j, "y", m.y); number(mut j, "z", m.z); number(mut j, "o", m.o); j.field_u64("level", w.players[i].c.level.to_u64())
@@ -658,7 +685,7 @@ priv fn Door.look_about(mut d: Door, k: u64, i: u64, mut w: game.World, data: co
     if w.now_ms < d.agents[k].look_ms { return }
     d.agents[k].look_ms = w.now_ms + 250
     let map = w.players[i].c.map
-    let at = where_is(w, i, data)
+    let at = d.where_is(w, i)
     let spot = [map, at.0, at.1]
     let ts = wall_ms(w)
     if spot != d.agents[k].spot && (at.1 != 0 || w.ground.has_mesh(map)) {
