@@ -5,9 +5,8 @@
 /// `v`, `va` for who it is cast on.
 ///
 /// Ported from AzerothCore's `SpellInfo.cpp`, `Unit.cpp`, `StatSystem.cpp` and `SpellEffects.cpp`
-/// (GPL-2.0-or-later). Not ported: ratings, resilience and armor penetration, spell penetration
-/// from items, vehicles, totems' owners, pets' share of their masters, damage split with others, and
-/// every rule written for one named spell, talent or glyph.
+/// (GPL-2.0-or-later). Not ported: vehicles, damage split with others, and what charged talents do once a spell
+/// has used one of them. Rules written for one named spell, talent or glyph are in `class_rules.blood`.
 namespace game
 
 /// A weapon in hand, or what stands for one.
@@ -24,6 +23,16 @@ pub struct Weapon {
     /// Chances in percent.
     pub crit: f32
     pub hit: f32
+    /// Milliseconds of a swing before anything speeds it up, by which attack power counts.
+    pub own_ms: u32
+    /// What kind of harm it does, and a second kind that is in `min` and `max` as well.
+    pub school: u32 = 1
+    pub school_too: u32 = 1
+    pub too: [f32; 2] = [0.0, 0.0]
+    /// The first kind alone, when there are two.
+    pub one: [f32; 2] = [0.0, 0.0]
+    /// Fewer dodges and parries, in percent; a creature's are in its auras.
+    pub expertise: f32 = 0.0
 }
 
 /// What the rules need to know of a unit beside its auras.
@@ -64,6 +73,7 @@ pub struct Actor {
     pub armor: u32
     /// By school: holy, fire, nature, frost, shadow, arcane after an unused first.
     pub resist: [u32; 7]
+    /// Below zero dodging is for one that never does.
     pub dodge: f32
     pub parry: f32
     pub block: f32
@@ -82,7 +92,56 @@ pub struct Actor {
     pub crowd_health: u32
     /// Whose companion it is, or zero.
     pub owner: u64 = 0
+    /// With a weapon in each hand, which misses more.
+    pub clumsy: bool = false
+    /// Whether resilience counts against what it does: a player's own blows and their companions'.
+    pub is_eased: bool = false
+    /// Under a player's hand, and the sort of companion that is a pet.
+    pub kept: bool = false
+    pub is_pet: bool = false
+    /// Its hands, as `Stats.grips`, and whether there is a shield.
+    pub grips: [u32; 3] = [0, 0, 0]
+    pub guards: bool = false
+    /// How much more often spells miss it, by its own rating.
+    pub wary: f32 = 0.0
+    /// Counts as three levels above whoever it meets.
+    pub boss: bool = false
+    /// Never strikes critically, and never crushes.
+    pub dull: bool = false
+    pub gentle: bool = false
+    /// Skill with the other hand, and skill with each weapon and in defense trained to the end, for fights among players.
+    pub off_skill: u32 = 0
+    pub full_skills: [u32; 3] = [0, 0, 0]
+    pub full_defense: u32 = 0
+    /// How much more often than by skill alone it is missed.
+    pub elusive: f32 = 0.0
+    /// Armor it overlooks, in percent, and resistance its magic does by school. A pet's is its master's, whose own
+    /// auras then stand in for the pet's.
+    pub armor_pen: f32 = 0.0
+    pub pierce: [i32; 7] = [0, 0, 0, 0, 0, 0, 0]
+    pub lent: bool = false
+    /// How much rarer critical strikes against it are, near, far and by magic, in percent; harm among players shrinks by it as well.
+    pub tough: [f32; 3] = [0.0, 0.0, 0.0]
+    /// How long casts and shots take from haste that gear gives; auras come on top.
+    pub cast_pace: f32 = 1.0
+    pub shot_pace: f32 = 1.0
+    /// By school what else than `spell_power` adds to its magic.
+    pub more_power: [i32; 7] = [0, 0, 0, 0, 0, 0, 0]
 }
+/// The level that counts against `b`.
+pub fn Actor.level_to(a: Actor, b: Actor) -> u32 { if a.boss { b.level + 3 } else { a.level } }
+/// Skill with a weapon, 2 being the one that shoots, and in defense against `b`.
+pub fn Actor.skill_to(a: Actor, hand: u64, b: Actor) -> u32 { if !a.is_player { a.level_to(b) * 5 } else if b.is_player || b.kept { a.full_skills[hand] } else { match hand { 0 => a.skill, 1 => a.off_skill, _ => a.ranged_skill } } }
+pub fn Actor.defense_to(a: Actor, b: Actor) -> u32 { if !a.is_player { a.level_to(b) * 5 } else if b.is_player { a.full_defense } else { a.defense } }
+/// Of several schools the one least resisted counts.
+priv fn Actor.resists(a: Actor, school: u32) -> u32 {
+    let n = first_school(school).to_u64()
+    let least = a.resist[n]
+    for i in n + 1..7u64 { if school >> i.to_u32() & 1 != 0 { least = std.num.min(least, a.resist[i]) } }
+    least
+}
+/// Power for magic of a school before auras.
+pub fn Actor.power_for(a: Actor, school: u32) -> i32 { let n = 0i32; for i in 0..7u64 { if school >> i.to_u32() & 1 != 0 { n = std.num.max(n, a.more_power[i]) } }; a.spell_power + n }
 
 /// How a spell fares against one target. `number` is what the client calls it.
 @derive(Copy, Eq)
@@ -97,10 +156,10 @@ pub enum Pace { Blow, Tick }
 
 /// A unit with nothing special about it, to fill in from.
 pub fn Actor.plain(guid: u64, level: u32) -> Actor {
-    let w = Weapon { min: 1.0, max: 2.0, swing_ms: 2000, even: 0.0, attack_power: 0, crit: 0.0, hit: 0.0 }
+    let w = Weapon { min: 1.0, max: 2.0, swing_ms: 2000, even: 0.0, attack_power: 0, crit: 0.0, hit: 0.0, own_ms: 2000 }
     Actor {
         guid: guid, is_player: false, class: 0, level: level, alive: true, moving: false, sitting: false, fighting: false, casting: false, at: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, facing: 0.0, reach: 1.5
-        health: 1, max_health: 1, base_health: 1, base_mana: 0, uses: 0, power: [0u32; 7], max_power: [0u32; 7], combo: 0, kind: 0, main: w, off: w, ranged: w, skill: level * 5, ranged_skill: level * 5, defense: level * 5
+        health: 1, max_health: 1, base_health: 1, base_mana: 0, uses: 0, power: [0u32; 7], max_power: [0u32; 7], combo: 0, kind: 0, main: w, off: w, ranged: w, skill: level * 5, ranged_skill: level * 5, defense: level * 5, full_skills: [level * 5; 3], full_defense: level * 5, off_skill: level * 5
         armor: 0, resist: [0u32; 7], dodge: 0.0, parry: 0.0, block: 0.0, blocks: 0, spell_power: 0, healing_power: 0, spell_crit: 0.0, spell_hit: 0.0, immune: 0, immune_schools: 0, might: 1.0, crowd_health: 1
     }
 }
@@ -135,7 +194,7 @@ pub fn cost(spells: content.Spells, sp: content.Spell, c: Actor, ca: Auras) -> u
     v += ca.total_in(content.AURA_MOD_POWER_COST_SCHOOL, school)
     if sp.has(content.ATTR4_WEAPON_SPEED_COST_SCALING) {
         let form = spells.forms.lookup(ca.control().form)
-        let ms = if form is .Some(f) { f.attack_ms } else if sp.has(content.ATTR3_REQUIRES_OFF_HAND_WEAPON) { c.off.swing_ms } else { c.main.swing_ms }
+        let ms = if form is .Some(f) { f.attack_ms } else if sp.has(content.ATTR3_REQUIRES_OFF_HAND_WEAPON) { c.off.own_ms } else { c.main.own_ms }
         v += (ms / 100).to_i32()
     }
     v = ca.tuned_int(sp, content.SPELLMOD_COST, v)
@@ -147,16 +206,16 @@ pub fn cost(spells: content.Spells, sp: content.Spell, c: Actor, ca: Auras) -> u
 }
 
 /// Time from start to finish; zero is at once. A channel's length is `lasting`.
-pub fn cast_time(sp: content.Spell, ca: Auras) -> u32 {
+pub fn cast_time(sp: content.Spell, c: Actor, ca: Auras) -> u32 {
     let .Some(ms) = sp.cast_ms else { return 0 }
     if sp.has(content.ATTR0_USES_RANGED_SLOT) && !sp.is_auto_repeat() { ms += 500 }
     if ms < 0 || sp.is_channeled() && sp.has_aura(content.AURA_MOUNTED) { return std.num.max(ms, 0).to_u32() }
     ms = ca.tuned_int(sp, content.SPELLMOD_CASTING_TIME, ms)
     let f = match sp.defense {
-        0 => if sp.has(content.ATTR5_SPELL_HASTE_AFFECTS_PERIODIC) { ca.cast_time() } else { 1.0f32 }
+        0 => if sp.has(content.ATTR5_SPELL_HASTE_AFFECTS_PERIODIC) { ca.cast_time() * c.cast_pace } else { 1.0f32 }
         // An amount of a thousand is an instant cast.
-        1 => if ca.most(content.AURA_MOD_CASTING_SPEED_NOT_STACK) >= 1000 { 0.0f32 } else { ca.cast_time() }
-        3 => ca.swing_time(true)
+        1 => if ca.most(content.AURA_MOD_CASTING_SPEED_NOT_STACK) >= 1000 { 0.0f32 } else { ca.cast_time() * c.cast_pace }
+        3 => ca.swing_time(true) * c.shot_pace
         _ => 1.0f32
     }
     whole(ms.to_f32() * f)
@@ -191,7 +250,7 @@ pub fn lasting(sp: content.Spell, c: Actor, ca: Auras, va: Auras, effects: u32) 
     let d = sp.dispel.to_i32()
     let by_dispel = std.num.min(va.total_of(content.AURA_MOD_AURA_DURATION_BY_DISPEL, d), va.extremes(content.AURA_MOD_AURA_DURATION_BY_DISPEL_NOT_STACK, { _, p => p.misc == d }).1)
     ms += percent_of(ms.to_f32(), by_dispel.to_f32()).to_i32()
-    if sp.has(content.ATTR5_SPELL_HASTE_AFFECTS_PERIODIC) { ms = (ms.to_f32() * ca.cast_time()).to_i32() }
+    if sp.has(content.ATTR5_SPELL_HASTE_AFFECTS_PERIODIC) { ms = (ms.to_f32() * ca.cast_time() * c.cast_pace).to_i32() }
     std.num.max(ms, 0)
 }
 
@@ -201,11 +260,11 @@ pub fn radius(sp: content.Spell, e: content.SpellEffect, level: u32, ca: Auras) 
 }
 
 /// What a cast holds up everything else for.
-pub fn global_cooldown(sp: content.Spell, ca: Auras) -> u32 {
+pub fn global_cooldown(sp: content.Spell, c: Actor, ca: Auras) -> u32 {
     let ms = sp.global_ms.to_i32()
     if ms < 1000 || ms > 1500 { return ms.to_u32() }
     ms = ca.tuned_int(sp, content.SPELLMOD_GLOBAL_COOLDOWN, ms)
-    if sp.global_category == 133 && sp.global_ms == 1500 && sp.defense != 2 && sp.defense != 3 && !sp.has(content.ATTR0_USES_RANGED_SLOT) && !sp.has(content.ATTR0_IS_ABILITY) { ms = (ms.to_f32() * ca.cast_time()).to_i32() }
+    if sp.global_category == 133 && sp.global_ms == 1500 && sp.defense != 2 && sp.defense != 3 && !sp.has(content.ATTR0_USES_RANGED_SLOT) && !sp.has(content.ATTR0_IS_ABILITY) { ms = (ms.to_f32() * ca.cast_time() * c.cast_pace).to_i32() }
     std.num.clamp(ms, 1000, 1500).to_u32()
 }
 
@@ -332,19 +391,38 @@ pub fn level_penalty(sp: content.Spell, c: Actor) -> f32 {
 }
 
 /// Whether an aura's own demand for a weapon lets it count for this spell; `c` has what it demands when it has any.
-priv fn unarmed(x: Aura) -> bool { x.item_class == -1 || x.item_subclasses == 0 }
+/// Whether an aura has the weapon or shield it asks for. One that someone cast, and which finds nothing at all,
+/// works without.
+priv fn armed(x: Aura, c: Actor) -> bool {
+    if x.item_class == -1 || x.item_subclasses == 0 && !x.broad { return true }
+    if !c.is_player { return false }
+    if x.item_class == 4 { return c.guards && x.item_subclasses & 0x40 != 0 }
+    x.item_class == 2 && (!x.passive || x.fits(c.grips))
+}
+
+/// Whether an aura may change what a spell does. Those that heed no such thing still heed what lessens it and
+/// what their own caster has of their own family, though never for harm over time or by an item.
+priv fn heeds(spells: content.Spells, sp: content.Spell, x: Aura, p: AuraPart, c: Actor, tick: bool) -> bool {
+    if !sp.has(content.ATTR6_IGNORE_CASTER_DAMAGE_MODIFIERS) { return true }
+    // The shadow part of a Scourge Strike goes by a few of its caster's talents, and Necrosis by none.
+    if sp.id == 70890 {
+        let .Some(s) = spells.get(x.spell) else { return false }
+        return s.icon == 3086 || s.family == content.FAMILY_DEATHKNIGHT && (s.family_flags[0] & 0x80_0000 != 0 || s.family_flags[1] & 0x40 != 0 || s.family_flags[2] & 0x10 != 0 || s.icon == 235 || s.icon == 154)
+    }
+    sp.id != 51460 && !tick && x.item == 0 && (p.amount < 0 || x.caster == c.guid && x.family == sp.family)
+}
 
 /// Damage as its caster deals it: spell power, attack power and what it does to all its damage.
 pub fn damage_done(spells: content.Spells, sp: content.Spell, i: u64, amount: u32, c: Actor, ca: Auras, v: Actor, va: Auras, pace: Pace) -> u32 {
     if sp.has(content.ATTR3_IGNORE_CASTER_MODIFIERS) { return amount }
-    let times = ca.product(content.AURA_MOD_DAMAGE_PERCENT_DONE) { x, p => p.misc.to_u32() & sp.school != 0 && !(sp.item_class == -1 && x.item_class != -1 && p.misc == 1) && unarmed(x) }
-    times *= ca.times_in(content.AURA_MOD_DAMAGE_DONE_VERSUS, v.kind)
-    times *= ca.product(content.AURA_MOD_DAMAGE_DONE_VERSUS_AURASTATE) { _, p => va.in_state(p.misc.to_u32(), c.guid) }
-    times *= class_times(spells, sp, c, ca, v, va)
-    if sp.has(content.ATTR6_IGNORE_CASTER_DAMAGE_MODIFIERS) { times = 1.0 }
+    let tick = pace is .Tick
+    let times = ca.product(content.AURA_MOD_DAMAGE_PERCENT_DONE) { x, p => p.misc.to_u32() & sp.school != 0 && !(sp.item_class == -1 && x.item_class != -1 && p.misc == 1 && !x.broad) && armed(x, c) && heeds(spells, sp, x, p, c, tick) }
+    times *= ca.product(content.AURA_MOD_DAMAGE_DONE_VERSUS) { x, p => p.misc.to_u32() & v.kind != 0 && heeds(spells, sp, x, p, c, tick) }
+    times *= ca.product(content.AURA_MOD_DAMAGE_DONE_VERSUS_AURASTATE) { x, p => va.in_state(p.misc.to_u32(), c.guid) && heeds(spells, sp, x, p, c, tick) }
+    times *= class_times(spells, sp, c, ca, v, va, tick)
     let extra = if sp.has(content.ATTR6_IGNORE_CASTER_DAMAGE_MODIFIERS) { 0i32 } else { ca.total_in(content.AURA_MOD_FLAT_SPELL_DAMAGE_VERSUS, v.kind) }
     let power = ca.sum(content.AURA_MOD_DAMAGE_DONE) { x, p => p.misc.to_u32() & sp.school != 0 && x.item_class == -1 && x.item_slots == 0 }
-    power += c.spell_power
+    power += c.power_for(sp.school) + class_power(ca, sp)
     let share = sp.effects[i].bonus
     if spells.bonus(sp.id) is .Some(b) {
         share = if pace is .Tick { b.dot } else { b.direct }
@@ -371,31 +449,35 @@ priv fn attack_share(sp: content.Spell, share: f32, c: Actor, va: Auras) -> i32 
 }
 
 /// Damage as its target takes it, before armor, resistance and shields.
-pub fn damage_taken(spells: content.Spells, sp: content.Spell, amount: u32, c: Actor, va: Auras, pace: Pace, stacks: u32) -> u32 {
+pub fn damage_taken(spells: content.Spells, sp: content.Spell, amount: u32, c: Actor, ca: Auras, v: Actor, va: Auras, pace: Pace, stacks: u32) -> u32 {
     let times = va.times_in(content.AURA_MOD_DAMAGE_PERCENT_TAKEN, sp.school) * va.product(content.AURA_MOD_DAMAGE_FROM_CASTER) { x, p => x.caster == c.guid && x.touches(p, sp) }
+    times = cheated(times, v, va)
+    let tick = pace is .Tick
     let m = sp.mechanics(7)
     if m != 0 {
-        let e = va.extremes(content.AURA_MOD_MECHANIC_DAMAGE_TAKEN_PERCENT) { x, p => m >> (p.misc.to_u32() & 63) & 1 != 0 && (x.family != content.FAMILY_DEATHKNIGHT || x.caster == c.guid) }
+        let e = va.extremes(content.AURA_MOD_MECHANIC_DAMAGE_TAKEN_PERCENT) { x, p => m >> (p.misc.to_u32() & 63) & 1 != 0 && (x.family != content.FAMILY_DEATHKNIGHT || x.caster == c.guid) && heeds(spells, sp, x, p, c, tick) }
         times += times * e.0.to_f32() / 100.0
         times += times * e.1.to_f32() / 100.0
     }
-    let extra = va.total_in(content.AURA_MOD_DAMAGE_TAKEN, sp.school)
+    // One that wears down with each blow, as a Hemorrhage does, waits for blows and not for ticks.
+    let extra = va.sum(content.AURA_MOD_DAMAGE_TAKEN) { x, p => p.misc.to_u32() & sp.school != 0 && !(tick && x.charges > 0 && (spells.get(x.spell) is .Some(s) && s.proc_flags & 0x8_0000 != 0)) }
     if extra != 0 {
         let share = if spells.bonus(sp.id) is .Some(b) { if pace is .Tick { b.dot } else { b.direct } } else { 0.0f32 }
-        if share <= 0.0 { share = default_share(sp, c.is_player, pace) * stacks.to_f32() }
-        extra = (extra.to_f32() * share * (level_penalty(sp, c) * stacks.to_f32())).to_i32()
+        if share <= 0.0 { share = default_share(sp, c.is_player || c.is_pet, pace) * stacks.to_f32() }
+        extra = (extra.to_f32() * share * (level_penalty(sp, v) * stacks.to_f32())).to_i32()
     }
     if sp.is_custom(content.CUSTOM_NO_POSITIVE_TAKEN_BONUS) && times > 1.0 { return amount }
-    whole((amount.to_f32() + extra.to_f32()) * times)
+    whole((amount.to_f32() + extra.to_f32()) * unlessened(times, ca, sp.school))
 }
 
 /// Healing as its caster gives it. A tick's share of `MOD_HEALING_DONE_PERCENT` is taken when it ticks.
-pub fn healing_done(spells: content.Spells, sp: content.Spell, i: u64, amount: u32, c: Actor, ca: Auras, pace: Pace) -> u32 {
+pub fn healing_done(spells: content.Spells, sp: content.Spell, i: u64, amount: u32, c: Actor, ca: Auras, v: Actor, va: Auras, pace: Pace) -> u32 {
     if sp.family == content.FAMILY_POTION { return amount }
     let fixed = sp.has(content.ATTR3_IGNORE_CASTER_MODIFIERS) || sp.has(content.ATTR6_IGNORE_HEALTH_MODIFIERS)
     let times = if fixed || pace is .Tick { 1.0f32 } else { ca.times(content.AURA_MOD_HEALING_DONE_PERCENT) }
+    if !fixed { times *= class_heals(spells, sp, c, ca, v, va) }
     let power = ca.sum(content.AURA_MOD_HEALING_DONE) { _, p => p.misc == 0 || p.misc.to_u32() & sp.school != 0 }
-    power += c.healing_power
+    power += c.healing_power + class_healing(ca, sp)
     let share = sp.effects[i].bonus
     let extra: i32 = 0
     if spells.bonus(sp.id) is .Some(b) {
@@ -409,11 +491,13 @@ pub fn healing_done(spells: content.Spells, sp: content.Spell, i: u64, amount: u
 }
 priv fn drains(sp: content.Spell) -> bool { sp.has_effect(content.EFFECT_HEALTH_LEECH) || sp.has_aura(content.AURA_PERIODIC_LEECH) || sp.has_aura(content.AURA_PERIODIC_HEALTH_FUNNEL) }
 
-pub fn healing_taken(spells: content.Spells, sp: content.Spell, amount: u32, c: Actor, va: Auras, pace: Pace, stacks: u32) -> u32 {
-    let times: f32 = 1.0
+pub fn healing_taken(spells: content.Spells, sp: content.Spell, amount: u32, c: Actor, v: Actor, va: Auras, pace: Pace, stacks: u32) -> u32 {
+    let times: f32 = grown_over(spells, sp, c, va)
     let e = va.extremes(content.AURA_MOD_HEALING_PCT) { _, _ => true }
     times += times * e.1.to_f32() / 100.0
     times += times * e.0.to_f32() / 100.0
+    // Tenacity, on those who hold a place against many.
+    times *= more_by(va.part_of(58549, 0))
     if pace is .Tick {
         let h = va.extremes(content.AURA_MOD_HOT_PCT) { _, _ => true }
         times += times * h.1.to_f32() / 100.0
@@ -424,8 +508,10 @@ pub fn healing_taken(spells: content.Spells, sp: content.Spell, amount: u32, c: 
     let extra = va.total_in(content.AURA_MOD_HEALING, sp.school)
     if extra != 0 {
         let share = if known is .Some(b) { if pace is .Tick { b.dot } else { b.direct } } else { 0.0f32 }
-        if share <= 0.0 { share = default_share(sp, true, pace) * stacks.to_f32() * 1.88 }
-        extra = (extra.to_f32() * share * level_penalty(sp, c) * stacks.to_f32()).to_i32()
+        // Everything here goes by the one who is healed, their level and even their talents.
+        if share <= 0.0 { share = default_share(sp, v.is_player || v.is_pet, pace) * stacks.to_f32() * 1.88 }
+        if v.is_player { share = va.tuned(sp, content.SPELLMOD_BONUS_MULTIPLIER, share * 100.0) / 100.0 }
+        extra = (extra.to_f32() * share * (level_penalty(sp, v) * stacks.to_f32())).to_i32()
     }
     times *= va.product(content.AURA_MOD_HEALING_RECEIVED) { x, p => x.caster == c.guid && x.touches(p, sp) }
     if drains(sp) { extra = 0 }
@@ -435,7 +521,7 @@ pub fn healing_taken(spells: content.Spells, sp: content.Spell, amount: u32, c: 
 
 /// One swing of a weapon as a spell uses it.
 pub fn weapon_roll(w: Weapon, evened: bool, mut rng: engine.Rng) -> u32 {
-    let shift = if evened && w.even > 0.0 { w.attack_power.to_f32() / 14.0 * (w.even - w.swing_ms.to_f32() / 1000.0) } else { 0.0f32 }
+    let shift = if evened && w.even > 0.0 { w.attack_power.to_f32() / 14.0 * (w.even - w.own_ms.to_f32() / 1000.0) } else { 0.0f32 }
     let least = whole(w.min + shift)
     let most = std.num.max(whole(w.max + shift), least)
     least + (rng.next() % (most - least + 1).to_u64()).to_u32()
@@ -460,7 +546,7 @@ pub fn weapon_damage(spells: content.Spells, sp: content.Spell, c: Actor, ca: Au
     let more = weapon_extra(spells, sp, c, ca, va, mut rng)
     add += more.0
     let physical = sp.school & 1 != 0
-    if physical && add != 0 { add = (add.to_f32() * ca.product(content.AURA_MOD_DAMAGE_PERCENT_DONE) { x, p => p.misc & 1 != 0 && unarmed(x) }).to_i32() }
+    if physical && add != 0 { add = (add.to_f32() * ca.product(content.AURA_MOD_DAMAGE_PERCENT_DONE) { x, p => p.misc & 1 != 0 && armed(x, c) }).to_i32() }
     let w = weapon_of(sp, c)
     let d = weapon_roll(w, evened, mut rng).to_i32()
     for e in sp.effects {
@@ -472,35 +558,36 @@ pub fn weapon_damage(spells: content.Spells, sp: content.Spell, c: Actor, ca: Au
     }
     d = (d.to_f32() * more.1).to_i32()
     if d <= 0 { return 0 }
-    melee_taken(sp, melee_done(spells, sp, d.to_u32(), w, evened, c, ca, v, va), c, va)
+    melee_taken(sp, melee_done(spells, sp, d.to_u32(), w, evened, c, ca, v, va), c, ca, v, va)
 }
 
 /// What auras add to a weapon's damage on this target. What they add to every swing is in `Weapon` already.
 priv fn melee_done(spells: content.Spells, sp: content.Spell, amount: u32, w: Weapon, evened: bool, c: Actor, ca: Auras, v: Actor, va: Auras) -> u32 {
     if sp.has(content.ATTR3_IGNORE_CASTER_MODIFIERS) { return whole(ca.tuned(sp, content.SPELLMOD_DAMAGE, amount.to_f32())) }
     let extra = ca.total_in(content.AURA_MOD_DAMAGE_DONE_CREATURE, v.kind)
-    let far = sp.defense == 3
+    let far = weapon_is_ranged(sp)
     let power = if far { va.total(content.AURA_RANGED_ATTACK_POWER_ATTACKER_BONUS) + ca.total_in(content.AURA_MOD_RANGED_ATTACK_POWER_VERSUS, v.kind) } else { va.total(content.AURA_MELEE_ATTACK_POWER_ATTACKER_BONUS) + ca.total_in(content.AURA_MOD_MELEE_ATTACK_POWER_VERSUS, v.kind) }
-    if power != 0 { extra += (power.to_f32() / 14.0 * if evened && w.even > 0.0 { w.even } else { w.swing_ms.to_f32() / 1000.0 }).to_i32() }
+    if power != 0 { extra += (power.to_f32() / 14.0 * if evened && w.even > 0.0 { w.even } else { w.own_ms.to_f32() / 1000.0 }).to_i32() }
     let times: f32 = 1.0
-    if sp.school & 1 == 0 { times *= ca.product(content.AURA_MOD_DAMAGE_PERCENT_DONE) { x, p => p.misc.to_u32() & sp.school != 0 && unarmed(x) } }
-    times *= ca.times_in(content.AURA_MOD_DAMAGE_DONE_VERSUS, v.kind)
-    times *= ca.product(content.AURA_MOD_DAMAGE_DONE_VERSUS_AURASTATE) { _, p => va.in_state(p.misc.to_u32(), c.guid) }
-    times *= class_times(spells, sp, c, ca, v, va)
+    if sp.school & 1 == 0 { times *= ca.product(content.AURA_MOD_DAMAGE_PERCENT_DONE) { x, p => p.misc.to_u32() & sp.school != 0 && armed(x, c) && heeds(spells, sp, x, p, c, false) } }
+    times *= ca.product(content.AURA_MOD_DAMAGE_DONE_VERSUS) { x, p => p.misc.to_u32() & v.kind != 0 && heeds(spells, sp, x, p, c, false) }
+    times *= ca.product(content.AURA_MOD_DAMAGE_DONE_VERSUS_AURASTATE) { x, p => va.in_state(p.misc.to_u32(), c.guid) && heeds(spells, sp, x, p, c, false) }
+    times *= class_strikes(spells, sp, c, ca, v, va)
     whole(ca.tuned(sp, content.SPELLMOD_DAMAGE, (amount.to_i32() + extra).to_f32() * times))
 }
 
-priv fn melee_taken(sp: content.Spell, amount: u32, c: Actor, va: Auras) -> u32 {
+priv fn melee_taken(sp: content.Spell, amount: u32, c: Actor, ca: Auras, v: Actor, va: Auras) -> u32 {
     if amount == 0 { return 0 }
-    let far = sp.defense == 3
+    let far = weapon_is_ranged(sp)
     let extra = va.total_in(content.AURA_MOD_DAMAGE_TAKEN, sp.school) + va.total(if far { content.AURA_MOD_RANGED_DAMAGE_TAKEN } else { content.AURA_MOD_MELEE_DAMAGE_TAKEN })
     let times = va.times_in(content.AURA_MOD_DAMAGE_PERCENT_TAKEN, sp.school) * va.product(content.AURA_MOD_DAMAGE_FROM_CASTER) { x, p => x.caster == c.guid && x.touches(p, sp) }
+    times = cheated(times, v, va)
     let m = sp.mechanics(7)
     if sp.family == content.FAMILY_DRUID && sp.family_flags[0] & 0x8800 != 0 { m |= 1u64 << content.MECHANIC_BLEED }
     if m != 0 { times *= va.product(content.AURA_MOD_MECHANIC_DAMAGE_TAKEN_PERCENT) { _, p => m >> (p.misc.to_u32() & 63) & 1 != 0 } }
     times *= va.times(if far { content.AURA_MOD_RANGED_DAMAGE_TAKEN_PCT } else { content.AURA_MOD_MELEE_DAMAGE_TAKEN_PCT })
     if sp.is_custom(content.CUSTOM_NO_POSITIVE_TAKEN_BONUS) && times > 1.0 { return amount }
-    whole((amount.to_f32() + extra.to_f32()) * times)
+    whole((amount.to_f32() + extra.to_f32()) * unlessened(times, ca, sp.school))
 }
 
 // Getting through.
@@ -513,27 +600,61 @@ pub fn armor_counts(sp: content.Spell, i: u64) -> bool {
     !((e.aura == content.AURA_PERIODIC_DAMAGE || e.kind == content.EFFECT_SCHOOL_DAMAGE) && sp.mechanics(1u32 << i.to_u32()) >> content.MECHANIC_BLEED & 1 != 0)
 }
 
-/// Damage that gets through armor, less what the attacker's auras take off it.
+/// Damage that gets through armor, less what the attacker's auras and gear take off it.
 pub fn past_armor(sp: content.Spell, amount: u32, c: Actor, ca: Auras, v: Actor) -> u32 {
     let armor = v.armor.to_f32() + ca.total_in(content.AURA_MOD_TARGET_RESISTANCE, 1).to_f32()
     armor = ca.tuned(sp, content.SPELLMOD_IGNORE_ARMOR, armor)
-    if c.is_player {
-        let pierced = ca.sum(content.AURA_MOD_ARMOR_PENETRATION_PCT) { x, _ => unarmed(x) }
-        if pierced != 0 {
-            let l = v.level.to_f32()
-            let most = 400.0 + 85.0 * l + if v.level < 60 { 0.0f32 } else { 4.5 * 85.0 * (l - 59.0) }
-            let cap = std.num.min((armor + most) / 3.0, armor)
-            armor -= std.num.min(percent_of(cap, pierced.to_f32()), cap)
-        }
-    }
-    through_armor(amount.to_f32(), whole(armor), c.level).to_u32()
+    let pierced = ca.sum(content.AURA_MOD_ARMOR_PENETRATION_PCT) { x, p => x.item_class == -1 && (x.touches(p, sp) || p.misc.to_u32() & sp.school != 0 || p.misc == 0 && p.mask == [0u32, 0, 0]) }
+    through_armor(amount.to_f32(), unpierced(armor, pierced, c, v), c.level).to_u32()
 }
+/// The same for a swing.
+priv fn past_armor_plain(amount: u32, c: Actor, ca: Auras, v: Actor) -> u32 {
+    let armor = v.armor.to_f32() + ca.total_in(content.AURA_MOD_TARGET_RESISTANCE, 1).to_f32()
+    through_armor(amount.to_f32(), unpierced(armor, ca.sum(content.AURA_MOD_ARMOR_PENETRATION_PCT) { x, _ => x.item_class == -1 }, c, v), c.level).to_u32()
+}
+/// Armor left once a player overlooked what their gear and `pierced` percent let them; there is a limit to that.
+priv fn unpierced(armor: f32, pierced: i32, c: Actor, v: Actor) -> f32 {
+    if !c.is_player || pierced == 0 && c.armor_pen == 0.0 { return std.num.max(armor, 0.0) }
+    let l = v.level.to_f32()
+    let most = 400.0 + 85.0 * l + if v.level < 60 { 0.0f32 } else { 4.5 * 85.0 * (l - 59.0) }
+    let cap = std.num.min((armor + most) / 3.0, armor)
+    std.num.max(armor - std.num.min(percent_of(cap, pierced.to_f32() + c.armor_pen), cap), 0.0)
+}
+
+/// Harm that is lessened, for someone whose blows ignore part of what lessens it.
+priv fn unlessened(times: f32, ca: Auras, school: u32) -> f32 {
+    if times >= 1.0 || !ca.has(IGNORES_LESS) { return times }
+    let less = 1.0 - times
+    for x in ca.list { for p in x.parts { if p.kind == IGNORES_LESS && p.misc.to_u32() & school != 0 { less -= less * p.amount.to_f32() / 100.0 } } }
+    1.0 - less
+}
+priv const IGNORES_LESS: u32 = 269
+
+/// Harm that a player's or a pet's resilience takes off a blow of a player or a pet; `how` is 0 near, 1 far, 2 magic.
+priv fn eased(amount: u32, c: Actor, v: Actor, how: u64, crit: bool) -> u32 {
+    let t = v.tough[how]
+    if t <= 0.0 || !c.is_eased { return amount }
+    let n = amount
+    if crit { n -= std.num.min(percent_of(n.to_f32(), std.num.min(t * 2.2, 33.0)).to_u32(), n) }
+    n - std.num.min(percent_of(n.to_f32(), std.num.min(t * 2.0, 100.0)).to_u32(), n)
+}
+
+/// Who all but cheated death takes far less; how much less goes by resilience.
+priv fn cheated(before: f32, v: Actor, va: Auras) -> f32 {
+    let times = before
+    if !va.has(content.AURA_DUMMY) { return times }
+    for x in va.list { if x.spell == CHEATED { for p in x.parts { if p.kind == content.AURA_DUMMY && p.misc & 1 != 0 { times += times * std.num.max(0.0 - std.f32.floor(400.0 * std.num.min(v.tough[0] * 2.2, 33.0) / 100.0), p.amount.to_f32()) / 100.0 } } } }
+    times
+}
+priv const CHEATED: u32 = 45182
 
 /// Share of a magic blow that resistance takes on average, or the chance that it stops a spell that
 /// is all or nothing; those don't mind the levels.
-pub fn resist_chance(sp: content.Spell, c: Actor, ca: Auras, v: Actor) -> f32 {
-    let r = std.num.max(v.resist[first_school(sp.school).to_u64()].to_f32() + ca.total_in(content.AURA_MOD_TARGET_RESISTANCE, sp.school).to_f32(), 0.0)
-    if !sp.is_custom(content.CUSTOM_BINARY) { r += std.num.max((v.level.to_f32() - c.level.to_f32()) * 5.0, 0.0) }
+pub fn resist_chance(sp: content.Spell, c: Actor, ca: Auras, v: Actor) -> f32 { resist_mean(sp.school, sp.is_custom(content.CUSTOM_BINARY), c, ca, v) }
+priv fn resist_mean(school: u32, whole_or_none: bool, c: Actor, ca: Auras, v: Actor) -> f32 {
+    let n = first_school(school).to_u64()
+    let r = std.num.max(v.resists(school).to_f32() + (if c.lent { 0 } else { ca.total_in(content.AURA_MOD_TARGET_RESISTANCE, school) } - c.pierce[n]).to_f32(), 0.0)
+    if !whole_or_none { r += std.num.max((v.level.to_f32() - c.level.to_f32()) * 5.0, 0.0) }
     let l = v.level.to_f32()
     let k = if l > 60.0 { 150.0 + (l - 60.0) * (l - 67.5) } else if l > 20.0 { 50.0 + (l - 20.0) * 2.5 } else { 50.0f32 }
     std.num.min(r / (r + k), 0.75)
@@ -545,15 +666,24 @@ priv fn resist_odds(mean: f32, i: u32) -> f32 {
     std.num.max(0.5 - 2.5 * std.f32.abs(0.1 * i.to_f32() - mean), 0.0)
 }
 
-/// What resistance takes of one blow, in tenths of it.
-pub fn resisted(sp: content.Spell, amount: u32, c: Actor, ca: Auras, v: Actor, mut rng: engine.Rng) -> u32 {
-    if amount == 0 || sp.school & 1 != 0 || sp.school & 2 != 0 && v.is_player || sp.is_custom(content.CUSTOM_BINARY) || sp.has(content.ATTR4_NO_CAST_LOG) { return 0 }
-    let mean = resist_chance(sp, c, ca, v)
+priv fn resist_roll(amount: u32, mean: f32, mut rng: engine.Rng) -> u32 {
     let r = under_one(mut rng)
     let i = 0u32
     let sum = resist_odds(mean, 0)
     while r >= sum && i < 10 { i += 1; sum += resist_odds(mean, i) }
-    let lost = (amount.to_u64() * i.to_u64() / 10).to_u32()
+    (amount.to_u64() * i.to_u64() / 10).to_u32()
+}
+/// The same for a swing that does another harm than physical.
+priv fn resisted_plain(school: u32, amount: u32, c: Actor, ca: Auras, v: Actor, mut rng: engine.Rng) -> u32 {
+    if amount == 0 || school & 1 != 0 || school & 2 != 0 && v.is_player { return 0 }
+    resist_roll(amount, resist_mean(school, false, c, ca, v), mut rng)
+}
+
+/// What resistance takes of one blow, in tenths of it.
+pub fn resisted(sp: content.Spell, amount: u32, c: Actor, ca: Auras, v: Actor, mut rng: engine.Rng) -> u32 {
+    if amount == 0 || sp.school & 1 != 0 || sp.school & 2 != 0 && v.is_player || sp.is_custom(content.CUSTOM_BINARY) || sp.has(content.ATTR4_NO_CAST_LOG) { return 0 }
+    // The levels count here whatever the spell.
+    let lost = resist_roll(amount, resist_mean(sp.school, false, c, ca, v), mut rng)
     // Physical and magic at once: the weaker of the two defenses counts.
     if lost > 0 && sp.is_custom(content.CUSTOM_NORMAL_WITH_MAGIC) { lost = std.num.min(lost, amount - std.num.min(past_armor(sp, amount, c, ca, v), amount)) }
     lost
@@ -605,6 +735,9 @@ pub fn Auras.total_kind_of(a: Auras, kind: u32, misc: i32) -> bool {
     false
 }
 
+/// Whether `v` sees a blow of `c` coming, from wherever for some.
+pub fn sees(v: Actor, va: Auras, c: Actor) -> bool { va.has(SEES_ALL) || in_front(v, c) }
+priv const SEES_ALL: u32 = 288
 /// Whether `a` has `b` in the half before it.
 pub fn in_front(a: Actor, b: Actor) -> bool { a.guid == b.guid || (b.at.x - a.at.x) * std.f32.cos(a.facing) + (b.at.y - a.at.y) * std.f32.sin(a.facing) >= 0.0 }
 
@@ -630,13 +763,18 @@ pub fn reaches(sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras, host
 /// The roll against magic, by levels.
 pub fn magic_reaches(sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras, mut rng: engine.Rng) -> Reach {
     if !v.alive && !v.is_player || sp.has(content.ATTR3_ALWAYS_HIT) || sp.has(content.ATTR7_NO_ATTACK_MISS) { return .Hit }
-    let gap = v.level.to_i32() - c.level.to_i32()
+    magic_reach(sp, c, ca, v, va, roll(mut rng, 1, 10000))
+}
+/// The same for a roll already made.
+priv fn magic_reach(sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras, r: i32) -> Reach {
+    if !v.alive && !v.is_player || sp.has(content.ATTR3_ALWAYS_HIT) || sp.has(content.ATTR7_NO_ATTACK_MISS) { return .Hit }
+    let gap = v.level_to(c).to_i32() - c.level_to(v).to_i32()
     let hit = if gap < 3 { 96 - gap } else { 94 - (gap - 2) * if v.is_player { 7 } else { 11 } }
     hit = ca.tuned_int(sp, content.SPELLMOD_RESIST_MISS_CHANCE, hit)
     hit += ca.total_in(content.AURA_MOD_INCREASES_SPELL_PCT_TO_HIT, sp.school) + va.total_in(content.AURA_MOD_ATTACKER_SPELL_HIT_CHANCE, sp.school)
     if sp.is_area() { hit -= va.total(content.AURA_MOD_AOE_AVOIDANCE) }
+    hit -= v.wary.to_i32()
     let miss = 10000 - std.num.clamp(hit * 100 + ((c.spell_hit + ca.total(content.AURA_MOD_SPELL_HIT_CHANCE).to_f32()) * 100.0).to_i32(), 100, 10000)
-    let r = roll(mut rng, 1, 10000)
     if r < miss { return .Miss }
     miss += mechanic_resist(sp, va) * 100
     if !sp.is_positive() && !sp.has(content.ATTR4_NO_CAST_LOG) {
@@ -650,34 +788,38 @@ pub fn magic_reaches(sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras
         if sp.is_custom(content.CUSTOM_BINARY) && sp.school & 3 == 0 { miss += (resist_chance(sp, c, ca, v) * 10000.0).to_i32() }
     }
     if r < miss { return .Resist }
-    if !va.has(content.AURA_MOD_STUN) && in_front(v, c) && r < miss + va.total(content.AURA_DEFLECT_SPELLS) * 100 { return .Deflect }
+    if !va.has(content.AURA_MOD_STUN) && sees(v, va, c) && r < miss + va.total(content.AURA_DEFLECT_SPELLS) * 100 { return .Deflect }
     .Hit
 }
 
 /// Whether the caster's talents rule out one way of avoiding a spell: 2 dodge, 3 block, 4 parry.
-priv fn ignores(sp: content.Spell, ca: Auras, what: i32) -> bool { ca.sum(content.AURA_IGNORE_COMBAT_RESULT, { x, p => p.misc == what && x.touches(p, sp) }) != 0 }
+priv fn ignores(sp: content.Spell, ca: Auras, what: i32) -> bool { ca.has(content.AURA_IGNORE_COMBAT_RESULT) && ca.list.any({ x => x.parts.any({ p => p.kind == content.AURA_IGNORE_COMBAT_RESULT && p.misc == what && x.touches(p, sp) }) }) }
 
 /// The roll against an ability of a weapon.
 pub fn strike_reaches(sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras, mut rng: engine.Rng) -> Reach {
     if sp.has(content.ATTR3_ALWAYS_HIT) { return .Hit }
+    strike_reach(sp, c, ca, v, va, (rng.next() % 10001).to_i32())
+}
+/// The same for a roll already made.
+priv fn strike_reach(sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras, r: i32) -> Reach {
+    if sp.has(content.ATTR3_ALWAYS_HIT) { return .Hit }
     let far = sp.defense == 3
-    let skill = if far && !sp.is_ranged_weapon() { c.level * 5 } else if far { c.ranged_skill } else { c.skill }.to_i32()
-    let lead = skill - (v.level * 5).to_i32()
-    let r = (rng.next() % 10001).to_i32()
+    let skill = if far && !sp.is_ranged_weapon() { c.level * 5 } else { c.skill_to(if far { 2 } else { 0 }, v) }.to_i32()
+    let lead = skill - (v.level_to(c) * 5).to_i32()
     let sum = (miss_chance(sp, lead, if far { c.ranged.hit } else { c.main.hit }, ca, v, va) * 100.0).to_i32()
     if r < sum { return .Miss }
     if sp.has(content.ATTR0_NO_ACTIVE_DEFENSE) { return .Hit }
     sum += mechanic_resist(sp, va) * 100
     if r < sum { return .Resist }
-    let front = in_front(v, c)
+    let front = sees(v, va, c)
     let stunned = va.has(content.AURA_MOD_STUN)
     if far {
         if !stunned && front { sum += va.total(content.AURA_DEFLECT_SPELLS) * 100; if r < sum { return .Deflect } }
     }
     // Nothing is dodged, parried or blocked while casting or out of control.
-    let ready = !(v.casting || stunned || va.has(content.AURA_MOD_CONFUSE) || va.has(content.AURA_MOD_FEAR))
-    let skilled = (ca.total(content.AURA_MOD_EXPERTISE) * 25)
-    if !far && !sp.has(content.ATTR7_NO_ATTACK_DODGE) && (front || !v.is_player) && !ignores(sp, ca, 2) {
+    let ready = can_avoid(v, va)
+    let skilled = c.deftness(false, ca)
+    if !far && !sp.has(content.ATTR7_NO_ATTACK_DODGE) && v.dodge >= 0.0 && (front || !v.is_player) && !ignores(sp, ca, 2) {
         let n = (v.dodge * 100.0).to_i32() - lead * 4 + ca.total_of(content.AURA_MOD_COMBAT_RESULT_CHANCE, 2) * 100
         n = (n.to_f32() * ca.times(content.AURA_MOD_ENEMY_DODGE)).to_i32() - skilled
         if ready && n > 0 { sum += n }
@@ -689,18 +831,23 @@ pub fn strike_reaches(sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Aura
         if r < sum { return .Parry }
     }
     if sp.has(content.ATTR3_COMPLETELY_BLOCKED) && !sp.is_custom(content.CUSTOM_DIRECT_DAMAGE) && front && !ignores(sp, ca, 3) {
-        let n = (v.block * 100.0).to_i32() - lead * 4
+        let n = if v.block < 0.0 { 0i32 } else { (v.block * 100.0).to_i32() - lead * 4 }
         if ready && n > 0 { sum += n }
         if r < sum { return .Block }
     }
     .Hit
 }
 
+/// How many hundredths of a percent fewer of its blows are dodged and parried.
+pub fn Actor.deftness(c: Actor, off: bool, ca: Auras) -> i32 { if c.is_player { (if off { c.off.expertise } else { c.main.expertise } * 100.0).to_i32() } else { ca.total(content.AURA_MOD_EXPERTISE) * 25 } }
+
+priv fn can_avoid(v: Actor, va: Auras) -> bool { !(v.casting || va.has(content.AURA_MOD_STUN) || va.has(content.AURA_MOD_CONFUSE) || va.has(content.AURA_MOD_FEAR)) }
+
 priv fn miss_chance(sp: content.Spell, lead: i32, bonus: f32, ca: Auras, v: Actor, va: Auras) -> f32 {
     if sp.has(content.ATTR7_NO_ATTACK_MISS) { return 0.0 }
     let lag = (0 - lead).to_f32()
     let base: f32 = 5.0
-    if v.is_player { base += (v.defense.to_f32() - (v.level * 5).to_f32()) * 0.04 }
+    if v.is_player { base += v.elusive }
     base -= va.total(if sp.defense == 3 { content.AURA_MOD_ATTACKER_RANGED_HIT_CHANCE } else { content.AURA_MOD_ATTACKER_MELEE_HIT_CHANCE }).to_f32()
     base += if v.is_player { lag * if lag > 0.0 { 0.04 } else { 0.02 } } else if lag > 10.0 { 1.0 + (lag - 10.0) * 0.4 } else { lag * 0.1 }
     base -= ca.tuned(sp, content.SPELLMOD_RESIST_MISS_CHANCE, 100.0) - 100.0
@@ -709,26 +856,33 @@ priv fn miss_chance(sp: content.Spell, lead: i32, bonus: f32, ca: Auras, v: Acto
 
 /// Critical chance in percent; below zero is never, as for a creature.
 pub fn crit_chance(spells: content.Spells, sp: content.Spell, c: Actor, ca: Auras, v: Actor, va: Auras) -> f32 {
-    if !c.is_player { return -100.0 }
     if sp.has(content.ATTR2_CANT_CRIT) || !sp.can_crit || sp.defense == 0 { return 0.0 }
     let good = sp.is_positive()
-    let n: f32 = 0.0
+    // Creatures never do by magic or art, but for those that follow a player and where it is certain.
+    let able = c.is_player || c.kept
+    let n: f32 = -100.0
     if sp.defense == 1 {
-        if sp.school & 1 == 0 { n = c.spell_crit + ca.total(content.AURA_MOD_SPELL_CRIT_CHANCE).to_f32() + ca.total_in(content.AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL, 1u32 << first_school(sp.school)).to_f32() + ca.total(content.AURA_MOD_CRIT_PCT).to_f32() }
-        n = ca.tuned(sp, content.SPELLMOD_CRITICAL_CHANCE, n)
-        if !good { let e = va.extremes(content.AURA_MOD_ATTACKER_SPELL_CRIT_CHANCE) { _, p => p.misc.to_u32() & sp.school != 0 }; n += (e.0 + e.1).to_f32() }
+        if able { n = 0.0 }
+        if able && sp.school & 1 == 0 { n = c.spell_crit + ca.total(content.AURA_MOD_SPELL_CRIT_CHANCE).to_f32() + ca.total_in(content.AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL, 1u32 << first_school(sp.school)).to_f32() + ca.total(content.AURA_MOD_CRIT_PCT).to_f32() }
+        if able { n = ca.tuned(sp, content.SPELLMOD_CRITICAL_CHANCE, n) }
+        if !good { let e = va.extremes(content.AURA_MOD_ATTACKER_SPELL_CRIT_CHANCE) { _, p => p.misc.to_u32() & sp.school != 0 }; n += (e.0 + e.1).to_f32() - v.tough[2] }
     } else {
-        n = weapon_of(sp, c).crit + ca.total_in(content.AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL, sp.school).to_f32()
-        n = ca.tuned(sp, content.SPELLMOD_CRITICAL_CHANCE, n)
+        if able { n = ca.tuned(sp, content.SPELLMOD_CRITICAL_CHANCE, c.crit_with(weapon_of(sp, c), ca) + ca.total_in(content.AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL, sp.school).to_f32()) }
         if sp.defense == 2 && v.is_player && v.sitting { return 100.0 }
         n += va.total(if weapon_is_ranged(sp) { content.AURA_MOD_ATTACKER_RANGED_CRIT_CHANCE } else { content.AURA_MOD_ATTACKER_MELEE_CRIT_CHANCE }).to_f32()
-        n += (c.level * 5).to_f32() * 0.04 - if v.is_player { v.defense } else { v.level * 5 }.to_f32() * 0.04
+        n += ((c.level_to(v) * 5).to_f32() - v.defense_to(c).to_f32()) * 0.04 - v.tough[if weapon_is_ranged(sp) { 1u64 } else { 0 }]
     }
     n += ca_for_caster(va, c.guid)
-    n += class_crit(spells, sp, c, ca, v, va)
+    let sure = class_crit(spells, sp, c, ca, v, va)
+    if sure >= 100.0 { return 100.0 }
+    n += sure
     if !good { n += va.total(content.AURA_MOD_ATTACKER_SPELL_AND_WEAPON_CRIT_CHANCE).to_f32() }
     n
 }
+/// Critical chance with a weapon; a creature's is five in the hundred and what its auras add.
+pub fn Actor.crit_with(c: Actor, w: Weapon, ca: Auras) -> f32 { if c.is_player { w.crit } else { 5.0 + (ca.total(AURA_WEAPON_CRIT) + ca.total(content.AURA_MOD_CRIT_PCT)).to_f32() } }
+/// Skill with the weapon a spell strikes with.
+pub fn Actor.skill_with(c: Actor, sp: content.Spell) -> u32 { if !c.is_player { c.level * 5 } else if weapon_is_ranged(sp) { c.ranged_skill } else if sp.has(content.ATTR3_REQUIRES_OFF_HAND_WEAPON) { c.off_skill } else { c.skill } }
 priv fn weapon_is_ranged(sp: content.Spell) -> bool { sp.defense == 3 && sp.is_ranged_weapon() || sp.is_auto_repeat() }
 priv fn ca_for_caster(va: Auras, caster: u64) -> f32 { va.sum(content.AURA_MOD_CRIT_CHANCE_FOR_CASTER, { x, _ => x.caster == caster }).to_f32() }
 
@@ -763,24 +917,32 @@ pub struct Harm {
 
 /// Takes a blow's damage through crit, armor, block and resistance. `i` is the effect that dealt it.
 pub fn harm(spells: content.Spells, sp: content.Spell, i: u64, amount: u32, c: Actor, ca: Auras, v: Actor, va: Auras, pace: Pace, mut rng: engine.Rng) -> Harm {
-    let h = Harm { damage: amount, resisted: 0, blocked: 0, crit: false, school: sp.school }
     let tick = pace is .Tick
     // A tick is only critical when an aura of its caster's lets it be.
-    h.crit = if tick { ca.sum(content.AURA_ABILITY_PERIODIC_CRIT, { x, p => x.touches(p, sp) }) != 0 && is_crit(crit_chance(spells, sp, c, ca, v, va), mut rng) } else { is_crit(crit_chance(spells, sp, c, ca, v, va), mut rng) }
+    let crit = if tick { ca.sum(content.AURA_ABILITY_PERIODIC_CRIT, { x, p => x.touches(p, sp) }) != 0 && is_crit(crit_chance(spells, sp, c, ca, v, va), mut rng) } else { is_crit(crit_chance(spells, sp, c, ca, v, va), mut rng) }
+    suffer(sp, i, amount, c, ca, v, va, pace, crit, mut rng)
+}
+/// The same once it is known whether it strikes critically.
+priv fn suffer(sp: content.Spell, i: u64, amount: u32, c: Actor, ca: Auras, v: Actor, va: Auras, pace: Pace, crit: bool, mut rng: engine.Rng) -> Harm {
+    let h = Harm { damage: amount, resisted: 0, blocked: 0, crit: crit, school: sp.school }
+    let tick = pace is .Tick
     if (tick || !sp.has(content.ATTR4_IGNORE_DAMAGE_TAKEN_MODIFIERS)) && armor_counts(sp, if tick { i } else { 3 }) { h.damage = past_armor(sp, h.damage, c, ca, v) }
-    let blocked = !tick && (sp.defense == 2 || sp.defense == 3) && sp.school & 1 != 0 && is_blocked(sp, c, v, va, mut rng)
+    let strikes = sp.defense == 2 || sp.defense == 3
+    let blocked = !tick && strikes && sp.school & 1 != 0 && is_blocked(sp, c, v, va, mut rng)
     if h.crit { h.damage = crit_damage(sp, h.damage, ca, v, va) }
     if blocked {
         h.blocked = std.num.min(v.blocks * if va.total(content.AURA_MOD_BLOCK_CRIT_CHANCE) > (rng.next() % 100).to_i32() { 2 } else { 1 }, h.damage)
         h.damage -= h.blocked
     }
+    h.damage = eased(h.damage, c, v, if tick || !strikes { 2u64 } else if weapon_is_ranged(sp) { 1 } else { 0 }, h.crit)
     h.resisted = resisted(sp, h.damage, c, ca, v, mut rng)
     h.damage -= h.resisted
     h
 }
 
 priv fn is_blocked(sp: content.Spell, c: Actor, v: Actor, va: Auras, mut rng: engine.Rng) -> bool {
-    if sp.has(content.ATTR0_NO_ACTIVE_DEFENSE) || sp.has(content.ATTR3_ALWAYS_HIT) || v.block <= 0.0 || !in_front(v, c) || v.casting || va.has(content.AURA_MOD_STUN) || va.has(content.AURA_MOD_CONFUSE) || va.has(content.AURA_MOD_FEAR) { return false }
-    let lead = if weapon_is_ranged(sp) { c.ranged_skill } else { c.skill }.to_f32() - (v.level * 5).to_f32()
+    if sp.has(content.ATTR0_NO_ACTIVE_DEFENSE) || sp.has(content.ATTR3_ALWAYS_HIT) || v.block < 0.0 || !sees(v, va, c) || !can_avoid(v, va) { return false }
+    // Skill alone can do it for a player with nothing to block with, though that stops little.
+    let lead = c.skill_with(sp).to_f32() - (v.level * 5).to_f32()
     v.block + lead * 0.04 > under_one(mut rng) * 100.0
 }

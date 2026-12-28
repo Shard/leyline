@@ -1,121 +1,199 @@
 /// One weapon swing, and what killing is worth.
 ///
 /// Ported from AzerothCore's `Unit.cpp`, `Player.cpp`, `StatSystem.cpp` and `Formulas.h`
-/// (GPL-2.0-or-later). Not ported: what resilience, armor penetration and expertise from gear change.
+/// (GPL-2.0-or-later). Not ported: what the rune weapon of a death knight shares with its owner.
 namespace game
 
-/// What a swing needs to know of either side.
-@derive(Copy)
-pub struct Fighter {
-    pub is_player: bool
-    pub level: u32
-    /// Skill with the weapon in hand, and in defense.
-    pub skill: u32
-    pub defense: u32
-    pub armor: u32
-    /// Chances in percent.
-    pub crit: f32
-    pub dodge: f32
-    pub parry: f32
-    pub block: f32
-    pub blocks: u32
-    pub min: f32
-    pub max: f32
-    pub swing_ms: u32
-    /// More misses, in percent, with a weapon in each hand.
-    pub clumsy: f32
-}
-
 @derive(Copy, Eq)
-pub enum Outcome { Miss, Dodge, Parry, Block, Glance, Crush, Crit, Hit }
+pub enum Outcome { Miss, Dodge, Parry, Block, Glance, Crush, Crit, Hit, Immune }
 
+/// One kind of harm in a swing: what gets through, and what was kept off.
 @derive(Copy)
-pub struct Blow { pub outcome: Outcome, pub damage: u32, pub blocked: u32 }
+pub struct Hurt { pub school: u32, pub damage: u32, pub resisted: u32, pub absorbed: u32 }
+
+/// Weapons do two kinds of harm at most, and few do the second.
+@derive(Copy)
+pub struct Blow { pub outcome: Outcome, pub hurts: [Hurt; 2], pub blocked: u32 }
+pub fn Blow.damage(b: Blow) -> u32 { b.hurts[0].damage + b.hurts[1].damage }
 
 /// How the struck one met it, as an aura state: 1 a dodge, 2 a parry, 3 a block, or zero.
 pub fn Blow.answered(b: Blow) -> u32 { match b.outcome { .Dodge => 1, .Parry => 2, .Block => 3, _ => 0 } }
+/// Whether it touched the other at all.
+pub fn Blow.lands(b: Blow) -> bool { !(b.outcome is .Miss | .Dodge | .Parry | .Immune) }
 
 /// Damage that gets through armor.
-pub fn through_armor(damage: f32, armor: u32, level: u32) -> f32 {
+pub fn through_armor(damage: f32, armor: f32, level: u32) -> f32 {
     let l = level.to_f32()
     if level > 59 { l += 4.5 * (l - 59.0) }
-    let t = 0.1 * armor.to_f32() / (8.5 * l + 40.0)
+    let t = 0.1 * armor / (8.5 * l + 40.0)
     let v = damage * (1.0 - std.num.min(t / (1.0 + t), 0.75))
     std.f32.ceil(v)
 }
 
-priv fn percent(v: f32) -> i64 { (v * 100.0).to_i64() }
+priv fn hundredths(v: f32) -> i64 { (v * 100.0).to_i64() }
+/// A share more or less of whole damage, the share itself cut to whole numbers.
+priv fn moved(n: u32, percent: f32) -> u32 { std.num.max(n.to_i64() + (n.to_f32() * percent / 100.0).to_i64(), 0).to_u32() }
 
-/// Rolls one swing. `front` is whether the victim faces the attacker.
-pub fn swing(a: Fighter, v: Fighter, front: bool, mut rng: engine.Rng) -> Blow {
-    let roll = (rng.next() % 10001).to_i64()
-    let top = (a.level * 5).to_i64()
-    let guard = (v.level * 5).to_i64()
-    let skill = a.skill.to_i64()
-    let defense = v.defense.to_i64()
-    let bonus = 4 * (skill - guard)
-    // Whole numbers from the start: a weapon of 8.7 to 10.6 rolls 8, 9 or 10. Armor rounds up after that.
-    let one = std.num.max(a.min, 0.0).to_u64()
-    let other = std.num.max(a.max, 0.0).to_u64()
-    let least = std.num.min(one, other)
-    let raw = (least + rng.next() % (std.num.max(one, other) - least + 1)).to_f32()
-    let damage = through_armor(raw, v.armor, a.level)
-
-    let lag = (guard - skill).to_f32()
-    let miss = 5.0f32 + a.clumsy
-    if v.is_player { miss += (defense - guard).to_f32() * 0.04 + lag * if lag > 0.0 { 0.04 } else { 0.02 } } else {
-        miss += if lag > 10.0 { 1.0 + (lag - 10.0) * 0.4 } else { lag * 0.1 }
-    }
-    let sum = percent(std.num.clamp(miss, 0.0, 60.0))
-    if roll < sum { return Blow { outcome: .Miss, damage: 0, blocked: 0 } }
-    if front || !v.is_player {
-        let c = percent(v.dodge) - bonus
-        if v.dodge > 0.0 && c > 0 { sum += c; if roll < sum { return Blow { outcome: .Dodge, damage: 0, blocked: 0 } } }
-    }
-    if front {
-        let c = percent(v.parry) - bonus
-        if v.parry > 0.0 && c > 0 { sum += c; if roll < sum { return Blow { outcome: .Parry, damage: 0, blocked: 0 } } }
-        let b = percent(v.block) - bonus
-        if v.block > 0.0 && b > 0 {
-            sum += b
-            if roll < sum {
-                let kept = std.num.min(v.blocks, damage.to_u32())
-                return Blow { outcome: .Block, damage: damage.to_u32() - kept, blocked: kept }
-            }
-        }
-    }
-    if a.is_player && !v.is_player && a.level < v.level {
-        sum += std.num.min((10 + defense - std.num.min(skill, top)) * 100, 4000)
-        if roll < sum {
-            let below = std.num.min(v.level - a.level, 3).to_f32()
-            return Blow { outcome: .Glance, damage: (damage * (1.0 - below * 0.1)).to_u32(), blocked: 0 }
-        }
-    }
-    if !a.is_player && a.level >= v.level + 4 {
-        let gap = top - std.num.min(defense, guard)
-        if gap >= 15 { sum += gap * 200 - 1500; if roll < sum { return Blow { outcome: .Crush, damage: (damage * 1.5).to_u32(), blocked: 0 } } }
-    }
-    let crit = a.crit + (top - defense).to_f32() * 0.04
-    sum += percent(std.num.max(crit, 0.0))
-    if roll < sum { Blow { outcome: .Crit, damage: (damage * 2.0).to_u32(), blocked: 0 } } else { Blow { outcome: .Hit, damage: damage.to_u32(), blocked: 0 } }
+/// What the attacker adds against this one, before armor.
+priv fn swing_done(n: u32, school: u32, w: Weapon, ca: Auras, c: Actor, v: Actor, va: Auras) -> u32 {
+    let extra = ca.total_in(content.AURA_MOD_DAMAGE_DONE_CREATURE, v.kind)
+    let power = va.total(content.AURA_MELEE_ATTACK_POWER_ATTACKER_BONUS) + ca.total_in(content.AURA_MOD_MELEE_ATTACK_POWER_VERSUS, v.kind)
+    if power != 0 { extra += (power.to_f32() / 14.0 * (w.own_ms.to_f32() / 1000.0)).to_i32() }
+    // For physical harm that is in the weapon's damage already.
+    let times = if school & 1 == 0 { ca.product(content.AURA_MOD_DAMAGE_PERCENT_DONE) { x, p => p.misc.to_u32() & school != 0 && armed(x, c) } } else { 1.0f32 }
+    times *= ca.times_in(content.AURA_MOD_DAMAGE_DONE_VERSUS, v.kind)
+    if ca.has(content.AURA_MOD_DAMAGE_DONE_VERSUS_AURASTATE) { times *= ca.product(content.AURA_MOD_DAMAGE_DONE_VERSUS_AURASTATE) { _, p => va.in_state(p.misc.to_u32(), c.guid) } }
+    whole((n.to_i32() + extra).to_f32() * times)
+}
+/// And what the struck one's auras make of that.
+priv fn swing_taken(n: u32, school: u32, ca: Auras, v: Actor, va: Auras) -> u32 {
+    let extra = va.total_in(content.AURA_MOD_DAMAGE_TAKEN, school) + va.total(content.AURA_MOD_MELEE_DAMAGE_TAKEN)
+    let times = cheated(va.times_in(content.AURA_MOD_DAMAGE_PERCENT_TAKEN, school), v, va) * va.times(content.AURA_MOD_MELEE_DAMAGE_TAKEN_PCT)
+    whole((n.to_f32() + extra.to_f32()) * unlessened(times, ca, school))
 }
 
-/// What everyone near sees of a swing; `left` is the victim's health before it.
-pub fn swing_packet(from: u64, to: u64, b: Blow, left: u32, absorbed: u32) -> wire.Packet { swing_packet_of(from, to, b, left, absorbed, false) }
-/// `off` when it is the other hand's.
-pub fn swing_packet_of(from: u64, to: u64, b: Blow, left: u32, absorbed: u32, off: bool) -> wire.Packet {
-    let info = match b.outcome { .Miss => 0x10u32, .Dodge | .Parry | .Hit => 0x2, .Block => 0x2002, .Glance => 0x1_0002, .Crush => 0x2_0002, .Crit => 0x202 }
+/// Rolls one swing, with `off` the other hand's. Shields that soak damage come after it.
+pub fn swing(c: Actor, ca: Auras, v: Actor, va: Auras, off: bool, mut rng: engine.Rng) -> Blow {
+    let w = if off { c.off } else { c.main }
+    let none = Hurt { school: w.school, damage: 0, resisted: 0, absorbed: 0 }
+    let b = Blow { outcome: .Hit, hurts: [none, none], blocked: 0 }
+    b.hurts[1].school = w.school_too
+    let kept = shielded(va) | v.immune_schools
+    let shut = [kept & w.school != 0, kept & w.school_too != 0]
+    if shut[0] && shut[1] || shut[0] && w.school != 1 || shut[1] && w.school_too != 1 { b.outcome = .Immune; return b }
+    let two = w.too[1] > 0.0
+    for n in 0..if two { 2u64 } else { 1 } {
+        if shut[n] { continue }
+        let edge = if n == 1 { (w.too[0], w.too[1]) } else if two || w.one[1] > 0.0 { (w.one[0], w.one[1]) } else { (w.min, w.max) }
+        // Whole numbers from the start: a weapon of 8.7 to 10.6 rolls 8, 9 or 10. Armor rounds up after that.
+        let x = whole(edge.0)
+        let y = whole(edge.1)
+        let least = std.num.min(x, y)
+        let most = std.num.max(x, y)
+        let school = b.hurts[n].school
+        let raw = if most > least { least + (rng.next() % ((most - least).to_u64() + 1)).to_u32() } else { least }
+        if raw > 0 { raw = swing_done(raw, school, w, ca, c, v, va) }
+        if raw > 0 { raw = swing_taken(raw, school, ca, v, va) }
+        b.hurts[n].damage = if school & 1 != 0 { past_armor_plain(raw, c, ca, v) } else { raw }
+    }
+    b.outcome = outcome(w, off, c, ca, v, va, (rng.next() % 10001).to_i64())
+    // Who sits is struck where it hurts.
+    if v.is_player && v.sitting && !(b.outcome is .Miss) { b.outcome = .Crit }
+    match b.outcome {
+        .Miss | .Dodge | .Parry | .Immune => { b.hurts[0].damage = 0; b.hurts[1].damage = 0; return b }
+        .Crit => {
+            let more = (va.total(content.AURA_MOD_ATTACKER_MELEE_CRIT_DAMAGE) + ca.total_in(content.AURA_MOD_CRIT_PERCENT_VERSUS, v.kind)).to_f32()
+            for n in 0..2u64 { b.hurts[n].damage = moved(b.hurts[n].damage * 2, more + if ca.has(content.AURA_MOD_CRIT_DAMAGE_BONUS) { (ca.times_in(content.AURA_MOD_CRIT_DAMAGE_BONUS, b.hurts[n].school) - 1.0) * 100.0 } else { 0.0f32 }) }
+        }
+        .Glance => { let below = std.num.min(v.level.to_i32() - c.level.to_i32(), 3).to_f32(); for n in 0..2u64 { b.hurts[n].damage = ((1.0 - below * 0.1) * b.hurts[n].damage.to_f32()).to_u32() } }
+        .Crush => for n in 0..2u64 { b.hurts[n].damage += b.hurts[n].damage / 2 }
+        .Block => {
+            let left = v.blocks
+            if blocks_twice(va, mut rng) { left *= 2 }
+            let all = left
+            for n in 0..2u64 { let k = std.num.min(left, b.hurts[n].damage); b.hurts[n].damage -= k; left -= k }
+            b.blocked = if b.damage() == 0 { all - left } else { all }
+        }
+        .Hit => ()
+    }
+    for n in 0..2u64 {
+        let h = b.hurts[n]
+        if h.damage == 0 { continue }
+        let much = eased(h.damage, c, v, 0, b.outcome is .Crit)
+        let lost = resisted_plain(h.school, much, c, ca, v, mut rng)
+        b.hurts[n].damage = much - lost
+        b.hurts[n].resisted = lost
+    }
+    b
+}
+priv fn blocks_twice(va: Auras, mut rng: engine.Rng) -> bool { va.total(content.AURA_MOD_BLOCK_CRIT_CHANCE) > (rng.next() % 100).to_i32() }
+
+/// How a swing goes: one roll, and each outcome takes its share of it in turn.
+priv fn outcome(w: Weapon, off: bool, c: Actor, ca: Auras, v: Actor, va: Auras, roll: i64) -> Outcome {
+    let top = (c.level_to(v) * 5).to_i64()
+    let guard = (v.level_to(c) * 5).to_i64()
+    let skill = c.skill_to(if off { 1 } else { 0 }, v).to_i64()
+    let defense = v.defense_to(c).to_i64()
+    let bonus = 4 * (skill - guard)
+
+    let lag = (guard - skill).to_f32()
+    let miss = 5.0 - va.total(content.AURA_MOD_ATTACKER_MELEE_HIT_CHANCE).to_f32() + if v.is_player { v.elusive } else { 0.0 } + if c.clumsy { 19.0 } else { 0.0f32 }
+    if v.is_player { miss += lag * if lag > 0.0 { 0.04 } else { 0.02 } } else { miss += if lag > 10.0 { 1.0 + (lag - 10.0) * 0.4 } else { lag * 0.1 } }
+    miss -= w.hit + ca.total(content.AURA_MOD_HIT_CHANCE).to_f32()
+    let sum = hundredths(std.num.clamp(miss, 0.0, 60.0))
+    if roll < sum { return .Miss }
+
+    let ready = can_avoid(v, va)
+    let front = sees(v, va, c)
+    let deft = c.deftness(off, ca).to_i64()
+    if ready && v.dodge >= 0.0 && (front || !v.is_player) {
+        let n = hundredths(v.dodge) - deft + ca.total_of(content.AURA_MOD_COMBAT_RESULT_CHANCE, 2).to_i64() * 100
+        n = (n.to_f32() * ca.times(content.AURA_MOD_ENEMY_DODGE)).to_i64()
+        if n > 0 && n - bonus > 0 { sum += n - bonus; if roll < sum { return .Dodge } }
+    }
+    if ready && front {
+        let n = hundredths(v.parry) - deft
+        if n > 0 && n - bonus > 0 { sum += n - bonus; if roll < sum { return .Parry } }
+        n = hundredths(v.block)
+        if n > 0 && n - bonus > 0 { sum += n - bonus; if roll < sum { return .Block } }
+    }
+    if (c.is_player || c.is_pet) && !v.is_player && !v.is_pet && c.level < v.level_to(c) {
+        sum += std.num.min((10 + defense - std.num.min(skill, top)) * 100, 4000)
+        if roll < sum { return .Glance }
+    }
+    if !c.is_player && !c.kept && !c.gentle && c.level_to(v) >= v.level_to(c) + 4 {
+        let gap = top - std.num.min(defense, guard)
+        if gap >= 15 { sum += gap * 200 - 1500; if roll < sum { return .Crush } }
+    }
+    let crit = c.crit_with(w, ca) + va.total(content.AURA_MOD_ATTACKER_MELEE_CRIT_CHANCE).to_f32()
+    if va.has(content.AURA_MOD_CRIT_CHANCE_FOR_CASTER) { crit += va.sum(content.AURA_MOD_CRIT_CHANCE_FOR_CASTER, { x, _ => x.caster == c.guid }).to_f32() }
+    crit = crit - v.tough[0] + (top - defense).to_f32() * 0.04 + va.total(content.AURA_MOD_ATTACKER_SPELL_AND_WEAPON_CRIT_CHANCE).to_f32()
+    if c.dull { return .Hit }
+    sum += hundredths(std.num.max(crit, 0.0))
+    if roll < sum { .Crit } else { .Hit }
+}
+
+/// What everyone near sees of a swing; `left` is the victim's health before it, and `off` when it is the other hand's.
+pub fn swing_packet(from: u64, to: u64, b: Blow, left: u32, off: bool) -> wire.Packet {
+    let info = match b.outcome { .Immune => 0u32, .Miss => 0x10, .Dodge | .Parry | .Hit => 0x2, .Block => 0x2002, .Glance => 0x1_0002, .Crush => 0x2_0002, .Crit => 0x202 }
     if off { info |= 0x4 }
-    if absorbed > 0 { info |= if b.damage == 0 { 0x20 } else { 0x40 } }
+    let x = b.hurts[0]
+    let y = b.hurts[1]
+    let count = if y.damage | y.absorbed | y.resisted != 0 { 2u64 } else { 1 }
+    // All of it is kept off only when nothing of the second kind came through either.
+    if x.absorbed > 0 { info |= if x.damage | x.resisted == 0 && !(y.absorbed > 0 && y.damage | y.resisted != 0) { 0x20 } else { 0x40 } }
+    if x.resisted > 0 { info |= if x.damage | x.absorbed == 0 && !(y.resisted > 0 && y.damage | y.absorbed != 0) { 0x80 } else { 0x100 } }
+    let all = b.damage()
     let p = wire.Packet.new(SMSG_ATTACKERSTATEUPDATE)
-    p.u32(info); p.packed(from); p.packed(to); p.u32(b.damage)
-    p.u32(if b.damage > left { b.damage - left } else { 0 })
-    p.u8(1); p.u32(1); p.f32(b.damage.to_f32()); p.u32(b.damage)
-    if absorbed > 0 { p.u32(absorbed) }
-    p.u8(match b.outcome { .Miss => 0, .Dodge => 2, .Parry => 3, _ => 1 })
+    p.u32(info); p.packed(from); p.packed(to); p.u32(all)
+    p.u32(if all > left { all - left } else { 0 })
+    p.u8(count.to_u8())
+    for n in 0..count { p.u32(b.hurts[n].school); p.f32(b.hurts[n].damage.to_f32()); p.u32(b.hurts[n].damage) }
+    if info & 0x60 != 0 { for n in 0..count { p.u32(b.hurts[n].absorbed) } }
+    if info & 0x180 != 0 { for n in 0..count { p.u32(b.hurts[n].resisted) } }
+    p.u8(match b.outcome { .Miss => 0, .Dodge => 2, .Parry => 3, .Immune => 7, .Block if all == 0 => 5, _ => 1 })
     p.u32(0); p.u32(0)
     if b.outcome is .Block { p.u32(b.blocked) }
     p
+}
+
+/// Swings a weapon of `u` at `v`: dice and the auras of both, and what shields of `v` soak up.
+pub fn World.swung(mut w: World, u: Who, v: Who, off: bool, data: content.Content) -> Blow {
+    let c = w.actor(u, data)
+    let t = w.actor(v, data)
+    let ca = w.lift_auras(u)
+    let va = w.lift_auras(v)
+    let b = swing(c, ca, t, va, off, mut w.rng)
+    w.put_auras(u, ca)
+    w.put_auras(v, va)
+    for n in 0..2u64 {
+        let h = b.hurts[n]
+        if h.damage == 0 { continue }
+        let s = w.soak(v, .Some(u), h.damage, h.school, data)
+        b.hurts[n].damage = s.left
+        b.hurts[n].absorbed = s.absorbed
+    }
+    b
 }
 
 /// Rage, in tenths, from a blow given or taken.
