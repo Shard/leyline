@@ -1,0 +1,395 @@
+/// Letters: written by players or sent by the people a quest was done for, with money and things in
+/// them, and paid for on delivery.
+///
+/// Ported from AzerothCore's `MailHandler.cpp`, `Mail.cpp`, `PlayerMail.cpp`, `PlayerQuest.cpp`
+/// and `ObjectMgr.cpp` (GPL-2.0-or-later). Not ported: wrapped gifts, letters from battlemasters,
+/// and what is written in a letter's own language: the client knows the texts by their number.
+namespace game
+
+priv const CMSG_SEND_MAIL: u16 = 0x238
+priv const SMSG_SEND_MAIL_RESULT: u16 = 0x239
+priv const CMSG_GET_MAIL_LIST: u16 = 0x23A
+priv const SMSG_MAIL_LIST_RESULT: u16 = 0x23B
+priv const CMSG_ITEM_TEXT_QUERY: u16 = 0x243
+priv const SMSG_ITEM_TEXT: u16 = 0x244
+priv const CMSG_MAIL_TAKE_MONEY: u16 = 0x245
+priv const CMSG_MAIL_TAKE_ITEM: u16 = 0x246
+priv const CMSG_MAIL_MARK_AS_READ: u16 = 0x247
+priv const CMSG_MAIL_RETURN: u16 = 0x248
+priv const CMSG_MAIL_DELETE: u16 = 0x249
+priv const CMSG_MAIL_COPY: u16 = 0x24A
+priv const MSG_QUERY_NEXT_MAIL_TIME: u16 = 0x284
+priv const SMSG_RECEIVED_MAIL: u16 = 0x285
+
+/// What a result is about, and what came of it.
+priv const SENT: u32 = 0
+priv const MONEY_TAKEN: u32 = 1
+priv const ITEM_TAKEN: u32 = 2
+priv const RETURNED: u32 = 3
+priv const DELETED: u32 = 4
+priv const COPIED: u32 = 5
+priv const DONE: u32 = 0
+priv const NO_PLACE: u32 = 1
+priv const TO_ONESELF: u32 = 2
+priv const NOT_ENOUGH: u32 = 3
+priv const NOBODY: u32 = 4
+priv const OTHER_SIDE: u32 = 5
+priv const WRONG: u32 = 6
+priv const BOX_FULL: u32 = 15
+priv const TOO_MANY_THINGS: u32 = 18
+priv const BAD_THING: u32 = 19
+
+/// How a letter was come by.
+priv const WAS_READ: u32 = 0x1
+priv const WAS_RETURNED: u32 = 0x2
+priv const WAS_COPIED: u32 = 0x4
+priv const IS_PAYMENT: u32 = 0x8
+priv const HAS_BODY: u32 = 0x10
+
+pub const FROM_PLAYER: u32 = 0
+pub const FROM_HOUSE: u32 = 2
+pub const FROM_CREATURE: u32 = 3
+pub const FROM_THING: u32 = 4
+
+priv const MAILBOX: u32 = 19
+priv const NPC_MAILBOX: u32 = 0x400_0000
+priv const POSTAGE: u32 = 30
+priv const MOST_THINGS: u64 = 12
+priv const MOST_LETTERS: u64 = 100
+/// As many as the client has room for at once, and as large as one message may be.
+priv const MOST_SHOWN: u64 = 50
+priv const MOST_BYTES: u64 = 32000
+priv const HOUR: u64 = 3600
+priv const DAY: u64 = 86400
+priv const COPY_OF_LETTER: u32 = 8383
+priv const MOST_MONEY: u64 = 2_147_483_646
+
+/// One letter in someone's box. Times are the clock's.
+@derive(std.Json)
+pub struct Letter {
+    pub id: u32
+    pub kind: u32
+    /// The character, creature, thing or auction house that sent it.
+    pub from: u32
+    /// The number of its text, when the client knows it.
+    pub template: u32 = 0
+    pub subject: str = ""
+    pub body: str = ""
+    pub money: u32 = 0
+    /// What must be paid for what is in it.
+    pub price: u32 = 0
+    pub items: Vec<Held> = []
+    pub comes_s: u64 = 0
+    pub ends_s: u64 = 0
+    pub marks: u32 = 0
+    /// The one it is for was told that it came.
+    pub arrived: bool = false
+}
+pub fn Letter.from(kind: u32, who: u32, subject: str) -> Letter { Letter { id: 0, kind: kind, from: who, subject: subject.clone() } }
+
+/// The character called `name`, whatever its case.
+priv fn World.named(w: World, name: str) -> Option<u32> {
+    let .Some(n) = proper(name) else { return .None }
+    for c in w.characters.values_view() { if c.name == n { return .Some(c.id) } }
+    .None
+}
+
+/// Puts a letter in someone's box, `delay_s` from now. What is in it is lost if there is nobody of that number.
+pub fn World.post(mut w: World, to: u32, move l: Letter, delay_s: u64) {
+    w.next_letter += 1
+    l.id = w.next_letter
+    l.comes_s = w.clock_s() + delay_s
+    l.ends_s = l.comes_s + if l.price > 0 { 3 * DAY } else if l.kind == FROM_HOUSE && l.items.is_empty() && l.money == 0 { HOUR } else { 30 * DAY }
+    w.unsaved = true
+    if w.player(to.to_u64()) is .Some(i) { w.players[i].c.mail.push(l) } else if w.characters.index_of_opt(to) is .Some(n) { w.characters.with_value_mut(n) { c => c.mail.push(l.clone()) } }
+    if w.player(to.to_u64()) is .Some(i) { w.tell_mail(i) }
+}
+
+/// How long things and money take to someone else; no time at all where commands are allowed.
+pub fn World.mail_wait_s(w: World) -> u64 { if w.commands { 0 } else { HOUR } }
+
+/// Lets a player know of letters that have come since.
+pub fn World.tell_mail(mut w: World, i: u64) {
+    if w.players[i].c.mail.is_empty() { return }
+    let now = w.clock_s()
+    let any = false
+    for l in mut w.players[i].c.mail { if !l.arrived && l.comes_s <= now { l.arrived = true; any = true } }
+    if !any { return }
+    let sid = w.players[i].sid
+    let p = wire.Packet.new(SMSG_RECEIVED_MAIL)
+    p.u32(0)
+    w.send(sid, p)
+}
+
+/// Clears out letters nobody took in time: what a player sent goes back to them, once.
+pub fn World.tend_mail(mut w: World) {
+    let now = w.clock_s()
+    if now < w.mail_at_s { return }
+    w.mail_at_s = now + 600
+    let back: Vec<(u32, u32, Letter)> = []
+    for i in 0..w.players.len() { let me = w.players[i].c.id; for l in overdue(mut w.players[i].c.mail, now) { back.push((l.from, me, l.clone())) } }
+    let ids = [c.id for c in w.characters.values_view() if !c.mail.is_empty()]
+    ids.sort()
+    for id in ids {
+        if w.player(id.to_u64()).is_some() { continue }
+        let late: Vec<Letter> = []
+        if w.characters.index_of_opt(id) is .Some(n) { w.characters.with_value_mut(n) { c => late = overdue(mut c.mail, now) } }
+        for l in late { back.push((l.from, id, l.clone())) }
+    }
+    for x in back { w.send_back(x.1, x.2.clone()) }
+}
+/// Takes out the letters whose time is over.
+priv fn overdue(mut mail: Vec<Letter>, now: u64) -> Vec<Letter> {
+    let late = [l.clone() for l in mail if l.ends_s <= now]
+    if !late.is_empty() { mail.retain { l => l.ends_s > now } }
+    late
+}
+
+/// Returns a letter to the player who sent it; one from anybody else, or sent back before, is gone.
+priv fn World.send_back(mut w: World, me: u32, move l: Letter) {
+    if l.kind != FROM_PLAYER || l.marks & (WAS_RETURNED | IS_PAYMENT) != 0 || l.items.is_empty() && l.money == 0 && l.body.is_empty() || !w.characters.contains(l.from) { return }
+    let r = Letter.from(FROM_PLAYER, me, l.subject)
+    r.body = l.body.clone(); r.money = l.money; r.items = l.items.clone(); r.marks = WAS_RETURNED
+    w.post(l.from, move r, 0)
+}
+
+// ---- What a player does at a mailbox
+
+priv fn World.at_mailbox(w: World, i: u64, guid: u64, data: content.Content) -> bool {
+    if !w.players[i].is_alive() { return false }
+    if w.thing_near(i, guid, data) is .Some(t) { return if data.things.kinds.get_view(t.kind) is .Some(k) { k.kind == MAILBOX } else { false } }
+    w.by_guid.contains(guid) && w.giver(i, guid, NPC_MAILBOX, data).is_some()
+}
+
+priv fn mail_result(letter: u32, about: u32, came: u32, why: u8, item: u32, count: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_SEND_MAIL_RESULT)
+    p.u32(letter); p.u32(about); p.u32(came)
+    if came == NO_PLACE { p.u32(why.to_u32()) } else if about == ITEM_TAKEN { p.u32(item); p.u32(count) }
+    p
+}
+priv fn World.answer_mail(mut w: World, i: u64, letter: u32, about: u32, came: u32) { let sid = w.players[i].sid; w.send(sid, mail_result(letter, about, came, 0, 0, 0)) }
+
+/// A letter that has come, by its number.
+priv fn World.letter(w: World, i: u64, id: u32) -> Option<u64> { let now = w.clock_s(); w.players[i].c.mail.find_index { l => l.id == id && l.comes_s <= now } }
+
+/// What a client asks to be sent.
+priv struct Draft { to: str, subject: str, body: str, items: Vec<u64>, money: u32, price: u32 }
+
+priv fn World.send_letter(mut w: World, i: u64, d: Draft, data: content.Content) {
+    let sid = w.players[i].sid
+    if d.to.is_empty() || d.subject.contains("| |") || d.body.contains("| |") || d.subject.len() > 256 || d.body.len() > 8000 { return }
+    let .Some(to) = w.named(d.to) else { w.answer_mail(i, 0, SENT, NOBODY); return }
+    let me = w.players[i].c.id
+    if to == me { w.answer_mail(i, 0, SENT, TO_ONESELF); return }
+    if d.money > 0 && d.price > 0 { w.answer_mail(i, 0, SENT, WRONG); return }
+    let cost = d.money.to_u64() + POSTAGE.to_u64() * std.num.max(d.items.len(), 1)
+    if cost > w.players[i].c.money.to_u64() { w.answer_mail(i, 0, SENT, NOT_ENOUGH); return }
+    let .Some(other) = w.characters.get_view(to) else { return }
+    let theirs = if w.player(to.to_u64()) is .Some(k) { w.players[k].c.mail.len() } else { other.mail.len() }
+    if theirs > MOST_LETTERS { w.answer_mail(i, 0, SENT, BOX_FULL); return }
+    let same = other.account == w.players[i].c.account
+    let side = if data.races.lookup(other.race) is .Some(r) { r.team } else { 0u32 }
+    if !same && side != team_of(w.players[i], data) { w.answer_mail(i, 0, SENT, OTHER_SIDE); return }
+    let ids: Vec<u32> = []
+    for g in d.items {
+        let .Some(n) = w.players[i].c.find_held(g) else { w.answer_mail(i, 0, SENT, BAD_THING); return }
+        let h = w.players[i].c.items[n]
+        let conjured = if data.items.lookup(h.entry) is .Some(it) { it.flags & 2 != 0 } else { true }
+        let why: u8 = if !w.players[i].c.is_free(n) { 31 } else if h.bound || conjured || is_banked(h.slot) || h.slot < 19 { 72 } else { 0 }
+        if why != 0 { w.send(sid, mail_result(0, SENT, NO_PLACE, why, 0, 0)); return }
+        if ids.contains(h.id) { w.answer_mail(i, 0, SENT, BAD_THING); return }
+        ids.push(h.id)
+    }
+    if !w.pay(i, cost.to_u32()) { return }
+    let l = Letter.from(FROM_PLAYER, me, d.subject)
+    l.body = d.body.clone(); l.money = d.money; l.price = if ids.is_empty() { 0 } else { d.price }
+    // One without words has nothing to be copied.
+    l.marks = if d.body.is_empty() { WAS_COPIED } else { HAS_BODY }
+    l.items = [h.clone() for h in w.players[i].c.items if ids.contains(h.id)]
+    w.players[i].c.items.retain { h => !ids.contains(h.id) }
+    w.answer_mail(i, 0, SENT, DONE)
+    // Things take an hour to someone of another account.
+    let delay = if same || ids.is_empty() { 0u64 } else { w.mail_wait_s() }
+    w.post(to, move l, delay)
+    if !ids.is_empty() { w.show_things(i, data) }
+}
+
+priv fn World.take_from_letter(mut w: World, i: u64, id: u32, item: u32, data: content.Content) {
+    let sid = w.players[i].sid
+    let .Some(n) = w.letter(i, id) else { w.answer_mail(i, id, ITEM_TAKEN, WRONG); return }
+    let .Some(k) = w.players[i].c.mail[n].items.find_index { h => h.id == item } else { w.answer_mail(i, id, ITEM_TAKEN, WRONG); return }
+    let price = w.players[i].c.mail[n].price
+    if price > w.players[i].c.money { w.answer_mail(i, id, ITEM_TAKEN, NOT_ENOUGH); return }
+    let h = w.players[i].c.mail[n].items[k].clone()
+    let count = h.count
+    h.slot = NOWHERE
+    if !w.players[i].c.receive(h, false, true, data) { w.send(sid, mail_result(id, ITEM_TAKEN, NO_PLACE, FULL_BAGS, 0, 0)); return }
+    let _ = try w.players[i].c.mail[n].items.remove(k)
+    if price > 0 {
+        let _ = w.pay(i, price)
+        let from = w.players[i].c.mail[n].from
+        let r = Letter.from(FROM_PLAYER, w.players[i].c.id, w.players[i].c.mail[n].subject)
+        r.money = price; r.marks = IS_PAYMENT
+        w.players[i].c.mail[n].price = 0
+        if w.characters.contains(from) { w.post(from, move r, 0) }
+    }
+    w.unsaved = true
+    w.show_things(i, data)
+    w.send(sid, mail_result(id, ITEM_TAKEN, DONE, 0, item, count))
+}
+priv const FULL_BAGS: u8 = 50
+
+priv fn World.take_letter_money(mut w: World, i: u64, id: u32) {
+    let .Some(n) = w.letter(i, id) else { w.answer_mail(i, id, MONEY_TAKEN, WRONG); return }
+    let money = w.players[i].c.mail[n].money
+    if money.to_u64() + w.players[i].c.money.to_u64() > MOST_MONEY { let sid = w.players[i].sid; w.send(sid, mail_result(id, MONEY_TAKEN, NO_PLACE, 77, 0, 0)); return }
+    w.players[i].c.mail[n].money = 0
+    w.give_money(i, money)
+    w.unsaved = true
+    w.answer_mail(i, id, MONEY_TAKEN, DONE)
+}
+
+priv fn World.list_letters(mut w: World, i: u64, data: content.Content) {
+    let now = w.clock_s()
+    let body = std.bytes.Bytes.new()
+    let all: u32 = 0
+    let shown: u64 = 0
+    // The newest first.
+    let mail = w.players[i].c.mail
+    for back in 0..mail.len() {
+        let l = mail[mail.len() - 1 - back]
+        if l.comes_s > now || l.ends_s <= now { continue }
+        all += 1
+        let size = 2 + 4 + 1 + (if l.kind == FROM_PLAYER { 8u64 } else { 4 }) + 32 + l.subject.len() + 1 + l.body.len() + 1 + 1 + l.items.len() * 118
+        if shown >= MOST_SHOWN || body.len() + size > MOST_BYTES { continue }
+        shown += 1
+        body.push_u16_le(size.to_u16()); body.push_u32_le(l.id); body.push_byte(l.kind.to_u8())
+        body.push_u32_le(l.from)
+        if l.kind == FROM_PLAYER { body.push_u32_le(0) }
+        // The paper it is on: an auction's own, or plain.
+        for v in [l.price, 0, if l.kind == FROM_HOUSE { 62 } else { 41u32 }, l.money, l.marks, ((l.ends_s - now).to_f32() / DAY.to_f32()).to_bits(), l.template] { body.push_u32_le(v) }
+        body.push_str(l.subject); body.push_byte(0); body.push_str(l.body); body.push_byte(0)
+        body.push_byte(l.items.len().to_u8())
+        for k in 0..l.items.len() {
+            let h = l.items[k]
+            let most = if data.items.lookup(h.entry) is .Some(it) { it.durability } else { 0 }
+            body.push_byte(k.to_u8()); body.push_u32_le(h.id); body.push_u32_le(h.entry)
+            for v in h.seven(data) { body.push_u32_le(v) }
+            for v in [unsigned(h.random), h.seed, h.count, 0u32, most, most - std.num.min(h.wear, most)] { body.push_u32_le(v) }
+            body.push_byte(0)
+        }
+    }
+    let p = wire.Packet.new(SMSG_MAIL_LIST_RESULT)
+    p.u32(all); p.u8(shown.to_u8())
+    p.body.push_bytes(body)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// The sign at the minimap: who has written that wasn't read, two at most.
+priv fn World.next_letters(mut w: World, i: u64) {
+    let now = w.clock_s()
+    let p = wire.Packet.new(MSG_QUERY_NEXT_MAIL_TIME)
+    let from: Vec<(u32, u32)> = []
+    for l in w.players[i].c.mail { if l.marks & WAS_READ == 0 && l.comes_s <= now && l.ends_s > now && from.len() < 2 && !from.contains((l.kind, l.from)) { from.push((l.kind, l.from)) } }
+    if from.is_empty() { p.f32(-86400.0); p.u32(0) } else {
+        p.f32(0.0); p.u32(from.len().to_u32())
+        for f in from { p.u64(if f.0 == FROM_PLAYER { f.1.to_u64() } else { 0 }); p.u32(if f.0 == FROM_PLAYER { 0 } else { f.1 }); p.u32(f.0); p.u32(if f.0 == FROM_HOUSE { 62 } else { 41 }); p.f32(0.0) }
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Makes a letter's words into something to keep.
+priv fn World.copy_letter(mut w: World, i: u64, id: u32, data: content.Content) {
+    let .Some(n) = w.letter(i, id) else { w.answer_mail(i, id, COPIED, WRONG); return }
+    let l = w.players[i].c.mail[n]
+    let text = if l.template != 0 { data.trades.letter_texts.get_cloned(l.template) ?? "" } else { l.body.clone() }
+    if text.is_empty() || l.marks & WAS_COPIED != 0 { w.answer_mail(i, id, COPIED, WRONG); return }
+    w.next_item += 1
+    let h = Held { id: w.next_item, entry: COPY_OF_LETTER, count: 1, slot: NOWHERE, maker: if l.kind == FROM_PLAYER { l.from } else { 0 }, text: text }
+    if !w.players[i].c.receive(h, false, true, data) { let sid = w.players[i].sid; w.send(sid, mail_result(id, COPIED, NO_PLACE, FULL_BAGS, 0, 0)); return }
+    w.players[i].c.mail[n].marks |= WAS_COPIED
+    w.answer_mail(i, id, COPIED, DONE)
+    w.show_things(i, data)
+}
+
+// ---- Letters from the world
+
+/// A letter whose text and contents go by its number.
+priv fn World.write_known(mut w: World, i: u64, kind: u32, from: u32, template: u32, delay_s: u64, data: content.Content) {
+    let l = Letter.from(kind, from, "")
+    l.template = template; l.marks = HAS_BODY
+    if data.trades.letters.get_view(template) is .Some(t) {
+        for x in Loot.of(t, 1, data, { _x => false }, mut w.rng).lots {
+            if l.items.len() >= MOST_THINGS { break }
+            w.next_item += 1
+            l.items.push(Held { id: w.next_item, entry: x.item, count: x.count, slot: NOWHERE, random: x.random, seed: x.seed })
+        }
+    }
+    let to = w.players[i].c.id
+    w.post(to, move l, delay_s)
+}
+
+/// Someone writes after a quest is done for them.
+pub fn World.write_after(mut w: World, i: u64, quest: u32, g: Giver, data: content.Content) {
+    let .Some(m) = data.trades.quest_letters.lookup(quest) else { return }
+    let named = data.trades.senders.lookup(quest)
+    w.write_known(i, if g.is_object && named.is_none() { FROM_THING } else { FROM_CREATURE }, named ?? g.entry, m.0, m.1.to_u64(), data)
+}
+
+/// Letters that come with a level.
+pub fn World.write_at_level(mut w: World, i: u64, data: content.Content) {
+    let race = 1u32 << (w.players[i].c.race - 1)
+    for x in data.trades.level_letters { if x.0 == w.players[i].c.level && x.1 & race != 0 { w.write_known(i, FROM_CREATURE, x.3, x.2, 0, data) } }
+}
+
+/// Messages about mail. False when it is about something else.
+pub fn World.handle_mail(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op == MSG_QUERY_NEXT_MAIL_TIME { w.next_letters(i); return true }
+    if op == CMSG_ITEM_TEXT_QUERY {
+        let item = r.u64()?
+        let p = wire.Packet.new(SMSG_ITEM_TEXT)
+        if w.players[i].c.find_held(item) is .Some(n) { p.u8(0); p.u64(item); p.text(w.players[i].c.items[n].text) } else { p.u8(1) }
+        let sid = w.players[i].sid
+        w.send(sid, p)
+        return true
+    }
+    if op != CMSG_SEND_MAIL && op != CMSG_GET_MAIL_LIST && !(op >= CMSG_MAIL_TAKE_MONEY && op <= CMSG_MAIL_COPY) { return false }
+    let near_box = w.at_mailbox(i, r.u64()?, data)
+    if op == CMSG_SEND_MAIL {
+        let d = Draft { to: r.text()?, subject: r.text()?, body: r.text()?, items: [], money: 0, price: 0 }
+        let _ = r.u32()?; let _ = r.u32()?
+        let n = r.u8()?.to_u64()
+        if n > MOST_THINGS { w.answer_mail(i, 0, SENT, TOO_MANY_THINGS); return true }
+        for _k in 0..n { let _ = r.u8()?; d.items.push(r.u64()?) }
+        d.money = r.u32()?; d.price = r.u32()?
+        if near_box { w.send_letter(i, d, data) }
+        return true
+    }
+    if op == CMSG_GET_MAIL_LIST { if near_box { w.tell_mail(i); w.list_letters(i, data) }; return true }
+    let id = r.u32()?
+    if !near_box { return true }
+    match op {
+        CMSG_MAIL_TAKE_MONEY => w.take_letter_money(i, id)
+        CMSG_MAIL_TAKE_ITEM => { let item = r.u32()?; w.take_from_letter(i, id, item, data) }
+        CMSG_MAIL_MARK_AS_READ => if w.letter(i, id) is .Some(n) { w.players[i].c.mail[n].marks |= WAS_READ; w.unsaved = true }
+        CMSG_MAIL_RETURN => {
+            let .Some(n) = w.letter(i, id) else { w.answer_mail(i, id, RETURNED, WRONG); return true }
+            let l = w.players[i].c.mail[n].clone()
+            let _ = try w.players[i].c.mail.remove(n)
+            let me = w.players[i].c.id
+            w.send_back(me, move l)
+            w.unsaved = true
+            w.answer_mail(i, id, RETURNED, DONE)
+        }
+        CMSG_MAIL_DELETE => {
+            let at = w.letter(i, id)
+            if at is .Some(n) && w.players[i].c.mail[n].price > 0 { w.answer_mail(i, id, DELETED, WRONG); return true }
+            if at is .Some(n) { let _ = try w.players[i].c.mail.remove(n); w.unsaved = true }
+            w.answer_mail(i, id, DELETED, DONE)
+        }
+        _ => w.copy_letter(i, id, data)
+    }
+    true
+}
