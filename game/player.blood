@@ -1,0 +1,298 @@
+/// Characters: what is kept of them, and what they are while in the world.
+///
+/// Ported from AzerothCore's `Player.cpp`, `StatSystem.cpp` and `Item.cpp` (GPL-2.0-or-later).
+/// Not ported: talents, glyphs, auras, reputation gains, set and enchantment bonuses, item stats.
+namespace game
+
+/// One carried item. Slots 0 to 18 are worn, 19 to 22 are bags, 23 to 38 the backpack.
+@derive(std.Json)
+pub struct Held { pub id: u32, pub entry: u32, pub count: u32, pub slot: u32 }
+
+/// Everything about a character that outlives a visit.
+@derive(std.Json)
+pub struct Character {
+    pub id: u32
+    pub account: str
+    pub name: str
+    pub race: u32
+    pub class: u32
+    pub gender: u32
+    pub skin: u32
+    pub face: u32
+    pub hair: u32
+    pub hair_color: u32
+    pub facial: u32
+    pub level: u32
+    pub xp: u32
+    pub money: u32
+    pub map: u32
+    pub zone: u32
+    /// Position as the bits of four floats, so a saved place comes back exactly.
+    pub place: Vec<u32>
+    pub health: u32
+    pub power: u32
+    pub first: bool
+    pub played_s: u32
+    pub buttons: Vec<u32>
+    pub items: Vec<Held>
+}
+
+pub fn Character.place_of(c: Character) -> content.Place {
+    content.Place { map: c.map, x: std.f32.from_bits(c.place[0]), y: std.f32.from_bits(c.place[1]), z: std.f32.from_bits(c.place[2]), o: std.f32.from_bits(c.place[3]) }
+}
+
+pub fn Character.put(mut c: Character, x: f32, y: f32, z: f32, o: f32) { c.place = [x.to_bits(), y.to_bits(), z.to_bits(), o.to_bits()] }
+
+pub const FIRST_PACK: u32 = 23
+pub const PACK_END: u32 = 39
+priv const NOWHERE: u32 = 255
+
+/// The slots an item can be worn in, best first; `NOWHERE` for none.
+priv fn wear(kind: u8) -> (u32, u32) {
+    match kind {
+        1 => (0, NOWHERE), 2 => (1, NOWHERE), 3 => (2, NOWHERE), 4 => (3, NOWHERE), 5 | 20 => (4, NOWHERE), 6 => (5, NOWHERE)
+        7 => (6, NOWHERE), 8 => (7, NOWHERE), 9 => (8, NOWHERE), 10 => (9, NOWHERE), 11 => (10, 11), 12 => (12, 13)
+        13 | 17 | 21 => (15, NOWHERE), 14 | 22 | 23 => (16, NOWHERE), 15 | 25 | 26 | 28 => (17, NOWHERE), 16 => (14, NOWHERE), 19 => (18, NOWHERE)
+        18 => (19, 20), _ => (NOWHERE, NOWHERE)
+    }
+}
+
+pub fn Character.item_at(c: Character, slot: u32) -> Option<u64> { c.items.find_index { h => h.slot == slot } }
+
+pub fn Character.free_pack_slot(c: Character) -> Option<u32> {
+    for s in FIRST_PACK..PACK_END { if c.item_at(s).is_none() { return .Some(s) } }
+    .None
+}
+
+pub struct Making { pub name: str, pub race: u32, pub class: u32, pub gender: u32, pub looks: [u8; 5] }
+
+/// A new character with its starting gear on. `next_item` hands out item ids.
+pub fn Character.create(id: u32, account: str, m: Making, c: content.Content, mut next_item: u32) -> Option<Character> {
+    let .Some(start) = c.starts.get_view(content.pair(m.race, m.class)) else { return .None }
+    let buttons: Vec<u32> = Vec.filled(144, 0)
+    for b in start.buttons { if b.0 < 144 { buttons[b.0.to_u64()] = b.1 } }
+    let ch = Character {
+        id: id, account: account.clone(), name: m.name.clone(), race: m.race, class: m.class, gender: m.gender
+        skin: m.looks[0].to_u32(), face: m.looks[1].to_u32(), hair: m.looks[2].to_u32(), hair_color: m.looks[3].to_u32(), facial: m.looks[4].to_u32()
+        level: if m.class == 6 { 55 } else { 1 }, xp: 0, money: 0, map: start.place.map, zone: start.zone, place: []
+        health: 0, power: 0, first: true, played_s: 0, buttons: move buttons, items: []
+    }
+    ch.put(start.place.x, start.place.y, start.place.z, start.place.o)
+    if c.outfits.get_view(content.pair(m.race, m.class) | m.gender << 16) is .Some(list) {
+        for entry in list {
+            let .Some(it) = c.items.lookup(entry) else { continue }
+            let count = it.buy_count
+            // Food and drink come in fours and twos.
+            if it.class == 0 && it.subclass == 5 { count = if it.category == 11 { if m.class == 6 { 10 } else { 4 } } else if it.category == 59 { 2 } else { count } }
+            let _ = ch.give(it, std.num.min(std.num.max(count, 1), std.num.max(it.stack, 1)), true, mut next_item)
+        }
+    }
+    let s = stats(ch, c)
+    ch.health = s.health
+    ch.power = s.full_power()
+    .Some(ch)
+}
+
+/// Puts items on, or in the backpack. Returns the slot, or nothing when there is no room.
+pub fn Character.give(mut ch: Character, it: content.Item, count: u32, may_wear: bool, mut next_item: u32) -> Option<u32> {
+    if it.stack > 1 {
+        for h in mut ch.items { if h.entry == it.entry && h.slot >= FIRST_PACK && h.count + count <= it.stack { h.count += count; return .Some(h.slot) } }
+    }
+    let slot: Option<u32> = .None
+    if may_wear {
+        let w = wear(it.slot)
+        if w.0 != NOWHERE && ch.item_at(w.0).is_none() { slot = .Some(w.0) } else if w.1 != NOWHERE && ch.item_at(w.1).is_none() { slot = .Some(w.1) }
+    }
+    if slot.is_none() { slot = ch.free_pack_slot() }
+    let .Some(s) = slot else { return .None }
+    next_item += 1
+    ch.items.push(Held { id: next_item, entry: it.entry, count: count, slot: s })
+    .Some(s)
+}
+
+/// The numbers a character's level, race, class and gear give.
+@derive(Copy)
+pub struct Stats {
+    pub base: content.ClassLevel
+    pub stats: [u32; 5]
+    pub health: u32
+    pub mana: u32
+    pub power: u32
+    pub armor: u32
+    pub attack: u32
+    pub ranged: u32
+    pub min: f32
+    pub max: f32
+    pub swing_ms: u32
+}
+
+/// Full mana or energy; rage and runic power begin empty.
+pub fn Stats.full_power(s: Stats) -> u32 { match s.power { 0 => s.mana, 3 => 100, _ => 0 } }
+pub fn Stats.max_power(s: Stats) -> u32 { match s.power { 0 => s.mana, 1 | 6 => 1000, 3 => 100, _ => 0 } }
+
+priv fn over_twenty(v: u32, each: u32) -> u32 { if v < 20 { v } else { 20 + (v - 20) * each } }
+priv fn floored(v: i64) -> u32 { if v < 0 { 0 } else { v.to_u32() } }
+
+pub fn stats(ch: Character, c: content.Content) -> Stats {
+    let b = c.class_levels.lookup(content.pair(ch.class, ch.level)) ?? content.ClassLevel { health: 1, mana: 0, stats: [0u32; 5] }
+    let r = c.race_stats.lookup(ch.race) ?? [0i32; 5]
+    let v: [u32; 5] = [0u32; 5]
+    for i in 0..5u64 { v[i] = floored(b.stats[i].to_i64() + r[i].to_i64()) }
+    let power = c.powers.lookup(ch.class) ?? 0
+    let armor = v[1] * 2
+    let hit = (1.0f32, 2.0f32, 2000u32)
+    for h in ch.items {
+        if h.slot > 18 { continue }
+        let .Some(it) = c.items.lookup(h.entry) else { continue }
+        armor += it.armor
+        if h.slot == 15 && it.delay > 0 { hit = (it.min, it.max, it.delay) }
+    }
+    let l = ch.level.to_i64()
+    let str_ = v[0].to_i64()
+    let agi = v[1].to_i64()
+    let attack = floored(match ch.class {
+        1 | 2 | 6 => l * 3 + str_ * 2 - 20
+        3 | 4 | 7 => l * 2 + str_ + agi - 20
+        11 => str_ * 2 - 20
+        _ => str_ - 10
+    })
+    let ranged = floored(match ch.class { 3 => l * 2 + agi - 10, 1 | 4 => l + agi - 10, _ => agi - 10 })
+    let bonus = attack.to_f32() / 14.0 * hit.2.to_f32() / 1000.0
+    Stats {
+        base: b, stats: v, health: b.health + over_twenty(v[2], 10), mana: if b.mana > 0 { b.mana + over_twenty(v[3], 15) } else { 0 }
+        power: power, armor: armor, attack: attack, ranged: ranged, min: hit.0 + bonus, max: hit.1 + bonus, swing_ms: hit.2
+    }
+}
+
+/// A character in the world.
+pub struct Player {
+    pub sid: u64
+    pub guid: u64
+    pub c: Character
+    pub stats: Stats
+    pub fields: Vec<u32>
+    priv dirty: Set<u64>
+    pub move_: Movement
+    /// Server time minus the client's, once the client has answered a time request.
+    pub clock: Option<i64>
+    pub seen: Set<u64>
+    pub look_at_ms: u64
+    pub sync_at_ms: u64
+    pub sync: u32
+    pub sync_sent_ms: u64
+    pub leave_at_ms: Option<u64>
+    pub entered_ms: u64
+    pub target: u64
+}
+
+pub const ITEM_ID: u64 = 0x4000_0000_0000_0000
+
+pub fn Player.set(mut p: Player, field: u64, v: u32) {
+    if p.fields[field] != v { p.fields[field] = v; let _ = p.dirty.insert(field) }
+}
+pub fn Player.set_f(mut p: Player, field: u64, v: f32) { p.set(field, v.to_bits()) }
+pub fn Player.set_id(mut p: Player, field: u64, v: u64) { p.set(field, (v & 0xFFFF_FFFF).to_u32()); p.set(field + 1, (v >> 32).to_u32()) }
+
+/// The fields changed since the last call, sorted.
+pub fn Player.take_changed(mut p: Player) -> Vec<(u64, u32)> {
+    let v: Vec<(u64, u32)> = []
+    for f in p.dirty.items_view() { v.push((f, p.fields[f])) }
+    v.sort_by_key { x => x.0 }
+    p.dirty.clear()
+    v
+}
+pub fn Player.has_changed(p: Player) -> bool { !p.dirty.is_empty() }
+
+pub fn Player.enter(sid: u64, move c: Character, data: content.Content, now_ms: u64) -> Player {
+    let s = stats(c, data)
+    let place = c.place_of()
+    let p = Player {
+        sid: sid, guid: c.id.to_u64(), c: move c, stats: s, fields: Vec.filled(P_END, 0), dirty: Set.new(), move_: Movement.at(place), clock: .None
+        seen: Set.new(), look_at_ms: 0, sync_at_ms: now_ms, sync: 0, sync_sent_ms: 0, leave_at_ms: .None, entered_ms: now_ms, target: 0
+    }
+    p.move_.time = (now_ms & 0xFFFF_FFFF).to_u32()
+    p.set_id(O_GUID, p.guid)
+    p.set(O_TYPE, 0x19)
+    p.set_f(O_SCALE_X, 1.0)
+    let race = data.races.lookup(p.c.race) ?? content.Race { faction: 1, male: 49, female: 50, team: 7, cinematic: 0 }
+    p.set(U_BYTES_0, p.c.race | p.c.class << 8 | p.c.gender << 16 | s.power << 24)
+    p.set(U_FACTIONTEMPLATE, race.faction)
+    let look = if p.c.gender == 1 { race.female } else { race.male }
+    p.set(U_DISPLAYID, look); p.set(U_NATIVEDISPLAYID, look)
+    // Under a player's control, and power comes back by itself.
+    p.set(U_FLAGS, 0x8); p.set(U_FLAGS_2, 0x800)
+    p.set_f(U_BOUNDINGRADIUS, 0.389); p.set_f(U_COMBATREACH, 1.5); p.set_f(U_HOVERHEIGHT, 1.0); p.set_f(U_MOD_CAST_SPEED, 1.0)
+    p.set(P_BYTES, p.c.skin | p.c.face << 8 | p.c.hair << 16 | p.c.hair_color << 24)
+    p.set(P_BYTES_2, p.c.facial | 2 << 24)
+    p.set(P_BYTES_3, p.c.gender)
+    p.set(PF_WATCHED_FACTION_INDEX, 0xFFFF_FFFF)
+    p.set(PF_MAX_LEVEL, 80)
+    for i in 0..7u64 { p.set_f(PF_MOD_DAMAGE_DONE_PCT + i, 1.0) }
+    if data.starts.get_view(content.pair(p.c.race, p.c.class)) is .Some(start) {
+        for i in 0..start.skills.len() {
+            let k = start.skills[i]
+            let top = if k.max == 5 || k.value == 1 && k.max > 1 && k.step == 0 { p.c.level * 5 } else { k.max }
+            p.set(P_SKILL_INFO_1_1 + i * 3, k.id | k.step << 16)
+            p.set(P_SKILL_INFO_1_1 + i * 3 + 1, std.num.min(k.value, top) | top << 16)
+        }
+    }
+    p.show_level(data)
+    p.set(U_HEALTH, std.num.min(std.num.max(p.c.health, 1), s.health))
+    p.set(U_POWER1 + s.power.to_u64(), std.num.min(p.c.power, s.max_power()))
+    p.show_items(data)
+    p.set(PF_COINAGE, p.c.money)
+    p
+}
+
+/// Everything that follows from the level and the gear.
+pub fn Player.show_level(mut p: Player, data: content.Content) {
+    let s = stats(p.c, data)
+    p.stats = s
+    p.set(U_LEVEL, p.c.level)
+    p.set(P_XP, p.c.xp)
+    p.set(P_NEXT_LEVEL_XP, if p.c.level.to_u64() < data.xp.len() { data.xp[p.c.level.to_u64()] } else { 0 })
+    p.set(U_MAXHEALTH, s.health); p.set(U_BASE_HEALTH, s.base.health); p.set(U_BASE_MANA, s.base.mana)
+    p.set(U_MAXPOWER1, s.mana)
+    p.set(U_MAXPOWER1 + s.power.to_u64(), s.max_power())
+    for i in 0..5u64 { p.set(U_STAT0 + i, s.stats[i]) }
+    p.set(U_RESISTANCES, s.armor)
+    p.set(U_ATTACK_POWER, s.attack); p.set(U_RANGED_ATTACK_POWER, s.ranged)
+    p.set_f(U_MINDAMAGE, s.min); p.set_f(U_MAXDAMAGE, s.max)
+    p.set(U_BASEATTACKTIME, s.swing_ms); p.set(U_BASEATTACKTIME + 1, 2000); p.set(U_RANGEDATTACKTIME, 2000)
+}
+
+/// What is worn, for everyone, and what is carried, for the owner.
+pub fn Player.show_items(mut p: Player, data: content.Content) {
+    for slot in 0..PACK_END.to_u64() {
+        let at = p.c.item_at(slot.to_u32())
+        let held = if at is .Some(i) { (p.c.items[i].entry, ITEM_ID | p.c.items[i].id.to_u64()) } else { (0u32, 0u64) }
+        p.set_id(PF_INV_SLOT_HEAD + slot * 2, held.1)
+        if slot < 19 { p.set(P_VISIBLE_ITEM_1_ENTRYID + slot * 2, held.0) }
+        if slot >= 15 && slot < 18 { p.set(U_VIRTUAL_ITEM_SLOT_ID + slot - 15, held.0) }
+    }
+    let _ = data
+}
+
+/// The object of one carried item.
+pub fn item_fields(owner: u64, h: Held, it: content.Item) -> Vec<u32> {
+    let f: Vec<u32> = Vec.filled(I_END, 0)
+    f[O_GUID] = h.id; f[O_GUID + 1] = 0x4000_0000
+    f[O_TYPE] = 3
+    f[O_ENTRY] = h.entry
+    f[O_SCALE_X] = (1.0f32).to_bits()
+    f[I_OWNER] = (owner & 0xFFFF_FFFF).to_u32(); f[I_CONTAINED] = (owner & 0xFFFF_FFFF).to_u32()
+    f[I_STACK_COUNT] = h.count
+    f[I_DURABILITY] = it.durability; f[I_MAXDURABILITY] = it.durability
+    f
+}
+
+/// Notes where the player stands and how they are, for the next visit.
+pub fn Player.save(p: Player, now_ms: u64) -> Character {
+    let c = p.c.clone()
+    c.put(p.move_.x, p.move_.y, p.move_.z, p.move_.o)
+    c.health = p.fields[U_HEALTH]
+    c.power = p.fields[U_POWER1 + p.stats.power.to_u64()]
+    c.played_s += ((now_ms - p.entered_ms) / 1000).to_u32()
+    c.first = false
+    c
+}

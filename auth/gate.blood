@@ -1,0 +1,141 @@
+/// The world server's side of one connection: the handshake, then whole messages both ways.
+///
+/// Ported from AzerothCore's `src/server/game/Server/WorldSocket.cpp` and `WorldSession.cpp`
+/// (GPL-2.0-or-later). Not ported: queues, bans, and the key for add-ons with a changed signature.
+namespace auth
+
+priv const AUTH_CHALLENGE: u16 = 0x1EC
+priv const AUTH_SESSION: u32 = 0x1ED
+priv const AUTH_RESPONSE: u16 = 0x1EE
+priv const ADDON_INFO: u16 = 0x2EF
+priv const CACHE_VERSION: u16 = 0x4AB
+priv const TUTORIALS: u16 = 0x0FD
+priv const OK: u8 = 0x0C
+priv const REJECT: u8 = 0x0D
+priv const NO_ACCOUNT: u8 = 0x15
+/// The largest body AzerothCore takes from a client.
+priv const LARGEST: u64 = 10236
+
+pub struct Gate {
+    /// Empty until the handshake succeeds.
+    pub account: str
+    priv seed: u32
+    priv rx: Option<Cipher>
+    priv tx: Option<Cipher>
+    priv head: Option<(u64, u32)>
+}
+
+pub enum Got {
+    /// No whole message yet.
+    Wait
+    /// The peer broke the protocol or failed the proof: flush what was written, then close.
+    Bad
+    /// The handshake just succeeded.
+    Entered
+    Message { op: u32, body: Vec<u8> }
+}
+
+/// Greets a new connection.
+pub fn Gate.open(random: [u8; 32], mut out: std.bytes.Bytes) -> Gate {
+    let g = Gate { account: "", seed: std.bytes.load_u32_le(random, 0), rx: .None, tx: .None, head: .None }
+    let p = wire.Packet.new(AUTH_CHALLENGE)
+    p.u32(1); p.u32(g.seed); p.body.push_bytes(sha([vec(random)])); p.zeros(12)
+    g.send(p, mut out)
+    g
+}
+
+/// Appends one message: a header, ciphered once the handshake is done, and the body.
+pub fn Gate.send(mut g: Gate, p: wire.Packet, mut out: std.bytes.Bytes) {
+    let size = p.body.len() + 2
+    let at = out.len()
+    if size > 0x7FFF { out.push_byte((0x80 | (size >> 16)).to_u8()) }
+    out.push_byte(((size >> 8) & 255).to_u8()); out.push_byte((size & 255).to_u8())
+    out.push_u16_le(p.op)
+    let end = out.len()
+    if g.tx is .Some(_) {
+        let c = std.mem.take(mut g.tx)
+        if c is .Some(cipher) { cipher.apply(mut out, at, end); g.tx = .Some(move cipher) }
+    }
+    out.push_bytes(p.body)
+}
+
+/// Takes one whole message out of `inbox`.
+pub fn Gate.next(mut g: Gate, mut inbox: std.bytes.Bytes, accounts: Accounts, mut out: std.bytes.Bytes) -> Got {
+    if g.head.is_none() {
+        if inbox.len() < 6 { return .Wait }
+        let held = std.mem.take(mut g.rx)
+        if held is .Some(cipher) { cipher.apply(mut inbox, 0, 6); g.rx = .Some(move cipher) }
+        let size = std.bytes.load_u16_be(inbox, 0).to_u64()
+        let op = std.bytes.load_u32_le(inbox, 2)
+        if size < 4 || size > LARGEST + 4 { return .Bad }
+        inbox.consume(6)
+        g.head = .Some((size - 4, op))
+    }
+    let .Some(h) = g.head else { return .Bad }
+    if inbox.len() < h.0 { return .Wait }
+    let body = inbox.view_range(0, h.0).to_vec()
+    inbox.consume(h.0)
+    g.head = .None
+    if g.account.is_empty() {
+        if h.1 != AUTH_SESSION { return .Bad }
+        return if g.enter(move body, accounts, mut out) ?? false { .Entered } else { .Bad }
+    }
+    if h.1 == AUTH_SESSION { return .Bad }
+    .Message { op: h.1, body: move body }
+}
+
+priv fn Gate.refuse(mut g: Gate, code: u8, mut out: std.bytes.Bytes) -> bool {
+    let p = wire.Packet.new(AUTH_RESPONSE)
+    p.u8(code)
+    g.send(p, mut out)
+    false
+}
+
+priv fn Gate.enter(mut g: Gate, move body: Vec<u8>, accounts: Accounts, mut out: std.bytes.Bytes) -> bool fails { wire.Short } {
+    let r = wire.Reader.new(move body)
+    let build = r.u32()?
+    let _ = r.u32()?
+    let name = std.text.ascii_upper_str(r.text()?)
+    let _ = r.u32()?
+    let seed = r.u32()?
+    let _ = r.bytes(12 + 8)?
+    let proof = r.bytes(20)?
+    if build != BUILD.to_u32() { return g.refuse(REJECT, mut out) }
+    let .Some(acc) = accounts.all.get_view_str(name) else { return g.refuse(NO_ACCOUNT, mut out) }
+    let .Some(key) = acc.key else { return g.refuse(REJECT, mut out) }
+    let want = session_proof(name, seed, g.seed, key)
+    let diff: u8 = 0
+    for i in 0..20u64 { diff |= want[i] ^ proof[i] }
+    if diff != 0 { return g.refuse(REJECT, mut out) }
+    g.rx = .Some(Cipher.receiving(key))
+    g.tx = .Some(Cipher.sending(key))
+    g.account = name.clone()
+    let p = wire.Packet.new(AUTH_RESPONSE)
+    p.u8(OK); p.u32(0); p.u8(0); p.u32(0); p.u8(2)
+    g.send(p, mut out)
+    let a = wire.Packet.new(ADDON_INFO)
+    let n = addons(mut r) ?? 0
+    for _i in 0..n { a.u8(2); a.u8(1); a.u8(0); a.u32(0); a.u8(0) }
+    a.u32(0)
+    g.send(a, mut out)
+    let v = wire.Packet.new(CACHE_VERSION)
+    v.u32(0)
+    g.send(v, mut out)
+    let t = wire.Packet.new(TUTORIALS)
+    // Every tip already seen.
+    for _i in 0..8u64 { t.u32(0xFFFF_FFFF) }
+    g.send(t, mut out)
+    true
+}
+
+/// How many secure add-ons the client listed, from its compressed list.
+priv fn addons(mut r: wire.Reader) -> u32 fails { wire.Short, std.compress.deflate.Error } {
+    let size = r.u32()?.to_u64()
+    if size == 0 || size > 0xFFFFF { return 0 }
+    let packed = r.bytes(r.left())?
+    let o = std.compress.deflate.Options.default()
+    let plain = wire.Reader.new(std.compress.deflate.inflate_zlib(packed, o)?)
+    let n = plain.u32()?
+    for _i in 0..n { let _ = plain.text()?; let _ = plain.bytes(9)? }
+    n
+}

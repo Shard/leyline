@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Exports the AzerothCore world tables Leyline reads, as tab-separated files with a header line,
+# from the SQL in LEYLINE_AC. Uses a throwaway MySQL with no network; touches no running server.
+# The output is game data: it lives in out/content (ignored by git) and never leaves the machine.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+[[ -f .env ]] && { set -a; . ./.env; set +a; }
+out=$PWD/out/content; mkdir -p "$out"
+name=leyline-content-$$
+docker run -d --rm --name "$name" --network none --tmpfs /var/lib/mysql:rw,size=6g -e MYSQL_ALLOW_EMPTY_PASSWORD=1 \
+  -v "$LEYLINE_AC/data/sql:/sql:ro" mysql:8.4 --skip-log-bin --innodb-flush-log-at-trx-commit=0 --innodb-buffer-pool-size=2G \
+  --innodb-doublewrite=0 --max-allowed-packet=256M >/dev/null
+trap 'docker stop -t 1 "$name" >/dev/null 2>&1 || true' EXIT
+my() { docker exec -i "$name" mysql -uroot --default-character-set=utf8mb4 "$@"; }
+# The image starts a temporary server first; the real one listens on port 3306.
+for _ in $(seq 120); do docker exec "$name" mysql -uroot -h127.0.0.1 -P3306 -e 'select 1' >/dev/null 2>&1 && break; sleep 0.5; done
+my -e 'create database world character set utf8mb4'
+docker exec "$name" bash -c 'cd /sql/base/db_world && (echo "set foreign_key_checks=0; set unique_checks=0; set autocommit=0;"; cat *.sql; echo "commit;") | mysql -uroot --default-character-set=utf8mb4 world'
+# The base files already hold the updates listed in `updates`; the rest go on top, in name order.
+my --batch -N world -e 'select name from updates' | sort > "$out/applied.txt"
+for f in $(cd "$LEYLINE_AC/data/sql/updates/db_world" && ls *.sql | sort | comm -23 - "$out/applied.txt"); do
+  my world < "$LEYLINE_AC/data/sql/updates/db_world/$f" >/dev/null || { echo "update $f failed"; exit 1; }
+  echo "$f"
+done > "$out/updates.txt"
+echo "$(wc -l < "$out/updates.txt") updates on top of $(wc -l < "$out/applied.txt") in the base"
+for t in creature creature_addon creature_template creature_template_addon creature_template_model creature_model_info creature_equip_template \
+  creature_classlevelstats waypoint_data pool_creature pool_template game_event_creature playercreateinfo playercreateinfo_action playercreateinfo_item \
+  playercreateinfo_skills playercreateinfo_spell_custom playercreateinfo_cast_spell player_class_stats player_race_stats player_xp_for_level \
+  item_template gameobject gameobject_template gameobject_template_addon creature_loot_template reference_loot_template quest_template quest_template_addon \
+  creature_queststarter creature_questender npc_text gossip_menu gossip_menu_option creature_text smart_scripts game_graveyard graveyard_zone npc_vendor \
+  spell_proc spell_bonus_data; do
+  my --batch world -e "select * from \`$t\`" > "$out/$t.tsv" 2>"$out/.err" || { echo "no table $t: $(head -c 120 "$out/.err")"; exit 1; }
+done
+wc -l "$out"/*.tsv | sort -rn | head -60

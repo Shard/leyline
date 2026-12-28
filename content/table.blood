@@ -1,0 +1,98 @@
+/// Readers for the two file shapes game content comes in. Neither does any file access.
+namespace content
+
+pub enum BadContent {
+    /// Not a client table, or cut short.
+    Dbc
+    NoColumn { name: str }
+}
+
+/// A tab-separated file with a header line, as `tools/content` writes it, read row by row.
+pub struct Rows { priv text: str, priv next_at: u64, priv cols: Map<str, u64>, priv cuts: Vec<u64> }
+
+pub fn Rows.new(move text: str) -> Rows {
+    let r = Rows { text: move text, next_at: 0, cols: Map.new(), cuts: [] }
+    if r.next() {
+        let names: Vec<str> = []
+        for i in 0..r.cuts.len() - 1 { names.push(r.text[r.cuts[i]..r.cuts[i + 1] - 1].clone()) }
+        for i in 0..names.len() { r.cols.insert(names[i].clone(), i) }
+    }
+    r
+}
+
+/// Moves to the next row; false at the end.
+pub fn Rows.next(mut r: Rows) -> bool {
+    let n = r.text.len()
+    if r.next_at >= n { return false }
+    r.cuts.clear()
+    r.cuts.push(r.next_at)
+    let i = r.next_at
+    while i < n && r.text.byte(i) != '\n' {
+        if r.text.byte(i) == '\t' { r.cuts.push(i + 1) }
+        i += 1
+    }
+    r.cuts.push(i + 1)
+    r.next_at = i + 1
+    true
+}
+
+/// Where the current row starts, for `at_row`.
+pub fn Rows.offset(r: Rows) -> u64 { r.cuts[0] }
+/// Moves to the row that starts at `offset`.
+pub fn Rows.seek(mut r: Rows, offset: u64) { r.next_at = offset; let _ = r.next() }
+
+/// A column's number. Look it up once, before the loop.
+pub fn Rows.col(r: Rows, name: str) -> u64 fails { BadContent } {
+    r.cols.lookup_str(name) ?? fail BadContent.NoColumn { name: name.clone() }
+}
+
+/// A field as written; `NULL` reads as empty.
+pub fn Rows.raw(r: Rows, col: u64) -> str {
+    if col + 1 >= r.cuts.len() { return "" }
+    let s = r.text[r.cuts[col]..r.cuts[col + 1] - 1]
+    if s == "NULL" { "" } else { s }
+}
+
+/// A text field with the exporter's escapes undone.
+pub fn Rows.text(r: Rows, col: u64) -> str {
+    let s = r.raw(col).clone()
+    if s.contains("\\") { s.replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\") } else { s }
+}
+
+pub fn Rows.i64(r: Rows, col: u64) -> i64 {
+    if col + 1 >= r.cuts.len() { return 0 }
+    let i = r.cuts[col]
+    let end = r.cuts[col + 1] - 1
+    let neg = i < end && r.text.byte(i) == '-'
+    if neg { i += 1 }
+    let v: i64 = 0
+    while i < end {
+        let b = r.text.byte(i)
+        if b < '0' || b > '9' { break }
+        v = v * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    if neg { -v } else { v }
+}
+
+/// Negative numbers keep their bits, as the client expects of signed fields.
+pub fn Rows.u32(r: Rows, col: u64) -> u32 { (r.i64(col) & 0xFFFF_FFFF).to_u32() }
+pub fn Rows.f32(r: Rows, col: u64) -> f32 { (std.num.parse_f64(r.raw(col)) ?? 0.0).to_f32() }
+
+/// A client table (`.dbc`): fixed-size records of four-byte cells, then a block of text.
+pub struct Dbc { priv data: Vec<u8>, pub rows: u64, priv size: u64 }
+
+pub fn Dbc.new(move data: Vec<u8>) -> Dbc fails { BadContent } {
+    if data.len() < 20 || std.bytes.load_u32_le(data, 0) != 0x43424457 { fail .Dbc }
+    let rows = std.bytes.load_u32_le(data, 4).to_u64()
+    let size = std.bytes.load_u32_le(data, 12).to_u64()
+    let text = std.bytes.load_u32_le(data, 16).to_u64()
+    if data.len() < 20 + rows * size + text { fail .Dbc }
+    Dbc { data: move data, rows: rows, size: size }
+}
+
+/// The byte at `at` in a record: a few tables pack cells smaller than four bytes.
+pub fn Dbc.byte(d: Dbc, row: u64, at: u64) -> u8 { d.data[20 + row * d.size + at] }
+pub fn Dbc.u32_at(d: Dbc, row: u64, at: u64) -> u32 { std.bytes.load_u32_le(d.data, 20 + row * d.size + at) }
+pub fn Dbc.u32(d: Dbc, row: u64, col: u64) -> u32 { d.u32_at(row, col * 4) }
+pub fn Dbc.f32(d: Dbc, row: u64, col: u64) -> f32 { std.f32.from_bits(d.u32(row, col)) }

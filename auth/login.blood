@@ -1,0 +1,137 @@
+/// The login server's side of one connection: password proof, then the realm list.
+///
+/// Ported from AzerothCore's `src/server/apps/authserver/Server/AuthSession.cpp`
+/// (GPL-2.0-or-later). Not ported: reconnecting, bans, one-time codes and the client file check.
+namespace auth
+
+pub struct Account {
+    pub name: str
+    pub salt: [u8; 32]
+    pub verifier: [u8; 32]
+    /// Set by a password login and needed by the world login. Never written to disk.
+    pub key: Option<[u8; 40]>
+}
+
+pub struct Realm { pub name: str, pub address: str }
+
+/// Accounts by name in capitals.
+pub struct Accounts { pub all: Map<str, Account> }
+
+pub fn Accounts.new() -> Accounts { Accounts { all: Map.new() } }
+
+pub fn Account.new(name: str, password: str, salt: [u8; 32]) -> Account {
+    let n = std.text.ascii_upper_str(name)
+    Account { name: n.clone(), salt: salt, verifier: verifier(n, std.text.ascii_upper_str(password), salt), key: .None }
+}
+
+priv fn push_hex(mut out: str, b: [u8]) { out.push(std.enc.hex_str(b)) }
+
+/// One line per account: name, salt, verifier.
+pub fn Accounts.save(a: Accounts) -> str {
+    let out = ""
+    for v in a.all.values_view() {
+        out.push(v.name); out.push("\t"); push_hex(mut out, v.salt); out.push("\t"); push_hex(mut out, v.verifier); out.push("\n")
+    }
+    out
+}
+
+priv fn unhex(s: str) -> Option<[u8; 32]> {
+    let b = std.bytes.Bytes.new()
+    let n = b.push_hex_decoded(s) ?? 0
+    if n != 32 { return .None }
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { a[i] = b.byte(i) }
+    .Some(a)
+}
+
+/// Adds the accounts of a saved file, keeping the session keys of those already here.
+/// Returns how many lines it couldn't read.
+pub fn Accounts.load(mut a: Accounts, text: str) -> u64 {
+    let bad: u64 = 0
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() != 3 { bad += 1; continue }
+        let .Some(salt) = unhex(f[1]) else { bad += 1; continue }
+        let .Some(v) = unhex(f[2]) else { bad += 1; continue }
+        let key: Option<[u8; 40]> = .None
+        if a.all.get_view_str(f[0]) is .Some(old) { key = old.key }
+        a.all.insert(f[0].clone(), Account { name: f[0].clone(), salt: salt, verifier: v, key: key })
+    }
+    bad
+}
+
+priv const CHALLENGE: u8 = 0
+priv const PROOF: u8 = 1
+priv const REALMS: u8 = 16
+priv const UNKNOWN_ACCOUNT: u8 = 4
+priv const BAD_VERSION: u8 = 9
+pub const BUILD: u16 = 12340
+
+/// One login connection. Feed it bytes; it takes whole messages and leaves the rest.
+pub struct Login { exchange: Option<Exchange>, proven: bool }
+
+pub fn Login.new() -> Login { Login { exchange: .None, proven: false } }
+
+priv fn array32(b: [u8], at: u64) -> [u8; 32] { let a: [u8; 32] = [0u8; 32]; for i in 0..32u64 { a[i] = b[at + i] }; a }
+priv fn array20(b: [u8], at: u64) -> [u8; 20] { let a: [u8; 20] = [0u8; 20]; for i in 0..20u64 { a[i] = b[at + i] }; a }
+
+/// Answers every whole message in `inbox`. `random` is fresh for each call. Returns whether the
+/// connection stays open.
+pub fn Login.feed(mut l: Login, mut inbox: std.bytes.Bytes, mut accounts: Accounts, realm: Realm, random: [u8; 32], mut out: std.bytes.Bytes) -> bool {
+    loop {
+        if inbox.is_empty() { return true }
+        let cmd = inbox.byte(0)
+        if cmd == CHALLENGE {
+            // cmd, protocol, u16 size, then 30 fixed bytes, a name length and the name.
+            if inbox.len() < 34 { return true }
+            let n = inbox.byte(33).to_u64()
+            if std.bytes.load_u16_le(inbox, 2).to_u64() != 30 + n { return false }
+            if inbox.len() < 34 + n { return true }
+            let build = std.bytes.load_u16_le(inbox, 11)
+            let name = std.text.ascii_upper_str(inbox.to_str_range(34, 34 + n) ?? "")
+            inbox.consume(34 + n)
+            out.push_byte(CHALLENGE); out.push_byte(0)
+            if build != BUILD { out.push_byte(BAD_VERSION); return true }
+            let .Some(acc) = accounts.all.get_view_str(name) else { out.push_byte(UNKNOWN_ACCOUNT); return true }
+            let x = Exchange.new(acc.name, acc.salt, acc.verifier, random)
+            out.push_byte(0)
+            x.offer(mut out)
+            // The seed for the client's file check, which this server doesn't make; and no one-time code.
+            for _i in 0..16u64 { out.push_byte(0) }
+            out.push_byte(0)
+            l.exchange = .Some(move x)
+            l.proven = false
+            // One `random`, one secret: a second challenge waits for the next call.
+            return true
+        } else if cmd == PROOF {
+            if inbox.len() < 75 { return true }
+            let a = array32(inbox, 1)
+            let m = array20(inbox, 33)
+            inbox.consume(75)
+            let held = std.mem.take(mut l.exchange)
+            let .Some(x) = held else { return false }
+            out.push_byte(PROOF)
+            let .Some(p) = x.check(a, m) else { out.push_byte(UNKNOWN_ACCOUNT); out.push_u16_le(0); continue }
+            let .Some(i) = accounts.all.index_of_str_opt(x.name) else { return false }
+            accounts.all.with_value_mut(i) { acc => acc.key = .Some(p.key) }
+            l.proven = true
+            out.push_byte(0); out.push_bytes(p.answer)
+            out.push_u32_le(0); out.push_u32_le(0); out.push_u16_le(0)
+        } else if cmd == REALMS {
+            if !l.proven { return false }
+            if inbox.len() < 5 { return true }
+            inbox.consume(5)
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(0); b.push_u16_le(1)
+            b.push_byte(0); b.push_byte(0); b.push_byte(0)
+            b.push_str(realm.name); b.push_byte(0)
+            b.push_str(realm.address); b.push_byte(0)
+            b.push_u32_le((0.0f32).to_bits()); b.push_byte(0); b.push_byte(1); b.push_byte(1)
+            b.push_byte(16); b.push_byte(0)
+            out.push_byte(REALMS); out.push_u16_le(b.len().to_u16()); out.push_bytes(b)
+        } else {
+            return false
+        }
+    }
+}

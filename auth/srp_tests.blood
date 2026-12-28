@@ -1,0 +1,125 @@
+namespace auth
+
+priv fn hex(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = b.push_hex_decoded(s) ?? 0
+    b.into_vec()
+}
+priv fn b32(v: Vec<u8>) -> [u8; 32] { let a: [u8; 32] = [0u8; 32]; for i in 0..32u64 { a[i] = v[i] }; a }
+priv fn reversed(v: Vec<u8>) -> Vec<u8> { let r: Vec<u8> = []; for i in 0..v.len() { r.push(v[v.len() - 1 - i]) }; r }
+
+// The expected values below come from the public WoW SRP6 vectors and from OpenSSL, by way of
+// WrathPlus's tests, so they are independent of this code.
+
+test "the shared secret becomes the session key" {
+    let cases = [
+        ("8F4CEBD60DFC34E5C007E51BD4F3A4FF2BC1D930E2D3EA770D8D3EEDFF2DCCFC", "EE144E1AE08DAC891AB63ABC42BF89738003343422E6B58131BEE4C3087A7027E55A7216D18D556C")
+        ("CCC1BDE07FC4FA3182DDEAAB036A88F78AD605AB0D8BFBF6F5EE8ED65CDE4F09", "2AA23706C3FC3517A4293E2D4944F567E220CC1A227359D70154E5FD3CEE973673130C4AFBAD9E6D")
+    ]
+    for c in cases { assert vec(interleave(b32(hex(c.0)))) == hex(c.1) }
+}
+
+test "a password becomes its secret exponent" {
+    let salt = b32(reversed(hex("CAC94AF32D817BA64B13F18FDEDEF92AD4ED7EF7AB0E19E9F2AE13C828AEAF57")))
+    let x = secret("00XD0QOSA9L8KMXC", "43R4Z35TKBKFW8JI", salt)
+    assert x.eq(small(reversed(hex("E2F9A0F1E824006C98DA753448E743F7DAA1EAA1"))))
+}
+
+test "the header ciphers match OpenSSL's" {
+    let key: [u8; 40] = [0u8; 40]
+    for i in 0..40u64 { key[i] = i.to_u8() }
+    let plain = std.bytes.Bytes.new()
+    for i in 0..32u8 { plain.push_byte(i) }
+    let sent = plain.clone()
+    let s = Cipher.receiving(key)
+    s.apply(mut sent, 0, 32)
+    assert sent.into_vec() == hex("e6568ae5a2cb418258df648cb9ce10d15a4625b236ecbb0d7ec43a32468fda8d")
+    // In pieces, as headers arrive.
+    let r = Cipher.sending(key)
+    r.apply(mut plain, 0, 5); r.apply(mut plain, 5, 32)
+    assert plain.into_vec() == hex("da4672c7ebd5baec797ac11f5d64ef3213b6d3c2dc9426116447468ee9099adf")
+}
+
+/// A client, from the published description of the exchange.
+priv fn client(name: str, password: str, salt: [u8; 32], server: [u8; 32]) -> ([u8; 32], [u8; 20], [u8; 40]) {
+    let a = uint.U256.from_le_bytes([9u8; 32])
+    let pub_a = pow(uint.U256.from_u8(G), a).to_le_bytes()
+    let u = small(sha([vec(pub_a), vec(server)]))
+    let x = secret(name, password, salt)
+    let gx = pow(uint.U256.from_u8(G), x)
+    // (B - 3 g^x) ^ (a + u x), as B * ... in two factors to stay below the prime.
+    let three = mul_add(gx, uint.U256.from_u8(3), uint.U256.zero())
+    let minus = (try prime().checked_sub(three)).unwrap_or(uint.U256.zero())
+    let base = mul_add(uint.U256.from_le_bytes(server), uint.U256.one(), minus)
+    let s = mul_add(pow(base, a), pow(pow(base, u), x), uint.U256.zero()).to_le_bytes()
+    let key = interleave(s)
+    let hn = sha([vec(N)]); let hg = sha([[G]])
+    let ng: Vec<u8> = []
+    for i in 0..20u64 { ng.push(hn[i] ^ hg[i]) }
+    (pub_a, sha([move ng, vec(sha([vec(name)])), vec(salt), vec(pub_a), vec(server), vec(key)]), key)
+}
+
+test "the right password gives both sides one key, a wrong one is refused" {
+    let salt: [u8; 32] = [3u8; 32]
+    let x = Exchange.new("MARK", salt, verifier("MARK", "SECRET", salt), [5u8; 32])
+    let good = client("MARK", "SECRET", salt, x.public)
+    let .Some(p) = x.check(good.0, good.1) else { assert false; return }
+    assert vec(p.key) == vec(good.2)
+    let bad = client("MARK", "SECRETS", salt, x.public)
+    assert x.check(bad.0, bad.1).is_none()
+    assert x.check([0u8; 32], good.1).is_none()
+    assert x.check(N, good.1).is_none()
+}
+
+priv fn challenge(name: str, build: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0); b.push_byte(8); b.push_u16_le(30 + name.len().to_u16())
+    b.push_str("WoW"); b.push_byte(0); b.push_byte(3); b.push_byte(3); b.push_byte(5); b.push_u16_le(build)
+    for _i in 0..20u64 { b.push_byte(0) }
+    b.push_byte(name.len().to_u8()); b.push_str(name)
+    b
+}
+
+test "a login, byte by byte, ends with the realm list and a session key" {
+    let all = Accounts.new()
+    let one = Accounts.new()
+    one.all.insert("MARK", Account.new("Mark", "secret", [3u8; 32]))
+    assert all.load(one.save()) == 0
+    let realm = Realm { name: "Leyline", address: "127.0.0.1:8086" }
+    let l = Login.new()
+    let inbox = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let c = challenge("mark", BUILD)
+    for i in 0..c.len() { inbox.push_byte(c.byte(i)); assert l.feed(mut inbox, mut all, realm, [5u8; 32], mut out) }
+    assert out.len() == 119 && out.byte(2) == 0
+    let server = array32(out, 3)
+    let me = client("MARK", "SECRET", array32(out, 70), server)
+    out.clear()
+    inbox.push_byte(1); inbox.push_bytes(me.0); inbox.push_bytes(me.1)
+    for _i in 0..22u64 { inbox.push_byte(0) }
+    inbox.push_byte(16); inbox.push_u32_le(0)
+    assert l.feed(mut inbox, mut all, realm, [6u8; 32], mut out)
+    assert out.byte(1) == 0 && out.byte(32) == 16
+    assert out.len() == 32 + 3 + std.bytes.load_u16_le(out, 33).to_u64()
+    let .Some(acc) = all.all.get_view_str("MARK") else { assert false; return }
+    let .Some(k) = acc.key else { assert false; return }
+    assert vec(k) == vec(me.2)
+}
+
+test "no realm list before the password, no unknown account, no other build" {
+    let all = Accounts.new()
+    let realm = Realm { name: "Leyline", address: "127.0.0.1:8086" }
+    let inbox = std.bytes.Bytes.new(); inbox.push_byte(16); inbox.push_u32_le(0)
+    let out = std.bytes.Bytes.new()
+    let l = Login.new()
+    assert !l.feed(mut inbox, mut all, realm, [5u8; 32], mut out)
+    let who = challenge("NOBODY", BUILD)
+    let l2 = Login.new()
+    assert l2.feed(mut who, mut all, realm, [5u8; 32], mut out)
+    assert out.byte(2) == 4
+    out.clear()
+    let old = challenge("NOBODY", 5875)
+    let l3 = Login.new()
+    assert l3.feed(mut old, mut all, realm, [5u8; 32], mut out)
+    assert out.byte(2) == 9
+}

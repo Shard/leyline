@@ -1,0 +1,662 @@
+/// One world: messages and time go in, packets come out. No clock, no files, no sockets, so the
+/// same messages at the same times give the same world.
+///
+/// Ported from AzerothCore's `CharacterHandler.cpp`, `Player.cpp`, `MovementHandler.cpp`,
+/// `ChatHandler.cpp` and `MiscHandler.cpp` (GPL-2.0-or-later).
+namespace game
+
+/// How far a player sees on the continents, in yards.
+pub const SIGHT: f32 = 90.0
+priv const LOOK_MS: u64 = 400
+priv const SYNC_MS: u64 = 10000
+priv const LOGOUT_MS: u64 = 20000
+priv const SAY: f32 = 25.0
+priv const YELL: f32 = 300.0
+
+pub struct Session {
+    pub sid: u64
+    pub account: str
+    /// The character in the world, or zero.
+    pub guid: u64
+}
+
+/// A packet for one session.
+pub struct Out { pub sid: u64, pub packet: wire.Packet }
+
+pub struct World {
+    pub now_ms: u64
+    /// Wall time when `now_ms` was zero, in seconds since 1970; what clients are shown.
+    pub epoch_s: u64
+    pub motd: str
+    priv rng: engine.Rng
+    pub sessions: Vec<Session>
+    pub players: Vec<Player>
+    pub creatures: Vec<Creature>
+    priv by_guid: Map<u64, u64>
+    /// Live creatures by the cell they stand in now.
+    priv grid: Map<u64, Vec<u32>>
+    /// Cells whose spawns are live.
+    priv woken: Set<u64>
+    /// Every character there is; one in the world is as it was on entering until it is saved.
+    pub characters: Map<u32, Character>
+    pub next_character: u32
+    pub next_item: u32
+    /// Client settings by account and kind, as sent.
+    priv settings: Map<str, (u32, u32, Vec<u8>)>
+    pub out: Vec<Out>
+    /// Messages this world doesn't answer yet, by number, and how often each came.
+    pub unanswered: Map<u16, u64>
+    /// Messages that ended before their last field.
+    pub cut_short: u64
+    /// Set when `characters` changed and should be kept.
+    pub unsaved: bool
+}
+
+pub fn World.new(seed: u64, epoch_s: u64, motd: str) -> World {
+    World {
+        now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), rng: engine.Rng.new(seed), sessions: [], players: [], creatures: [], by_guid: Map.new(), grid: Map.new()
+        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
+    }
+}
+
+/// Puts kept characters back, before anyone connects.
+pub fn World.restore_characters(mut w: World, move all: Vec<Character>) {
+    for c in move all {
+        w.next_character = std.num.max(w.next_character, c.id)
+        for h in c.items { w.next_item = std.num.max(w.next_item, h.id) }
+        w.characters.insert(c.id, c)
+    }
+}
+
+pub fn World.clock_s(w: World) -> u64 { w.epoch_s + w.now_ms / 1000 }
+
+priv fn World.send(mut w: World, sid: u64, move p: wire.Packet) { w.out.push(Out { sid: sid, packet: move p }) }
+priv fn World.session(w: World, sid: u64) -> Option<u64> { w.sessions.find_index { s => s.sid == sid } }
+pub fn World.player_of(w: World, sid: u64) -> Option<u64> { w.players.find_index { p => p.sid == sid } }
+priv fn World.player(w: World, guid: u64) -> Option<u64> { w.players.find_index { p => p.guid == guid } }
+
+/// Sends to every player who has `guid` in view, and to `guid` itself when `also`.
+priv fn World.around(mut w: World, guid: u64, p: wire.Packet, also: bool) {
+    let to: Vec<u64> = []
+    for q in w.players { if q.guid == guid && also || q.guid != guid && q.seen.contains(guid) { to.push(q.sid) } }
+    for sid in to { w.send(sid, p.clone()) }
+}
+
+/// A new connection that proved it holds `account`.
+pub fn World.connect(mut w: World, sid: u64, account: str) { w.sessions.push(Session { sid: sid, account: account.clone(), guid: 0 }) }
+
+/// The connection is gone: the character is kept and leaves at once.
+pub fn World.disconnect(mut w: World, sid: u64) {
+    w.leave(sid)
+    w.sessions.retain { s => s.sid != sid }
+}
+
+/// Takes a player out of the world, keeping the character.
+priv fn World.leave(mut w: World, sid: u64) {
+    let .Some(i) = w.player_of(sid) else { return }
+    let guid = w.players[i].guid
+    let c = w.players[i].save(w.now_ms)
+    w.characters.insert(c.id, c)
+    w.unsaved = true
+    let p = wire.Packet.new(SMSG_DESTROY_OBJECT)
+    p.u64(guid); p.u8(0)
+    w.around(guid, p, false)
+    for q in mut w.players { let _ = q.seen.remove(guid) }
+    let _ = w.players.swap_remove(i) ?? return
+    if w.session(sid) is .Some(s) { w.sessions[s].guid = 0 }
+}
+
+/// The characters as they are now, those in the world included.
+pub fn World.keep(mut w: World) -> Vec<Character> {
+    for i in 0..w.players.len() { let c = w.players[i].save(w.now_ms); w.characters.insert(c.id, c) }
+    w.unsaved = false
+    w.characters.values()
+}
+
+/// One client message. One that is cut short or makes no sense where it came is dropped.
+pub fn World.receive(mut w: World, data: content.Content, sid: u64, op: u32, move body: Vec<u8>) {
+    if op > 0xFFFF { return }
+    let r = wire.Reader.new(move body)
+    try { w.handle(data, sid, op.to_u16(), mut r)? } catch { wire.Short {} => w.cut_short += 1 }
+}
+
+priv fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut r: wire.Reader) fails { wire.Short } {
+    let .Some(s) = w.session(sid) else { return }
+    if w.sessions[s].guid == 0 {
+        match op {
+            CMSG_CHAR_ENUM => w.list_characters(sid, data)
+            CMSG_CHAR_CREATE => w.create_character(sid, data, mut r)?
+            CMSG_CHAR_DELETE => w.delete_character(sid, r.u64()?)
+            CMSG_PLAYER_LOGIN => w.enter(sid, data, r.u64()?)
+            _ => w.handle_anywhere(sid, op, mut r)?
+        }
+        return
+    }
+    let .Some(i) = w.player_of(sid) else { return }
+    if is_movement(op) { w.moved(i, op, mut r)?; return }
+    match op {
+        CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
+        CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
+        CMSG_ITEM_QUERY_SINGLE => w.send(sid, item_answer(r.u32()?, data))
+        CMSG_GAMEOBJECT_QUERY => { let p = wire.Packet.new(SMSG_GAMEOBJECT_QUERY_RESPONSE); p.u32(r.u32()? | 0x8000_0000); w.send(sid, p) }
+        CMSG_TIME_SYNC_RESP => {
+            let count = r.u32()?
+            let theirs = r.u32()?
+            if count + 1 == w.players[i].sync { w.players[i].clock = .Some(((w.players[i].sync_sent_ms + w.now_ms) / 2).to_i64() - theirs.to_i64()) }
+        }
+        CMSG_SET_SELECTION => { let t = r.u64()?; w.players[i].target = t; w.players[i].set_id(U_TARGET, t) }
+        CMSG_STANDSTATECHANGE => {
+            let state = r.u32()? & 255
+            if state > 8 { return }
+            let bytes = w.players[i].fields[U_BYTES_1]
+            w.players[i].set(U_BYTES_1, bytes & 0xFFFF_FF00 | state)
+            let p = wire.Packet.new(SMSG_STANDSTATE_UPDATE)
+            p.u8(state.to_u8())
+            w.send(sid, p)
+        }
+        CMSG_SET_SHEATHED => {
+            let state = r.u32()?
+            if state > 2 { return }
+            let bytes = w.players[i].fields[U_BYTES_2]
+            w.players[i].set(U_BYTES_2, bytes & 0xFFFF_FF00 | state)
+        }
+        CMSG_ZONEUPDATE => w.players[i].c.zone = r.u32()?
+        CMSG_SET_ACTION_BUTTON => {
+            let b = r.u8()?.to_u64()
+            let v = r.u32()?
+            if b < 144 { w.players[i].c.buttons[b] = v }
+        }
+        CMSG_MESSAGECHAT => w.chat(i, mut r)?
+        CMSG_TEXT_EMOTE => w.text_emote(i, data, mut r)?
+        CMSG_LOGOUT_REQUEST => {
+            let p = wire.Packet.new(SMSG_LOGOUT_RESPONSE)
+            let falling = w.players[i].move_.flags & FALLING != 0
+            p.u32(if falling { 3 } else { 0 }); p.u8(0)
+            w.send(sid, p)
+            if !falling { w.players[i].leave_at_ms = .Some(w.now_ms + LOGOUT_MS) }
+        }
+        CMSG_LOGOUT_CANCEL => { w.players[i].leave_at_ms = .None; w.send(sid, wire.Packet.new(SMSG_LOGOUT_CANCEL_ACK)) }
+        CMSG_PLAYED_TIME => {
+            let show = r.u8()?
+            let t = w.players[i].save(w.now_ms).played_s
+            let p = wire.Packet.new(SMSG_PLAYED_TIME)
+            p.u32(t); p.u32(t); p.u8(show)
+            w.send(sid, p)
+        }
+        CMSG_WHO => w.who(sid)
+        CMSG_CONTACT_LIST => { let p = wire.Packet.new(SMSG_CONTACT_LIST); p.u32(7); p.u32(0); w.send(sid, p) }
+        _ => w.handle_anywhere(sid, op, mut r)?
+    }
+}
+
+/// Messages a client may send both in the world and on the character screen.
+priv fn World.handle_anywhere(mut w: World, sid: u64, op: u16, mut r: wire.Reader) fails { wire.Short } {
+    let .Some(s) = w.session(sid) else { return }
+    match op {
+        CMSG_PING => { let p = wire.Packet.new(SMSG_PONG); p.u32(r.u32()?); w.send(sid, p) }
+        CMSG_READY_FOR_ACCOUNT_DATA_TIMES => w.settings_times(sid, 0x15)
+        CMSG_REALM_SPLIT => {
+            let p = wire.Packet.new(SMSG_REALM_SPLIT)
+            p.u32(r.u32()?); p.u32(0); p.text("01/01/01")
+            w.send(sid, p)
+        }
+        CMSG_QUERY_TIME => {
+            let p = wire.Packet.new(SMSG_QUERY_TIME_RESPONSE)
+            let now = w.clock_s()
+            p.u32((now & 0xFFFF_FFFF).to_u32()); p.u32((86400 - now % 86400).to_u32())
+            w.send(sid, p)
+        }
+        CMSG_REQUEST_ACCOUNT_DATA => {
+            let kind = r.u32()?
+            if kind > 7 { return }
+            let p = wire.Packet.new(SMSG_UPDATE_ACCOUNT_DATA)
+            p.u64(w.sessions[s].guid); p.u32(kind)
+            if w.settings.get_view_str(w.settings_key(s, kind)) is .Some(v) { p.u32(v.0); p.u32(v.1); p.body.push_bytes(v.2) } else { p.u32(0); p.u32(0) }
+            w.send(sid, p)
+        }
+        CMSG_UPDATE_ACCOUNT_DATA => {
+            let kind = r.u32()?
+            let time = r.u32()?
+            let size = r.u32()?
+            if kind > 7 || size > 0xFFFF { return }
+            let key = w.settings_key(s, kind)
+            let left = r.left()
+            w.settings.insert(key, (time, size, r.bytes(left)?))
+            let p = wire.Packet.new(SMSG_UPDATE_ACCOUNT_DATA_COMPLETE)
+            p.u32(kind); p.u32(0)
+            w.send(sid, p)
+        }
+        _ => { let n = w.unanswered.lookup(op) ?? 0; w.unanswered.insert(op, n + 1) }
+    }
+}
+
+/// Kinds 0, 2 and 4 belong to the account, the rest to one character.
+priv fn World.settings_key(w: World, s: u64, kind: u32) -> str {
+    let who = w.sessions[s].account.clone()
+    if (0x15u32 >> kind) & 1 == 1 { "$who/$kind" } else { "$who/$kind/${w.sessions[s].guid}" }
+}
+
+priv fn World.settings_times(mut w: World, sid: u64, mask: u32) {
+    let .Some(s) = w.session(sid) else { return }
+    let p = wire.Packet.new(SMSG_ACCOUNT_DATA_TIMES)
+    p.u32((w.clock_s() & 0xFFFF_FFFF).to_u32()); p.u8(1); p.u32(mask)
+    for k in 0..8u32 {
+        if (mask >> k) & 1 == 1 { p.u32(if w.settings.get_view_str(w.settings_key(s, k)) is .Some(v) { v.0 } else { 0 }) }
+    }
+    w.send(sid, p)
+}
+
+// ---- The character screen
+
+priv fn World.owned(w: World, sid: u64) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let .Some(s) = w.session(sid) else { return v }
+    for c in w.characters.values_view() { if c.account == w.sessions[s].account { v.push(c.id) } }
+    v.sort()
+    v
+}
+
+priv fn World.list_characters(mut w: World, sid: u64, data: content.Content) {
+    let ids = w.owned(sid)
+    let p = wire.Packet.new(SMSG_CHAR_ENUM)
+    p.u8(ids.len().to_u8())
+    for id in ids {
+        let .Some(c) = w.characters.get_view(id) else { continue }
+        let at = c.place_of()
+        p.u64(id.to_u64()); p.text(c.name)
+        for v in [c.race, c.class, c.gender, c.skin, c.face, c.hair, c.hair_color, c.facial, c.level] { p.u8((v & 255).to_u8()) }
+        p.u32(if c.first { 0 } else { c.zone }); p.u32(c.map); p.f32(at.x); p.f32(at.y); p.f32(at.z)
+        p.u32(0)
+        // No declined names, nothing to customize, then whether the intro is still to come and no pet.
+        p.u32(0x200_0000); p.u32(0); p.u8(if c.first { 1 } else { 0 }); p.zeros(12)
+        for slot in 0..23u32 {
+            let it: Option<content.Item> = .None
+            if c.item_at(slot) is .Some(i) { it = data.items.lookup(c.items[i].entry) }
+            if it is .Some(x) { p.u32(x.display); p.u8(x.slot) } else { p.u32(0); p.u8(0) }
+            p.u32(0)
+        }
+    }
+    w.send(sid, p)
+}
+
+/// First letter large, the rest small; nothing when it isn't 2 to 12 plain letters.
+priv fn proper(name: str) -> Option<str> {
+    if name.len() < 2 || name.len() > 12 { return .None }
+    let b = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = std.text.ascii_lower(name.byte(i))
+        if c < 'a' || c > 'z' { return .None }
+        b.push_byte(if i == 0 { std.text.ascii_upper(c) } else { c })
+    }
+    .Some(b.into_str_lossy())
+}
+
+priv fn World.create_character(mut w: World, sid: u64, data: content.Content, mut r: wire.Reader) fails { wire.Short } {
+    let .Some(s) = w.session(sid) else { return }
+    let raw = r.text()?
+    let m = Making { name: "", race: r.u8()?.to_u32(), class: r.u8()?.to_u32(), gender: r.u8()?.to_u32(), looks: [r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?] }
+    let code: u8 = 0x2F
+    if proper(raw) is .Some(n) { m.name = n } else { code = 0x5C }
+    if m.gender > 1 { code = 0x31 }
+    if w.owned(sid).len() >= 10 { code = 0x35 }
+    for c in w.characters.values_view() { if c.name == m.name { code = 0x32 } }
+    if code == 0x2F {
+        let id = w.next_character + 1
+        let account = w.sessions[s].account.clone()
+        if Character.create(id, account, m, data, mut w.next_item) is .Some(c) {
+            w.next_character = id
+            w.characters.insert(id, c)
+            w.unsaved = true
+        } else { code = 0x31 }
+    }
+    let p = wire.Packet.new(SMSG_CHAR_CREATE)
+    p.u8(code)
+    w.send(sid, p)
+}
+
+priv fn World.delete_character(mut w: World, sid: u64, guid: u64) {
+    let mine = guid <= 0xFFFF_FFFF && w.owned(sid).contains(guid.to_u32())
+    if mine { let _ = w.characters.remove(guid.to_u32()); w.unsaved = true }
+    let p = wire.Packet.new(SMSG_CHAR_DELETE)
+    p.u8(if mine { 0x47 } else { 0x48 })
+    w.send(sid, p)
+}
+
+// ---- Entering
+
+/// The client's packed date: minutes, hours, weekday, day, month, years since 2000.
+pub fn packed_time(at_s: u64) -> u32 {
+    let days = (at_s / 86400).to_i64()
+    let sec = at_s % 86400
+    // Days to a date, by Howard Hinnant's civil_from_days.
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    let v = (year - 2000) << 24 | (month - 1) << 20 | (day - 1) << 14 | (days + 4) % 7 << 11 | (sec / 3600).to_i64() << 6 | (sec / 60 % 60).to_i64()
+    v.to_u32()
+}
+
+priv fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
+    let .Some(s) = w.session(sid) else { return }
+    if guid > 0xFFFF_FFFF || !w.owned(sid).contains(guid.to_u32()) {
+        let p = wire.Packet.new(SMSG_CHARACTER_LOGIN_FAILED)
+        p.u8(0x51)
+        w.send(sid, p)
+        return
+    }
+    let .Some(c) = w.characters.get_cloned(guid.to_u32()) else { return }
+    w.sessions[s].guid = guid
+    let first = c.first
+    let q = Player.enter(sid, c, data, w.now_ms)
+    let at = q.move_
+    let map = q.c.map
+    let zone = q.c.zone
+
+    let p = wire.Packet.new(MSG_SET_DUNGEON_DIFFICULTY)
+    p.u32(0); p.u32(1); p.u32(0)
+    w.send(sid, p)
+    let p = wire.Packet.new(SMSG_LOGIN_VERIFY_WORLD)
+    p.u32(map); p.f32(at.x); p.f32(at.y); p.f32(at.z); p.f32(at.o)
+    w.send(sid, p)
+    w.settings_times(sid, 0xEA)
+    let p = wire.Packet.new(SMSG_FEATURE_SYSTEM_STATUS)
+    p.u8(2); p.u8(0)
+    w.send(sid, p)
+    let p = wire.Packet.new(SMSG_MOTD)
+    let lines = w.motd.split("\n")
+    p.u32(lines.len().to_u32())
+    for l in lines { p.text(l) }
+    w.send(sid, p)
+    let p = wire.Packet.new(SMSG_LEARNED_DANCE_MOVES)
+    p.zeros(8)
+    w.send(sid, p)
+    let p = wire.Packet.new(SMSG_CONTACT_LIST)
+    p.u32(7); p.u32(0)
+    w.send(sid, p)
+    // Home, until innkeepers can change it, is where a character of this kind begins.
+    if data.starts.get_view(content.pair(q.c.race, q.c.class)) is .Some(st) {
+        let p = wire.Packet.new(SMSG_BINDPOINTUPDATE)
+        p.f32(st.place.x); p.f32(st.place.y); p.f32(st.place.z); p.u32(st.place.map); p.u32(st.zone)
+        w.send(sid, p)
+        let t = wire.Packet.new(SMSG_TALENTS_INFO)
+        t.u8(0); t.u32(0); t.u8(1); t.u8(0); t.u8(0); t.u8(6); t.zeros(12)
+        w.send(sid, t)
+        let d = wire.Packet.new(SMSG_INSTANCE_DIFFICULTY)
+        d.zeros(8)
+        w.send(sid, d)
+        let l = wire.Packet.new(SMSG_INITIAL_SPELLS)
+        l.u8(0); l.u16(st.spells.len().to_u16())
+        for sp in st.spells { l.u32(sp); l.u16(0) }
+        l.u16(0)
+        w.send(sid, l)
+    }
+    let p = wire.Packet.new(SMSG_SEND_UNLEARN_SPELLS)
+    p.u32(0)
+    w.send(sid, p)
+    let p = wire.Packet.new(SMSG_ACTION_BUTTONS)
+    p.u8(1)
+    for b in q.c.buttons { p.u32(b) }
+    w.send(sid, p)
+    w.send(sid, reputations(q.c, data))
+    let p = wire.Packet.new(SMSG_ALL_ACHIEVEMENT_DATA)
+    p.u32(0xFFFF_FFFF); p.u32(0xFFFF_FFFF)
+    w.send(sid, p)
+    let p = wire.Packet.new(SMSG_EQUIPMENT_SET_LIST)
+    p.u32(0)
+    w.send(sid, p)
+    let p = wire.Packet.new(SMSG_LOGIN_SETTIMESPEED)
+    p.u32(packed_time(w.clock_s())); p.f32(0.01666667); p.u32(0)
+    w.send(sid, p)
+    let p = wire.Packet.new(SMSG_SET_FORCED_REACTIONS)
+    p.u32(0)
+    w.send(sid, p)
+    if first {
+        // Death knights have an intro of their own.
+        let id = if q.c.class == 6 { 165 } else if data.races.lookup(q.c.race) is .Some(ra) { ra.cinematic } else { 0 }
+        if id != 0 { let p = wire.Packet.new(SMSG_TRIGGER_CINEMATIC); p.u32(id); w.send(sid, p) }
+    }
+
+    let u = Updates.new()
+    for h in q.c.items { if data.items.lookup(h.entry) is .Some(it) { u.create_item(ITEM_ID | h.id.to_u64(), item_fields(guid, h, it)) } }
+    u.create_unit(guid, TYPE_PLAYER, true, q.move_.block(SPEEDS), q.fields)
+    let _ = q.take_changed()
+    w.send(sid, u.packet())
+    let p = wire.Packet.new(SMSG_INIT_WORLD_STATES)
+    p.u32(map); p.u32(zone); p.u32(0); p.u16(0)
+    w.send(sid, p)
+    w.players.push(q)
+}
+
+priv fn reputations(c: Character, data: content.Content) -> wire.Packet {
+    let flags: Vec<u8> = Vec.filled(128, 0)
+    let race = 1u32 << (c.race - 1)
+    let class = 1u32 << (c.class - 1)
+    for f in data.reputations {
+        for i in 0..4u64 {
+            if (f.races[i] & race != 0 || f.races[i] == 0 && f.classes[i] != 0) && (f.classes[i] & class != 0 || f.classes[i] == 0) {
+                flags[f.list.to_u64()] = (f.flags[i] & 255).to_u8()
+                break
+            }
+        }
+    }
+    let p = wire.Packet.new(SMSG_INITIALIZE_FACTIONS)
+    p.u32(128)
+    for f in flags { p.u8(f); p.u32(0) }
+    p
+}
+
+// ---- Moving and seeing
+
+priv fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader) fails { wire.Short } {
+    let guid = r.packed()?
+    if guid != w.players[i].guid { return }
+    let m = Movement.read(mut r)?
+    if !m.is_sane() { return }
+    // Everyone else is told in the server's time.
+    let now = w.now_ms.to_i64()
+    let at = if w.players[i].clock is .Some(d) { m.time.to_i64() + d } else { now }
+    m.time = (std.num.clamp(at, std.num.max(now - 2000, 0), now + 2000) & 0xFFFF_FFFF).to_u32()
+    w.players[i].move_ = m
+    // Walking off cancels sitting and a logout already asked for only when the client says so.
+    if op == CMSG_MOVE_FALL_RESET || op == CMSG_MOVE_CHNG_TRANSPORT || op == CMSG_MOVE_SET_FLY { return }
+    let p = wire.Packet.new(op)
+    p.packed(guid)
+    m.write(mut p.body)
+    w.around(guid, p, false)
+}
+
+priv fn near(ax: f32, ay: f32, bx: f32, by: f32, d: f32) -> bool { let x = ax - bx; let y = ay - by; x * x + y * y <= d * d }
+
+/// Makes the spawns of a cell live. They stay live from then on.
+priv fn World.wake(mut w: World, data: content.Content, cell: u64) {
+    if !w.woken.insert(cell) { return }
+    let .Some(list) = data.cells.get_view(cell) else { return }
+    for i in list {
+        if Creature.new(i, data, mut w.rng) is .Some(c) {
+            let at = w.creatures.len()
+            w.by_guid.insert(c.guid, at)
+            w.grid.push_entry(c.cell, at.to_u32())
+            w.creatures.push(c)
+        }
+    }
+}
+
+/// Brings one player's view up to date: what came near is created, what went away is dropped.
+priv fn World.look(mut w: World, data: content.Content, i: u64) {
+    let me = w.players[i].guid
+    let map = w.players[i].c.map
+    let x = w.players[i].move_.x
+    let y = w.players[i].move_.y
+    let u = Updates.new()
+    let now: Set<u64> = Set.new()
+    let new: Vec<u64> = []
+    let cx = (content.cell_index(x - SIGHT), content.cell_index(x + SIGHT))
+    let cy = (content.cell_index(y - SIGHT), content.cell_index(y + SIGHT))
+    for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
+        let cell = content.cell_of(map, a, b)
+        w.wake(data, cell)
+        if w.grid.get_view(cell) is .Some(list) {
+            for k in list {
+                let c = w.creatures[k.to_u64()]
+                if near(x, y, c.x, c.y, SIGHT) { let _ = now.insert(c.guid); if !w.players[i].seen.contains(c.guid) { new.push(c.guid) } }
+            }
+        }
+    } }
+    for q in w.players {
+        if q.guid != me && q.c.map == map && near(x, y, q.move_.x, q.move_.y, SIGHT) { let _ = now.insert(q.guid); if !w.players[i].seen.contains(q.guid) { new.push(q.guid) } }
+    }
+    let lost: Vec<u64> = []
+    for g in w.players[i].seen.items_view() { if !now.contains(g) { lost.push(g) } }
+    u.gone(lost)
+    for g in new {
+        if w.by_guid.lookup(g) is .Some(k) {
+            let c = w.creatures[k]
+            if data.kinds.get_view(c.kind) is .Some(kind) { u.create_unit(g, TYPE_UNIT, false, c.movement(kind, w.now_ms), c.fields(data)) }
+        } else if w.player(g) is .Some(k) {
+            u.create_unit(g, TYPE_PLAYER, false, w.players[k].move_.block(SPEEDS), w.players[k].fields)
+        }
+    }
+    w.players[i].seen = now
+    if !u.is_empty() { let sid = w.players[i].sid; w.send(sid, u.packet()) }
+}
+
+// ---- Talking
+
+priv fn chat_packet(kind: u8, language: u32, from: u64, to: u64, text: str) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_MESSAGECHAT)
+    p.u8(kind); p.u32(language); p.u64(from); p.u32(0); p.u64(to)
+    p.u32(text.len().to_u32() + 1); p.text(text); p.u8(0)
+    p
+}
+
+/// A line in the player's own chat window, from the server.
+pub fn World.tell(mut w: World, sid: u64, text: str) { w.send(sid, chat_packet(0, 0, 0, 0, text)) }
+
+priv fn World.chat(mut w: World, i: u64, mut r: wire.Reader) fails { wire.Short } {
+    let kind = r.u32()?
+    let language = r.u32()?
+    let guid = w.players[i].guid
+    let sid = w.players[i].sid
+    if kind == 7 {
+        let to = proper(r.text()?) ?? ""
+        let text = r.text()?
+        let at = w.players.find_index { q => q.c.name == to }
+        let .Some(k) = at else {
+            let p = wire.Packet.new(0x2A9)
+            p.text(to)
+            w.send(sid, p)
+            return
+        }
+        let other = w.players[k].guid
+        let their = w.players[k].sid
+        w.send(their, chat_packet(7, language, guid, other, text))
+        w.send(sid, chat_packet(9, language, other, other, text))
+        return
+    }
+    let reach = match kind { 1 | 10 => SAY, 6 => YELL, _ => return }
+    let text = r.text()?
+    if text.is_empty() || text.len() > 255 { return }
+    let p = chat_packet(kind.to_u8(), language, guid, guid, text)
+    let x = w.players[i].move_.x
+    let y = w.players[i].move_.y
+    let map = w.players[i].c.map
+    let to: Vec<u64> = []
+    for q in w.players { if q.c.map == map && near(x, y, q.move_.x, q.move_.y, reach) { to.push(q.sid) } }
+    for t in to { w.send(t, p.clone()) }
+}
+
+priv fn World.text_emote(mut w: World, i: u64, data: content.Content, mut r: wire.Reader) fails { wire.Short } {
+    let emote = r.u32()?
+    let number = r.u32()?
+    let at = r.u64()?
+    let .Some(anim) = data.emotes.lookup(emote) else { return }
+    let guid = w.players[i].guid
+    let name = if w.player(at) is .Some(k) { w.players[k].c.name.clone() } else if w.by_guid.lookup(at) is .Some(k) {
+        if data.kinds.get_view(w.creatures[k].kind) is .Some(kind) { kind.name.clone() } else { "" }
+    } else { "" }
+    // Sleeping, sitting and kneeling are stances the client asks for by themselves; dancing lasts.
+    if anim == 10 { w.players[i].set(U_NPC_EMOTESTATE, 10) } else if anim != 0 && anim != 12 && anim != 13 && anim != 68 {
+        let p = wire.Packet.new(SMSG_EMOTE)
+        p.u32(anim); p.u64(guid)
+        w.around(guid, p, true)
+    }
+    let p = wire.Packet.new(SMSG_TEXT_EMOTE)
+    p.u64(guid); p.u32(emote); p.u32(number); p.u32(name.len().to_u32() + 1); p.text(name)
+    w.around(guid, p, true)
+}
+
+priv fn World.who(mut w: World, sid: u64) {
+    let p = wire.Packet.new(SMSG_WHO)
+    let n = std.num.min(w.players.len(), 49)
+    p.u32(n.to_u32()); p.u32(w.players.len().to_u32())
+    for k in 0..n {
+        let c = w.players[k].c
+        p.text(c.name); p.text(""); p.u32(c.level); p.u32(c.class); p.u32(c.race); p.u8(c.gender.to_u8()); p.u32(c.zone)
+    }
+    w.send(sid, p)
+}
+
+priv fn World.name_answer(mut w: World, sid: u64, guid: u64) {
+    let p = wire.Packet.new(SMSG_NAME_QUERY_RESPONSE)
+    p.packed(guid)
+    let known: Option<u32> = if guid <= 0xFFFF_FFFF { .Some(guid.to_u32()) } else { .None }
+    let id = known ?? 0
+    if w.characters.get_view(id) is .Some(c) {
+        p.u8(0); p.text(c.name); p.text(""); p.u8(c.race.to_u8()); p.u8(c.gender.to_u8()); p.u8(c.class.to_u8()); p.u8(0)
+    } else { p.u8(1) }
+    w.send(sid, p)
+}
+
+// ---- Time
+
+/// Moves the world to `to_ms`.
+pub fn World.step(mut w: World, data: content.Content, to_ms: u64) {
+    if to_ms > w.now_ms { w.now_ms = to_ms }
+    let leaving: Vec<u64> = []
+    for i in 0..w.players.len() {
+        if w.players[i].leave_at_ms is .Some(t) && t <= w.now_ms { leaving.push(w.players[i].sid); continue }
+        if w.players[i].sync_at_ms <= w.now_ms {
+            let p = wire.Packet.new(SMSG_TIME_SYNC_REQ)
+            p.u32(w.players[i].sync)
+            w.players[i].sync += 1
+            w.players[i].sync_sent_ms = w.now_ms
+            w.players[i].sync_at_ms = w.now_ms + SYNC_MS
+            let sid = w.players[i].sid
+            w.send(sid, p)
+        }
+        if w.players[i].look_at_ms <= w.now_ms {
+            w.players[i].look_at_ms = w.now_ms + LOOK_MS
+            w.look(data, i)
+        }
+    }
+    for sid in leaving {
+        w.leave(sid)
+        w.send(sid, wire.Packet.new(SMSG_LOGOUT_COMPLETE))
+    }
+    w.tell_changes()
+}
+
+/// Sends every player's changed fields to those who may see them.
+priv fn World.tell_changes(mut w: World) {
+    for i in 0..w.players.len() {
+        if !w.players[i].has_changed() { continue }
+        let v = w.players[i].take_changed()
+        let guid = w.players[i].guid
+        let sid = w.players[i].sid
+        let mine = Updates.new()
+        mine.values(guid, v)
+        w.send(sid, mine.packet())
+        let shown = [c for c in v if is_public(c.0)]
+        if shown.len() > 0 {
+            let u = Updates.new()
+            u.values(guid, shown)
+            w.around(guid, u.packet(), false)
+        }
+    }
+}

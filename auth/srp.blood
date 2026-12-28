@@ -1,0 +1,163 @@
+/// The game's password proof (SRP6 over SHA-1 with a 256-bit prime) and its header cipher.
+///
+/// Ported from AzerothCore's `src/common/Cryptography/Authentication/SRP6.cpp` and `AuthCrypt.cpp`
+/// (GPL-2.0-or-later). The game fixes the prime and SHA-1, which are weak today: treat a leaked
+/// verifier as a leaked password.
+namespace auth
+
+/// The game's safe prime, little-endian as sent.
+priv const N: [u8; 32] = [
+    0xB7, 0x9B, 0x3E, 0x2A, 0x87, 0x82, 0x3C, 0xAB, 0x8F, 0x5E, 0xBF, 0xBF, 0x8E, 0xB1, 0x01, 0x08
+    0x53, 0x50, 0x06, 0x29, 0x8B, 0x5B, 0xAD, 0xBD, 0x5B, 0x53, 0xE1, 0x89, 0x5E, 0x64, 0x4B, 0x89
+]
+priv const G: u8 = 7
+
+priv fn prime() -> uint.U256 { uint.U256.from_le_bytes(N) }
+
+/// `a * b + c`, reduced by the prime. The prime isn't zero and the operands are below it.
+priv fn mul_add(a: uint.U256, b: uint.U256, c: uint.U256) -> uint.U256 {
+    let q: Option<(uint.U256, uint.U256)> = try uint.U512.div_rem_u256(uint.U256.mul_add_wide(a, b, c), prime())
+    q.unwrap_or((uint.U256.zero(), uint.U256.zero())).1
+}
+
+priv fn pow(base: uint.U256, e: uint.U256) -> uint.U256 {
+    let r = uint.U256.one()
+    let n = e.bit_len()
+    for i in 0..n {
+        r = mul_add(r, r, uint.U256.zero())
+        if e.bit(n - 1 - i) { r = mul_add(r, base, uint.U256.zero()) }
+    }
+    r
+}
+
+priv fn sha(parts: Vec<Vec<u8>>) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    for p in parts { h.update(p) }
+    h.finish()
+}
+
+priv fn vec(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() { v.push(b[i]) }
+    v
+}
+
+priv fn small(b: [u8]) -> uint.U256 {
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..b.len() { a[i] = b[i] }
+    uint.U256.from_le_bytes(a)
+}
+
+/// The secret exponent of a password: SHA1(salt, SHA1(NAME:PASSWORD)).
+priv fn secret(name: str, password: str, salt: [u8; 32]) -> uint.U256 {
+    let who = "$name:$password"
+    small(sha([vec(salt), vec(sha([vec(who)]))]))
+}
+
+/// What is stored instead of the password. Name and password in capitals, as clients send them.
+pub fn verifier(name: str, password: str, salt: [u8; 32]) -> [u8; 32] {
+    pow(uint.U256.from_u8(G), secret(name, password, salt)).to_le_bytes()
+}
+
+/// The server's half of one login.
+pub struct Exchange { name: str, salt: [u8; 32], v: uint.U256, b: uint.U256, public: [u8; 32] }
+
+/// `random` is the server's one-time secret; never reuse one.
+pub fn Exchange.new(name: str, salt: [u8; 32], v: [u8; 32], random: [u8; 32]) -> Exchange {
+    let b = uint.U256.from_le_bytes(random)
+    let ver = uint.U256.from_le_bytes(v)
+    let public = mul_add(ver, uint.U256.from_u8(3), pow(uint.U256.from_u8(G), b))
+    Exchange { name: name.clone(), salt: salt, v: ver, b: b, public: public.to_le_bytes() }
+}
+
+/// The body of a successful logon challenge: public key, generator, prime, salt.
+pub fn Exchange.offer(x: Exchange, mut out: std.bytes.Bytes) {
+    out.push_bytes(x.public)
+    out.push_byte(1); out.push_byte(G)
+    out.push_byte(32); out.push_bytes(N)
+    out.push_bytes(x.salt)
+}
+
+/// Splits the shared secret into even and odd bytes, hashes both and weaves them together.
+priv fn interleave(s: [u8; 32]) -> [u8; 40] {
+    let p: u64 = 0
+    while p < 32 && s[p] == 0 { p += 1 }
+    if p & 1 == 1 { p += 1 }
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    for i in p / 2..16 { a.push(s[2 * i]); b.push(s[2 * i + 1]) }
+    let ha = sha([a])
+    let hb = sha([b])
+    let k: [u8; 40] = [0u8; 40]
+    for i in 0..20u64 { k[2 * i] = ha[i]; k[2 * i + 1] = hb[i] }
+    k
+}
+
+@derive(Copy)
+pub struct Proven { pub key: [u8; 40], pub answer: [u8; 20] }
+
+/// Checks a client's public key and proof. `.None` is a wrong password.
+pub fn Exchange.check(x: Exchange, a: [u8; 32], proof: [u8; 20]) -> Option<Proven> {
+    let pub_a = (try uint.U256.rem(uint.U256.from_le_bytes(a), prime())).unwrap_or(uint.U256.zero())
+    if pub_a.is_zero() { return .None }
+    let u = small(sha([vec(a), vec(x.public)]))
+    let s = pow(mul_add(pub_a, pow(x.v, u), uint.U256.zero()), x.b).to_le_bytes()
+    let key = interleave(s)
+    let hn = sha([vec(N)])
+    let hg = sha([[G]])
+    let ng: Vec<u8> = []
+    for i in 0..20u64 { ng.push(hn[i] ^ hg[i]) }
+    let want = sha([move ng, vec(sha([vec(x.name)])), vec(x.salt), vec(a), vec(x.public), vec(key)])
+    let diff: u8 = 0
+    for i in 0..20u64 { diff |= want[i] ^ proof[i] }
+    if diff != 0 { return .None }
+    .Some(Proven { key: key, answer: sha([vec(a), vec(proof), vec(key)]) })
+}
+
+/// ARC4 with its first 1024 bytes thrown away, over message headers only.
+pub struct Cipher { priv s: Vec<u8>, priv i: u8, priv j: u8 }
+
+@overflow(wrap)
+pub fn Cipher.apply(mut c: Cipher, mut data: std.bytes.Bytes, from: u64, to: u64) {
+    for at in from..to {
+        c.i += 1
+        let a = c.s[c.i.to_u64()]
+        c.j += a
+        let b = c.s[c.j.to_u64()]
+        c.s[c.i.to_u64()] = b
+        c.s[c.j.to_u64()] = a
+        data.set(at, data.byte(at) ^ c.s[(a + b).to_u64()])
+    }
+}
+
+@overflow(wrap)
+priv fn Cipher.new(key: [u8]) -> Cipher {
+    let s: Vec<u8> = Vec.with_capacity(256)
+    for i in 0..256u64 { s.push((i & 255).to_u8()) }
+    let j: u8 = 0
+    for i in 0..256u64 {
+        let a = s[i]
+        j += a + key[i % key.len()]
+        s[i] = s[j.to_u64()]
+        s[j.to_u64()] = a
+    }
+    let c = Cipher { s: move s, i: 0, j: 0 }
+    let drop = std.bytes.Bytes.zeroed(1024)
+    c.apply(mut drop, 0, 1024)
+    c
+}
+
+priv const SEND: [u8; 16] = [0xCC, 0x98, 0xAE, 0x04, 0xE8, 0x97, 0xEA, 0xCA, 0x12, 0xDD, 0xC0, 0x93, 0x42, 0x91, 0x53, 0x57]
+priv const RECV: [u8; 16] = [0xC2, 0xB3, 0x72, 0x3C, 0xC6, 0xAE, 0xD9, 0xB5, 0x34, 0x3C, 0x53, 0xEE, 0x2F, 0x43, 0x67, 0xCE]
+
+/// Server to client.
+pub fn Cipher.sending(key: [u8; 40]) -> Cipher { Cipher.new(std.crypto.hmac_sha1(SEND, key)) }
+/// Client to server.
+pub fn Cipher.receiving(key: [u8; 40]) -> Cipher { Cipher.new(std.crypto.hmac_sha1(RECV, key)) }
+
+/// Whether a world login proves it holds the session key from the password login.
+pub fn session_proof(name: str, client_seed: u32, server_seed: u32, key: [u8; 40]) -> [u8; 20] {
+    let b = std.bytes.Bytes.new()
+    b.push_str(name); b.push_u32_le(0); b.push_u32_le(client_seed); b.push_u32_le(server_seed); b.push_bytes(key)
+    sha([b.into_vec()])
+}
