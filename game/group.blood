@@ -1,0 +1,352 @@
+/// Parties of up to five: joining and leaving, who sees whose health from afar, and what a kill
+/// gives each of them.
+///
+/// Ported from AzerothCore's `GroupHandler.cpp`, `Group.cpp`, `KillRewarder.cpp`, `QuestHandler.cpp`
+/// and `Formulas.h` (GPL-2.0-or-later). Not ported: raids, rolling for loot, a master looter, ready
+/// checks, target icons, and keeping a party over a restart.
+namespace game
+
+priv const PARTY_SIZE: u64 = 5
+/// How near a kill must be to share in it.
+priv const SHARE_REACH: f32 = 74.0
+priv const STATS_MS: u64 = 1500
+priv const CMSG_GROUP_INVITE: u16 = 0x06E
+priv const SMSG_GROUP_INVITE: u16 = 0x06F
+priv const CMSG_GROUP_ACCEPT: u16 = 0x072
+priv const CMSG_GROUP_DECLINE: u16 = 0x073
+priv const SMSG_GROUP_DECLINE: u16 = 0x074
+priv const CMSG_GROUP_UNINVITE: u16 = 0x075
+priv const CMSG_GROUP_UNINVITE_GUID: u16 = 0x076
+priv const SMSG_GROUP_UNINVITE: u16 = 0x077
+priv const CMSG_GROUP_SET_LEADER: u16 = 0x078
+priv const SMSG_GROUP_SET_LEADER: u16 = 0x079
+priv const CMSG_LOOT_METHOD: u16 = 0x07A
+priv const CMSG_GROUP_DISBAND: u16 = 0x07B
+priv const SMSG_GROUP_DESTROYED: u16 = 0x07C
+priv const SMSG_GROUP_LIST: u16 = 0x07D
+priv const SMSG_PARTY_MEMBER_STATS: u16 = 0x07E
+priv const SMSG_PARTY_COMMAND_RESULT: u16 = 0x07F
+priv const CMSG_REQUEST_PARTY_MEMBER_STATS: u16 = 0x27F
+priv const SMSG_PARTY_MEMBER_STATS_FULL: u16 = 0x2F2
+priv const MSG_MINIMAP_PING: u16 = 0x1D5
+priv const CMSG_PUSHQUESTTOPARTY: u16 = 0x19D
+priv const MSG_QUEST_PUSH_RESULT: u16 = 0x276
+
+priv const BAD_NAME: u32 = 1
+priv const NOT_IN_GROUP: u32 = 2
+priv const FULL_GROUP: u32 = 4
+priv const HAS_GROUP: u32 = 5
+priv const NOT_LEADER: u32 = 7
+priv const WRONG_SIDE: u32 = 8
+
+pub struct Member { pub guid: u64, pub name: str }
+
+/// A party, or one in the making while it has a single member.
+pub struct Group {
+    pub id: u64
+    pub leader: u64
+    pub members: Vec<Member>
+    pub invited: Vec<u64>
+    /// 0 is a free-for-all; otherwise they take turns at corpses.
+    pub method: u8
+    pub threshold: u8
+    pub turn: u64
+    priv sent: u32
+}
+
+pub fn Group.has(g: Group, guid: u64) -> bool { g.members.any { m => m.guid == guid } }
+
+/// The party someone is in, once it has more than one member.
+pub fn World.group_of(w: World, guid: u64) -> Option<u64> { w.groups.find_index { g => g.members.len() > 1 && g.has(guid) } }
+
+/// A player and those in their party who are in the world.
+pub fn World.party(w: World, i: u64) -> Vec<u64> {
+    let me = w.players[i].guid
+    let .Some(n) = w.group_of(me) else { return [i] }
+    let v: Vec<u64> = []
+    for m in w.groups[n].members { if w.player(m.guid) is .Some(k) { v.push(k) } }
+    v
+}
+
+/// Those of a party who are near enough to `at` to share in what happens there.
+pub fn World.sharers(w: World, i: u64, map: u32, at: engine.Vec3) -> Vec<u64> {
+    [k for k in w.party(i) if k == i || w.players[k].c.map == map && ground.apart(w.players[k].at(), at) <= SHARE_REACH]
+}
+
+priv fn World.party_result(mut w: World, i: u64, op: u32, name: str, why: u32) {
+    let p = wire.Packet.new(SMSG_PARTY_COMMAND_RESULT)
+    p.u32(op); p.text(name); p.u32(why); p.u32(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Tells every member who is in the party.
+pub fn World.tell_group(mut w: World, n: u64) {
+    w.groups[n].sent += 1
+    let g = w.groups[n].clone()
+    for m in g.members {
+        let .Some(k) = w.player(m.guid) else { continue }
+        let p = wire.Packet.new(SMSG_GROUP_LIST)
+        p.u8(0); p.u8(0); p.u8(0); p.u8(0); p.u64(g.id); p.u32(g.sent); p.u32(g.members.len().to_u32() - 1)
+        for o in g.members {
+            if o.guid == m.guid { continue }
+            p.text(o.name); p.u64(o.guid); p.u8(if w.player(o.guid).is_some() { 1 } else { 0 }); p.u8(0); p.u8(0); p.u8(0)
+        }
+        p.u64(g.leader)
+        if g.members.len() > 1 { p.u8(g.method); p.u64(0); p.u8(g.threshold); p.u8(0); p.u8(0); p.u8(0) }
+        let sid = w.players[k].sid
+        w.send(sid, p)
+    }
+}
+
+/// To someone who is in no party any more.
+priv fn World.tell_alone(mut w: World, guid: u64, id: u64) {
+    let .Some(k) = w.player(guid) else { return }
+    let p = wire.Packet.new(SMSG_GROUP_LIST)
+    p.u8(0x10); p.u8(0); p.u8(0); p.u8(0); p.u64(id); p.u32(0); p.u32(0); p.u64(0)
+    let sid = w.players[k].sid
+    w.send(sid, p)
+}
+
+priv fn team_of(p: Player, data: content.Content) -> u32 { if data.races.lookup(p.c.race) is .Some(r) { r.team } else { 0 } }
+
+priv fn World.invite(mut w: World, i: u64, name: str, data: content.Content) {
+    let me = w.players[i].guid
+    let .Some(k) = w.players.find_index { q => q.c.name == name } else { w.party_result(i, 0, name, BAD_NAME); return }
+    if k == i { w.party_result(i, 0, name, BAD_NAME); return }
+    if team_of(w.players[i], data) != team_of(w.players[k], data) { w.party_result(i, 0, name, WRONG_SIDE); return }
+    let other = w.players[k].guid
+    let their = w.players[k].sid
+    let p = wire.Packet.new(SMSG_GROUP_INVITE)
+    let free = w.group_of(other).is_none() && !w.groups.any({ g => g.invited.contains(other) })
+    p.u8(if free { 1 } else { 0 }); p.text(w.players[i].c.name); p.u32(0); p.u8(0); p.u32(0)
+    if !free { w.party_result(i, 0, name, HAS_GROUP); if w.group_of(other).is_some() { w.send(their, p) }; return }
+    let n = match w.groups.find_index({ g => g.has(me) }) {
+        .Some(n) => {
+            if w.groups[n].leader != me { w.party_result(i, 0, "", NOT_LEADER); return }
+            if w.groups[n].members.len() + w.groups[n].invited.len() >= PARTY_SIZE { w.party_result(i, 0, "", FULL_GROUP); return }
+            n
+        }
+        .None => {
+            w.next_group += 1
+            w.groups.push(Group {
+                id: 0x1F50_0000_0000_0000 | w.next_group, leader: me, members: [Member { guid: me, name: w.players[i].c.name.clone() }], invited: []
+                method: 1, threshold: 2, turn: 0, sent: 0
+            })
+            w.groups.len() - 1
+        }
+    }
+    w.groups[n].invited.push(other)
+    w.send(their, p)
+    w.party_result(i, 0, name, 0)
+}
+
+priv fn World.join(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    let .Some(n) = w.groups.find_index { g => g.invited.contains(me) } else { return }
+    w.groups[n].invited.retain { x => x != me }
+    if w.player(w.groups[n].leader).is_none() && w.groups[n].members.len() < 2 { w.tidy_groups(); return }
+    // An invitation of one's own ends here.
+    w.groups.retain { g => g.members.len() > 1 || g.leader != me }
+    let .Some(m) = w.groups.find_index { g => g.id == w.groups[n].id } else { return }
+    w.groups[m].members.push(Member { guid: me, name: w.players[i].c.name.clone() })
+    w.tell_group(m)
+    w.tell_stats(i, true)
+    for k in w.party(i) { if k != i { w.tell_stats(k, true) } }
+}
+
+/// Drops parties nobody is left in and nobody will join.
+priv fn World.tidy_groups(mut w: World) { w.groups.retain { g => g.members.len() + g.invited.len() > 1 } }
+
+/// Takes someone out of their party; the last one left has none either.
+pub fn World.part(mut w: World, guid: u64, thrown_out: bool) {
+    let .Some(n) = w.group_of(guid) else { return }
+    let id = w.groups[n].id
+    w.groups[n].members.retain { m => m.guid != guid }
+    if thrown_out && w.player(guid) is .Some(k) { let sid = w.players[k].sid; w.send(sid, wire.Packet.new(SMSG_GROUP_UNINVITE)) }
+    w.tell_alone(guid, id)
+    if w.groups[n].members.len() < 2 {
+        let last = [m.guid for m in w.groups[n].members]
+        let _ = try w.groups.remove(n)
+        for g in last {
+            if w.player(g) is .Some(k) { let sid = w.players[k].sid; w.send(sid, wire.Packet.new(SMSG_GROUP_DESTROYED)) }
+            w.tell_alone(g, id)
+        }
+        return
+    }
+    if w.groups[n].leader == guid { let next = w.groups[n].members[0].guid; w.lead(n, next) }
+    w.tell_group(n)
+}
+
+priv fn World.lead(mut w: World, n: u64, guid: u64) {
+    let .Some(at) = w.groups[n].members.find_index { m => m.guid == guid } else { return }
+    w.groups[n].leader = guid
+    let p = wire.Packet.new(SMSG_GROUP_SET_LEADER)
+    p.text(w.groups[n].members[at].name)
+    for m in w.groups[n].clone().members { if w.player(m.guid) is .Some(k) { let sid = w.players[k].sid; w.send(sid, p.clone()) } }
+}
+
+/// After a player came or went: their party sees them on or off line.
+pub fn World.group_presence(mut w: World, guid: u64) {
+    for g in mut w.groups { g.invited.retain { x => x != guid } }
+    w.tidy_groups()
+    if w.group_of(guid) is .Some(n) {
+        // A party with nobody in the world is over.
+        if !w.groups[n].members.any({ m => w.players.any({ p => p.guid == m.guid }) }) { let _ = try w.groups.remove(n); return }
+        w.tell_group(n)
+    }
+}
+
+// ---- Seeing each other from afar
+
+priv fn stats_of(p: Player, op: u16) -> wire.Packet {
+    let o = wire.Packet.new(op)
+    if op == SMSG_PARTY_MEMBER_STATS_FULL { o.u8(0) }
+    o.packed(p.guid)
+    // Status, health, power with its kind, level, zone and place.
+    o.u32(0x1FF)
+    o.u16(1 | (if p.c.ghost { 8u16 } else if p.fields[U_HEALTH] == 0 { 4 } else { 0 }))
+    o.u32(if p.c.ghost { 1 } else { p.fields[U_HEALTH] }); o.u32(p.fields[U_MAXHEALTH])
+    o.u8(p.stats.power.to_u8()); o.u16((p.power() & 0xFFFF).to_u16()); o.u16((p.stats.max_power() & 0xFFFF).to_u16())
+    o.u16(p.c.level.to_u16()); o.u16((p.c.zone & 0xFFFF).to_u16())
+    o.u16((p.move_.x.to_i64() & 0xFFFF).to_u16()); o.u16((p.move_.y.to_i64() & 0xFFFF).to_u16())
+    o
+}
+
+/// Tells the rest of the party how a member is: all of them, or those who can't see it.
+pub fn World.tell_stats(mut w: World, i: u64, everyone: bool) {
+    let p = stats_of(w.players[i], SMSG_PARTY_MEMBER_STATS)
+    let me = w.players[i].guid
+    for k in w.party(i) { if k != i && (everyone || !w.players[k].seen.contains(me)) { let sid = w.players[k].sid; w.send(sid, p.clone()) } }
+}
+
+pub fn World.tend_groups(mut w: World) {
+    if w.groups.is_empty() || w.now_ms < w.stats_ms { return }
+    w.stats_ms = w.now_ms + STATS_MS
+    for i in 0..w.players.len() { if w.group_of(w.players[i].guid).is_some() { w.tell_stats(i, false) } }
+}
+
+/// To everyone in the party, wherever they are; false when there is none.
+pub fn World.to_party(mut w: World, i: u64, p: wire.Packet, also: bool) -> bool {
+    if w.group_of(w.players[i].guid).is_none() { return false }
+    for k in w.party(i) { if also || k != i { let sid = w.players[k].sid; w.send(sid, p.clone()) } }
+    true
+}
+
+// ---- What a kill gives
+
+/// More for each when there are more of them.
+priv fn party_rate(count: u64) -> f32 { match count { 0 | 1 | 2 => 1.0, 3 => 1.166, 4 => 1.3, _ => 1.4 } }
+
+/// Experience and quest credit for everyone who shares in a kill. `worth` multiplies what it gives.
+pub fn World.reward_kill(mut w: World, i: u64, k: u64, who: Vec<u64>, kind: content.Kind, worth: f32, data: content.Content) {
+    let guid = w.creatures[k].guid
+    let victim = w.creatures[k].level
+    let map = w.creatures[k].home.map
+    let expansion: u32 = if map == 530 { 1 } else if map == 571 { 2 } else { 0 }
+    let ids = [w.players[n].guid for n in who]
+    let sum: u32 = 0
+    let top: u32 = 0
+    // The highest level the kill still means something to sets what it is worth.
+    let best: u32 = 0
+    let alive: u64 = 0
+    for n in who {
+        if !w.players[n].is_alive() { continue }
+        let l = w.players[n].c.level
+        alive += 1; sum += l; top = std.num.max(top, l)
+        if victim > gray(l) { best = std.num.max(best, l) }
+    }
+    let base = if best > 0 { (kill_xp(best, victim, expansion).to_f32() * worth).to_u32() } else { 0 }
+    let shared = w.group_of(w.players[i].guid).is_some()
+    let rate = if shared { party_rate(alive) } else { 1.0 }
+    for id in ids {
+        let .Some(n) = w.player(id) else { continue }
+        w.credit_kill(n, guid, kind, data)
+        w.report("kill", id, [.Num(kind.entry.to_f64()), .Text(kind.name.clone())])
+        if base == 0 || !w.players[n].is_alive() || w.players[n].c.level > best { continue }
+        let l = w.players[n].c.level
+        let part = if shared { rate * l.to_f32() / sum.to_f32() } else { 1.0 }
+        let xp = if best == top { (base.to_f32() * part).to_u32() } else { (base.to_f32() * part / 2.0).to_u32() + 1 }
+        w.give_xp_at(n, xp, guid, rate, data)
+    }
+}
+
+// ---- What the client asks
+
+priv fn World.share_quest(mut w: World, i: u64, quest: u32, data: content.Content) {
+    let .Some(q) = data.quests.all.get_view(quest) else { return }
+    // 0x8 marks quests that may be shared.
+    if q.flags & 0x8 == 0 || w.players[i].c.quests.find(quest).is_none() { return }
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    for k in w.party(i) {
+        if k == i || w.players[k].c.map != w.players[i].c.map { continue }
+        let s = w.seeker(k, data)
+        let l = w.players[k].c.quests.clone()
+        let why: u8 = if l.find(quest).is_some() { 6 } else if l.was_done(quest) { 7 } else if !can_take(q, l, s, data.quests) { 1 } else if l.is_full() { 5 } else { 0 }
+        let p = wire.Packet.new(MSG_QUEST_PUSH_RESULT)
+        p.u64(w.players[k].guid); p.u8(why)
+        w.send(sid, p)
+        if why != 0 { continue }
+        w.players[k].shared = (me, quest)
+        let their = w.players[k].sid
+        w.send(their, quest_details(q, me, s, data.quests, data.items))
+    }
+}
+
+/// Messages about parties. False when it is about something else.
+pub fn World.handle_group(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let me = w.players[i].guid
+    match op {
+        CMSG_GROUP_INVITE => { let name = proper(r.text()?) ?? ""; w.invite(i, name, data) }
+        CMSG_GROUP_ACCEPT => w.join(i)
+        CMSG_GROUP_DECLINE => {
+            let .Some(n) = w.groups.find_index { g => g.invited.contains(me) } else { return true }
+            let leader = w.groups[n].leader
+            w.groups[n].invited.retain { x => x != me }
+            w.tidy_groups()
+            if w.player(leader) is .Some(k) { let p = wire.Packet.new(SMSG_GROUP_DECLINE); p.text(w.players[i].c.name); let sid = w.players[k].sid; w.send(sid, p) }
+        }
+        CMSG_GROUP_DISBAND => { w.party_result(i, 2, w.players[i].c.name.clone(), 0); w.part(me, false) }
+        CMSG_GROUP_UNINVITE | CMSG_GROUP_UNINVITE_GUID => {
+            let name = if op == CMSG_GROUP_UNINVITE { proper(r.text()?) ?? "" } else { "" }
+            let guid = if op == CMSG_GROUP_UNINVITE { 0 } else { r.u64()? }
+            let .Some(n) = w.group_of(me) else { return true }
+            if w.groups[n].leader != me { w.party_result(i, 1, "", NOT_LEADER); return true }
+            let .Some(m) = w.groups[n].members.find_index { m => m.guid == guid || m.name == name } else { w.party_result(i, 1, name, NOT_IN_GROUP); return true }
+            let out = w.groups[n].members[m].guid
+            if out != me { w.part(out, true) }
+        }
+        CMSG_GROUP_SET_LEADER => {
+            let to = r.u64()?
+            if w.group_of(me) is .Some(n) { if w.groups[n].leader == me && w.player(to).is_some() && w.groups[n].has(to) { w.lead(n, to); w.tell_group(n) } }
+        }
+        CMSG_LOOT_METHOD => {
+            let method = r.u32()?
+            let _ = r.u64()?
+            let threshold = r.u32()?
+            // Rolling and a master looter aren't here yet; they take turns instead.
+            if w.group_of(me) is .Some(n) { if w.groups[n].leader == me && method < 5 && threshold >= 2 && threshold < 7 { w.groups[n].method = if method == 0 { 0 } else { 1 }; w.groups[n].threshold = threshold.to_u8(); w.tell_group(n) } }
+        }
+        CMSG_REQUEST_PARTY_MEMBER_STATS => {
+            let guid = r.u64()?
+            let sid = w.players[i].sid
+            let same = if w.group_of(me) is .Some(n) { w.groups[n].has(guid) } else { false }
+            if same && w.player(guid) is .Some(k) { w.send(sid, stats_of(w.players[k], SMSG_PARTY_MEMBER_STATS_FULL)) } else {
+                let p = wire.Packet.new(SMSG_PARTY_MEMBER_STATS_FULL)
+                p.u8(0); p.packed(guid); p.u32(1); p.u16(0)
+                w.send(sid, p)
+            }
+        }
+        MSG_MINIMAP_PING => { let p = wire.Packet.new(MSG_MINIMAP_PING); p.u64(me); p.f32(r.f32()?); p.f32(r.f32()?); let _ = w.to_party(i, p, false) }
+        CMSG_PUSHQUESTTOPARTY => w.share_quest(i, r.u32()?, data)
+        MSG_QUEST_PUSH_RESULT => {
+            let _ = r.u64()?
+            let what = r.u8()?
+            let from = w.players[i].shared.0
+            if w.player(from) is .Some(k) { let p = wire.Packet.new(MSG_QUEST_PUSH_RESULT); p.u64(me); p.u8(what); let sid = w.players[k].sid; w.send(sid, p); w.players[i].shared = (0, 0) }
+        }
+        _ => return false
+    }
+    true
+}

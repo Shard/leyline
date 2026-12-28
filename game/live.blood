@@ -302,6 +302,7 @@ pub fn World.give_up(mut w: World, k: u64, data: content.Content) needs { nav.Wa
     w.creatures[k].foes.clear()
     w.creatures[k].target = 0
     w.creatures[k].owner = 0
+    w.creatures[k].sharers.clear()
     w.creatures[k].call_ms = 0
     let p = wire.Packet.new(SMSG_ATTACKSTOP)
     p.packed(guid); p.packed(was); p.u32(0)
@@ -467,7 +468,7 @@ pub fn World.hurt_creature(mut w: World, k: u64, i: u64, damage: u32, data: cont
     w.rouse(k, i, damage.to_f32(), data)
     w.creatures[k].hurt_ms = w.now_ms
     if damage == 0 { return }
-    if w.creatures[k].owner == 0 { w.creatures[k].owner = w.players[i].guid; w.show_marks(k, data) }
+    if w.creatures[k].owner == 0 { w.creatures[k].owner = w.players[i].guid; w.creatures[k].sharers = [w.players[n].guid for n in w.party(i)]; w.show_marks(k, data) }
     let left = w.creatures[k].health - std.num.min(damage, w.creatures[k].health)
     w.creatures[k].health = left
     w.show(k, [(U_HEALTH, left)])
@@ -490,22 +491,33 @@ pub fn World.fell(mut w: World, k: u64, data: content.Content) {
     w.creatures[k].back_ms = w.now_ms + lasts + std.num.max(s.respawn_s, 1).to_u64() * 1000
     w.show_state(k, data)
     for i in 0..w.players.len() { if w.players[i].attacking == guid { w.stop_attack(i, guid) } }
-    let owner = w.creatures[k].owner
-    if w.player(owner) is .Some(i) {
-        w.credit_kill(i, guid, kind, data)
-        let s = w.seeker(i, data)
-        let l = w.players[i].c.quests.clone()
-        w.creatures[k].loot = Loot.roll(kind, data, { item => l.wants(item, s, data.quests) }, mut w.rng)
-        if kind.kind != 8 && kind.flags_extra & 0x40 == 0 {
-            let map = w.players[i].c.map
-            let base = kill_xp(w.players[i].c.level, w.creatures[k].level, if map == 530 { 1 } else if map == 571 { 2 } else { 0 })
-            w.report("kill", owner, [.Num(kind.entry.to_f64()), .Text(kind.name.clone())])
-            let xp = (w.xp_rate * base.to_f32() * if kind.rank == 1 || kind.rank == 2 { 2.0 } else { 1.0 } * kind.xp).to_u32()
-            w.give_xp(i, xp, guid, data)
-        }
+    // Whoever hit it first, or if they left, someone they shared it with.
+    let first = w.player(w.creatures[k].owner)
+    if first.is_none() { first = w.players.find_index { p => w.creatures[k].sharers.contains(p.guid) } }
+    if first is .Some(i) {
+        let at = w.creatures[k].at()
+        let who = w.sharers(i, w.creatures[k].home.map, at)
+        let worth = w.xp_rate * if kind.rank == 1 || kind.rank == 2 { 2.0 } else { 1.0 } * kind.xp
+        w.reward_kill(i, k, who, kind, if kind.kind != 8 && kind.flags_extra & 0x40 == 0 { worth } else { 0.0 }, data)
+        w.fill_corpse(k, who, kind, data)
     }
     w.show_marks(k, data)
     if w.creatures[k].loot.is_empty() { w.emptied(k) }
+}
+
+/// Rolls what a corpse holds for those who share it. Each gets their own of what quests want.
+priv fn World.fill_corpse(mut w: World, k: u64, who: Vec<u64>, kind: content.Kind, data: content.Content) {
+    let asks = [(w.players[n].guid, w.seeker(n, data), w.players[n].c.quests.clone()) for n in who]
+    let l = Loot.roll(kind, data, { item => asks.any({ a => a.2.wants(item, a.1, data.quests) }) }, mut w.rng)
+    let more: Vec<Lot> = []
+    for x in l.lots { if x.quest { for a in asks { if a.2.wants(x.item, a.1, data.quests) { more.push(Lot { whose: a.0, ..x }) } } } }
+    l.lots.retain { x => !x.quest }
+    for m in more { l.lots.push(m) }
+    w.creatures[k].loot = move l
+    w.creatures[k].sharers = [a.0 for a in asks]
+    w.creatures[k].turn = 0
+    if asks.len() < 2 { return }
+    if w.group_of(asks[0].0) is .Some(n) && w.groups[n].method != 0 { w.groups[n].turn += 1; w.creatures[k].turn = asks[w.groups[n].turn % asks.len()].0 }
 }
 
 /// An empty corpse goes sooner.
@@ -517,12 +529,15 @@ pub fn World.emptied(mut w: World, k: u64) {
 }
 
 /// `from` is what was killed, or zero for anything else.
-pub fn World.give_xp(mut w: World, i: u64, xp: u32, from: u64, data: content.Content) {
+pub fn World.give_xp(mut w: World, i: u64, xp: u32, from: u64, data: content.Content) { w.give_xp_at(i, xp, from, 1.0, data) }
+
+/// `rate` is what being in a party added, which the client shows.
+pub fn World.give_xp_at(mut w: World, i: u64, xp: u32, from: u64, rate: f32, data: content.Content) {
     if xp == 0 || w.players[i].c.level >= 80 { return }
     let sid = w.players[i].sid
     let p = wire.Packet.new(SMSG_LOG_XPGAIN)
     p.u64(from); p.u32(xp); p.u8(if from == 0 { 1 } else { 0 })
-    if from != 0 { p.u32(xp); p.f32(1.0) }
+    if from != 0 { p.u32(xp); p.f32(rate) }
     p.u8(0)
     w.send(sid, p)
     w.players[i].c.xp += xp
@@ -665,15 +680,15 @@ pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
     let sid = w.players[i].sid
     let ok = false
     if w.used.get_view(guid) is .Some(u) && u.open && u.by == w.players[i].guid && w.thing_near(i, guid, data).is_some() {
-        w.send(sid, u.loot.packet(guid, data))
+        w.send(sid, u.loot.packet(guid, w.players[i].guid, data))
         w.players[i].looting = guid
         w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | 0x400)
         return
     }
     if w.by_guid.lookup(guid) is .Some(k) {
         let c = w.creatures[k]
-        ok = w.players[i].is_alive() && c.mode == .Dead && c.owner == w.players[i].guid && ground.apart(c.at(), w.players[i].at()) < TAKE_REACH
-        if ok { let p = c.loot.packet(guid, data); w.send(sid, p); w.players[i].looting = guid; w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | 0x400) }
+        ok = w.players[i].is_alive() && c.mode == .Dead && c.is_open_to(w.players[i].guid) && c.has_for(w.players[i].guid) && ground.apart(c.at(), w.players[i].at()) < TAKE_REACH
+        if ok { let p = c.loot.packet(guid, w.players[i].guid, data); w.send(sid, p); w.players[i].looting = guid; w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | 0x400) }
     }
     if !ok { let p = wire.Packet.new(SMSG_LOOT_RESPONSE); p.u64(guid); p.u8(0); p.u8(0); w.send(sid, p) }
 }
@@ -702,10 +717,16 @@ pub fn World.take_money(mut w: World, i: u64) {
     if n == 0 { return }
     w.put_loot(from, l)
     let sid = w.players[i].sid
-    w.give_money(i, n)
-    let p = wire.Packet.new(SMSG_LOOT_MONEY_NOTIFY)
-    p.u32(n); p.u8(1)
-    w.send(sid, p)
+    let at = w.players[i].at()
+    let who: Vec<u64> = if w.by_guid.contains(from) { w.sharers(i, w.players[i].c.map, at) } else { [i] }
+    let each = n / who.len().to_u32()
+    for k in who {
+        w.give_money(k, each)
+        let p = wire.Packet.new(SMSG_LOOT_MONEY_NOTIFY)
+        p.u32(each); p.u8(if who.len() > 1 { 0 } else { 1 })
+        let their = w.players[k].sid
+        w.send(their, p)
+    }
     w.send(sid, wire.Packet.new(SMSG_LOOT_CLEAR_MONEY))
 }
 
@@ -713,7 +734,8 @@ pub fn World.take_item(mut w: World, i: u64, slot: u8, data: content.Content) {
     let from = w.players[i].looting
     let .Some(l) = w.loot_of(from) else { return }
     let n = slot.to_u64()
-    if n >= l.lots.len() || l.lots[n].taken { return }
+    if n >= l.lots.len() || !l.lots[n].is_for(w.players[i].guid) { return }
+    if w.by_guid.lookup(from) is .Some(k) { let c = w.creatures[k]; if c.turn != 0 && c.turn != w.players[i].guid && l.lots[n].whose == 0 { return } }
     let lot = l.lots[n]
     if !w.give_item(i, lot.item, lot.count, .Looted, data) { return }
     l.lots[n].taken = true
@@ -732,7 +754,12 @@ pub fn World.close_loot(mut w: World, i: u64, data: content.Content) {
     p.u64(guid); p.u8(1)
     w.send(sid, p)
     w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] & ~0x400u32)
-    if w.by_guid.lookup(guid) is .Some(k) { if w.creatures[k].loot.is_empty() { w.emptied(k); w.show_marks(k, data) } }
+    if w.by_guid.lookup(guid) is .Some(k) {
+        // What the one whose turn it was left is anyone's.
+        if w.creatures[k].turn == w.players[i].guid { w.creatures[k].turn = 0 }
+        if w.creatures[k].loot.is_empty() { w.emptied(k) }
+        w.show_marks(k, data)
+    }
     else if w.loot_of(guid) is .Some(l) { if l.is_empty() { w.emptied_thing(i, guid, data) } }
 }
 
