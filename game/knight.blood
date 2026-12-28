@@ -1,0 +1,358 @@
+/// What death knights' spells and talents do that no table says.
+///
+/// Ported from AzerothCore's `spell_dk.cpp`, from the death knights' cases of `Spell::EffectHeal`,
+/// `Aura::HandleAuraSpecificMods` and `AuraEffect::HandleAuraLinked`, and from the ghoul's case of
+/// `Guardian::UpdateAttackPowerAndDamage` (GPL-2.0-or-later). The scripts of glyphs and sets aren't
+/// here. The runes are in `runes.blood`, and what strikes are worth is in `class_rules.blood`. A
+/// dancing weapon deals half of each blow of its owner's, where AzerothCore has it strike for itself;
+/// nobody becomes a ghoul when they are raised as one.
+namespace game
+
+priv const FROST_FEVER: u32 = 55095
+priv const BLOOD_PLAGUE: u32 = 55078
+priv const GHOUL: u32 = 26125
+priv const RUNE_WEAPON: u32 = 27893
+priv const DISEASE: u32 = 3
+
+/// The rank of a line of spells that another spell's rank goes with; the last there is, if there are fewer.
+fn of_rank(spells: content.Spells, first: u32, rank: u32) -> u32 {
+    let id = first
+    while spells.get(id) is .Some(s) && s.rank < rank && s.next != 0 { id = s.next }
+    id
+}
+
+pub fn World.knight_lands(mut w: World, u: Who, v: Who, sp: content.Spell, n: u64, data: content.Content) -> bool {
+    let me = w.guid_of(u)
+    let to = w.guid_of(v)
+    // What a talent turned stays turned for half a minute.
+    if sp.family == content.FAMILY_DEATHKNIGHT && (sp.icon == 3041 || sp.icon == 22 || sp.icon == 2622) && sp.effects[n].aura == content.AURA_PERIODIC_DUMMY { if v is .One(i) { w.unturn_runes(i, sp.id) }; return true }
+    match sp.first {
+        47541 => { let much = w.worth(u, sp, n, data); let foe = w.feelings(u, v, data).0; let _ = w.set_off(u, if foe { 47632 } else { 47633 }, to, .Some(if foe { much } else { (much.to_f32() * 1.5).to_i32() }), data) }
+        // The ice gives way a little each second.
+        45524 => if n == 1 && w.auras_of(v).find(sp.id, me) is .Some(k) {
+            let a = w.lift_auras(v)
+            a.retune(sp.id, me, 0, std.num.min(a.list[k].parts[0].amount + a.list[k].parts[1].amount, 0))
+            w.put_auras(v, a)
+            if v is .One(i) { w.reckon(.One(i), data) }
+        }
+        49016 => { let h = w.health_of(v); let _ = w.deal(.Some(v), to, v, Harm { damage: h.1 / 100, resisted: 0, blocked: 0, crit: false, school: 1 }, sp, .None, data) }
+        49576 => if u != v && !w.is_boss_of(v, data) { let _ = w.set_off(u, 49560, to, .None, data) }
+        49560 => if n == 0 { w.grip(u, v, data) }
+        49998 => {
+            let sick = diseases(data.spells, w.auras_of(v), me)
+            let h = part_of(w.health_of(u).1, sp.effects[0].chain_multiplier.to_i32()) * sick.to_i32()
+            for x in w.auras_of(u).list { if data.spells.get(x.spell) is .Some(s) && s.family == content.FAMILY_DEATHKNIGHT && s.icon == 2751 && x.parts[0].kind == content.AURA_ADD_PCT_MODIFIER { h += h * s.effects[2].least() / 100; break } }
+            if h > 0 { let _ = w.set_off(u, 45470, me, .Some(h), data) }
+        }
+        50842 | 50421 => ()
+        46584 => if n == 2 && u is .One(i) { w.raise_ghoul(i, sp, data) }
+        49158 => if n == 0 { w.bursts(u, v, sp, data) }
+        47496 => ()
+        _ => return false
+    }
+    true
+}
+/// Anything that isn't to be thrown about.
+priv fn World.is_boss_of(w: World, v: Who, data: content.Content) -> bool { v is .Beast(k) && data.kinds.get_view(w.creatures[k].kind) is .Some(kind) && (kind.rank == 3 || kind.flags_extra & DUNGEON_BOSS != 0) }
+priv const DUNGEON_BOSS: u32 = 0x1000_0000
+
+/// Draws someone to just before whoever grips them, and has them stop what they cast.
+pub fn World.grip(mut w: World, u: Who, v: Who, data: content.Content) {
+    if w.under(v, content.AURA_MOD_STUN) == false && w.has_on(v, 19263) { return }
+    w.break_cast(v, INTERRUPTED, data)
+    let a = w.place_of(u)
+    let b = w.place_of(v)
+    if a.0 != b.0 { return }
+    let o = facing(a.1.x, a.1.y, b.1.x, b.1.y)
+    let to = engine.Vec3 { x: a.1.x + std.f32.cos(o) * 2.0, y: a.1.y + std.f32.sin(o) * 2.0, z: a.1.z }
+    let way = w.straight(a.0, b.1, to, 3.0)
+    match v {
+        .Beast(k) => { w.halt(k); let g = w.guid_of(u); let _ = w.go(k, way, GRIP_SPEED, g) }
+        .One(i) => if way.len() >= 2 {
+            w.next_path += 1
+            let p = Path.new(move way, GRIP_SPEED, w.now_ms, w.next_path)
+            let guid = w.players[i].guid
+            let at = p.end()
+            w.around(guid, p.packet(guid), true)
+            w.players[i].move_.x = at.x; w.players[i].move_.y = at.y; w.players[i].move_.z = at.z
+            w.players[i].fall_z = at.z
+        }
+    }
+}
+priv const GRIP_SPEED: f32 = 45.0
+
+// ---- The dead
+
+/// A dead man near enough to be raised.
+fn World.dead_near(w: World, i: u64, far: f32, data: content.Content) -> Option<u64> {
+    let at = w.players[i].at()
+    for t in w.nearby(w.players[i].c.map, at, far) {
+        if t is .Beast(k) && w.creatures[k].mode == .Dead && w.creatures[k].level > gray(w.players[i].c.level) && w.creatures[k].shown == w.creatures[k].display && data.kinds.get_view(w.creatures[k].kind) is .Some(kind) && kind.kind == 7 { return .Some(k) }
+    }
+    .None
+}
+priv const DUST: u32 = 37201
+/// The ghoul comes out of a corpse, or else of the dust of one; as a companion for who has the talent.
+priv fn World.raise_ghoul(mut w: World, i: u64, sp: content.Spell, data: content.Content) {
+    if w.dead_near(i, 30.0, data).is_none() { if w.players[i].c.count(DUST) == 0 { return }; let _ = w.players[i].c.take(DUST, 1); w.show_things(i, data) }
+    let me = w.players[i].guid
+    let _ = w.set_off(.One(i), sp.effects[if w.has_on(.One(i), 52143) { 2u64 } else { 1u64 }].least().to_u32(), me, .None, data)
+}
+/// Why a death knight can't cast this now.
+pub fn World.knight_refuses(mut w: World, i: u64, sp: content.Spell, v: Option<Who>, data: content.Content) -> Option<u8> {
+    match sp.first {
+        46584 => if w.dead_near(i, 30.0, data).is_none() && w.players[i].c.count(DUST) == 0 { return .Some(content.FAIL_REAGENTS) }
+        48743 => if w.own_dead(i, data).is_none() { return .Some(NO_UNDEAD) }
+        47541 => {
+            let .Some(t) = v else { return .Some(content.FAIL_BAD_TARGETS) }
+            if !w.feelings(.One(i), t, data).0 && !w.is_undead(t, data) { return .Some(content.FAIL_BAD_TARGETS) }
+        }
+        49576 => if v is .Some(.One(k)) && ground.apart(w.players[i].at(), w.players[k].at()) < 8.0 { return .Some(content.FAIL_TOO_CLOSE) }
+        _ => ()
+    }
+    .None
+}
+priv const NO_UNDEAD: u8 = 84
+priv fn World.is_undead(w: World, v: Who, data: content.Content) -> bool { v is .Beast(k) && data.kinds.get_view(w.creatures[k].kind) is .Some(kind) && kind.kind == 6 || w.has_on(v, 49039) }
+/// One of a player's own undead.
+priv fn World.own_dead(w: World, i: u64, data: content.Content) -> Option<u64> {
+    let me = w.players[i].guid
+    for k in w.kept { let c = w.creatures[k.to_u64()]; if c.master() == me && c.mode != .Dead && c.mode != .Gone && data.kinds.get_view(c.kind) is .Some(kind) && kind.kind == 6 && ground.apart(c.at(), w.players[i].at()) < 100.0 { return .Some(k.to_u64()) } }
+    .None
+}
+/// A corpse goes up and hurts those about it.
+priv fn World.bursts(mut w: World, u: Who, v: Who, sp: content.Spell, data: content.Content) {
+    // The one that was chosen, or any that lies near.
+    let here = w.place_of(u)
+    let some: Vec<Who> = if w.is_corpse(v, data) { [v] } else { [x for x in w.nearby(here.0, here.1, std.num.max(sp.effects[1].radius.min, 10.0)) if w.is_corpse(x, data)] }
+    if some.is_empty() { return }
+    let v = some[w.rng.next() % some.len()]
+    let much = w.worth(u, sp, 0, data)
+    let to = w.guid_of(v)
+    let _ = w.set_off(u, sp.effects[1].least().to_u32(), to, .Some(much), data)
+    let _ = w.set_off(v, 51270, to, .None, data)
+}
+/// A body that would burst: nothing of metal or the elements, and none that did before.
+priv fn World.is_corpse(w: World, v: Who, data: content.Content) -> bool { v is .Beast(k) && w.creatures[k].mode == .Dead && w.creatures[k].shown == w.creatures[k].display && !w.has_on(v, 51270) && data.kinds.get_view(w.creatures[k].kind) is .Some(kind) && kind.kind != 4 && kind.kind != 9 }
+/// Whom their area spells pass over.
+pub fn World.knight_picks(mut w: World, u: Who, sp: content.Spell, mut some: Vec<Who>, data: content.Content) {
+    match sp.first {
+        // One's own ghoul alone dies of it; what it gives is the knight's.
+        48743 => { let own = if u is .One(i) { w.own_dead(i, data) } else { Option<u64>.None }; some.retain { x => x == u || own is .Some(k) && x == Who.Beast(k) } }
+        // Nobody who would wake up from it.
+        50526 => some.retain { x => !w.auras_of(x).list.any({ y => y.parts.any({ p => p.amount != 0 && (p.kind == content.AURA_MOD_CONFUSE || p.kind == content.AURA_MOD_FEAR || p.kind == content.AURA_MOD_STUN || p.kind == content.AURA_MOD_ROOT || p.kind == content.AURA_TRANSFORM) }) }) }
+        43263 => some.retain { x => !w.is_boss_of(x, data) }
+        _ => ()
+    }
+}
+
+/// What a ghoul is, by whoever raised it. False when it is no ghoul.
+pub fn World.fit_ghoul(mut w: World, k: u64, i: u64, data: content.Content) -> bool {
+    let c = w.creatures[k].clone()
+    if c.kind != GHOUL { return false }
+    let .Some(r) = data.kits.pet_levels.lookup(GHOUL << 8 | std.num.min(c.level, 255)) else { return false }
+    let s = w.players[i].stats
+    // Ravenous Dead says how much more of its owner's strength and stamina it has.
+    let more = 100
+    for x in w.players[i].magic.auras.list { if x.family == content.FAMILY_DEATHKNIGHT && x.parts[0].kind == content.AURA_MOD_TOTAL_STAT_PERCENTAGE && data.spells.get(x.spell) is .Some(sp) && sp.icon == 3010 { more += sp.effects[1].least() } }
+    let strength = r.stats[0].to_i32() + part_of(s.stats[0], 70 * more / 100)
+    let power = 589 + strength + r.stats[1].to_i32()
+    let level = c.level.to_f32()
+    let blow = power.to_f32() / 14.0 * c.attack_ms.to_f32() / 1000.0
+    w.creatures[k].min = level - (c.level / 4).to_f32() + blow
+    w.creatures[k].max = level + (c.level / 4).to_f32() + blow
+    w.creatures[k].armor = r.armor + (s.armor.to_f32() * 0.35).to_u32()
+    w.creatures[k].max_health = r.health + (part_of(s.stats[2], 30 * more / 100) * 10).to_u32()
+    w.creatures[k].health = std.num.min(c.health, w.creatures[k].max_health)
+    w.creatures[k].uses = POWER_ENERGY
+    w.creatures[k].max_mana = 100
+    w.creatures[k].mana = std.num.min(c.mana, 100)
+    let v = w.creatures[k]
+    w.show(k, [(U_HEALTH, v.health), (U_MAXHEALTH, v.max_health), (U_MAXPOWER1 + POWER_ENERGY.to_u64(), 100)])
+    true
+}
+
+// ---- Answers
+
+pub fn knight_answers(x: Aura) -> bool { match x.first { 48979 | 50421 | 49005 | 49018 | 49200 | 49217 | 49219 | 49194 | 49015 | 51459 | 65661 | 63611 | 49467 | 49208 | 54639 | 49188 | 49028 | 50453 => true, _ => false } }
+
+pub fn World.knight_declines(mut w: World, v: Who, other: Who, x: Aura, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
+    match x.first {
+        // Only once both runes of blood rest.
+        49182 => by.is_none() || !(v is .One(i) && !w.runes_of_blood(i))
+        49217 => { let me = w.guid_of(v); w.waits_for(me, 50526) || (w.rng.next() % 10000).to_f32() / 100.0 >= w.actor(v, data).main.crit }
+        // What is frozen feels no sickness.
+        51209 => by is .Some(b) && b.dispel == DISEASE
+        49004 => e.hits & 0x30 == 0 && e.amount == 0
+        49005 | 49194 | 51459 | 63611 | 50453 => e.amount == 0
+        65661 => (w.rng.next() % 100).to_i32() >= x.parts[0].amount || !(v is .One(i) && w.players[i].stats.off_ms > 0)
+        49028 => e.amount == 0 || !w.lives(other) || by is .Some(b) && (b.id != 47632 && !(v is .One(i) && w.players[i].c.spells.contains(b.id)) || b.family_flags[0] & 0x20A_1220 != 0 || b.family_flags[1] & 0x1000_0000 != 0 || b.is_positive())
+        _ => false
+    }
+}
+priv fn World.runes_of_blood(w: World, i: u64) -> bool { w.players[i].runes_there(w.now_ms) & 3 != 0 }
+
+pub fn World.knight_answer(mut w: World, v: Who, other: Who, x: Aura, sp: content.Spell, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
+    let me = w.guid_of(v)
+    let them = w.guid_of(other)
+    match x.first {
+        48979 => { let _ = w.set_off(v, 50163, me, .Some(x.parts[0].amount), data) }
+        50421 => { let _ = w.set_off(v, 50422, me, .None, data); w.unstack(v, x.spell, x.caster, data) }
+        // Whoever the marked one strikes is healed.
+        49005 => { let _ = w.set_off(v, 61607, them, .None, data) }
+        49018 => if v is .One(i) {
+            let best = 0u32
+            let id = 47541u32
+            while id != 0 { if w.players[i].c.spells.contains(id) { best = id }; id = if data.spells.get(id) is .Some(s) { s.next } else { 0 } }
+            if best != 0 { let _ = w.set_off(v, best, them, .None, data) }
+        }
+        49200 => {
+            let s = if by is .Some(b) { b.school } else { 1 }
+            for q in ACCLIMATIONS { if s & q.0 != 0 { let _ = w.set_off(v, q.1, me, .None, data); break } }
+        }
+        49217 => { w.rests.push((me, 50526, w.now_ms + 1000)); let _ = w.set_off(v, 50526, them, .Some(part_of(e.amount, x.parts[0].amount)), data) }
+        49219 => if w.lives(other) { let _ = w.set_off(v, sp.effects[0].trigger, them, .None, data) }
+        // A tenth of a coil gnaws on for ten seconds, with what an earlier one left.
+        49194 => { let n = part_of(e.amount, x.parts[0].amount) / 10; let left = w.still_due(other, 50536, me); let _ = w.set_off(v, 50536, them, .Some(n + left), data) }
+        49015 => { let _ = w.set_off(v, 50181, me, .Some(part_of(w.health_of(v).1, x.parts[0].amount)), data) }
+        51459 => { let _ = w.set_off(v, 51460, them, .Some(part_of(e.amount, x.parts[0].amount)), data) }
+        63611 => { let _ = w.set_off(v, 50475, me, .Some(part_of(e.amount, x.parts[0].amount + x.parts[1].amount)), data) }
+        // The other hand strikes too, with the same rank.
+        65661 => if by is .Some(b) {
+            let f = b.family_flags
+            let line = if f[0] & 1 != 0 { 66216u32 } else if f[0] & 0x10 != 0 { 66188 } else if f[0] & 0x40_0000 != 0 { 66215 } else if f[1] & 4 != 0 { 66196 } else if f[1] & 0x2_0000 != 0 { 66198 } else if f[1] & 0x2000_0000 != 0 { 66217 } else { 0 }
+            if line != 0 { let _ = w.set_off(v, of_rank(data.spells, line, b.rank.to_u32()), them, .None, data) }
+        }
+        49467 | 49208 | 54639 => if v is .One(i) { w.start_over(v, x.spell, x.caster); w.deaden_runes(i, x, sp) }
+        // What worms of blood drink is their owner's.
+        50453 => if w.master_of(v) is .One(i) { let g = w.players[i].guid; let _ = w.set_off(v, 50454, g, .Some((e.amount.to_f32() * 1.5).to_i32()), data) }
+        49188 => { if v is .One(i) { w.refresh(i, { s => s.first == 49184 }, data) }; return false }
+        // The weapon that dances strikes when its owner does, half as hard.
+        49028 => for k32 in w.kept.clone() {
+            let k = k32.to_u64()
+            if w.creatures[k].kind != RUNE_WEAPON || w.creatures[k].master() != me || !w.lives(other) { continue }
+            let g = w.creatures[k].guid
+            let school = if by is .Some(b) { b.school } else { 1 }
+            let _ = w.deal(.Some(.Beast(k)), g, other, Harm { damage: e.amount / 2, resisted: 0, blocked: 0, crit: false, school: school }, by ?? sp, .None, data)
+        }
+        _ => return false
+    }
+    true
+}
+priv const ACCLIMATIONS: [(u32, u32); 6] = [(2, 50490), (4, 50362), (8, 50488), (16, 50485), (32, 50489), (64, 50486)]
+/// An aura's clock begins anew.
+priv fn World.start_over(mut w: World, v: Who, spell: u32, caster: u64) {
+    let a = w.lift_auras(v)
+    for x in mut a.list { if x.spell == spell && x.caster == caster && x.parts[0].period_ms > 0 { x.parts[0].next_ms = w.now_ms + x.parts[0].period_ms.to_u64() } }
+    a.settle()
+    w.put_auras(v, a)
+}
+
+// ---- Presences and sicknesses
+
+/// What one presence gives, and what the talents for the others keep of theirs.
+priv fn World.shift_presence(mut w: World, v: Who, data: content.Content) {
+    let me = w.guid_of(v)
+    let a = w.auras_of(v)
+    if a.has_spell(48266) { let _ = w.set_off(v, 63611, me, .None, data) }
+    if a.has_spell(48263) { let _ = w.set_off(v, 61261, me, .None, data) }
+    if a.has_spell(48265) { let _ = w.set_off(v, 49772, me, .None, data) }
+    if !a.has_spell(48266) && !a.has_spell(48263) && !a.has_spell(48265) { return }
+    for x in a.list {
+        let much = x.parts[0].amount
+        match x.first {
+            50365 => if !a.has_spell(48266) { let _ = w.set_off(v, 63611, me, .None, data); w.tune(v, 63611, me, 1, much, data) }
+            50384 => if !a.has_spell(48263) { let _ = w.set_off(v, 61261, me, .None, data); w.tune(v, 61261, me, 0, much, data) }
+            50391 => if a.has_spell(48265) { if data.spells.get(x.spell) is .Some(sp) { let _ = w.set_off(v, 63622, me, .Some(sp.effects[1].least()), data) } } else { let _ = w.set_off(v, 49772, me, .Some(much), data) }
+            _ => ()
+        }
+    }
+    if v is .One(i) { let now = w.now_ms; w.players[i].show_rune_pace(now) }
+}
+priv fn World.tune(mut w: World, v: Who, spell: u32, caster: u64, k: u64, amount: i32, data: content.Content) { let a = w.lift_auras(v); a.retune(spell, caster, k, amount); w.put_auras(v, a); w.reckon(v, data) }
+priv const PRESENCE_GIFTS: [u32; 4] = [63611, 63622, 61261, 49772]
+
+pub fn World.knight_on(mut w: World, v: Who, by: Who, sp: content.Spell, plan: AuraPlan, data: content.Content) {
+    // One aura that brings another along.
+    if sp.has_aura(BRINGS_ANOTHER) { let to = w.guid_of(v); for n in 0..3u64 { let e = sp.effects[n]; if e.aura == BRINGS_ANOTHER && plan.effects >> n.to_u32() & 1 != 0 { let _ = w.set_off(by, e.trigger, to, if plan.amounts[n] != 0 { .Some(plan.amounts[n]) } else { .None }, data) } } }
+    if sp.family != content.FAMILY_DEATHKNIGHT { return }
+    match sp.first {
+        48266 | 48263 | 48265 | 50365 | 50384 | 50391 => w.shift_presence(v, data)
+        // Sicknesses of one who has the talent bring a fever or a plague of their own.
+        FROST_FEVER | BLOOD_PLAGUE => if v != by {
+            let worst = 0u32
+            for q in PLAGUES { if worst == 0 && w.has_on(by, q.0) { worst = q.1 } }
+            if worst != 0 { let to = w.guid_of(v); let _ = w.set_off(by, worst, to, .None, data) }
+        }
+        _ => ()
+    }
+}
+priv const PLAGUES: [(u32, u32); 6] = [(51099, 51726), (51160, 51734), (51161, 51735), (49032, 50508), (49631, 50509), (49632, 50510)]
+
+pub fn World.knight_off(mut w: World, v: Who, x: Aura, data: content.Content) {
+    for p in x.parts { if p.kind == BRINGS_ANOTHER && data.spells.get(x.spell) is .Some(sp) { for e in sp.effects { if e.aura == BRINGS_ANOTHER { w.take_aura(v, e.trigger, x.caster, data) } }; break } }
+    if x.family != content.FAMILY_DEATHKNIGHT { return }
+    match x.first {
+        48266 | 48263 | 48265 => { for s in PRESENCE_GIFTS { w.take_aura(v, s, 0, data) }; if v is .One(i) { let now = w.now_ms; w.players[i].show_rune_pace(now) } }
+        45529 | 49467 | 49208 | 54639 => if v is .One(i) { w.unturn_runes(i, x.spell) }
+        // The clutch lets go with the fever it came of.
+        FROST_FEVER => { let c = x.caster; for y in w.auras_of(v).list { if y.caster == c && data.spells.get(y.spell) is .Some(s) && s.family == content.FAMILY_DEATHKNIGHT && s.family_flags[1] & 0x4_0000 != 0 && y.parts[0].kind == content.AURA_MOD_DECREASE_SPEED { w.take_aura(v, y.spell, c, data) } } }
+        _ => ()
+    }
+}
+
+/// A cast went off.
+pub fn World.knight_cast(mut w: World, u: Who, v: Option<Who>, sp: content.Spell, data: content.Content) {
+    if sp.first != 50842 { return }
+    let .Some(t) = v else { return }
+    let me = w.guid_of(u)
+    let sick = w.auras_of(t)
+    // The sicknesses go over to whoever is near.
+    let at = w.place_of(t)
+    for o in w.nearby(at.0, at.1, std.num.max(sp.effects[2].radius.min, 10.0)) {
+        if o == t || !w.lives(o) || !w.feelings(u, o, data).0 { continue }
+        let to = w.guid_of(o)
+        for s in [BLOOD_PLAGUE, FROST_FEVER] { if sick.find(s, me).is_some() { let _ = w.set_off(u, s, to, .None, data) } }
+    }
+    // Only with its glyph do they start over on the one they came from.
+    if !w.has_on(u, 63334) { return }
+    for x in sick.list { if x.caster == me && (x.spell == BLOOD_PLAGUE || x.spell == FROST_FEVER || x.first == 51726 || x.first == 50508) { w.renew(t, x.spell, me, x.max_ms) } }
+}
+/// A strike or spell reached someone; `amount` is what it did.
+pub fn World.knight_struck(mut w: World, u: Who, v: Who, sp: content.Spell, amount: u32, data: content.Content) {
+    if sp.family != content.FAMILY_DEATHKNIGHT { return }
+    let me = w.guid_of(u)
+    let to = w.guid_of(v)
+    let f = sp.family_flags
+    // As much again in shadow for each sickness, by a share.
+    if f[1] & 0x800_0000 != 0 && amount > 0 && w.lives(v) {
+        let n = (amount.to_f32() * (sp.effects[2].least() * diseases(data.spells, w.auras_of(v), me).to_i32()).to_f32() / 100.0).to_i32()
+        if n > 0 { let _ = w.set_off(u, 70890, to, .Some(n), data) }
+    }
+    if sp.id == 45524 { let _ = w.set_off(u, FROST_FEVER, to, .None, data) }
+    // An obliterating blow takes the sicknesses with it, unless a talent keeps them.
+    if f[1] & 0x2_0000 != 0 {
+        let keeps = false
+        for x in w.auras_of(u).list { if x.first == 51468 { keeps = (w.rng.next() % 100).to_i32() < x.parts[0].amount } }
+        if !keeps { w.take_auras(v, { x => x.caster == me && x.dispel == DISEASE && x.parts.any({ p => p.kind == content.AURA_PERIODIC_DAMAGE || p.kind == BRINGS_ANOTHER }) }, data) }
+    }
+    // Boiling blood gives power once, however many it scalds.
+    if f[0] & 0x4_0000 != 0 && !w.waits_for(me, 65658) { w.rests.push((me, 65658, w.now_ms + 1)); let _ = w.set_off(u, 65658, me, .None, data) }
+}
+
+/// What death knights take off a blow by themselves; `gnaws` when it is no blow but a tick.
+pub fn World.knight_saves(mut w: World, v: Who, x: Aura, left: u32, school: u32, gnaws: bool, data: content.Content) -> u32 {
+    if x.first != 52284 && x.first != 49145 { return 0 }
+    let .Some(sp) = data.spells.get(x.spell) else { return 0 }
+    let share = part_of(left, sp.effects[0].least()).to_u32()
+    // Below a third of all health, or on the way there.
+    if x.first == 52284 {
+        let .Some(talent) = data.spells.get(of_rank(data.spells, 49189, data.spells.rank(x.spell))) else { return 0 }
+        let h = w.health_of(v)
+        return if h.0.to_i64() - left.to_i64() < part_of(h.1, talent.effects[0].least()).to_i64() { share } else { 0 }
+    }
+    if school & 1 != 0 || gnaws { return 0 }
+    let c = w.auras_of(v).control()
+    let a = w.actor(v, data)
+    if a.casting || c.stunned || c.fleeing || (w.rng.next() % 10000).to_f32() / 100.0 >= a.parry { 0 } else { share }
+}

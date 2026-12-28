@@ -103,6 +103,8 @@ pub fn World.who(w: World, guid: u64) -> Option<Who> {
 }
 pub fn World.guid_of(w: World, u: Who) -> u64 { match u { .One(i) => w.players[i].guid, .Beast(k) => w.creatures[k].guid } }
 pub fn World.auras_of(w: World, u: Who) -> Auras { match u { .One(i) => w.players[i].magic.auras.clone(), .Beast(k) => w.creatures[k].magic.auras.clone() } }
+/// Whether an aura of a kind is on them.
+pub fn World.under(w: World, u: Who, kind: u32) -> bool { match u { .One(i) => w.players[i].magic.auras.has(kind), .Beast(k) => w.creatures[k].magic.auras.has(kind) } }
 /// Hands a unit's auras out to be changed; `put_auras` brings them back.
 pub fn World.lift_auras(mut w: World, u: Who) -> Auras { match u { .One(i) => std.mem.replace(mut w.players[i].magic.auras, Auras.new()), .Beast(k) => std.mem.replace(mut w.creatures[k].magic.auras, Auras.new()) } }
 pub fn World.put_auras(mut w: World, u: Who, move a: Auras) { match u { .One(i) => w.players[i].magic.auras = move a, .Beast(k) => w.creatures[k].magic.auras = move a } }
@@ -255,6 +257,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
         w.fails(u, sp, c, why, missing)
         return false
     }
+    if u is .One(i) && !c.triggered && w.players[i].lacks_runes(sp, ca, w.now_ms) { w.fails(u, sp, c, content.FAIL_NO_POWER, 0); return false }
     if w.kit_refuses(u, sp, v, c, data) is .Some(why) { w.fails(u, sp, c, why, 0); return false }
     if u is .One(i) && !c.triggered && w.hands_full(i) { w.fails(u, sp, c, NO_HANDS, 0); return false }
     if u is .One(i) && !c.triggered && w.barred_spell(i, sp) { w.fails(u, sp, c, NOT_IN_ARENA, 0); return false }
@@ -383,7 +386,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     if head is .Some(m) { if !some.contains(m) { some.push(m) } }
     if sp.is_area() && spot.is_some() && !some.contains(u) { some.push(u) }
     if sp.is_area() && v.is_some() && !some.contains(other) { some.push(other) }
-    let most = w.crown_picks(u, other, sp, mut some)
+    let most = w.crown_picks(u, other, sp, mut some, data)
     let taken = 0u32
     let hits: Vec<u64> = []
     let misses: Vec<(u64, Reach)> = []
@@ -398,7 +401,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
         // What strikes a whole area spares players, unless its caster is out for them.
         if f.0 && t != other && u is .One(i) && t is .One(k) && !w.is_flagged(i) && !w.dueling(w.players[i].guid, w.players[k].guid) { f.0 = false }
         let seen = Seen { hostile: f.0, friendly: f.1, party: t == u || w.beside(u, t), raid: t == u || w.together(u, t), aimed: v.is_some() && t == other, pet: side is .Some(k) && t == Who.Beast(k) || head == Option.Some(t) }
-        let effects = landing(sp, me, ca, a, seen, aim, spot) & ~laid
+        let effects = landing(sp, me, ca, a, seen, aim, spot) & ~laid & ~crown_spares(sp, t == u)
         if effects == 0 || t != u && sp.is_area() && !sp.has(content.ATTR2_IGNORE_LINE_OF_SIGHT) && !w.ground.reaches(here.0, eyes(spot ?? here.1), eyes(a.at)) { continue }
         if sp.max_targets > 0 && harmed >= sp.max_targets && t != u || most > 0 && taken >= most { continue }
         taken += 1
@@ -419,7 +422,13 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
             .One(i) => {
                 if price > 0 && sp.power == content.POWER_HEALTH { w.players[i].set(U_HEALTH, std.num.max(w.players[i].fields[U_HEALTH], price + 1) - price) }
                 if price > 0 && w.players[i].has_power(sp.power) { let have = w.players[i].power_of(sp.power); w.players[i].change_power(sp.power, have - std.num.min(price, have)); if sp.power == POWER_MANA { w.players[i].spent_ms = w.now_ms } }
-                if w.players[i].has_power(sp.power) { note.power_left = .Some(w.players[i].power_of(sp.power)) }
+                let runic = sp.power == POWER_RUNE && sp.runes != [0u32; 4]
+                if w.players[i].has_runes() && (runic || sp.has_effect(WAKES_RUNES)) {
+                    let before = w.players[i].runes_there(w.now_ms)
+                    if runic { w.take_runes(i, sp, ca, !(missed && hits.is_empty()), data) }
+                    note.runes = .Some(w.players[i].runes_told(before, w.now_ms))
+                }
+                if w.players[i].has_power(sp.power) || sp.power == POWER_RUNE && w.players[i].has_runes() { note.power_left = .Some(w.players[i].power_of(sp.power)) }
                 let owed = false
                 for r in sp.reagents { if r.0 != 0 { let _ = w.players[i].c.take(r.0, r.1); owed = true } }
                 if owed { w.show_things(i, data) }
@@ -634,17 +643,20 @@ pub fn World.set_combo(mut w: World, i: u64, on: u64, n: u32) {
 // ---- Harm and healing
 
 /// Runs damage through a unit's shields. What wears off or was used up goes.
-pub fn World.soak(mut w: World, v: Who, by: Option<Who>, damage: u32, school: u32, data: content.Content) -> Absorbed {
+pub fn World.soak(mut w: World, v: Who, by: Option<Who>, damage: u32, school: u32, data: content.Content, gnaws: bool = false) -> Absorbed {
     let mana = match v { .One(i) => w.players[i].power_of(POWER_MANA), .Beast(k) => w.creatures[k].mana }
     let a = w.lift_auras(v)
     let had = a.shield_left(17)
+    let shell = a.shield_left(48707)
     let r = a.absorb(damage, school, mana)
     let used = had - a.shield_left(17)
+    shell -= a.shield_left(48707)
     w.put_auras(v, a)
     if r.0.mana > 0 { let _ = w.drain(v, POWER_MANA, r.0.mana) }
     w.lost_auras(v, r.1, data)
     if used > 0 && by is .Some(b) { w.priest_reflects(v, b, used, data) }
-    let saved = w.crown_saves(v, r.0, school, data)
+    if shell > 0 { let to = w.guid_of(v); let _ = w.set_off(v, 49088, to, .Some(part_of(shell.to_u32(), 20)), data) }
+    let saved = w.crown_saves(v, r.0, school, gnaws, data)
     w.crown_shares(v, by, saved, school, data)
 }
 
@@ -693,7 +705,7 @@ priv fn World.set_back(mut w: World, v: Who, ends: u64, hits: u32) {
 pub fn World.deal(mut w: World, u: Option<Who>, from: u64, v: Who, h: Harm, sp: content.Spell, tick: Option<(Aura, u64)>, data: content.Content) -> u32 {
     if !w.lives(v) { return 0 }
     let to = w.guid_of(v)
-    let r = w.soak(v, if sp.id == 33619 { .None } else { u }, h.damage, sp.school, data)
+    let r = w.soak(v, if sp.id == 33619 { .None } else { u }, h.damage, sp.school, data, tick.is_some())
     let health = match v { .One(i) => w.players[i].fields[U_HEALTH], .Beast(k) => w.creatures[k].health }
     let x = h
     x.damage = r.left

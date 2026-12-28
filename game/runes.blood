@@ -1,0 +1,185 @@
+/// The six runes of a death knight: what they cost, how long they rest, and what turns them.
+///
+/// Ported from AzerothCore's `Spell::CheckRuneCost` and `Spell::TakeRunePower`,
+/// `Spell::EffectActivateRune`, `AuraEffect::HandleAuraConvertRune` and the runes of `Player.cpp`
+/// (GPL-2.0-or-later). They aren't kept when their owner leaves, there or here.
+namespace game
+
+pub const BLOOD_RUNE: u8 = 0
+pub const UNHOLY_RUNE: u8 = 1
+pub const FROST_RUNE: u8 = 2
+pub const DEATH_RUNE: u8 = 3
+/// What each of the six is by itself.
+const RUNE_SLOTS: [u8; 6] = [0, 0, 1, 1, 2, 2]
+const RUNE_RESTS: u32 = 10_000
+/// A blow that missed leaves its runes for no longer than this.
+const RUNE_MISSED: u32 = 1500
+/// One that waited in a fight comes back sooner by as much, up to a point.
+const RUNE_GRACE: u64 = 2500
+
+@derive(Copy, Eq)
+pub struct Rune {
+    pub kind: u8
+    /// When it is there again.
+    pub ready_ms: u64 = 0
+    /// Since when it has waited in this fight; zero when it hasn't.
+    pub idle_ms: u64 = 0
+    /// When it was last used by something that hit.
+    pub used_ms: u64 = 0
+    /// The aura that turned it, by its spell.
+    pub by: u32 = 0
+}
+pub fn fresh_runes() -> [Rune; 6] {
+    let r: [Rune; 6] = [Rune { kind: 0 }; 6]
+    for i in 0..6u64 { r[i].kind = RUNE_SLOTS[i] }
+    r
+}
+
+pub fn Player.has_runes(p: Player) -> bool { p.c.class == 6 }
+/// Which are there now, a bit each.
+pub fn Player.runes_there(p: Player, now_ms: u64) -> u32 { let n = 0u32; for i in 0..6u64 { if p.runes[i].ready_ms <= now_ms { n |= 1u32 << i.to_u32() } }; n }
+/// How long one rests once used. What it waited in the fight counts, but for the first moment.
+pub fn Player.rune_rest(p: Player, i: u64, whole: bool, now_ms: u64) -> u32 {
+    let r = p.runes[i]
+    let ms = RUNE_RESTS
+    if !whole && r.idle_ms != 0 && r.idle_ms <= now_ms { let waited = std.num.min(now_ms - r.idle_ms, RUNE_GRACE); if waited >= 250 { ms -= (waited - 250).to_u32() } }
+    let kind = RUNE_SLOTS[i].to_i32()
+    for x in p.magic.auras.list { for e in x.parts { if e.kind == 110 && e.misc == POWER_RUNE.to_i32() && e.misc_b == kind { ms = (ms.to_i64() * (100 - e.amount).to_i64() / 100).to_u32() } } }
+    ms
+}
+/// What a spell asks of each kind, talents counted.
+fn runes_asked(sp: content.Spell, ca: Auras) -> [i32; 4] {
+    let n: [i32; 4] = [0i32; 4]
+    for k in 0..3u64 { n[k] = ca.tuned_int(sp, content.SPELLMOD_COST, sp.runes[k].to_i32()) }
+    n
+}
+/// Whether there are too few of them for a spell.
+pub fn Player.lacks_runes(p: Player, sp: content.Spell, ca: Auras, now_ms: u64) -> bool {
+    if sp.power != POWER_RUNE || !p.has_runes() || sp.runes[0] + sp.runes[1] + sp.runes[2] == 0 { return false }
+    let need = runes_asked(sp, ca)
+    let any = 0i32
+    for r in p.runes { if r.ready_ms <= now_ms { if r.kind == DEATH_RUNE { any += 1 } else if need[r.kind.to_u64()] > 0 { need[r.kind.to_u64()] -= 1 } } }
+    std.num.max(need[0], 0) + std.num.max(need[1], 0) + std.num.max(need[2], 0) > any
+}
+priv fn Player.use_rune(mut p: Player, i: u64, hit: bool, now_ms: u64) {
+    let ms = if hit { p.rune_rest(i, false, now_ms) } else { RUNE_MISSED }
+    p.runes[i].ready_ms = now_ms + ms.to_u64()
+    p.runes[i].idle_ms = 0
+    p.runes[i].used_ms = if hit { now_ms } else { 0 }
+}
+/// Takes what a spell costs, and gives the runic power that comes of it.
+pub fn World.take_runes(mut w: World, i: u64, sp: content.Spell, ca: Auras, hit: bool, data: content.Content) {
+    if sp.power != POWER_RUNE || !w.players[i].has_runes() || sp.runes == [0u32; 4] { return }
+    let now = w.now_ms
+    let need = runes_asked(sp, ca)
+    for k in 0..6u64 {
+        let r = w.players[i].runes[k]
+        if r.ready_ms <= now && r.kind != DEATH_RUNE && need[r.kind.to_u64()] > 0 { need[r.kind.to_u64()] -= 1; w.players[i].use_rune(k, hit, now) }
+    }
+    // Of the runes that will do for anything, first those that were of the kind that is wanted.
+    for any in [false, true] {
+        for k in 0..6u64 {
+            let r = w.players[i].runes[k]
+            let own = RUNE_SLOTS[k].to_u64()
+            let owed = std.num.max(need[0], 0) + std.num.max(need[1], 0) + std.num.max(need[2], 0)
+            if owed == 0 || r.ready_ms > now || r.kind != DEATH_RUNE || !any && need[own] <= 0 { continue }
+            let pays = if need[own] > 0 { own } else { let f = 0u64; while need[f] <= 0 { f += 1 }; f }
+            need[pays] -= 1
+            w.players[i].use_rune(k, hit, now)
+            if hit { w.plain_rune(i, k, data) }
+        }
+    }
+    if hit && sp.runes[3] > 0 { let have = w.players[i].power_of(POWER_RUNIC); w.players[i].change_power(POWER_RUNIC, have + sp.runes[3]) }
+}
+/// Used, one is again what it was, unless what turned it is no talent but still on.
+priv fn World.plain_rune(mut w: World, i: u64, k: u64, data: content.Content) {
+    let by = w.players[i].runes[k].by
+    if by != 0 && data.spells.get(by) is .Some(sp) && !sp.is_passive() && w.has_on(.One(i), by) { return }
+    w.turn_rune(i, k, RUNE_SLOTS[k], 0)
+}
+pub fn World.turn_rune(mut w: World, i: u64, k: u64, kind: u8, by: u32) {
+    w.players[i].runes[k].kind = kind
+    w.players[i].runes[k].by = by
+    let p = wire.Packet.new(SMSG_CONVERT_RUNE)
+    p.u8(k.to_u8()); p.u8(kind)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv const SMSG_CONVERT_RUNE: u16 = 0x486
+/// What turned some of them is over.
+pub fn World.unturn_runes(mut w: World, i: u64, by: u32) { for k in 0..6u64 { if w.players[i].runes[k].by == by { w.turn_rune(i, k, RUNE_SLOTS[k], 0) } } }
+
+/// An aura that turns runes of one kind into another, as many as it is worth.
+pub fn World.turn_runes(mut w: World, i: u64, spell: u32, from: i32, to: i32, much: i32) {
+    if !w.players[i].has_runes() { return }
+    let left = much
+    for k in 0..6u64 { let r = w.players[i].runes[k]; if left > 0 && r.kind.to_i32() == from && r.ready_ms <= w.now_ms { w.turn_rune(i, k, to.to_u32().to_u8(), spell); left -= 1 } }
+}
+/// A talent turns what was just used, until it is used again or half a minute is over.
+pub fn World.deaden_runes(mut w: World, i: u64, x: Aura, sp: content.Spell) {
+    if !w.players[i].has_runes() { return }
+    let mastery = sp.icon == 2622
+    let left = if mastery { 2u32 } else { 1u32 }
+    for k in 0..6u64 {
+        if left == 0 || (RUNE_SLOTS[k] == BLOOD_RUNE) == mastery { continue }
+        // Only one that began to rest this very moment.
+        if w.players[i].runes[k].used_ms != w.now_ms || w.players[i].runes[k].ready_ms <= w.now_ms { continue }
+        left -= 1
+        w.turn_rune(i, k, DEATH_RUNE, x.spell)
+    }
+}
+/// Wakes runes of a kind that rest.
+pub fn World.wake_runes(mut w: World, i: u64, sp: content.Spell, n: u64, much: i32, data: content.Content) {
+    if !w.players[i].has_runes() { return }
+    let now = w.now_ms
+    let e = sp.effects[n]
+    let left = std.num.max(much, 1)
+    let tap = sp.id == 45529
+    for k in 0..6u64 {
+        let r = w.players[i].runes[k]
+        if left == 0 || r.ready_ms <= now || r.kind.to_i32() != e.misc || tap && RUNE_SLOTS[k].to_i32() != e.misc_b { continue }
+        w.wake_rune(i, k); left -= 1
+    }
+    // Blood Tap wakes a rune of blood only when both rest, and then the one that would come first.
+    if tap && left > 0 {
+        let a = w.players[i].runes[0]
+        let b = w.players[i].runes[1]
+        if a.ready_ms > now && b.ready_ms > now && a.kind.to_i32() == e.misc_b && b.kind.to_i32() == e.misc_b { w.wake_rune(i, if a.ready_ms >= b.ready_ms { 1 } else { 0 }) }
+    }
+    // Its aura is on already, and turns what is awake only now.
+    if tap { for k in 1..3u64 { let t = sp.effects[k]; if t.aura == TURNS_RUNES { w.turn_runes(i, sp.id, t.misc, t.misc_b, std.num.max(t.least(), 1)) } } }
+    // Its first effect names blood; what is frost's or anyone's comes with it.
+    if sp.id == 47568 && n == 0 { for k in 0..6u64 { let r = w.players[i].runes[k]; if r.ready_ms > now && (r.kind == FROST_RUNE || r.kind == DEATH_RUNE) { w.wake_rune(i, k) } } }
+    let me = w.players[i].guid
+    let _ = w.set_off(.One(i), 47804, me, .None, data)
+}
+priv const TURNS_RUNES: u32 = 249
+priv fn World.wake_rune(mut w: World, i: u64, k: u64) {
+    w.players[i].runes[k].ready_ms = 0
+    w.players[i].runes[k].idle_ms = if w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 { w.now_ms } else { 0 }
+    let p = wire.Packet.new(SMSG_ADD_RUNE_POWER)
+    p.u32(1u32 << k.to_u32())
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv const SMSG_ADD_RUNE_POWER: u16 = 0x488
+/// Notes since when each waits, as only waiting in a fight counts.
+pub fn Player.mind_runes(mut p: Player, now_ms: u64) {
+    let fights = p.fields[U_FLAGS] & IN_COMBAT != 0
+    for k in 0..6u64 {
+        if !fights { p.runes[k].idle_ms = 0; if p.runes[k].ready_ms <= now_ms { p.runes[k].ready_ms = 0 } } else if p.runes[k].idle_ms == 0 && p.runes[k].ready_ms != 0 && p.runes[k].ready_ms <= now_ms { p.runes[k].idle_ms = p.runes[k].ready_ms; p.runes[k].ready_ms = 0 }
+    }
+}
+/// How many come back a second, by kind, for the client.
+pub fn Player.show_rune_pace(mut p: Player, now_ms: u64) { for k in [0u64, 2, 4] { let ms = std.num.max(p.rune_rest(k, true, now_ms), 1); p.set_f(P_RUNE_REGEN + k / 2, 1000.0 / ms.to_f32()) } }
+priv const P_RUNE_REGEN: u64 = 1305
+/// Before and after a cost, and how far those that were used have come back.
+pub fn Player.runes_told(p: Player, before: u32, now_ms: u64) -> (u8, u8, [u8; 6]) {
+    let far: [u8; 6] = [0u8; 6]
+    for k in 0..6u64 {
+        let whole = std.num.max(p.rune_rest(k, true, now_ms), 1)
+        let left = if p.runes[k].ready_ms > now_ms { (p.runes[k].ready_ms - now_ms).to_u32() } else { 0u32 }
+        far[k] = ((whole - std.num.min(left, whole)).to_u64() * 255 / whole.to_u64()).to_u8()
+    }
+    (before.to_u8(), p.runes_there(now_ms).to_u8(), far)
+}
