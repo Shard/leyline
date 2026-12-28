@@ -184,7 +184,7 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     let swims = w.players[i].move_.flags & SWIMMING != 0
     let here = deep(w.ground, map, from)
     let way = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
-    match lead(mut w, map, from, want, unit, false, mut way) {
+    match lead(mut w, map, from, want, unit, false, [], mut way) {
         1 => return d.refuse(k, i, "start_off_mesh", w, { _j => () })
         2 => {
             let p = want
@@ -195,10 +195,17 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
         _ => ()
     }
     let run = w.players[i].speeds()[1]
-    // A way over a ledge is tried once more, round what is steep.
+    // A way over a ledge is tried again round what is steep, and then without the ground under the
+    // ledges of the way before.
     if ledge(w, map, way, force) is .Some(_) {
-        let other = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
-        if lead(mut w, map, from, want, unit, true, mut other) == 0 && other.arrives() && ledge(w, map, other, force).is_none() { way = move other }
+        let bars: Vec<f32> = []
+        for _round in 0..3u64 {
+            let other = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
+            if lead(mut w, map, from, want, unit, true, bars, mut other) != 0 || !other.arrives() { break }
+            let had = bars.len()
+            for n in ledges(w, map, other, force) { let a = other.points[n - 1]; let b = other.points[n]; for v in [a.x, a.y, a.z, b.x, b.y, b.z] { bars.push(v) } }
+            if bars.len() == had { way = move other; break }
+        }
     }
     if !way.arrives() { let last = way.points[way.points.len() - 1]; return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", last) }) }
     if ledge(w, map, way, force) is .Some(n) {
@@ -260,19 +267,24 @@ priv fn Way.arrives(y: Way) -> bool {
     y.whole || flat(last, y.goal) <= NEAR_ENOUGH && std.f32.abs(last.z - y.goal.z) <= LEVEL_ENOUGH
 }
 
-/// The point after the first ledge a walk can't take: any up, and any down unless it is `force`d.
-priv fn ledge(w: game.World, map: u32, y: Way, force: bool) -> Option<u64> {
+/// The points after the ledges a walk can't take: any up, and any down unless it is `force`d.
+priv fn ledges(w: game.World, map: u32, y: Way, force: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
     for n in y.rise + 1..std.num.min(y.points.len(), y.dive) {
         let a = y.points[n - 1]
         let b = y.points[n]
-        if is_ledge(a, b) && (b.z > a.z || !force) && deep(w.ground, map, a).is_none() && deep(w.ground, map, between(a, b, 0.5)).is_none() { return .Some(n) }
+        if is_ledge(a, b) && (b.z > a.z || !force) && deep(w.ground, map, a).is_none() && deep(w.ground, map, between(a, b, 0.5)).is_none() { out.push(n) }
     }
-    .None
+    out
+}
+priv fn ledge(w: game.World, map: u32, y: Way, force: bool) -> Option<u64> {
+    let all = ledges(w, map, y, force)
+    if all.is_empty() { .None } else { .Some(all[0]) }
 }
 
 /// Plans a way into `y`. 0 when there is one, if only as far as the mesh goes; 1 when the start lies
 /// nowhere on the mesh, 2 when the end does. `unit` is whether somebody stands at the end.
-priv fn lead(mut w: game.World, map: u32, from: engine.Vec3, want: engine.Vec3, unit: bool, gentle: bool, mut y: Way) -> u8 needs { nav.Ways } {
+priv fn lead(mut w: game.World, map: u32, from: engine.Vec3, want: engine.Vec3, unit: bool, gentle: bool, bars: [f32], mut y: Way) -> u8 needs { nav.Ways } {
     let goal = want
     let here = deep(w.ground, map, from)
     let there = deep(w.ground, map, want)
@@ -299,14 +311,14 @@ priv fn lead(mut w: game.World, map: u32, from: engine.Vec3, want: engine.Vec3, 
     }
     let end = goal
     if under && there is .Some(level) { end.z = level }
-    let p = w.ground.plan_so(map, start, end, gentle)
+    let p = w.ground.plan_so(map, start, end, gentle, bars)
     // With no way there it may be the height that is wrong: the ground's own is tried, or for a
     // unit, whose ground was tried already, the height that was given.
     if (p.points.is_empty() || !p.whole && goal.z != want.z) && !under {
         let other = want
         if goal.z == want.z { if w.ground.floor(map, want) is .Some(h) && h < want.z + LIFT { other.z = h } }
         if std.f32.abs(other.z - goal.z) > 0.5 {
-            let q = w.ground.plan_so(map, start, other, gentle)
+            let q = w.ground.plan_so(map, start, other, gentle, bars)
             if !q.points.is_empty() && (q.whole || p.points.is_empty()) { p = move q; goal = other; end = other }
         }
     }
@@ -315,16 +327,17 @@ priv fn lead(mut w: game.World, map: u32, from: engine.Vec3, want: engine.Vec3, 
     if p.points.is_empty() { return 2 }
     if !p.whole && !under && w.ground.nearest(map, .Some(start), end, LEVEL_ENOUGH) is .Some(q) && ground.apart(q, end) <= LEVEL_ENOUGH {
         // It lies on a piece of the mesh of its own: the nearest that can be reached will do.
-        let r = w.ground.plan_so(map, start, q, gentle)
+        let r = w.ground.plan_so(map, start, q, gentle, bars)
         if r.whole { p = move r; goal = q }
     }
     y.whole = p.whole
     y.goal = goal
     if y.rise == 1 { y.points.push(from) }
-    // The mesh runs a little over or under what is really there, enough to look like a ledge.
+    // The mesh runs a little under what is really there, or up to some yards over it on a slope,
+    // enough to look like a ledge: a way lies on the ground, as the core's own do.
     for q in p.points {
         let r = q
-        if deep(w.ground, map, q).is_none() && w.ground.floor(map, q) is .Some(h) && std.f32.abs(h - q.z) < 3.0 { r.z = h }
+        if deep(w.ground, map, q).is_none() && w.ground.floor(map, q) is .Some(h) && h - q.z < 3.0 && q.z - h < 50.0 { r.z = h }
         y.points.push(r)
     }
     if under { y.dive = y.points.len(); y.points.push(goal) }
