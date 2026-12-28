@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, held
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, held
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -259,6 +259,39 @@ async function death() {
   await c.logout();
 }
 
+/** Nothing that is asked for, however wrong, stops the server. */
+async function rubbish() {
+  const c = await made("rubbish", 1, 8, 20);
+  const src = readFileSync(`${ROOT}/door/acts.blood`, "utf8");
+  const acts = [...src.split('const ACTS: str = r"')[1]!.split('\n"')[0]!.matchAll(/^([a-z_]+) /gm)].map((m) => m[1]!)
+    .concat("say", "move_to", "stop", "face", "jump", "cast_spell", "use_item", "interact", "gossip_select", "quest_abandon", "talent_tree", "learn_preview_talents", "raw");
+  const raws = [...src.split('const RAW: str = r"')[1]!.split('\n"')[0]!.matchAll(/ ([A-Z_]+)$/gm)].map((m) => m[1]!);
+  const keys = [...new Set([...src.matchAll(/([a-z][A-Za-z]+):[0-9a-z]+/g)].map((m) => m[1]!).concat("guid", "x", "y", "z", "o", "slot", "bag", "text", "type", "to", "targetGuid", "itemTargetGuid", "destX", "destY", "destZ", "spellId", "questId", "menuId", "optionId", "opcode", "payload", "talents"))];
+  let n = 1;
+  const roll = (m: number) => (n = (n * 1103515245 + 12345) % 2147483648) % m;
+  const odd = () => [0, -1, 1, 255, 256, 65536, 4294967295, 4294967296, 1e18, 1e300, -1e300, 0.5, null, true, "", "x", "-1", "18446744073709551615", "99999999999999999999999", "\u0000\u20ac", [], [1, [2]], {}, { a: 1 }, c.state.self.guid, 133][roll(26)];
+  let sent = 0;
+  const act = async (body: object) => { sent++; const r = await post("/action", { token: c.tag, ...body }); if (r.status >= 500) throw new Error(`${r.status} for ${JSON.stringify(body)}`); };
+  for (let i = 0; i < 12; i++) await Promise.all(acts.map((a) => act({ action: a, ...Object.fromEntries(keys.map((k) => [k, odd()])) })));
+  for (let i = 0; i < 12; i++) await Promise.all(raws.map((o) => act({ action: "raw", opcode: o, payload: Array.from({ length: roll(40) }, () => roll(256).toString(16).padStart(2, "0")).join("") })));
+  check("odd requests are answered", (await health()).ok, sent);
+  const { connect: dial } = await import("node:net");
+  const line = (data: string | Uint8Array) => new Promise<void>((f) => { const x = dial(38062, "127.0.0.1", () => { x.write(data); setTimeout(() => { x.destroy(); f(); }, 100); }); x.on("error", () => f()); });
+  const auth = `Authorization: Bearer ${SECRET}\r\n`;
+  const noise = () => Uint8Array.from({ length: roll(900) }, () => roll(256));
+  const up = `GET /events?token=${c.tag} HTTP/1.1\r\nHost: a\r\n${auth}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`;
+  await Promise.all([
+    ...Array.from({ length: 30 }, () => line(noise())),
+    ...["GET", "GET / HTTP/1.1\r\n\r\n", "\r\n\r\n\r\n", "POST /action HTTP/1.1\r\nContent-Length: -5\r\n\r\n", "POST /action HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n",
+      `POST /action HTTP/1.1\r\n${auth}Content-Length: 4\r\n\r\n{{{{`, `POST /advance HTTP/1.1\r\n${auth}Content-Length: 2\r\n\r\n[]`, "GET /events?token=%%%&replay=1 HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
+      `POST /session HTTP/1.1\r\n${auth}Transfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n`].map(line),
+    ...Array.from({ length: 10 }, () => line(new Uint8Array([...new TextEncoder().encode(up), ...noise()]))),
+    line(new Uint8Array([...new TextEncoder().encode(up), 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4])),
+  ]);
+  check("and noise on the line changes nothing", (await health()).ok);
+  await c.logout().catch(() => {});
+}
+
 /** On a held clock nothing waits for time to pass: each answer comes at once, and time only when asked for. */
 async function held() {
   const c = await made("held", 1, 1);
@@ -346,7 +379,7 @@ async function ways() {
 async function pace(seconds: number) {
   const real = { now: Date.now, set: globalThis.setTimeout, clear: globalThis.clearTimeout, fetch: globalThis.fetch, perf: () => performance.now() };
   let now = (await health()).clock.nowMs as number;
-  let flying = 0, asked = 0, count = 0, seen = -1, frames = 0, bytes = 0;
+  let reading = 0, flying = 0, asked = 0, count = 0, seen = -1, frames = 0, bytes = 0;
   const due = new Map<number, { at: number; f: () => void; every?: number }>();
   const put = (f: any, ms = 0, every: boolean, a: any[]) => { const id = ++count; due.set(id, { at: now + Math.max(ms, 1), f: () => f(...a), every: every ? Math.max(ms, 1) : undefined }); return id as any; };
   const drop = (id: any) => { due.delete(Number(id)); };
@@ -360,6 +393,9 @@ async function pace(seconds: number) {
   const Socket = globalThis.WebSocket;
   globalThis.WebSocket = class extends Socket {
     constructor(...a: ConstructorParameters<typeof Socket>) { super(...a); this.addEventListener("message", (m) => { frames++; bytes += (m.data as string).length; seen = Number(/^\{"seq":(\d+)/.exec(m.data as string)?.[1] ?? seen); }); }
+    set onmessage(f: any) { super.onmessage = f && ((m: any) => { const a = real.perf(); f.call(this, m); reading += real.perf() - a; }); }
+    override addEventListener(type: any, f: any, o?: any) { super.addEventListener(type, type === "message" && this.timed ? (m: any) => { const a = real.perf(); f.call(this, m); reading += real.perf() - a; } : f, o); }
+    timed = true;
   } as any;
   const turn = () => new Promise<void>((f) => setImmediate(f));
 
@@ -403,10 +439,14 @@ async function pace(seconds: number) {
     for (const [id, t] of [...due].sort((x, y) => x[1].at - y[1].at)) if (t.at <= now && due.has(id)) { if (t.every) t.at = now + t.every; else due.delete(id); t.f(); }
   }
   const took = (real.perf() - began) / 1000, played = (now - start) / 1000;
+  const empty = real.perf();
+  for (let i = 0; i < 2000; i++) await (await real.fetch(`${BASE}/advance`, { method: "POST", headers: HAND, body: JSON.stringify({ token: c.tag, untilMs: now }) })).json();
+  const trip = (real.perf() - empty) / 2000;
   over = true;
   console.log(`${played.toFixed(0)} s of game in ${took.toFixed(1)} s: ${(played / took).toFixed(0)} times as fast`);
   console.log(`${kills} kills of ${fights} fights, ${deaths} deaths, ${walked} walks, ${copper} copper; level ${c.state.self.level?.value}; not won: ${JSON.stringify(lost)}`);
-  console.log(`${advances} advances (${(waiting / 1000).toFixed(1)} s until answered and read), ${asked} other requests, ${frames} events, ${(bytes / 1e6).toFixed(1)} MB`);
+  console.log(`${advances} advances (${(waiting / 1000).toFixed(1)} s until answered and read, ${(reading / 1000).toFixed(1)} s of all the time in the SDK's reading of events), ${asked} other requests, ${frames} events, ${(bytes / 1e6).toFixed(1)} MB`);
+  console.log(`an advance by nothing takes ${trip.toFixed(3)} ms there and back, ${((trip * (advances + asked)) / 1000).toFixed(1)} s for as many requests`);
   Object.assign(globalThis, { setTimeout: real.set, clearTimeout: real.clear, fetch: real.fetch });
   Bun.sleep = ((ms: number) => new Promise((f) => real.set(f, ms))) as any;
   await down();
@@ -425,7 +465,7 @@ else if (what === "up") {
 } else {
   await up(false);
   // Side by side, each on an account of its own.
-  const all = [entrance, firstQuests, spells, shop, death, ways];
+  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   if (what === "all" || process.argv.includes("held")) { await up(true); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
   if (process.env.KEEP !== "1") await down();
