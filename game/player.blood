@@ -1,10 +1,10 @@
 /// Characters: what is kept of them, and what they are while in the world.
 ///
 /// Ported from AzerothCore's `Player.cpp`, `StatSystem.cpp` and `Item.cpp` (GPL-2.0-or-later).
-/// Not ported: talents, glyphs, auras, reputation gains, combat ratings, set and enchantment bonuses.
+/// Not ported: glyphs, armor penetration, resilience, haste of spells by rating, and gems.
 namespace game
 
-/// One carried item. Slots 0 to 18 are worn, 19 to 22 are bags, 23 to 38 the backpack; inside a
+/// One carried item, and an enchantment that wears off, with when it does and how many hits it has left. Slots 0 to 18 are worn, 19 to 22 are bags, 23 to 38 the backpack; inside a
 /// bag it is the bag's own slot times 256, plus the place in it.
 @derive(std.Json)
 pub struct Held {
@@ -88,8 +88,17 @@ pub struct Character {
     pub rest: f32 = 0.0
     pub left_s: u64 = 0
     pub left_inn: bool = false
+    /// Beasts and demons it has, those at its side and those put by.
+    pub pets: Vec<Companion> = []
     /// The arrows or bullets chosen.
     pub ammo: u32 = 0
+    pub talents: Vec<Chosen> = []
+    /// Magic put by for the next visit; empty while they are here.
+    pub auras: Vec<PutBy> = []
+    pub waits: Vec<Resting> = []
+    /// What forgetting them cost the last time, and when that was, in Unix time.
+    pub wipe_cost: u32 = 0
+    pub wiped_s: u64 = 0
     /// Flight points known, a bit for each, and the ride they left in the middle of; see `flights.blood`.
     pub perches: Vec<u32> = []
     pub flight: Vec<u32> = []
@@ -180,11 +189,19 @@ pub struct Stats {
     pub min: f32
     pub max: f32
     pub swing_ms: u32
+    /// The weapon in the other hand; no speed for none.
+    pub off_min: f32
+    pub off_max: f32
+    pub off_ms: u32
     pub ranged_min: f32
     pub ranged_max: f32
     pub ranged_ms: u32
     pub spell_power: u32
     pub resist: [u32; 7]
+    /// Combat ratings as the gear gives them, in the client's order.
+    pub ratings: [u32; 25]
+    /// Mana and health that gear brings back every five seconds.
+    pub refresh: (u32, u32)
 }
 
 /// Full mana or energy; rage and runic power begin empty.
@@ -214,11 +231,16 @@ pub fn stats(ch: Character, c: content.Content, a: Auras) -> Stats {
     let power = c.powers.lookup(ch.class) ?? 0
     let more = Gear { armor: 0, block: 0, health: 0, mana: 0, attack: 0, ranged: 0, spell: 0 }
     let hit = (1.0f32, 2.0f32, 2000u32)
+    let other = (0.0f32, 0.0f32, 0u32)
     let far = (0.0f32, 0.0f32, 2000u32)
     let dart = 0.0f32
+    let refresh = (0u32, 0u32)
+    let ratings: [u32; 25] = [0u32; 25]
+    for k in 0..25u64 { ratings[k] = floored(a.total_in(AURA_RATING, 1u32 << k.to_u32()).to_i64()) }
     // From enchantments: harm a blow and a shot do besides, and resistances.
-    let plus_hit = 0u32
-    let plus_far = 0u32
+    let plus_hit = 0.0f32
+    let plus_left = 0.0f32
+    let plus_far = 0.0f32
     let guard: [u32; 7] = [0u32; 7]
     for h in ch.items {
         // Without a choice made, the better of what is carried counts.
@@ -230,7 +252,8 @@ pub fn stats(ch: Character, c: content.Content, a: Auras) -> Stats {
         let gives = bonuses(it, c)
         for b in h.boons(c) {
             match b.kind {
-                2 => if h.slot == 15 { plus_hit += b.amount } else if h.slot == 17 { plus_far += b.amount }
+                // A flat amount, or one that goes by how slow the weapon is.
+                2 | 6 => { let n = b.amount.to_f32() * if b.kind == 6 { it.delay.to_f32() / 1000.0 } else { 1.0 }; match h.slot { 15 => plus_hit += n, 16 => plus_left += n, 17 => plus_far += n, _ => () } }
                 4 => if b.with == 0 { more.armor += b.amount } else if b.with < 7 { guard[b.with.to_u64()] += b.amount }
                 5 => gives.push((b.with, b.amount))
                 _ => ()
@@ -240,12 +263,21 @@ pub fn stats(ch: Character, c: content.Content, a: Auras) -> Stats {
             match kind {
                 0 => more.mana += n, 1 => more.health += n, 3 => worn[1] += n, 4 => worn[0] += n, 5 => worn[3] += n, 6 => worn[4] += n, 7 => worn[2] += n
                 38 => { more.attack += n; more.ranged += n }, 39 => more.ranged += n, 45 => more.spell += n
-                _ => ()
+                43 => refresh.0 += n, 46 => refresh.1 += n, 48 => more.block += n
+                _ => { let m = rated(kind); for k in 0..25u64 { if m >> k.to_u32() & 1 != 0 { ratings[k] += n } } }
             }
         }
-        if h.slot == 15 && it.delay > 0 { hit = (it.min, it.max, it.delay) }
+        if h.slot == 15 && it.delay > 0 && it.class == 2 { hit = (it.min, it.max, it.delay) }
+        if h.slot == 16 && it.delay > 0 && it.class == 2 { other = (it.min, it.max, it.delay) }
         if h.slot == 17 && it.delay > 0 && it.class == 2 { far = (it.min, it.max, it.delay) }
     }
+    let form = if a.has(content.AURA_MOD_SHAPESHIFT) { a.control().form } else { 0 }
+    // Claws and teeth have a pace and an edge of their own.
+    if form != 0 && c.spells.forms.lookup(form) is .Some(f) && f.attack_ms > 0 {
+        let edge = std.num.min(ch.level, 60).to_f32() * f.attack_ms.to_f32() / 1000.0
+        hit = (edge * 0.85, edge * 1.25, f.attack_ms)
+        other = (0.0, 0.0, 0)
+    } else if a.has(content.AURA_MOD_DISARM) { hit = (1.0, 2.0, 2000) }
     let v: [u32; 5] = [0u32; 5]
     for i in 0..5u64 { v[i] = std.num.max(a.stat(i.to_u32(), floored(b.stats[i].to_i64() + r[i].to_i64()).to_f32(), worn[i].to_f32()), 0.0).to_u32() }
     let armor = floored(a.resistance(1, more.armor.to_f32(), v[1].to_f32() * 2.0).to_i64())
@@ -255,37 +287,59 @@ pub fn stats(ch: Character, c: content.Content, a: Auras) -> Stats {
     let attack = match ch.class {
         1 | 2 | 6 => l * 3 + str_ * 2 - 20
         3 | 4 | 7 => l * 2 + str_ + agi - 20
-        11 => str_ * 2 - 20
+        11 => str_ * 2 - 20 + if form == 1 { agi } else { 0 }
         _ => str_ - 10
     } + more.attack.to_i64() + a.total(content.AURA_MOD_ATTACK_POWER).to_i64()
     let ranged = match ch.class { 3 => l * 2 + agi - 10, 1 | 4 => l + agi - 10, _ => agi - 10 } + more.ranged.to_i64() + a.total(AURA_RANGED_POWER).to_i64()
     let attack = (floored(attack).to_f32() * a.times(AURA_POWER_PERCENT)).to_u32()
     let ranged = (floored(ranged).to_f32() * a.times(AURA_RANGED_POWER_PERCENT)).to_u32()
-    let swing = (hit.2.to_f32() * a.swing_time(false)).to_u32()
-    let shot = (far.2.to_f32() * a.swing_time(true)).to_u32()
+    let quick = 1.0f32 / (1.0 + c.curves.rating(ch.class, ch.level, MELEE_HASTE, ratings[MELEE_HASTE]) / 100.0)
+    let swing = (hit.2.to_f32() * a.swing_time(false) * quick).to_u32()
+    let second = (other.2.to_f32() * a.swing_time(false) * quick).to_u32()
+    let shot = (far.2.to_f32() * a.swing_time(true) / (1.0 + c.curves.rating(ch.class, ch.level, RANGED_HASTE, ratings[RANGED_HASTE]) / 100.0)).to_u32()
     let plus = a.total_in(content.AURA_MOD_DAMAGE_DONE, 1).to_f32()
     let times = a.times_in(content.AURA_MOD_DAMAGE_PERCENT_DONE, 1)
-    let bonus = attack.to_f32() / 14.0 * hit.2.to_f32() / 1000.0 + plus + plus_hit.to_f32()
-    let spread = ranged.to_f32() / 14.0 * far.2.to_f32() / 1000.0 + dart * far.2.to_f32() / 1000.0 + plus + plus_far.to_f32()
+    let left = attack.to_f32() / 14.0 * other.2.to_f32() / 1000.0 + plus + plus_left
+    let half = times * 0.5 * a.times(AURA_OFF_HAND_PERCENT)
+    let bonus = attack.to_f32() / 14.0 * hit.2.to_f32() / 1000.0 + plus + plus_hit
+    let spread = ranged.to_f32() / 14.0 * far.2.to_f32() / 1000.0 + dart * far.2.to_f32() / 1000.0 + plus + plus_far
     let resist: [u32; 7] = [0u32; 7]
     for i in 1..7u64 { resist[i] = floored(a.resistance(1u32 << i.to_u32(), guard[i].to_f32(), 0.0).to_i64()) }
-    let health = b.health + over_twenty(v[2], 10) + more.health + floored(a.total(AURA_MORE_HEALTH).to_i64())
+    let health = b.health + over_twenty(v[2], 10) + more.health + floored(a.total(AURA_MORE_HEALTH).to_i64() + a.total(AURA_MORE_HEALTH_TOO).to_i64())
     let mana = if b.mana > 0 { b.mana + over_twenty(v[3], 15) + more.mana + floored(a.total(AURA_MORE_ENERGY).to_i64()) } else { 0 }
     Stats {
         base: b, stats: v, health: std.num.max((health.to_f32() * a.times(AURA_MORE_HEALTH_PERCENT)).to_u32(), 1), mana: mana
-        power: if a.has(content.AURA_MOD_SHAPESHIFT) { form_power(a.control().form, power) } else { power }, armor: armor
-        block: more.block + std.num.max(v[0] / 2, 10) - 10, attack: attack, ranged: ranged, min: std.num.max((hit.0 + bonus) * times, 0.0), max: std.num.max((hit.1 + bonus) * times, 0.0), swing_ms: std.num.max(swing, 500)
-        ranged_min: std.num.max((far.0 + spread) * times, 0.0), ranged_max: std.num.max((far.1 + spread) * times, 0.0), ranged_ms: std.num.max(shot, 500), spell_power: more.spell, resist: resist
+        power: if a.has(content.AURA_MOD_SHAPESHIFT) { form_power(form, power) } else { power }, armor: armor
+        block: ((more.block + std.num.max(v[0] / 2, 10) - 10 + floored(a.total(AURA_BLOCK_VALUE).to_i64())).to_f32() * a.times(AURA_BLOCK_VALUE_PERCENT)).to_u32(), attack: attack, ranged: ranged, min: std.num.max((hit.0 + bonus) * times, 0.0), max: std.num.max((hit.1 + bonus) * times, 0.0), swing_ms: std.num.max(swing, 500)
+        off_min: std.num.max((other.0 + left) * half, 0.0), off_max: std.num.max((other.1 + left) * half, 0.0), off_ms: if other.2 > 0 { std.num.max(second, 500) } else { 0 }
+        ranged_min: std.num.max((far.0 + spread) * times, 0.0), ranged_max: std.num.max((far.1 + spread) * times, 0.0), ranged_ms: std.num.max(shot, 500), spell_power: more.spell, resist: resist, ratings: ratings, refresh: refresh
     }
 }
+/// Which ratings a kind of bonus on an item raises, a bit each.
+priv fn rated(kind: u32) -> u32 {
+    match kind {
+        n if n >= 12 && n <= 30 => 1u32 << (n - 11), 31 => 0xE0, 32 => 0x700, 33 => 0x3800, 34 | 35 => 0x1_C000, 36 => 0xE_0000, 37 => 0x80_0000, 44 => 0x100_0000, _ => 0
+    }
+}
+pub const MELEE_HASTE: u64 = 17
+pub const RANGED_HASTE: u64 = 18
+priv const AURA_RATING: u32 = 189
+/// What a rating is worth to a player, in percent or points.
+pub fn Player.rated(p: Player, data: content.Content, k: u64) -> f32 { if p.stats.ratings[k] == 0 { 0.0 } else { data.curves.rating(p.c.class, p.c.level, k, p.stats.ratings[k]) } }
+
 /// A bear has rage and a cat energy.
 priv fn form_power(form: u32, own: u32) -> u32 { match form { 1 => 3, 5 | 8 => 1, _ => own } }
 
-priv const AURA_MORE_HEALTH: u32 = 34
+pub const AURA_MORE_HEALTH: u32 = 34
+/// Blood Pact and Commanding Shout.
+pub const AURA_MORE_HEALTH_TOO: u32 = 230
 priv const AURA_MORE_ENERGY: u32 = 35
 priv const AURA_RANGED_POWER: u32 = 124
-priv const AURA_MORE_HEALTH_PERCENT: u32 = 133
+pub const AURA_MORE_HEALTH_PERCENT: u32 = 133
 priv const AURA_POWER_PERCENT: u32 = 166
+priv const AURA_OFF_HAND_PERCENT: u32 = 122
+priv const AURA_BLOCK_VALUE: u32 = 158
+priv const AURA_BLOCK_VALUE_PERCENT: u32 = 150
 priv const AURA_RANGED_POWER_PERCENT: u32 = 167
 priv struct Gear { armor: u32, block: u32, health: u32, mana: u32, attack: u32, ranged: u32, spell: u32 }
 
@@ -355,9 +409,25 @@ pub struct Player {
     pub item_waits: Vec<(u32, u64)>
     /// Rooted or stunned, as the client was told.
     pub held: bool
+    /// What moving is like, as the client was told: `MOVES_` bits.
+    pub floats: u32
+    /// When the weapon in the other hand may swing.
+    pub off_ms: u64
+    /// Life that someone offers: who, where they stand, health and mana.
+    pub offered: Option<(u64, content.Place, u32, u32)>
+    /// The item that a cast of theirs was aimed at, or zero.
+    pub aimed: u64
+    /// Spells that what they wear gives now, each with the item.
+    pub worn: Vec<(u32, u64)>
+    /// What the client was last told that talents make of its spells; see `tell_tuning`.
+    pub tuned: Vec<(u32, i32)>
+    /// The part of a point of mana that is still to come.
+    pub crumbs: f32
     pub ride: Option<Ride>
     /// When one who has no business in a copy of a dungeon any more is sent out of it.
     pub evict_ms: u64 = 0
+    /// Until when they may say whether to be saved to the raid they are in, or zero.
+    pub ask_ms: u64 = 0
     /// Whether they never roll for loot.
     pub passes: bool = false
     /// Spells that enchantments on worn things keep up now.
@@ -415,14 +485,25 @@ pub fn Player.fighter(p: Player, data: content.Content) -> Fighter {
     let armed = p.c.item_at(15).is_some()
     let shield = false
     if p.c.item_at(16) is .Some(i) && data.items.lookup(p.c.items[i].entry) is .Some(it) { shield = it.slot == 14 }
+    let feral = p.stats.off_ms == 0 && p.is_feral()
     Fighter {
-        is_player: true, level: p.c.level, skill: p.skill(p.weapon(data)), defense: p.skill(DEFENSE), armor: p.stats.armor
+        is_player: true, level: p.c.level, skill: if feral { p.c.level * 5 } else { p.skill(p.weapon(data)) }, defense: p.skill(DEFENSE) + p.rated(data, 1).to_u32(), armor: p.stats.armor
         crit: std.f32.from_bits(p.fields[P_CRIT_PERCENTAGE]), dodge: std.f32.from_bits(p.fields[P_DODGE_PERCENTAGE])
         parry: if armed { std.f32.from_bits(p.fields[P_PARRY_PERCENTAGE]) } else { 0.0 }
         block: if shield { std.f32.from_bits(p.fields[P_BLOCK_PERCENTAGE]) } else { 0.0 }
         blocks: p.stats.block, min: p.stats.min, max: p.stats.max, swing_ms: p.stats.swing_ms
+        clumsy: if p.stats.off_ms > 0 { 19.0f32 } else { 0.0 } - p.rated(data, 5) - p.magic.auras.total(content.AURA_MOD_HIT_CHANCE).to_f32()
     }
 }
+/// The same with the weapon in the other hand.
+pub fn Player.second(p: Player, data: content.Content) -> Fighter {
+    let f = p.fighter(data)
+    f.min = p.stats.off_min; f.max = p.stats.off_max; f.swing_ms = p.stats.off_ms; f.crit = std.f32.from_bits(p.fields[P_OFFHAND_CRIT_PERCENTAGE])
+    if p.c.item_at(16) is .Some(i) && data.items.lookup(p.c.items[i].entry) is .Some(it) { f.skill = p.skill(weapon_skill(it.subclass)) }
+    f
+}
+/// In a shape that fights with claws and teeth.
+pub fn Player.is_feral(p: Player) -> bool { let f = p.fields[U_BYTES_2] >> 24; f == 1 || f == 5 || f == 8 }
 
 /// Maybe learns from one swing given (`weapon`) or taken, against a creature of `level`.
 pub fn Player.practise(mut p: Player, data: content.Content, weapon: bool, level: u32, mut rng: engine.Rng) {
@@ -462,20 +543,31 @@ pub fn Player.show_chances(mut p: Player, data: content.Content) {
     let agility = p.stats.stats[1].to_f32()
     let ratio = data.curves.crit_ratio(class, p.c.level)
     let d = DODGE[class.to_u64()]
-    let guard = (p.skill(DEFENSE).to_i64() - (p.c.level * 5).to_i64()).to_f32() * 0.04
+    let guard = (p.skill(DEFENSE).to_i64() - (p.c.level * 5).to_i64()).to_f32() * 0.04 + std.f32.floor(p.rated(data, 1)) * 0.04
     let behind = (p.skill(p.weapon(data)).to_i64() - (p.c.level * 5).to_i64()).to_f32() * 0.04
     let a = p.magic.auras
     let more = a.total(content.AURA_MOD_DODGE_PERCENT).to_f32()
-    p.set_f(P_DODGE_PERCENTAGE, std.num.max(100.0 * (d.0 + agility * ratio * d.1) + guard + more, 0.0))
-    p.set_f(P_PARRY_PERCENTAGE, if p.c.spells.contains(3127) { std.num.max(5.0 + guard, 0.0) } else { 0.0 })
-    p.set_f(P_BLOCK_PERCENTAGE, if p.c.spells.contains(107) { std.num.max(5.0 + guard, 0.0) } else { 0.0 })
+    p.set_f(P_DODGE_PERCENTAGE, std.num.max(100.0 * (d.0 + agility * ratio * d.1) + guard + more + p.rated(data, 2), 0.0))
+    p.set_f(P_PARRY_PERCENTAGE, if p.c.spells.contains(3127) { std.num.max(5.0 + guard + a.total(AURA_PARRY).to_f32() + p.rated(data, 3), 0.0) } else { 0.0 })
+    p.set_f(P_BLOCK_PERCENTAGE, if p.c.spells.contains(107) { std.num.max(5.0 + guard + a.total(AURA_BLOCK).to_f32() + p.rated(data, 4), 0.0) } else { 0.0 })
     let crit = std.num.max(100.0 * (data.curves.crit_start(class) + agility * ratio) + behind, 0.0)
     crit += (p.magic.auras.total(52) + p.magic.auras.total(content.AURA_MOD_CRIT_PCT)).to_f32()
-    p.set_f(P_CRIT_PERCENTAGE, crit); p.set_f(P_OFFHAND_CRIT_PERCENTAGE, crit); p.set_f(P_RANGED_CRIT_PERCENTAGE, crit)
+    let near = crit + p.rated(data, 8)
+    p.set_f(P_CRIT_PERCENTAGE, near); p.set_f(P_OFFHAND_CRIT_PERCENTAGE, near); p.set_f(P_RANGED_CRIT_PERCENTAGE, crit + p.rated(data, 9))
+    let magic = p.spell_crit(data) + (a.total(content.AURA_MOD_SPELL_CRIT_CHANCE) + a.total(content.AURA_MOD_CRIT_PCT)).to_f32()
+    for k in 0..7u64 { p.set_f(P_SPELL_CRIT_PERCENTAGE1 + k, if k == 0 { 0.0 } else { magic + a.total_in(content.AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL, 1u32 << k.to_u32()).to_f32() }) }
+    for k in 0..25u64 { p.set(P_COMBAT_RATING_1 + k, p.stats.ratings[k]) }
+    p.set(P_EXPERTISE, floored(a.total(content.AURA_MOD_EXPERTISE).to_i64()) + p.rated(data, 23).to_u32())
 }
 
+/// Chance for a critical spell from intellect and gear.
+pub fn Player.spell_crit(p: Player, data: content.Content) -> f32 { data.spells.crit_chance(p.c.class, p.c.level, p.stats.stats[3]) + p.rated(data, 10) }
+
+priv const AURA_PARRY: u32 = 47
+priv const AURA_BLOCK: u32 = 51
+
 /// How fast each way of moving goes, as the client is told of someone new.
-pub fn Player.speeds(p: Player) -> [f32; 9] { let s = SPEEDS; s[1] *= p.magic.speed; if p.wings > 0.0 { s[5] *= p.wings }; s }
+pub fn Player.speeds(p: Player) -> [f32; 9] { let s = SPEEDS; s[1] *= p.magic.speed; s[3] *= p.magic.swim; if p.wings > 0.0 { s[5] *= p.wings }; s }
 pub fn Player.is_alive(p: Player) -> bool { p.fields[U_HEALTH] > 0 && !p.c.ghost }
 pub fn Player.at(p: Player) -> engine.Vec3 { engine.Vec3 { x: p.move_.x, y: p.move_.y, z: p.move_.z } }
 
@@ -484,36 +576,64 @@ pub fn Player.heal(mut p: Player, n: u32) { p.set(U_HEALTH, std.num.min(p.fields
 pub fn Player.power(p: Player) -> u32 { p.fields[U_POWER1 + p.stats.power.to_u64()] }
 pub fn Player.set_power(mut p: Player, n: u32) { p.set(U_POWER1 + p.stats.power.to_u64(), std.num.min(n, p.stats.max_power())) }
 
-/// What two seconds of rest give back.
+/// Power of any kind, which a changed shape may hide from view.
+pub fn Player.power_of(p: Player, kind: u32) -> u32 { if kind < 7 { p.fields[U_POWER1 + kind.to_u64()] } else { 0 } }
+pub fn Player.has_power(p: Player, kind: u32) -> bool { kind == p.stats.power || kind == 0 && p.stats.mana > 0 }
+pub fn Player.change_power(mut p: Player, kind: u32, n: u32) { if p.has_power(kind) { p.set(U_POWER1 + kind.to_u64(), std.num.min(n, if kind == 0 { p.stats.mana } else { p.stats.max_power() })) } }
+
+/// What comes back every two seconds: health and power, or what wears away of it.
 pub fn Player.rest(mut p: Player, data: content.Content, now_ms: u64) {
     if !p.is_alive() { return }
     let fighting = p.fields[U_FLAGS] & IN_COMBAT != 0
     let l = p.c.level
+    let a = p.magic.auras.clone()
     // Low levels recover faster.
     let boost = if l < 15 { 2.066 - l.to_f32() * 0.066 } else { 1.0f32 }
-    if !fighting && p.fields[U_HEALTH] < p.stats.health {
-        let h = data.curves.health_back(p.c.class, l, p.stats.stats[4]) * boost
+    let h: f32 = 0.0
+    if !fighting || a.has(AURA_REGEN_IN_COMBAT) {
+        h = data.curves.health_back(p.c.class, l, p.stats.stats[4]) * boost
         let stand = p.fields[U_BYTES_1] & 255
         if stand != 0 { h *= 1.33 }
-        p.heal(h.to_u32())
+        h *= a.times(AURA_HEALTH_REGEN_PERCENT)
+        if !fighting { h += a.total(content.AURA_MOD_REGEN).to_f32() * 0.4 } else { h *= a.total(AURA_REGEN_IN_COMBAT).to_f32() / 100.0 }
     }
-    let fed = p.magic.auras.total(content.AURA_MOD_REGEN)
-    if fed > 0 && !fighting { p.heal((fed * 2 / 5).to_u32()) }
-    let drunk = p.magic.auras.total_of(content.AURA_MOD_POWER_REGEN, p.stats.power.to_i32())
-    // How much a drink gives stands in its second part, and counts once that has ticked (`SpellAuraEffects.cpp`).
-    for x in p.magic.auras.list {
-        if x.parts[0].kind == content.AURA_MOD_POWER_REGEN && x.parts[0].amount == 0 && x.parts[0].misc == p.stats.power.to_i32() && x.parts[1].kind == content.AURA_PERIODIC_DUMMY && x.parts[1].ticks > 0 { drunk += std.num.clamp(x.parts[1].amount, 0, 1_000_000) }
+    h += a.total(AURA_HEALTH_ALWAYS).to_f32() + p.stats.refresh.1.to_f32() / 2.5
+    if h >= 1.0 && p.fields[U_HEALTH] < p.stats.health { p.heal(h.to_u32()) }
+    // Mana comes back in any shape. Casting holds most of it up for five seconds.
+    if p.stats.mana > 0 {
+        let back = p.mana_back(data)
+        let n = if p.spent_ms == 0 || now_ms >= p.spent_ms + 5000 { back.0 } else { back.1 } * boost * 2.0 + p.crumbs
+        let whole = std.num.max(n, 0.0).to_u32()
+        p.crumbs = std.num.max(n, 0.0) - whole.to_f32()
+        if whole > 0 { p.change_power(0, p.power_of(0) + whole) }
     }
-    if drunk > 0 { p.set_power(p.power() + (drunk * 2 / 5).to_u32()) }
-    match p.stats.power {
-        // Casting holds it up for five seconds.
-        0 => if p.spent_ms == 0 || now_ms >= p.spent_ms + 5000 { p.set_power(p.power() + (data.curves.mana_back(p.c.class, l, p.stats.stats[4], p.stats.stats[3]) * boost * 2.0).to_u32()) }
-        1 => if !fighting { p.set_power(std.num.max(p.power(), 20) - 20) }
-        3 => p.set_power(p.power() + 20)
-        6 => if !fighting { p.set_power(std.num.max(p.power(), 30) - 30) }
-        _ => ()
-    }
+    let kind = p.stats.power
+    if kind == 0 { return }
+    let more = a.total_of(content.AURA_MOD_POWER_REGEN, kind.to_i32()).to_f32() * 0.4
+    let times = a.product(AURA_POWER_REGEN_PERCENT) { _, x => x.misc == kind.to_i32() }
+    let calm = !fighting && !a.has(AURA_KEEPS_POWER)
+    let n: f32 = match kind { 1 => if calm { -20.0f32 } else { 0.0 }, 3 => 20.0f32, 6 => if calm { -30.0f32 } else { 0.0 }, _ => 0.0f32 } * times + more
+    p.set_power(floored(p.power().to_i64() + n.to_i64()))
 }
+/// Mana a second, by itself and while casting holds it up.
+pub fn Player.mana_back(p: Player, data: content.Content) -> (f32, f32) {
+    let a = p.magic.auras
+    let own = data.curves.mana_back(p.c.class, p.c.level, p.stats.stats[4], p.stats.stats[3]) * a.product(AURA_POWER_REGEN_PERCENT) { _, x => x.misc == 0 }
+    let more = (a.total_of(content.AURA_MOD_POWER_REGEN, 0).to_f32() + p.stats.refresh.0.to_f32()) / 5.0
+    // How much a drink gives stands in its second part, and counts once that has ticked (`SpellAuraEffects.cpp`).
+    for x in a.list {
+        if x.parts[0].kind == content.AURA_MOD_POWER_REGEN && x.parts[0].amount == 0 && x.parts[0].misc == 0 && x.parts[1].kind == content.AURA_PERIODIC_DUMMY && x.parts[1].ticks > 0 { more += std.num.clamp(x.parts[1].amount, 0, 1_000_000).to_f32() / 5.0 }
+    }
+    for k in 0..5u64 { more += p.stats.stats[k].to_f32() * a.total_of(AURA_MANA_OF_STAT, k.to_i32()).to_f32() / 500.0 }
+    (own + more, own * std.num.clamp(a.total(AURA_MANA_WHILE_CASTING), 0, 100).to_f32() / 100.0 + more)
+}
+priv const AURA_REGEN_IN_COMBAT: u32 = 116
+priv const AURA_HEALTH_REGEN_PERCENT: u32 = 88
+priv const AURA_HEALTH_ALWAYS: u32 = 161
+priv const AURA_POWER_REGEN_PERCENT: u32 = 110
+priv const AURA_KEEPS_POWER: u32 = 94
+priv const AURA_MANA_OF_STAT: u32 = 219
+priv const AURA_MANA_WHILE_CASTING: u32 = 134
 
 pub fn Player.set(mut p: Player, field: u64, v: u32) {
     if p.fields[field] != v { p.fields[field] = v; let _ = p.dirty.insert(field) }
@@ -538,7 +658,7 @@ pub fn Player.enter(sid: u64, move c: Character, data: content.Content, now_ms: 
         sid: sid, guid: c.id.to_u64(), c: move c, stats: s, fields: Vec.filled(P_END, 0), dirty: Set.new(), move_: Movement.at(place), clock: .None
         seen: Set.new(), look_at_ms: 0, sync_at_ms: now_ms, sync: 0, sync_sent_ms: 0, leave_at_ms: .None, entered_ms: now_ms, target: 0, attacking: 0, swing_ms: 0, told_ms: 0, told_items: Map.new(), regen_ms: now_ms + 2000, looting: 0, orders: 0, reclaim_ms: 0, talking: 0, menu: 0, stock: 0, sold: [], givers_stale: false, fell: false, shared: (0, 0), fall_z: place.z, fall_ms: 0, breath: 180_000, deep: false, inn: .None, away: false, around_ms: now_ms + 1000
         offer: Offer { with: 0, open: false, items: [], money: 0, accepted: false }
-        magic: Magic.new(), spent_ms: 0, item_waits: [], held: false, ride: .None, work_auras: [], banker: 0, killed_by_player: false
+        magic: Magic.new(), spent_ms: 0, item_waits: [], held: false, floats: 0, off_ms: 0, offered: .None, aimed: 0, worn: [], tuned: [], crumbs: 0.0, ride: .None, work_auras: [], banker: 0, killed_by_player: false
     }
     p.move_.time = (now_ms & 0xFFFF_FFFF).to_u32()
     p.set_id(O_GUID, p.guid)
@@ -586,7 +706,7 @@ pub fn Player.level_up(mut p: Player, data: content.Content) -> wire.Packet {
     p.show_level(data)
     p.set(U_HEALTH, p.stats.health)
     if p.stats.power != 1 && p.stats.power != 6 { p.set_power(p.stats.full_power()) }
-    if p.c.level >= 10 { p.set(P_CHARACTER_POINTS1, p.c.level - 9) }
+    p.set(P_CHARACTER_POINTS1, p.c.points_left())
     // Some classes have less at a level than at the one before; the client takes these as signed.
     let o = wire.Packet.new(SMSG_LEVELUP_INFO)
     o.u32(p.c.level); o.u32(p.stats.base.health.wrapping_sub(was.base.health)); o.u32(p.stats.base.mana.wrapping_sub(was.base.mana)); o.zeros(24)
@@ -602,18 +722,22 @@ pub fn Player.show_level(mut p: Player, data: content.Content) {
     p.set(P_XP, p.c.xp)
     p.set(P_NEXT_LEVEL_XP, if p.c.level.to_u64() < data.xp.len() { data.xp[p.c.level.to_u64()] } else { 0 })
     p.set(U_MAXHEALTH, s.health); p.set(U_BASE_HEALTH, s.base.health); p.set(U_BASE_MANA, s.base.mana)
+    p.set(U_BYTES_0, p.fields[U_BYTES_0] & 0xFF_FFFF | s.power << 24)
     p.set(U_MAXPOWER1, s.mana)
     p.set(U_MAXPOWER1 + s.power.to_u64(), s.max_power())
     for i in 0..5u64 { p.set(U_STAT0 + i, s.stats[i]) }
     p.set(U_RESISTANCES, s.armor)
     for i in 1..7u64 { p.set(U_RESISTANCES + i, s.resist[i]) }
-    for i in 1..7u64 { p.set(PF_MOD_DAMAGE_DONE_POS + i, s.spell_power) }
+    let a = p.magic.auras
+    for i in 1..7u64 { p.set(PF_MOD_DAMAGE_DONE_POS + i, floored(s.spell_power.to_i64() + a.total_in(content.AURA_MOD_DAMAGE_DONE, 1u32 << i.to_u32()).to_i64())) }
+    p.set(P_MOD_HEALING_DONE_POS, floored(s.spell_power.to_i64() + a.total(content.AURA_MOD_HEALING_DONE).to_i64()))
     p.set(U_ATTACK_POWER, s.attack); p.set(U_RANGED_ATTACK_POWER, s.ranged)
     p.set_f(U_MINDAMAGE, s.min); p.set_f(U_MAXDAMAGE, s.max)
     p.set_f(U_MINRANGEDDAMAGE, s.ranged_min); p.set_f(U_MAXRANGEDDAMAGE, s.ranged_max)
-    p.set(U_BASEATTACKTIME, s.swing_ms); p.set(U_BASEATTACKTIME + 1, 2000); p.set(U_RANGEDATTACKTIME, s.ranged_ms)
+    p.set(U_BASEATTACKTIME, s.swing_ms); p.set(U_BASEATTACKTIME + 1, if s.off_ms > 0 { s.off_ms } else { 2000 }); p.set_f(U_MINOFFHANDDAMAGE, s.off_min); p.set_f(U_MAXOFFHANDDAMAGE, s.off_max); p.set(P_SHIELD_BLOCK, s.block); p.set(U_RANGEDATTACKTIME, s.ranged_ms)
     // What the client adds to mana by itself, a second, between the server's own words on it.
-    if s.power == 0 { p.set_f(U_POWER_REGEN_FLAT_MODIFIER, data.curves.mana_back(p.c.class, p.c.level, s.stats[4], s.stats[3])) }
+    let back = p.mana_back(data)
+    if s.power == 0 { p.set_f(U_POWER_REGEN_FLAT_MODIFIER, back.0); p.set_f(U_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER, back.1) }
     p.show_chances(data)
 }
 
@@ -645,6 +769,8 @@ pub fn Player.save(p: Player, now_ms: u64) -> Character {
     c.played_s += ((now_ms - p.entered_ms) / 1000).to_u32()
     c.first = false
     c.left_inn = p.inn.is_some()
+    c.auras = p.auras_kept(now_ms)
+    c.waits = p.waits_kept(now_ms)
     c.flight = p.itinerary()
     c.cabin = p.cabin()
     // Copies of dungeons don't outlast the server.
