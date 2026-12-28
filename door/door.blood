@@ -18,10 +18,28 @@ priv const EARS_MOST: u64 = 4
 priv const FIRST_SID: u64 = 1 << 32
 
 /// What lets one program use one token: an account, and in time a character.
-priv struct Lease { token: str, secret: str, account: str, gm: bool, logins: u64, used: u64, since_ms: u64, character: str }
+priv struct Lease { token: str, secret: str, account: str, gm: bool, logins: u64, used: u64, since_ms: u64, character: str, bucket: f64 = 0.0, filled_ms: Option<u64> = .None }
+
+/// What the holder of the secret allows of everyone else; zero is no limit.
+pub struct Rules {
+    /// The accounts that may be played, all when there are none here.
+    pub accounts: Vec<str> = []
+    /// Requests a lease may make a second, and at once.
+    pub rate: u64 = 0
+    pub burst: u64 = 40
+    /// Connections in all, and those of one lease.
+    pub lines: u64 = 4096
+    pub lines_each: u64 = 0
+}
+/// How long a line has for its first request that shows a secret, and may be silent after that.
+priv const KNOCK_MS: u64 = 10_000
+priv const IDLE_MS: u64 = 60_000
 
 /// A connection: plain requests, or a listener to the token it named.
-priv struct Line { token: str = "", listens: bool = false, boss: bool = false }
+priv struct Line { token: str = "", listens: bool = false, boss: bool = false
+    /// Whether it ever showed a secret, whose it was, and when it last did or began.
+    known: bool = false, holder: str = "", heard_ms: u64 = 0
+}
 
 /// One player who is driven through the door.
 pub struct Agent {
@@ -87,6 +105,9 @@ pub struct Door {
     later: Vec<(u64, bool, str, Vec<u8>)>
     /// Whether someone came in, or came somewhere else, since `is_new` last asked.
     came: bool
+    pub rules: Rules = Rules {}
+    /// Time as it passes outside, whatever the world's clock does.
+    pub real_ms: u64 = 0
 }
 
 /// Whether a secret is long enough to stand between the world and whoever asks.
@@ -150,7 +171,46 @@ pub fn Fact.guid(f: Fact, name: str) -> Option<u64> { let t = f.text(name); if t
 
 // ---- Lines
 
-pub fn Door.open(mut d: Door, peer: u64) { d.lines.insert(peer, Line {}) }
+/// A new line. False when there are too many already, or too many that never said who they are.
+pub fn Door.open(mut d: Door, peer: u64) -> bool {
+    if d.rules.lines > 0 {
+        let strange: u64 = 0
+        if d.lines.len() * 2 >= d.rules.lines { for l in d.lines.values_view() { if !l.known { strange += 1 } } }
+        if d.lines.len() >= d.rules.lines || strange * 2 >= d.rules.lines { return false }
+    }
+    d.lines.insert(peer, Line { heard_ms: d.real_ms })
+    true
+}
+
+/// Ends the lines that were silent too long. Says when to look again, if there is anything to watch.
+pub fn Door.watch(mut d: Door) -> Option<u64> {
+    let next: Option<u64> = .None
+    for p in d.lines.keys_view() {
+        let .Some(l) = d.lines.get_view(p) else { continue }
+        // One that listens has nothing to say, and one that waits for the world is owed an answer.
+        if l.listens || d.wishes.any({ x => x.peer == p }) || d.later.any({ x => x.0 == p }) { continue }
+        let end = l.heard_ms + if l.known { IDLE_MS } else { KNOCK_MS }
+        if d.real_ms >= end { if !d.ending.contains(p) { d.ending.push(p) }; continue }
+        next = .Some(std.num.min(next ?? end, end))
+    }
+    next
+}
+
+/// Whether a lease may ask for one more thing now.
+priv fn Door.may_ask(mut d: Door, token: str) -> bool {
+    if d.rules.rate == 0 { return true }
+    let .Some(i) = d.leases.index_of_opt(token) else { return true }
+    let rate = d.rules.rate.to_f64()
+    let most = std.num.max(d.rules.burst, 1).to_f64()
+    let now = d.real_ms
+    let ok = false
+    d.leases.with_value_mut(i) { l =>
+        l.bucket = if l.filled_ms is .Some(t) { std.num.min(l.bucket + (now - std.num.min(t, now)).to_f64() * rate / 1000.0, most) } else { most }
+        l.filled_ms = .Some(now)
+        if l.bucket >= 1.0 { l.bucket -= 1.0; ok = true }
+    }
+    ok
+}
 
 pub fn Door.shut(mut d: Door, peer: u64) {
     let _ = d.lines.remove(peer)
@@ -199,6 +259,13 @@ priv fn Door.route(mut d: Door, peer: u64, r: Request, mut w: game.World, data: 
     let holds = if who is .Holder { token } { token.clone() } else { "" }
     let boss = who is .Boss
     let what = "${r.method} ${r.path}"
+    if !boss && d.rules.lines_each > 0 {
+        let n: u64 = 1
+        for p in d.lines.keys_view() { if p != peer && d.lines.get_view(p) is .Some(l) && l.holder == holds { n += 1 } }
+        if n > d.rules.lines_each { d.reply(peer, no(429, "connection_limit"), false); return }
+    }
+    if d.lines.index_of_opt(peer) is .Some(i) { let now = d.real_ms; d.lines.with_value_mut(i) { l => l.known = true; l.holder = holds.clone(); l.heard_ms = now } }
+    if !boss && match what { "GET /events" | "POST /action" | "POST /session" | "DELETE /session" => true, _ => false } && !d.may_ask(holds) { d.reply(peer, no(429, "rate_limited"), r.stay); return }
     if !boss && match what { "POST /lease" | "DELETE /lease" | "POST /characters" | "POST /character-delete" => true, _ => false } { d.reply(peer, no(403, "operator_only"), r.stay); return }
     if what == "GET /events" { d.listen(peer, r, holds, boss, mut w, data); return }
     if what == "GET /health" { d.reply(peer, d.health(boss, w), r.stay); return }
@@ -210,7 +277,7 @@ priv fn Door.route(mut d: Door, peer: u64, r: Request, mut w: game.World, data: 
     if !boss && holds != token { d.reply(peer, no(403, "token_mismatch"), r.stay); return }
     // Whatever the world still had to say comes before what this request makes it say.
     d.drain(mut w, data)
-    if what == "POST /action" && f.text("action") == "move_to" && d.wants_ground(token, f, mut w) { d.later.push((peer, r.stay, token.clone(), r.body.clone())); return }
+    if what == "POST /action" && f.text("action") == "move_to" && d.wants_ground(token, f, mut w, data) { d.later.push((peer, r.stay, token.clone(), r.body.clone())); return }
     let a = match what {
         "POST /lease" => d.lease(token, f, seed)
         "DELETE /lease" => { let had = d.leases.remove(token).is_some(); let j = good(); j.field_str("token", token); j.field_bool("released", had); done(move j) }
@@ -235,7 +302,7 @@ priv fn Door.route(mut d: Door, peer: u64, r: Request, mut w: game.World, data: 
 }
 
 /// Asks for the ground about a walk. True when some of it isn't there yet.
-priv fn Door.wants_ground(d: Door, token: str, f: Fact, mut w: game.World) -> bool {
+priv fn Door.wants_ground(d: Door, token: str, f: Fact, mut w: game.World, data: content.Content) -> bool {
     let .Some(k) = d.agents.find_index({ a => a.token == token }) else { return false }
     let .Some(i) = w.player_of(d.agents[k].sid) else { return false }
     let from = w.players[i].at()
@@ -246,6 +313,7 @@ priv fn Door.wants_ground(d: Door, token: str, f: Fact, mut w: game.World) -> bo
     let far = std.f32.sqrt(dx * dx + dy * dy)
     if !(far <= 260.0) { return false }
     w.ground.ask(w.players[i].c.map, (x + from.x) / 2.0, (y + from.y) / 2.0, far / 2.0 + 40.0)
+    for l in doors_near(w, data, w.players[i].c.map, (x + from.x) / 2.0, (y + from.y) / 2.0, far / 2.0 + DOORS_NEAR) { w.ground.sight.ask_look(l.look) }
     !w.ground.wanted.is_empty() || !w.ground.sight.wanted.is_empty()
 }
 
@@ -281,7 +349,7 @@ priv fn Door.health(d: Door, boss: bool, w: game.World) -> Reply {
     if boss {
         j.field_u64("leases", d.leases.len())
         j.key("limits"); j.begin_object()
-        for x in [("actionRate", 0u64), ("actionBurst", 40), ("eventsSubscribersPerToken", EARS_MOST), ("leases", LEASES_MOST), ("connections", 4096), ("connectionsPerPeer", 0), ("connectionsPerLease", 0), ("eventsBacklogBytes", 16_000_000)] { j.field_u64(x.0, x.1) }
+        for x in [("actionRate", d.rules.rate), ("actionBurst", d.rules.burst), ("eventsSubscribersPerToken", EARS_MOST), ("leases", LEASES_MOST), ("connections", d.rules.lines), ("connectionsPerPeer", 0u64), ("connectionsPerLease", d.rules.lines_each), ("eventsBacklogBytes", 16_000_000)] { j.field_u64(x.0, x.1) }
         j.end_object()
     }
     j.field_u64("droppedPackets", if boss { total } else { 0 }); j.field_u64("droppedPacketsLive", if boss { total } else { 0 })
@@ -309,6 +377,7 @@ priv fn account_of(f: Fact) -> Option<str> {
     for i in 0..raw.len() { let c = std.text.ascii_upper(raw.byte(i)); if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return .None }; b.push_byte(c) }
     .Some(b.into_str_lossy())
 }
+priv fn Door.permits(d: Door, account: str) -> bool { d.rules.accounts.is_empty() || d.rules.accounts.contains(account) }
 priv fn weak(token: str) -> Option<Reply> {
     if token.len() >= SECRET_LEAST { return .None }
     let j = std.json.Writer.new()
@@ -319,12 +388,13 @@ priv fn weak(token: str) -> Option<Reply> {
 priv fn Door.lease(mut d: Door, token: str, f: Fact, seed: [u8; 32]) -> Reply {
     if weak(token) is .Some(r) { return r }
     let .Some(account) = account_of(f) else { return no(400, "unknown_account") }
+    if !d.permits(account) { return no(403, "account_not_permitted") }
     let logins = f.int("loginsPerHour", 0)
     if logins < 0 || logins > 0xFFFF_FFFF { return no(400, "invalid_logins_per_hour") }
     let old = d.leases.get_cloned(token)
     if old.is_none() && d.leases.len() >= LEASES_MOST { let j = std.json.Writer.new(); j.begin_object(); j.field_bool("ok", false); j.field_str("error", "lease_limit"); j.field_u64("limit", LEASES_MOST); j.end_object(); return Reply { status: 429, body: j.finish_bytes() } }
     let l = Lease { token: token.clone(), secret: std.enc.hex_32(seed), account: account.clone(), gm: f.yes("allowGm"), logins: logins.to_u64(), used: 0, since_ms: 0, character: "" }
-    if old is .Some(o) { l.used = o.used; l.since_ms = o.since_ms; if o.account == account { l.character = o.character.clone() } }
+    if old is .Some(o) { l.bucket = o.bucket; l.filled_ms = o.filled_ms; l.used = o.used; l.since_ms = o.since_ms; if o.account == account { l.character = o.character.clone() } }
     // An opt-in given or taken back holds at once.
     for a in mut d.agents { if a.token == token { a.gm = l.gm } }
     let j = good()
@@ -369,6 +439,7 @@ priv fn Door.enter(mut d: Door, token: str, f: Fact, boss: bool, mut w: game.Wor
         gm = l.gm
         if !name.is_empty() && !l.character.is_empty() && l.character != tidy { return no_with(409, "character_bound", [("bound", l.character)]) }
     }
+    if !d.permits(account) { return no(403, "account_not_permitted") }
     if name.is_empty() { return no(400, "missing_character") }
     if d.agents.find_index({ a => a.token == token }) is .Some(k) {
         if d.agents[k].account == account && d.agents[k].name == tidy && w.player_of(d.agents[k].sid).is_some() {
@@ -427,6 +498,7 @@ priv fn Door.entered(d: Door, k: u64) -> Reply {
 priv fn Door.peek(mut d: Door, token: str, f: Fact, mut w: game.World) -> Result<u64, Reply> {
     if d.agents.any({ a => a.token == token }) { return .Err(no(409, "token_in_use")) }
     let .Some(account) = account_of(f) else { return .Err(no(400, "unknown_account")) }
+    if !d.permits(account) { return .Err(no(403, "account_not_permitted")) }
     if d.agents.any({ a => a.account == account }) { return .Err(no(409, "account_owned_by_other_token")) }
     if w.sessions.any({ s => s.account == account }) { return .Err(no(400, "account_in_use")) }
     d.next_sid += 1
@@ -438,7 +510,9 @@ priv fn once(mut w: game.World, data: content.Content, sid: u64, op: u32, move b
     let before = std.mem.take(mut w.out)
     w.receive(data, sid, op, move body)
     let got: Vec<u8> = []
-    for o in std.mem.replace(mut w.out, move before) { if o.sid == sid && o.packet.op == want { got = o.packet.body.view_of().to_vec() } }
+    for o in std.mem.replace(mut w.out, move before) {
+        if o.sid != sid { w.out.push(o.clone()) } else if o.packet.op == want { got = o.packet.body.view_of().to_vec() }
+    }
     got
 }
 
@@ -499,7 +573,7 @@ priv fn Door.listen(mut d: Door, peer: u64, r: Request, holds: str, boss: bool, 
         for l in d.lines.values_view() { if l.listens && !l.boss && l.token == token { n += 1 } }
         if n >= EARS_MOST { d.reply(peer, no(429, "subscriber_limit"), false); return }
     }
-    d.lines.insert(peer, Line { token: token.clone(), listens: true, boss: boss })
+    d.lines.insert(peer, Line { token: token.clone(), listens: true, boss: boss, known: true, holder: holds.clone(), heard_ms: d.real_ms })
     d.out.push((peer, handshake(r.upgrade)))
     d.drain(mut w, data)
     let .Some(k) = d.agents.find_index({ a => a.token == token }) else { return }

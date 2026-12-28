@@ -48,6 +48,10 @@ pub struct Item {
     /// The most one may carry, or zero.
     pub unique: u32
     pub block: u32
+    /// Which beasts eat it, or zero.
+    pub food: u32
+    /// The set it is a piece of, or zero.
+    pub set: u32
     /// When it becomes its owner's for good: 1 at once, 2 when worn, 3 when used, 4 a quest item.
     pub binds: u8
     pub flags: u32
@@ -106,6 +110,10 @@ pub struct Kind {
     pub bytes2: u32
     pub emote: u32
     pub mount: u32
+    /// What its pockets hold, by table, or zero.
+    pub pocket: u32
+    /// The row of the client's CreatureSpellData with what it casts as a companion.
+    pub pet_spells: u32
     /// Which of AzerothCore's behaviours it has; none is the plain one.
     pub ai: str
     /// Whether its health comes back by itself.
@@ -169,7 +177,7 @@ pub struct Drop { pub item: u32, pub table: u32, pub chance: f32, pub quest: boo
 pub struct Grave { pub place: Place, pub zone: u32, pub team: u32 }
 
 /// The client's combat curves, by class and level.
-pub struct Curves { crit: Dbc, crit_base: Dbc, health: Dbc, health_more: Dbc, mana: Dbc }
+pub struct Curves { crit: Dbc, crit_base: Dbc, health: Dbc, health_more: Dbc, mana: Dbc, ratings: Dbc, rating_of_class: Dbc }
 
 priv fn row(class: u32, level: u32) -> u64 { ((class - 1) * 100 + std.num.min(level, 100) - 1).to_u64() }
 /// Melee critical chance per point of agility, and without any.
@@ -180,16 +188,26 @@ pub fn Curves.health_back(c: Curves, class: u32, level: u32, spirit: u32) -> f32
     let first = std.num.min(spirit, 50)
     (first.to_f32() * c.health.f32(row(class, level), 0) + (spirit - first).to_f32() * c.health_more.f32(row(class, level), 0)) * 2.0
 }
+/// What `n` points of a combat rating are worth at a level.
+pub fn Curves.rating(c: Curves, class: u32, level: u32, kind: u64, n: u32) -> f32 {
+    let a = kind * 100 + std.num.clamp(level, 1, 100).to_u64() - 1
+    let b = (class - 1).to_u64() * 32 + kind
+    if a >= c.ratings.rows || b >= c.rating_of_class.rows { return 0.0 }
+    let each = c.ratings.f32(a, 0)
+    if each <= 0.0 { 0.0 } else { n.to_f32() * c.rating_of_class.f32(b, 1) / each }
+}
 /// Mana back every second, long after the last spell.
 pub fn Curves.mana_back(c: Curves, class: u32, level: u32, spirit: u32, intellect: u32) -> f32 {
     std.f32.sqrt(intellect.to_f32()) * spirit.to_f32() * c.mana.f32(row(class, level), 0)
 }
 
 pub struct Content {
+    pub kits: Kits
     pub quests: Quests
     pub npcs: Npcs
     pub places: Places
     pub odds: Odds
+    pub deeds: Deeds
     pub roads: Roads
     pub things: Things
     pub pools: Pools
@@ -295,11 +313,12 @@ pub fn load(content: str, dbc: str) -> Content needs { std.sys.Fs } fails { std.
     sorts.insert(0, Kind.spirit())
     let halls = load_halls(content, dbc)?
     Content {
+        kits: load_kits(d)?
         scripts: load_scripts(content, sorts, things)?, plots: load_plots(content, dbc, live, things, halls)?
         spells: move spells, roads: move roads, trades: load_trades(content, dbc)?, first_casts: first_casts(d)?
-        quests: load_quests(content, dbc)?, npcs: load_npcs(content, dbc)?, places: load_places(content, dbc)?, odds: load_odds(content, dbc)?, things: move things, halls: move halls, battles: load_battles(content, dbc)?, rides: load_rides(content, dbc)?, boats: move boats, ferries: load_ferries(dbc)?
+        quests: load_quests(content, dbc)?, npcs: load_npcs(content, dbc)?, places: load_places(content, dbc)?, odds: load_odds(content, dbc)?, deeds: load_deeds(content, dbc)?, things: move things, halls: move halls, battles: load_battles(content, dbc)?, rides: load_rides(content, dbc)?, boats: move boats, ferries: load_ferries(dbc)?
         pools: move pools, seasons: move seasons
-        curves: Curves { crit: d.table("gtChanceToMeleeCrit")?, crit_base: d.table("gtChanceToMeleeCritBase")?, health: d.table("gtOCTRegenHP")?, health_more: d.table("gtRegenHPPerSpt")?, mana: d.table("gtRegenMPPerSpt")? }
+        curves: Curves { crit: d.table("gtChanceToMeleeCrit")?, crit_base: d.table("gtChanceToMeleeCritBase")?, health: d.table("gtOCTRegenHP")?, health_more: d.table("gtRegenHPPerSpt")?, mana: d.table("gtRegenMPPerSpt")?, ratings: d.table("gtCombatRatings")?, rating_of_class: d.table("gtOCTClassCombatRatingScalar")? }
         drops: drops(d, "creature_loot_template")?, shared_drops: drops_in(d, "reference_loot_template", 0x8001)?, graves: graves(d)?
         starts: starts(d)?, outfits: outfits(d)?, races: races(d)?, powers: powers(d)?
         class_levels: class_levels(d)?, race_stats: race_stats(d)?, xp: xp(d)?
@@ -493,6 +512,7 @@ priv fn item_map(mut r: Rows) -> Map<u32, Item> fails { BadContent } {
     let f = (r.col("ContainerSlots")?, r.col("AllowableClass")?, r.col("AllowableRace")?, r.col("BuyPrice")?, r.col("maxcount")?, r.col("block")?, r.col("bonding")?)
     // Tests leave these out.
     let g = (r.col("Flags") ?? NO_COLUMN, r.col("ItemLevel") ?? NO_COLUMN, r.col("RequiredSkill") ?? NO_COLUMN, r.col("RequiredSkillRank") ?? NO_COLUMN, r.col("BagFamily") ?? NO_COLUMN, r.col("TotemCategory") ?? NO_COLUMN)
+    let g2 = (r.col("FoodType") ?? NO_COLUMN, r.col("itemset") ?? NO_COLUMN)
     let m: Map<u32, Item> = Map.with_capacity(48000)
     while r.next() {
         m.insert(r.u32(c.0), Item {
@@ -500,7 +520,7 @@ priv fn item_map(mut r: Rows) -> Map<u32, Item> fails { BadContent } {
             display: r.u32(c.5), stack: r.u32(c.6), buy_count: r.u32(c.7), category: r.u32(e.0), armor: r.u32(e.1), min: r.f32(e.2), max: r.f32(e.3)
             delay: r.u32(e.4), durability: r.u32(e.5), sell: r.u32(e.6), level: r.u32(e.7)
             bag: r.u32(f.0), classes: (r.i64(f.1) & 0xFFFF_FFFF).to_u32(), races: (r.i64(f.2) & 0xFFFF_FFFF).to_u32(), price: r.u32(f.3), unique: std.num.max(r.i64(f.4), 0).to_u32(), block: r.u32(f.5), binds: r.u32(f.6).to_u8()
-            flags: r.u32(g.0), item_level: r.u32(g.1), skill: (r.u32(g.2), r.u32(g.3)), family: r.u32(g.4), tool: r.u32(g.5), at: r.offset()
+            flags: r.u32(g.0), item_level: r.u32(g.1), skill: (r.u32(g.2), r.u32(g.3)), family: r.u32(g.4), tool: r.u32(g.5), food: r.u32(g2.0), set: r.u32(g2.1), at: r.offset()
         })
     }
     m
@@ -530,7 +550,7 @@ priv fn kinds(d: Dir) -> Map<u32, Kind> needs { std.sys.Fs } fails { std.sys.IoE
     for n in ["entry", "name", "subname", "IconName", "minlevel", "maxlevel", "faction", "npcflag", "unit_flags", "unit_flags2"
         "dynamicflags", "type_flags", "flags_extra", "type", "family", "rank", "unit_class", "exp", "speed_walk", "speed_run"
         "detection_range", "DamageModifier", "BaseAttackTime", "BaseVariance", "HealthModifier", "ManaModifier", "ArmorModifier", "ExperienceModifier", "lootid", "mingold"
-        "maxgold", "KillCredit1", "KillCredit2", "RacialLeader", "movementId", "MovementType", "AIName", "RegenHealth", "ScriptName", "skinloot"] { c.push(r.col(n)?) }
+        "maxgold", "KillCredit1", "KillCredit2", "RacialLeader", "movementId", "MovementType", "AIName", "RegenHealth", "ScriptName", "skinloot", "pickpocketloot", "PetSpellDataId"] { c.push(r.col(n)?) }
     let m: Map<u32, Kind> = Map.with_capacity(30000)
     let h = (r.col("difficulty_entry_1")?, r.col("difficulty_entry_2")?, r.col("difficulty_entry_3")?)
     while r.next() {
@@ -542,7 +562,7 @@ priv fn kinds(d: Dir) -> Map<u32, Kind> needs { std.sys.Fs } fails { std.sys.IoE
             variance: r.f32(c[23]), health: r.f32(c[24]), mana: r.f32(c[25]), armor: r.f32(c[26]), xp: r.f32(c[27]), loot: r.u32(c[28]), skin: r.u32(c[39])
             min_gold: r.u32(c[29]), max_gold: r.u32(c[30]), credit: (r.u32(c[31]), r.u32(c[32])), racial_leader: r.u32(c[33]) != 0
             movement_id: r.u32(c[34]), movement: r.u32(c[35]), models: [], bytes1: 0, bytes2: 1, emote: 0, mount: 0, harder: [r.u32(h.0), r.u32(h.1), r.u32(h.2)]
-            ai: r.text(c[36]), heals: r.u32(c[37]) != 0
+            ai: r.text(c[36]), heals: r.u32(c[37]) != 0, pocket: r.u32(c[40]), pet_spells: r.u32(c[41])
         })
     }
     let v = d.rows("creature_template_model")?

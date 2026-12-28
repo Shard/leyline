@@ -1,0 +1,108 @@
+/// Summoned units: totems, a companion that fights and comes back, and traps.
+namespace game
+
+/// The same level plain, with kinds that can be summoned or tamed.
+priv fn menagerie(rows: Vec<(u32, Vec<(u64, u32)>)>, move known: Vec<u32>) -> content.Content fails { std.sys.IoError, content.BadContent } {
+    let c = arena(rows, move known)?
+    let post = content.Kind.plain(8, 1); post.kind = 11; c.kinds.insert(8, post)
+    let wolf = content.Kind.plain(9, 2); wolf.type_flags = 1; wolf.family = 1; c.kinds.insert(9, wolf)
+    c.put_spawn(2, 9, content.Place { map: 0, x: -3.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+    c.kits.summonings.insert(63, content.Summoning { control: 1, sort: 4, slot: 2 })
+    c.kits.casts.insert(8, [601])
+    c.kits.pet_levels.insert(1 << 8 | 1, content.PetLevel { health: 60, mana: 0, armor: 20, min: 0, max: 0, stats: [40, 20, 20, 20, 20] })
+    c
+}
+
+test "a totem helps its owner's party, gives way to the next in its place, and falls in time" {
+    provide { nav.Ways.None } {
+        let c = menagerie([
+            (600, [(28, 1), (40, 2), (71, 28), (80, 4), (74, 1), (86, 1), (110, 8), (113, 63)])
+            (601, [(4, 0x40), (28, 1), (40, 3), (71, 65), (92, 2), (95, 22), (110, 1), (80, 29), (74, 1), (86, 1)])
+        ], [600])?
+        let w = begun(c)
+        let before = w.players[0].stats.armor
+        assert w.does(c, 600, false)
+        let .Some(k) = w.totem(0, 2) else { assert false; return }
+        assert w.creatures[k].max_health == 5 && w.creatures[k].master() == w.players[0].guid
+        w.pass(c, 1000)
+        assert w.players[0].stats.armor == before + 30
+        // Nobody fights for its sake, and it doesn't wander off.
+        let was = w.creatures[k].guid
+        w.pass(c, 1500)
+        assert w.does(c, 600, false)
+        assert w.kept.len() == 1 && w.who(was).is_none()
+        w.pass(c, 7000)
+        assert w.kept.is_empty() && w.totem(0, 2).is_none()
+        w.pass(c, 1000)
+        assert w.players[0].stats.armor == before
+        // Its place in the list serves again.
+        let n = w.creatures.len()
+        assert w.does(c, 600, false)
+        assert w.creatures.len() == n
+    }
+}
+
+test "a tamed beast fights for its owner, who gets the credit, and is there on return" {
+    provide { nav.Ways.None } {
+        let c = menagerie([], [])?
+        let w = begun(c)
+        w.players[0].c.class = 3
+        let wild = w.creatures.find_index({ x => x.kind == 9 }) ?? 99
+        let other = w.creatures.find_index({ x => x.kind == 7 }) ?? 99
+        w.tame(0, .Beast(wild), c)
+        assert w.creatures[wild].mode == .Gone
+        let .Some(k) = w.pet(0) else { assert false; return }
+        assert w.creatures[k].keep.tamed && w.players[0].c.pets.len() == 1 && times_sent(w, 0x179) > 0
+        // Another can't be had as long as this one lives.
+        assert w.untamable(0, .Some(.Beast(other)), c) == .Some(3)
+        let foe = w.creatures[other].guid
+        w.creatures[other].health = 3; w.creatures[other].max_health = 3
+        let had = w.players[0].c.xp
+        let order = std.bytes.Bytes.new()
+        order.push_u64_le(w.creatures[k].guid); order.push_u32_le(0x0700_0002); order.push_u64_le(foe)
+        w.receive(c, 1, 0x175, order.into_vec())
+        w.pass(c, 12000)
+        assert w.creatures[other].health == 0 && w.players[0].c.xp > had
+        // It comes back to heel.
+        w.players[0].move_.x = 12.0
+        w.pass(c, 6000)
+        assert ground.apart(w.creatures[k].at(), w.players[0].at()) < 5.0
+        // On another map it is there once its owner is, in a place that is free again.
+        let places = w.creatures.len()
+        w.move_to(0, content.Place { map: 1, x: 5.0, y: 5.0, z: 0.0, o: 0.0 }, c)
+        assert w.pet(0).is_none() && w.players[0].c.pets[0].out
+        w.pass(c, 100)
+        assert w.pet(0).is_none()
+        w.receive(c, 1, 0xDC, [])
+        assert w.pet(0) is .Some(n) && w.creatures[n].home.map == 1 && w.kept.len() == 1 && w.creatures.len() == places
+        // It leaves when its owner dies, and stays away until it is called.
+        // The tables made here know a warrior's numbers only.
+        w.players[0].c.class = 1
+        w.hurt_player(0, 9999)
+        w.pass(c, 100)
+        w.pet_returns(0, c)
+        assert w.pet(0).is_none() && w.players[0].c.pets.len() == 1
+    }
+}
+
+test "a foe turns on the pet that hurts it, and may kill it" {
+    provide { nav.Ways.None } {
+        let c = menagerie([], [])?
+        let w = begun(c)
+        w.players[0].c.class = 3
+        let wild = w.creatures.find_index({ x => x.kind == 9 }) ?? 99
+        let other = w.creatures.find_index({ x => x.kind == 7 }) ?? 99
+        w.tame(0, .Beast(wild), c)
+        let .Some(k) = w.pet(0) else { assert false; return }
+        w.creatures[k].health = 1
+        w.creatures[other].min = 50.0; w.creatures[other].max = 60.0
+        w.hurt_by(other, .Beast(k), 5, 5.0, c)
+        assert w.creatures[other].health == 4995
+        w.pass(c, 20000)
+        assert w.players[0].c.pets[0].health == 0 && w.players[0].fields[U_HEALTH] > 0
+        // Dead, it can only be revived.
+        assert !w.call_pet(0, 0, c)
+        w.revive_pet(0, 15, c)
+        assert w.pet(0) is .Some(_) && w.players[0].c.pets.len() == 1
+    }
+}

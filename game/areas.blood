@@ -1,0 +1,182 @@
+/// Ground that burns, freezes or rains for a while, and auras that reach those around their bearer.
+///
+/// Ported from AzerothCore's `DynamicObject.cpp`, `Spell::EffectPersistentAA` and the area parts of
+/// `SpellAuras.cpp` (GPL-2.0-or-later). Not ported: ground that moves with someone, far sight, and one
+/// beat for all in the same ground: here each counts from when they stepped in.
+namespace game
+
+/// A patch of ground with a spell on it.
+pub struct Area {
+    pub id: u32
+    pub spell: u32
+    pub caster: u64
+    /// Which of the spell's effects are for those who stand in it, a bit each.
+    pub effects: u32
+    pub map: u32
+    pub at: engine.Vec3
+    pub radius: f32
+    pub began_ms: u64
+    pub ends_ms: u64
+    pub inside: Vec<u64>
+}
+priv const AREA_ID: u64 = 0xF100_0000_0000_0000
+priv const TYPE_AREA: u8 = 6
+priv const A_CASTER: u64 = 6
+priv const A_BYTES: u64 = 8
+priv const A_SPELL: u64 = 9
+priv const A_RADIUS: u64 = 10
+priv const A_TIME: u64 = 11
+priv const A_END: u64 = 12
+priv const A_FLAGS: u16 = 0x150
+/// How often it is seen who came and who left.
+priv const AREA_BEAT_MS: u64 = 500
+
+/// The effects of a spell that stay on the ground, a bit each.
+pub fn ground_effects(sp: content.Spell) -> u32 { let m = 0u32; for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_PERSISTENT_AREA_AURA { m |= 1u32 << n.to_u32() } }; m }
+/// Those that reach the ones around, a bit each.
+priv fn spread_effects(sp: content.Spell) -> u32 { let m = 0u32; for n in 0..3u64 { if sp.effects[n].is_area_aura() { m |= 1u32 << n.to_u32() } }; m }
+
+/// Lays a spell on the ground.
+pub fn World.lay_area(mut w: World, u: Who, sp: content.Spell, map: u32, at: engine.Vec3, data: content.Content) {
+    let effects = ground_effects(sp)
+    if effects == 0 { return }
+    let me = w.actor(u, data)
+    let ca = w.auras_of(u)
+    let ms = lasting(sp, me, ca, Auras.new(), effects)
+    if ms <= 0 { return }
+    let wide = 0.0f32
+    for n in 0..3u64 { if effects >> n.to_u32() & 1 != 0 { wide = std.num.max(wide, radius(sp, sp.effects[n], me.level, ca)) } }
+    w.next_area = (w.next_area + 1) & 0xFF_FFFF
+    w.areas.push(Area { id: w.next_area, spell: sp.id, caster: me.guid, effects: effects, map: map, at: at, radius: wide, began_ms: w.now_ms, ends_ms: w.now_ms + ms.to_u64(), inside: [] })
+    w.area_ms = w.now_ms
+}
+
+/// Takes what a caster laid from the ground again.
+pub fn World.unlay(mut w: World, caster: u64, spell: u32, data: content.Content) {
+    let now = w.now_ms
+    for a in mut w.areas { if a.caster == caster && a.spell == spell { a.ends_ms = now } }
+    if w.areas.len() > 0 { w.area_ms = now; w.tend_areas(data) }
+}
+
+/// Where the ground that a unit rains on now lies.
+pub fn World.rained_on(w: World, u: Who, spell: u32) -> Option<Spot> {
+    let me = w.guid_of(u)
+    for a in w.areas { if a.caster == me && a.ends_ms > w.now_ms && a.spell == spell { return .Some(Spot { ship: 0, at: a.at }) } }
+    .None
+}
+
+/// Who stepped into the areas or out of them, and whom auras reach.
+pub fn World.tend_areas(mut w: World, data: content.Content) {
+    if w.now_ms < w.area_ms { return }
+    w.area_ms = w.now_ms + AREA_BEAT_MS
+    let n = 0u64
+    while n < w.areas.len() {
+        let a = w.areas[n].clone()
+        let over = a.ends_ms <= w.now_ms || w.who(a.caster).is_none()
+        let now: Vec<u64> = []
+        if !over && data.spells.get(a.spell) is .Some(sp) && w.who(a.caster) is .Some(u) {
+            for t in w.nearby(a.map, a.at, a.radius + 5.0) {
+                if !w.lives(t) || !w.feelings(u, t, data).0 { continue }
+                let x = w.actor(t, data)
+                if ground.apart(x.at, a.at) > a.radius + if t is .Beast(_) { x.reach } else { 0.0 } { continue }
+                now.push(x.guid)
+                if a.inside.contains(x.guid) { continue }
+                let me = w.actor(u, data)
+                let p = aura_plan(data.spells, sp, a.effects, me, w.auras_of(u), x, w.auras_of(t), true, 0, mut w.rng)
+                p.max_ms = (a.ends_ms - w.now_ms).to_i32()
+                if p.effects != 0 { w.put_aura(t, sp, p, data) }
+                if u is .One(i) && t is .Beast(k) { w.hurt_creature(k, i, 0, data) }
+            }
+        }
+        for g in a.inside { if !now.contains(g) && !over { w.lift_from(g, a.spell, a.caster, data) } }
+        if over {
+            // What a channel rains ends with it; the last beat of the rest falls by itself.
+            for g in a.inside { if a.ends_ms > w.now_ms || a.ends_ms < a.began_ms + 1 || w.who(a.caster).is_none() { w.lift_from(g, a.spell, a.caster, data) } }
+            let _ = try w.areas.remove(n)
+        } else { w.areas[n].inside = move now; n += 1 }
+    }
+    w.reach_out(data)
+}
+
+priv fn World.lift_from(mut w: World, guid: u64, spell: u32, caster: u64, data: content.Content) {
+    let .Some(t) = w.who(guid) else { return }
+    if w.auras_of(t).find(spell, caster).is_none() { return }
+    let b = w.lift_auras(t)
+    let gone = b.take_spell(spell, caster)
+    w.put_auras(t, b)
+    w.lost_auras(t, gone, data)
+}
+
+/// Whose side a unit is on: itself, whoever drives it, or whom it belongs to.
+pub fn World.master_of(w: World, u: Who) -> Who { if u is .Beast(k) && w.creatures[k].driver != 0 && w.player(w.creatures[k].driver) is .Some(i) { .One(i) } else if u is .Beast(k) && w.creatures[k].keep.sort != 0 && w.player(w.creatures[k].stay.by) is .Some(i) { .One(i) } else { u } }
+
+/// Auras that reach the party: whoever came near gets them, whoever went away loses them.
+priv fn World.reach_out(mut w: World, data: content.Content) {
+    let from: Vec<Who> = [.One(i) for i in 0..w.players.len() if !w.players[i].away]
+    for k in w.kept { from.push(.Beast(k.to_u64())) }
+    let want: Vec<(u64, u64, u32)> = []
+    for u in from {
+        let list: Vec<(u32, i32, u64)> = []
+        let me = w.guid_of(u)
+        let all = w.auras_of(u).list
+        for x in all { if x.caster == me && x.spell != 0 && data.spells.get(x.spell) is .Some(sp) && spread_effects(sp) != 0 { list.push((x.spell, x.max_ms, x.ends_ms)) } }
+        if list.is_empty() || !w.lives(u) { continue }
+        let lead = w.master_of(u)
+        let here = w.place_of(u)
+        for l in list {
+            let .Some(sp) = data.spells.get(l.0) else { continue }
+            let mine = w.actor(u, data)
+            let ca = w.auras_of(u)
+            let wide = 0.0f32
+            for n in 0..3u64 { if sp.effects[n].is_area_aura() { wide = std.num.max(wide, radius(sp, sp.effects[n], mine.level, ca)) } }
+            for t in w.nearby(here.0, here.1, wide) {
+                if t == u || !w.lives(t) { continue }
+                let whose = w.master_of(t)
+                let f = w.feelings(u, t, data)
+                let far = ground.apart(w.place_of(t).1, here.1)
+                let bits = 0u32
+                for n in 0..3u64 {
+                    let e = sp.effects[n]
+                    if !e.is_area_aura() || far > radius(sp, e, mine.level, ca) { continue }
+                    let yes = match e.kind {
+                        content.EFFECT_APPLY_AREA_AURA_FRIEND => f.1, content.EFFECT_APPLY_AREA_AURA_ENEMY => f.0
+                        content.EFFECT_APPLY_AREA_AURA_OWNER => t == lead, content.EFFECT_APPLY_AREA_AURA_PET => t is .Beast(_) && whose == lead
+                        _ => whose == lead || w.together(whose, lead)
+                    }
+                    if yes { bits |= 1u32 << n.to_u32() }
+                }
+                if bits == 0 { continue }
+                let to = w.guid_of(t)
+                want.push((me, to, sp.id))
+                if w.auras_of(t).find(sp.id, me).is_some() { continue }
+                let x = w.actor(t, data)
+                let p = aura_plan(data.spells, sp, bits, mine, ca, x, w.auras_of(t), f.0, 0, mut w.rng)
+                if p.effects == 0 || w.auras_of(t).list.any({ y => y.caster != me && y.first == sp.first && y.spell != 0 && (y.caster == to || y.parts[0].amount.to_i64().abs() >= p.amounts[0].to_i64().abs()) }) { continue }
+                p.max_ms = if l.1 < 0 { -1 } else { (std.num.max(l.2, w.now_ms + 1) - w.now_ms).to_i32() }
+                w.put_aura(t, sp, p, data)
+            }
+        }
+    }
+    let had = std.mem.replace(mut w.reached, want.clone())
+    for h in had { if !want.contains(h) { w.lift_from(h.1, h.2, h.0, data) } }
+}
+
+/// The areas in view, for `World.look`.
+pub fn World.look_at_areas(w: World, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates) {
+    for a in w.areas {
+        if a.map != map || !near(x, y, a.at.x, a.at.y, SIGHT) || a.ends_ms <= w.now_ms { continue }
+        let guid = AREA_ID | a.id.to_u64()
+        let _ = now.insert(guid)
+        if seen.contains(guid) { continue }
+        let f: Vec<u32> = Vec.filled(A_END, 0)
+        f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32(); f[O_GUID + 1] = (guid >> 32).to_u32()
+        f[O_TYPE] = 0x41; f[O_ENTRY] = a.spell; f[O_SCALE_X] = (1.0f32).to_bits()
+        f[A_CASTER] = (a.caster & 0xFFFF_FFFF).to_u32(); f[A_CASTER + 1] = (a.caster >> 32).to_u32()
+        f[A_BYTES] = 1; f[A_SPELL] = a.spell; f[A_RADIUS] = a.radius.to_bits(); f[A_TIME] = (a.began_ms & 0xFFFF_FFFF).to_u32()
+        let m = std.bytes.Bytes.new()
+        m.push_byte(0)
+        for v in [a.at.x, a.at.y, a.at.z, a.at.x, a.at.y, a.at.z, 0.0, 0.0] { m.push_u32_le(v.to_bits()) }
+        m.push_u32_le(a.id)
+        u.create_still(guid, TYPE_AREA, A_FLAGS, m, f)
+    }
+}

@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, held
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, held, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -301,7 +301,7 @@ async function held() {
   let now = before.nowMs as number;
   check("the clock is held", before.held === true);
   const ends: any[] = [];
-  c.events.on("WB_MOVE_RESULT", (e: any) => { ends.push(e.data); });
+  c.events.on("WB_MOVE_RESULT", (e: any) => { ends.push({ ...e.data, ts: e.ts }); });
   const m = await act({ action: "move_to", x: -8913.2, y: -137.6, z: 80.9 });
   check("the first walk is planned at once", m.pathLength > 30, m);
   await Bun.sleep(300);
@@ -311,7 +311,20 @@ async function held() {
   r = await step(60_000, true);
   check("and stops for an event", r.reason === "event" && r.nowMs < before.nowMs + 62_000, r);
   while (ends.length === 0 && now < before.nowMs + 60_000) await step(500);
-  check("the walk took the time it takes", ends[0]?.status === "arrived" && Math.abs(now - before.nowMs - m.etaMs) < 700, { ms: now - before.nowMs, etaMs: m.etaMs });
+  check("the walk took the time it takes", ends[0]?.status === "arrived" && Math.abs(ends[0].ts - before.nowMs - m.etaMs) < 200, { ms: ends[0]?.ts - before.nowMs, etaMs: m.etaMs });
+  // What is done and time asked for may reach the server in one moment, when it was busy with something else.
+  let lost = 0, purse = c.state.money?.value ?? 0;
+  for (let i = 0; i < 40; i++) {
+    const busy = step(3000);
+    await new Promise((f) => setImmediate(f));
+    const both = Promise.all([act({ action: "say", text: ".money 1", type: "say" }), post("/advance", { token: c.tag, untilMs: 0 })]);
+    await busy; await both;
+    const told = heard(c, "SMSG_UPDATE_OBJECT", (d) => d.objects.some((o: any) => o.fields?.money !== undefined), 1);
+    await step(100);
+    await Bun.sleep(20); await told;
+    if (c.state.money?.value !== ++purse) { lost++; purse = c.state.money?.value ?? 0; }
+  }
+  check("nothing told is lost when both come at once", lost === 0, { lost, of: 40 });
   await c.say(".go -9465 62 56");
   const n = await act({ action: "move_to", x: -9440, y: 60, z: 56 });
   check("and so is one after going elsewhere", n.pathLength > 20, n);
@@ -320,12 +333,9 @@ async function held() {
   await c.logout();
 }
 
-/** Ways of moving, and why one can't. */
-async function ways() {
-  const c = await made("walker", 1, 1, 30);
-  const here = () => c.state.self.position.value;
-  const start = here();
-  const raw = async (body: object) => {
+/** Walks as the door itself takes them, each to its own verdict. */
+const walker = (c: any) => {
+  return async (body: object) => {
     const ends: any[] = [];
     const off = c.events.on("WB_MOVE_RESULT", (e: any) => { ends.push(e.data); });
     const ack = await post("/action", { token: c.tag, action: "move_to", ...body });
@@ -333,6 +343,14 @@ async function ways() {
     off?.();
     return { ack: ack.body, end: ends.find((e) => e.moveId === ack.body.moveId) ?? { status: "never" } };
   };
+};
+
+/** Ways of moving, and why one can't. */
+async function ways() {
+  const c = await made("walker", 1, 1, 30);
+  const here = () => c.state.self.position.value;
+  const start = here();
+  const raw = walker(c);
   const far = await raw({ x: start.x + 400, y: start.y, z: start.z });
   check("too far", far.end.status === "too_far" && far.ack.moveId === far.end.moveId, far.end.status);
   const wall = await raw({ x: -8965, y: -300, z: 200 });
@@ -347,8 +365,9 @@ async function ways() {
   await c.stop();
   check("stops", (await stopped)?.status === "stopped");
   const wolf = await c.waitForNearby((o: any) => o.name?.value?.includes?.("Wolf") || o.entry?.value === 299, { timeout: 8000 }).then(() => c.state.closest(alive(299)));
-  const after = await c.moveTo(wolf, { timeout: 60_000 });
-  const now = c.state.units().find((u: any) => u.guid === wolf.guid);
+  // A walk goes to where the other was; one that walks on is walked after.
+  let after: any, now: any;
+  for (let i = 0; i < 5 && !(now?.distance < 8); i++) { after = await c.moveTo(wolf, { timeout: 60_000 }); now = c.state.units().find((u: any) => u.guid === wolf.guid); }
   check("comes up to one that wanders", after.ok && now?.distance < 8, { status: after.status, yards: now?.distance });
   // Crystal Lake, south of Goldshire: out to its middle, down, and across.
   await c.order(".go -9381.4 -447.6 64", 1500);
@@ -413,7 +432,7 @@ async function pace(seconds: number) {
       const way = await c.moveTo(k, { timeout: 60_000 }); if (way.ok) walked++;
       fights++;
       const f = await c.killTarget(k).catch((e: any) => ({ ok: false, status: String(e) }));
-      if (!f.ok) { lost[f.status] = (lost[f.status] ?? 0) + 1; if (process.env.WHY) console.log(now, c.state.self.position.value, c.events.buffered?.length, way.status, way.ok, JSON.stringify(f).slice(0, 400)); await Bun.sleep(500); continue; }
+      if (!f.ok) { lost[f.status] = (lost[f.status] ?? 0) + 1; if (process.env.WHY) console.log(JSON.stringify(point(c.state.self.position.value)), "to", JSON.stringify(point(c.state.units().find((u: any) => u.guid === k.guid) ?? k)), way.status, JSON.stringify(way.reachedPos ?? way.hint ?? ""), way.ok, JSON.stringify(f).slice(0, 400)); await Bun.sleep(500); continue; }
       kills++;
       const l = await c.lootCorpse(k).catch(() => ({}));
       copper += l.gold ?? 0;
@@ -454,20 +473,65 @@ async function pace(seconds: number) {
   process.exit(0);
 }
 
+/** What stands in the way: shut doors, faces too steep to climb, and points nobody can stand on. */
+async function obstacles() {
+  const c = await made("blocked", 1, 1, 60);
+  const raw = walker(c);
+  const at = (p: number[]) => ({ x: p[0], y: p[1], z: p[2] });
+  const near = await raw(at([-8897, 90, 90]));
+  check("a point nobody can stand on names the nearest where one can", near.end.status === "target_off_mesh" && near.end.nearest, near.end);
+  if (near.end.nearest) { const there = await raw(near.end.nearest); check("which can be walked to", there.end.status === "arrived", there.end.status); }
+  // The Deadmines' first door, which the creature before it opens when it dies.
+  await c.order(".go -11208 1672 24.7", 2000);
+  await raw(at([-11208.5, 1685.3, 25.7])); await Bun.sleep(1500);
+  await c.order(".go -190.4 -446.8 54.6 36", 1500);
+  const shut = await raw(at([-189.7, -470, 54.2]));
+  check("a shut door ends the way short of it", shut.end.status === "path_incomplete" && shut.end.door?.entry === 13965 && Math.abs(shut.end.reachedPos.y + 455.4) < 1.5, shut.end);
+  const said = await c.moveTo(at([-189.7, -470, 54.2])).catch((e: any) => ({ hint: String(e) }));
+  check("and the SDK says so", /door/.test(said.hint ?? ""), said.hint);
+  await c.logout();
+}
+
+/** What the holder of the secret sets for those who hold only a lease: accounts, how often, how many lines. */
+async function limits() {
+  const t = token("limits");
+  check("an account that isn't listed is refused", (await post("/lease", { token: t, account: "NOBODY" })).body.error === "account_not_permitted");
+  const lease = (await post("/lease", { token: t, account: "LISTED" })).body.secret;
+  const all = await Promise.all(Array.from({ length: 12 }, () => post("/action", { token: t, action: "stop" }, "POST", lease)));
+  const over = all.filter((r) => r.body.error === "rate_limited" && r.status === 429).length;
+  check("a lease that asks too often is told so", over >= 6 && over <= 8, { over, of: 12 });
+  check("the holder of the secret isn't", (await Promise.all(Array.from({ length: 12 }, () => post("/action", { token: t, action: "stop" })))).every((r) => r.status !== 429));
+  await Bun.sleep(1100);
+  check("and a second later it may again", (await post("/action", { token: t, action: "stop" }, "POST", lease)).status !== 429);
+  const { connect: dial } = await import("node:net");
+  const lines = await Promise.all(Array.from({ length: 30 }, () => new Promise<any>((f) => { const x: any = dial(38062, "127.0.0.1", () => setTimeout(() => f(x), 300)); x.on("close", () => { x.gone ??= performance.now(); }); x.on("error", () => {}); })));
+  const began = performance.now();
+  const kept = lines.filter((x) => !x.gone);
+  check("half the lines at most are strangers'", kept.length > 0 && kept.length <= 20, { kept: kept.length, of: 30 });
+  await Bun.sleep(10_300);
+  check("who have ten seconds to say who they are", kept.every((x) => x.gone), kept.map((x) => Math.round(x.gone - began)));
+  check("and the door still answers", (await health()).ok);
+}
+
 const what = process.argv[2] ?? "all";
 if (what === "down") await down();
 else if (what === "up") {
   await up(process.argv[3] === "held");
   console.log(`WRATHBENCH_MODULE_URL=${BASE} WRATHBENCH_MODULE_SECRET=${SECRET}`);
 } else if (what === "pace") {
-  await up(true);
+  await up(true, { LEYLINE_SAVE: "none" });
   await pace(Number(process.argv[3] ?? 30));
 } else {
-  await up(false);
+  await up(false, { LEYLINE_SAVE: "none" });
   // Side by side, each on an account of its own.
-  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish];
+  // Each run begins with nobody: an account holds ten characters.
+  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
-  if (what === "all" || process.argv.includes("held")) { await up(true); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
+  if (what === "all" || process.argv.includes("held")) { await up(true, { LEYLINE_SAVE: "none" }); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
+  if (what === "all" || process.argv.includes("limits")) {
+    await up(true, { LEYLINE_SAVE: "none", LEYLINE_MODULE_ACCOUNTS: "listed, Other", LEYLINE_MODULE_RATE: "5", LEYLINE_MODULE_BURST: "5", LEYLINE_MODULE_LINES: "40" });
+    try { await limits(); } catch (e) { failed++; console.log("FAIL limits", e); }
+  }
   if (process.env.KEEP !== "1") await down();
   console.log(failed === 0 ? "all passed" : `${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
