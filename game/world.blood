@@ -59,6 +59,8 @@ pub struct World {
     pub listened: bool
     /// How much of its worth in experience a kill gives.
     pub xp_rate: f32
+    pub quest_rate: f32
+    pub scarce: Vec<Scarce>
     pub out: Vec<Out>
     /// Messages this world doesn't answer yet, by number, and how often each came.
     pub unanswered: Map<u16, u64>
@@ -71,7 +73,7 @@ pub struct World {
 pub fn World.new(seed: u64, epoch_s: u64, motd: str) -> World {
     World {
         now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), zone_s: 0, commands: false, rng: engine.Rng.new(seed), sessions: [], players: [], creatures: [], by_guid: Map.new(), grid: Map.new()
-        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, news: [], listened: false, xp_rate: 1.0, out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
+        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, news: [], listened: false, xp_rate: 1.0, quest_rate: 1.0, scarce: [], out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
     }
 }
 
@@ -151,6 +153,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
     }
     let .Some(i) = w.player_of(sid) else { return }
     if is_movement(op) { w.moved(i, op, mut r)?; return }
+    if w.handle_talk(i, op, mut r, data)? { return }
     match op {
         CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
         CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
@@ -427,10 +430,10 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     let p = wire.Packet.new(SMSG_CONTACT_LIST)
     p.u32(7); p.u32(0)
     w.send(sid, p)
-    // Home, until innkeepers can change it, is where a character of this kind begins.
     if data.starts.get_view(content.pair(q.c.race, q.c.class)) is .Some(st) {
+        let h = q.c.home_of(data)
         let p = wire.Packet.new(SMSG_BINDPOINTUPDATE)
-        p.f32(st.place.x); p.f32(st.place.y); p.f32(st.place.z); p.u32(st.place.map); p.u32(st.zone)
+        p.f32(h.0.x); p.f32(h.0.y); p.f32(h.0.z); p.u32(h.0.map); p.u32(h.1)
         w.send(sid, p)
         let t = wire.Packet.new(SMSG_TALENTS_INFO)
         t.u8(0); t.u32(0); t.u8(1); t.u8(0); t.u8(0); t.u8(6); t.zeros(12)
@@ -439,8 +442,8 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
         d.zeros(8)
         w.send(sid, d)
         let l = wire.Packet.new(SMSG_INITIAL_SPELLS)
-        l.u8(0); l.u16(st.spells.len().to_u16())
-        for sp in st.spells { l.u32(sp); l.u16(0) }
+        l.u8(0); l.u16(q.c.spells.len().to_u16())
+        for sp in q.c.spells { l.u32(sp); l.u16(0) }
         l.u16(0)
         w.send(sid, l)
     }
@@ -481,23 +484,29 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     w.send(sid, p)
     w.report("login", guid, [.Text(q.c.name.clone()), .Num(q.c.level.to_f64())])
     w.players.push(q)
+    let i = w.players.len() - 1
+    w.show_professions(i, data)
+    w.count_quests(i, data)
+    w.players[i].givers_stale = true
 }
 
 priv fn reputations(c: Character, data: content.Content) -> wire.Packet {
     let flags: Vec<u8> = Vec.filled(128, 0)
+    let earned: Vec<u32> = Vec.filled(128, 0)
     let race = 1u32 << (c.race - 1)
     let class = 1u32 << (c.class - 1)
     for f in data.reputations {
         for i in 0..4u64 {
             if (f.races[i] & race != 0 || f.races[i] == 0 && f.classes[i] != 0) && (f.classes[i] & class != 0 || f.classes[i] == 0) {
-                flags[f.list.to_u64()] = (f.flags[i] & 255).to_u8()
+                flags[f.list.to_u64()] = (f.flags[i] & 255).to_u8() | if c.earned(f.faction) != 0 { 1 } else { 0 }
+                earned[f.list.to_u64()] = unsigned(c.earned(f.faction))
                 break
             }
         }
     }
     let p = wire.Packet.new(SMSG_INITIALIZE_FACTIONS)
     p.u32(128)
-    for f in flags { p.u8(f); p.u32(0) }
+    for n in 0..128u64 { p.u8(flags[n]); p.u32(earned[n]) }
     p
 }
 
@@ -569,7 +578,7 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) needs { nav.Ways 
     for q in w.players {
         if q.guid != me && q.c.map == map && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, SIGHT) { let _ = now.insert(q.guid); if !w.players[i].seen.contains(q.guid) { new.push(q.guid) } }
     }
-    w.look_at_things(data, map, x, y, w.players[i].seen, mut now, mut u)
+    w.look_at_things(i, data, map, x, y, w.players[i].seen, mut now, mut u)
     w.look_at_corpses(map, x, y, w.players[i].seen, mut now, mut u, data)
     let lost: Vec<u64> = []
     for g in w.players[i].seen.items_view() { if !now.contains(g) { lost.push(g) } }
@@ -711,6 +720,7 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
             w.look(data, i)
         }
         w.live_player(i, data)
+        if w.players[i].givers_stale { w.players[i].givers_stale = false; w.show_givers(i, data) }
     }
     w.live(data)
     w.tend_things(data)
