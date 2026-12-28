@@ -2,8 +2,8 @@
 ///
 /// The rules themselves are in `spell.blood` and its neighbours and only say what happens; here it
 /// happens. Ported from AzerothCore's `Spell.cpp`, `SpellAuras.cpp`, `SpellHandler.cpp` and
-/// `Unit.cpp` (GPL-2.0-or-later). Not ported: areas that keep burning, companions and totems,
-/// spells on corpses, dispelling's own effects, and auras that outlast a visit.
+/// `Unit.cpp` (GPL-2.0-or-later). Not ported: rituals, soulstones, far sight, controlling someone else,
+/// and most dummy effects beyond level 20.
 namespace game
 
 priv const CMSG_CANCEL_AUTO_REPEAT: u16 = 0x26D
@@ -34,6 +34,7 @@ priv const HELPS: u32 = 0x10C
 priv const STUNNED: u32 = 0x4_0000
 /// Among what an event is: a spell that something else set off.
 pub const SET_OFF: u32 = 0x8000_0000
+priv const FROM_HIDING: u32 = 32 + 5
 priv const NOT_A_PROC: u32 = 105
 priv const PROCS_FROM_PROCS: u32 = 122
 priv const FLEEING: u32 = 0x80_0000
@@ -133,8 +134,9 @@ pub fn World.actor(w: World, u: Who, data: content.Content) -> Actor {
             let c = w.creatures[k]
             let a = Actor.plain(c.guid, c.level)
             a.alive = c.mode != .Dead && c.mode != .Gone; a.moving = c.path.is_some(); a.fighting = c.mode == .Fight; a.casting = c.magic.cast.is_some()
-            a.at = c.at(); a.facing = c.o; a.reach = c.reach * c.size; a.health = c.health; a.max_health = c.max_health; a.base_health = c.max_health; a.base_mana = c.max_mana
-            a.power[0] = c.mana; a.max_power[0] = c.max_mana
+            a.spell_power = c.keep.spell_power; a.at = c.at(); a.facing = c.o; a.reach = c.reach * c.size; a.health = c.health; a.max_health = c.max_health; a.base_health = c.max_health; a.base_mana = c.max_mana
+            a.uses = c.uses; a.power[c.uses.to_u64()] = c.mana; a.max_power[c.uses.to_u64()] = c.max_mana
+            if c.keep.tamed { a.power[4] = c.keep.mood; a.max_power[4] = 1_050_000 }
             let .Some(kind) = data.kinds.get_view(c.kind) else { return a }
             a.class = kind.unit_class
             a.kind = if kind.kind == 0 { 0 } else { 1u32 << (kind.kind - 1) }
@@ -152,6 +154,10 @@ priv fn evens(kind: Option<(u8, u8)>) -> f32 { if kind is .Some(x) && x.0 == 2 {
 /// Whether one would harm the other, and whether they are friends.
 pub fn World.feelings(w: World, a: Who, b: Who, data: content.Content) -> (bool, bool) {
     if a == b { return (false, true) }
+    // Those who belong to someone feel as they do.
+    let x = w.master_of(a)
+    let y = w.master_of(b)
+    if x != a || y != b { return if x == y { (false, true) } else { w.feelings(x, y, data) } }
     match a {
         .One(i) => match b {
             // Players don't fight each other yet.
@@ -195,6 +201,7 @@ pub fn World.nearby(w: World, map: u32, at: engine.Vec3, reach: f32) -> Vec<Who>
 
 pub fn World.fails(mut w: World, u: Who, sp: content.Spell, c: Cast, why: u8, missing: u32) {
     if u is .One(i) && !c.triggered { let sid = w.players[i].sid; w.send(sid, cast_failed(sp, c.count, why, missing)) }
+    if u is .Beast(k) && !c.triggered { w.pet_fails(k, sp, why) }
 }
 
 /// What the world knows about one attempt.
@@ -262,7 +269,8 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
         let guid = note.caster
         w.around(guid, spell_start(sp, note, ms, c.targets), true)
         match u { .One(i) => w.players[i].magic.waits.start_global(sp, ca, w.now_ms), .Beast(k) => w.creatures[k].magic.waits.start_global(sp, ca, w.now_ms) }
-        w.wear(u, content.AURA_INTERRUPT_CAST, sp.id, data)
+        // Some may be done from hiding.
+        if !sp.has(FROM_HIDING) { w.wear(u, content.AURA_INTERRUPT_CAST, sp.id, data) }
     }
     if sp.is_next_swing() && u is .One(i) { w.players[i].magic.next = .Some(move c); return true }
     if ms == 0 { w.finish_cast(u, move c, data); return true }
@@ -305,7 +313,8 @@ priv fn World.end_channel(mut w: World, u: Who, c: Cast, sp: content.Spell, data
     w.show_channel(u, 0, 0)
     w.unlay(guid, c.spell, data)
     // What it held on its targets goes with it.
-    for v in [w.who(c.targets.thing), Option.Some(u)] {
+    let side: Option<Who> = if u is .One(i) && w.pet(i) is .Some(k) { .Some(.Beast(k)) } else { .None }
+    for v in [w.who(c.targets.thing), Option.Some(u), side] {
         let .Some(t) = v else { continue }
         let a = w.lift_auras(t)
         let gone = a.take { x => x.spell == sp.id && x.caster == guid && x.channeled }
@@ -352,6 +361,9 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     let spot: Option<engine.Vec3> = if c.targets.mask & AT_GROUND != 0 { .Some(c.targets.ground.at) } else { .None }
     let aim: Option<engine.Vec3> = if v.is_some() { .Some(x.at) } else { .None }
     let some: Vec<Who> = if sp.is_area() { w.nearby(here.0, spot ?? here.1, CROWD) } else if v.is_some() && other != u { [other, u] } else { [u] }
+    // One's companion, for what is meant for it.
+    let side: Option<u64> = if u is .One(i) { w.pet(i) } else { .None }
+    if side is .Some(k) { if !some.contains(.Beast(k)) && sp.effects.any({ e => e.target_a == 5 || e.target_b == 5 }) { some.push(.Beast(k)) } }
     if sp.is_area() && spot.is_some() && !some.contains(u) { some.push(u) }
     if sp.is_area() && v.is_some() && !some.contains(other) { some.push(other) }
     let hits: Vec<u64> = []
@@ -364,7 +376,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     for t in some {
         let a = w.actor(t, data)
         let f = w.feelings(u, t, data)
-        let seen = Seen { hostile: f.0, friendly: f.1, party: t == u || w.together(u, t), raid: t == u || w.together(u, t), aimed: v.is_some() && t == other, pet: false }
+        let seen = Seen { hostile: f.0, friendly: f.1, party: t == u || w.together(u, t), raid: t == u || w.together(u, t), aimed: v.is_some() && t == other, pet: side is .Some(k) && t == Who.Beast(k) }
         let effects = landing(sp, me, ca, a, seen, aim, spot) & ~laid
         if effects == 0 { continue }
         if sp.max_targets > 0 && harmed >= sp.max_targets && t != u { continue }
@@ -390,7 +402,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
                 for r in sp.reagents { if r.0 != 0 { let _ = w.players[i].c.take(r.0, r.1); owed = true } }
                 if owed { w.show_things(i, data) }
             }
-            .Beast(k) => if price > 0 && sp.power == POWER_MANA { w.creatures[k].mana -= std.num.min(price, w.creatures[k].mana); let m = w.creatures[k].mana; w.show(k, [(U_POWER1, m)]) }
+            .Beast(k) => if price > 0 && sp.power == w.creatures[k].uses { w.creatures[k].mana -= std.num.min(price, w.creatures[k].mana); let m = w.creatures[k].mana; let at = U_POWER1 + w.creatures[k].uses.to_u64(); w.show(k, [(at, m)]) }
         }
         let swing = me.ranged.swing_ms
         if !sp.cools_after() {
@@ -450,6 +462,9 @@ priv fn World.chain(mut w: World, u: Who, sp: content.Spell, mut hits: Vec<u64>,
 }
 
 pub fn World.together(w: World, a: Who, b: Who) -> bool {
+    let x = w.master_of(a)
+    let y = w.master_of(b)
+    if x != a || y != b { return x == y || w.together(x, y) }
     match a { .One(i) => match b { .One(k) => w.group_of(w.players[i].guid) is .Some(g) && w.group_of(w.players[k].guid) == Option.Some(g), _ => false }, .Beast(k) => match b { .Beast(n) => same_kind(w, k, n), _ => false } }
 }
 priv fn same_kind(w: World, a: u64, b: u64) -> bool { w.creatures[a].kind == w.creatures[b].kind }
@@ -470,7 +485,7 @@ priv fn World.land(mut w: World, f: Flight, data: content.Content) {
     if hostile {
         w.wear(v, BY_SPELL_HIT, sp.id, data)
         // Harm without damage makes an enemy as well.
-        if !harmed && !sp.has(NO_THREAT) && u is .Some(.One(i)) && v is .Beast(k) { w.hurt_creature(k, i, 0, data) }
+        if !harmed && !sp.has(NO_THREAT) && v is .Beast(k) { match u { .Some(.One(i)) => w.hurt_creature(k, i, 0, data), .Some(.Beast(m)) => if w.creatures[m].master != 0 { w.hurt_by(k, m, 0, 0.0, data) }, _ => () } }
     }
     for d in list { w.carry_out(d, f.caster, f.target, sp, f, .None, data) }
     w.follow_links(sp.id, 1, u ?? v, v, data)
@@ -497,7 +512,8 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
         .Leave(plan) => w.put_aura(v, sp, plan, data)
         .Energize(kind, n) => {
             if v is .One(i) { w.players[i].change_power(kind, w.players[i].power_of(kind) + n) }
-            if v is .Beast(k) && kind == POWER_MANA { w.creatures[k].mana = std.num.min(w.creatures[k].mana + n, w.creatures[k].max_mana); let m = w.creatures[k].mana; w.show(k, [(U_POWER1, m)]) }
+            if v is .Beast(k) && kind == 4 { w.cheer(k, n.to_i64()) }
+            if v is .Beast(k) && kind == POWER_MANA && w.creatures[k].uses == POWER_MANA { w.creatures[k].mana = std.num.min(w.creatures[k].mana + n, w.creatures[k].max_mana); let m = w.creatures[k].mana; w.show(k, [(U_POWER1, m)]) }
             w.around(to, if tick is .Some(t) { tick_energize_log(to, t.0, t.1, kind, n) } else { energize_log(to, from, sp.id, kind, n) }, true)
         }
         .Drain(kind, n, share) => {
@@ -528,13 +544,14 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
             }
         }
         .Combo(n) => if u is .Some(.One(i)) { let had = if w.players[i].magic.combo_on == to { w.players[i].magic.combo } else { 0 }; w.set_combo(i, to, std.num.min(had + n, 5)) }
-        .Threat(n) => if u is .Some(.One(i)) && v is .Beast(k) { w.rouse(k, i, n.to_f32(), data) }
-        .Taunt => if u is .Some(.One(i)) && v is .Beast(k) {
+        .Threat(n) => if u is .Some(x) && v is .Beast(k) { let g = w.guid_of(x); w.rouse_by(k, g, n.to_f32(), data) }
+        .Taunt => if u is .Some(x) && v is .Beast(k) {
             let most = 0.0f32
             for x in w.creatures[k].foes { most = std.num.max(most, x.threat) }
             let mine = 0.0f32
             for x in w.creatures[k].foes { if x.guid == from { mine = x.threat } }
-            w.rouse(k, i, std.num.max(most - mine, 0.0), data)
+            let g = w.guid_of(x)
+            w.rouse_by(k, g, std.num.max(most - mine, 0.0), data)
             w.creatures[k].target = from
             w.show_state(k, data)
         }
@@ -544,7 +561,7 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
         .Trigger(spell, value) => if u is .Some(x) { let c = Cast.of(spell, 0, Targets.unit(to)); c.triggered = true; c.value = value; if tick.is_some() && x == v && w.channels_at(x, sp.id) is .Some(g) { c.targets = Targets.unit(g) }; if w.rained_on(x, sp.id) is .Some(s) { c.targets = Targets { mask: AT_GROUND, thing: 0, ground: s, ..Targets.none() } }; if w.depth < 4 { w.depth += 1; let _ = w.begin_cast(x, move c, data); w.depth -= 1 } }
         .Teleport(p) => if v is .One(i) { w.move_to(i, p) }
         .Create(item, n) => if v is .One(i) { let _ = w.give_item(i, item, n, .Made, data) }
-        .Summon(_, _) => ()
+        .Summon(what, _) => if u is .Some(x) && v == x { for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_SUMMON && sp.effects[n].misc == what { w.summon_for(x, sp, n, data); break } } }
         .Other(kind, n) => w.named_deed(u, v, sp, kind, n, f, data)
     }
 }
@@ -579,6 +596,8 @@ pub fn World.soak(mut w: World, v: Who, damage: u32, school: u32, data: content.
     r.0
 }
 
+priv const CHANNEL_DELAYS: u32 = 0x4000
+
 /// What being hurt does to a unit's auras and its cast.
 pub fn World.shaken(mut w: World, v: Who, damage: u32, by: u32, direct: bool, data: content.Content) {
     if damage == 0 { return }
@@ -594,6 +613,8 @@ pub fn World.shaken(mut w: World, v: Who, damage: u32, by: u32, direct: bool, da
     let guid = w.guid_of(v)
     let ca = w.auras_of(v)
     if c.channel {
+        // Only some channels are cut short by it; taming isn't.
+        if sp.channel_interrupts & CHANNEL_DELAYS == 0 { return }
         let left = (std.num.max(c.ends_ms, w.now_ms) - w.now_ms).to_u32()
         let by_ms = channel_pushback(sp, ca, left, (c.ends_ms - c.began_ms).to_u32(), c.hits)
         if by_ms == 0 { return }
@@ -624,7 +645,7 @@ pub fn World.deal(mut w: World, u: Option<Who>, from: u64, v: Who, h: Harm, sp: 
     let health = match v { .One(i) => w.players[i].fields[U_HEALTH], .Beast(k) => w.creatures[k].health }
     let x = h
     x.damage = r.left
-    w.around(to, if tick is .Some(t) { tick_damage_log(to, t.0, t.1, x, r.absorbed, health) } else { damage_log(to, from, sp.id, x, r.absorbed, health) }, true)
+    w.around(to, if tick is .Some(t) && t.0.parts[t.1].kind != content.AURA_PERIODIC_LEECH { tick_damage_log(to, t.0, t.1, x, r.absorbed, health) } else { damage_log(to, from, sp.id, x, r.absorbed, health) }, true)
     w.shaken(v, r.left, sp.id, tick.is_none(), data)
     let harm = std.num.min(r.left, health)
     match v {
@@ -633,7 +654,7 @@ pub fn World.deal(mut w: World, u: Option<Who>, from: u64, v: Who, h: Harm, sp: 
             if u is .Some(.One(i)) {
                 let more = threat_of(w, i, sp, r.left, data)
                 w.hurt_creature_as(k, i, r.left, more, data)
-            } else { w.wound(k, r.left, data) }
+            } else if u is .Some(.Beast(m)) && (w.creatures[m].master != 0 || w.creatures[k].master != 0) { w.hurt_by(k, m, r.left, r.left.to_f32(), data) } else { w.wound(k, r.left, data) }
         }
     }
     harm

@@ -32,6 +32,9 @@ priv const DISPEL_MECHANIC: u32 = 108
 
 // Refusals.
 priv const FIZZLE: u8 = 33
+priv const NO_PET: u8 = 84
+priv const TOTEMS_WANTED: u8 = 131
+priv const WRONG_FOOD: u8 = 135
 priv const NO_POCKETS: u8 = 123
 priv const NOT_NOW: u8 = 173
 
@@ -66,7 +69,7 @@ pub fn World.set_off(mut w: World, u: Who, spell: u32, to: u64, value: Option<i3
 }
 
 /// What an effect of a spell is worth to its caster now.
-priv fn World.worth(mut w: World, u: Who, sp: content.Spell, n: u64, data: content.Content) -> i32 {
+pub fn World.worth(mut w: World, u: Who, sp: content.Spell, n: u64, data: content.Content) -> i32 {
     let me = w.actor(u, data)
     let a = w.auras_of(u)
     effect_value(data.spells, sp, n, me, a, mut w.rng)
@@ -138,7 +141,15 @@ pub fn World.kit_refuses(mut w: World, u: Who, sp: content.Spell, v: Option<Who>
         if kind.pocket == 0 { return .Some(NO_POCKETS) }
         if w.creatures[k].picked { return .Some(NOT_NOW) }
     }
-    if c.triggered { return .None }
+    if u is .One(i) {
+        // Nothing calls a companion that isn't there, or a second one.
+        if sp.id == 1515 && w.untamable(i, v, data) is .Some(why) { w.tell_untamable(i, why); return .Some(FIZZLE) }
+        if sp.id == 883 && (w.pet(i).is_some() || !w.players[i].c.pets.any({ p => p.health > 0 })) { return .Some(NO_PET) }
+        if sp.id == 982 && !w.players[i].c.pets.any({ p => p.health == 0 }) { return .Some(NO_PET) }
+        if (sp.first == 136 || sp.id == 2641 || sp.id == 6991) && !(w.pet(i) is .Some(k) && w.lives(.Beast(k))) { return .Some(NO_PET) }
+        if sp.id == 6991 && w.food_for(i, c.targets.item, data) == 0 { return .Some(WRONG_FOOD) }
+        if sp.first == 1535 && w.totem(i, 1).is_none() { return .Some(TOTEMS_WANTED) }
+    }
     .None
 }
 priv fn guards(sp: content.Spell) -> bool { sp.first == 498 || sp.first == 642 || sp.first == 1022 }
@@ -366,6 +377,12 @@ pub fn World.kit_tick(mut w: World, v: Who, x: Aura, k: u64, sp: content.Spell, 
     let y = x
     let n = x.parts[k].amount
     let t = x.parts[k].ticks
+    // What a channel costs its caster for each second, until they can't.
+    if sp.cost_per_second != 0 && x.parts[k].period_ms > 0 && w.player(x.caster) is .Some(i) {
+        let due = (sp.cost_per_second.to_u64() * x.parts[k].period_ms.to_u64() / 1000).to_u32()
+        let have = if sp.power == content.POWER_HEALTH { std.num.max(w.players[i].fields[U_HEALTH], 1) - 1 } else { w.players[i].power_of(sp.power) }
+        if have < due { w.break_cast(.One(i), INTERRUPTED, data) } else if sp.power == content.POWER_HEALTH { w.players[i].set(U_HEALTH, have + 1 - due) } else { w.players[i].change_power(sp.power, have - due) }
+    }
     // A curse that grows.
     if sp.first == 980 { y.parts[k].amount = if t <= 4 { n / 2 } else if t <= 8 { n } else if t <= 12 { (n + 1) * 3 / 2 } else { n * 2 } }
     if sp.family == content.FAMILY_WARLOCK && sp.family_flags[0] & 0x4000 != 0 && x.parts[k].kind == content.AURA_PERIODIC_DAMAGE {
@@ -406,6 +423,9 @@ pub fn World.kit_answer(mut w: World, v: Who, other: Who, x: Aura, sp: content.S
         324 => { let r = std.num.clamp(sp.rank.to_u64(), 1, LIGHTNING.len()); let _ = w.set_off(v, LIGHTNING[r - 1], them, .None, data) }
         34074 => if v is .One(i) && flags & 0x140 != 0 { let s = w.players[i].stats; let _ = w.set_off(v, 34075, me, .Some((s.mana.to_f32() * s.ranged_ms.to_f32() / 100_000.0).to_i32()), data) }
         _ => if v is .One(i) && is_flametongue(x.spell) && flags & 0xC0_0000 != 0 && w.lives(other) {
+            // Only the hand that bears it.
+            let .Some(n) = w.players[i].c.item_at(if flags & 0x80_0000 != 0 { 16 } else { 15 }) else { return }
+            if x.item != 0 && x.item != ITEM_ID | w.players[i].c.items[n].id.to_u64() { return }
             let base = std.num.max(sp.effects[0].least(), 0).to_f32()
             let pace = (if flags & 0x80_0000 != 0 { w.players[i].stats.off_ms } else { w.players[i].stats.swing_ms }).to_f32() / 1000.0
             let n = std.num.clamp(base / 100.0 * pace, base / 77.0, base / 25.0) + 0.03811 * pace * w.players[i].stats.spell_power.to_f32()
@@ -436,10 +456,26 @@ pub fn World.kit_deed(mut w: World, u: Option<Who>, v: Who, sp: content.Spell, k
         DISPEL_MECHANIC => { let m = sp.effects[n].misc.to_u32() & 63; w.take_auras(v, { x => !x.passive && x.mechanics >> m & 1 != 0 }, data) }
         content.EFFECT_PICKPOCKET => if me is .One(i) && v is .Beast(k) { w.pick_pocket(i, k, data) }
         ENCHANT_FOR_A_WHILE => if me is .One(i) { w.imbue(i, sp, n, w.worth(me, sp, n, data), _f.item, data) }
+        SUMMON_PET => if me is .One(i) && v == me { w.summon_pet(i, sp, n, data) }
+        DISMISS_PET => if me is .One(i) { w.put_pet_by(i, false) }
+        RESURRECT_PET => if me is .One(i) && v == me { w.revive_pet(i, std.num.max(w.worth(me, sp, n, data), 1).to_u32(), data) }
+        TAME_CREATURE => if me is .One(i) { w.tame(i, v, data) }
+        LAY_1 | LAY_2 | LAY_3 | LAY_4 => if me is .One(i) && v == me { w.lay_trap(i, sp, n, kind - LAY_1, data) }
+        FEED_PET => if me is .One(i) { w.feed_pet(i, sp.effects[n].trigger, data) }
         content.EFFECT_DUMMY | content.EFFECT_SCRIPT_EFFECT => w.kit_script(me, v, to, sp, n, data)
         _ => ()
     }
 }
+
+priv const SUMMON_PET: u32 = 56
+priv const DISMISS_PET: u32 = 102
+priv const RESURRECT_PET: u32 = 109
+priv const TAME_CREATURE: u32 = 55
+priv const FEED_PET: u32 = 101
+priv const LAY_1: u32 = 104
+priv const LAY_2: u32 = 105
+priv const LAY_3: u32 = 106
+priv const LAY_4: u32 = 107
 
 /// Effects that say nothing but "see the script".
 priv fn World.kit_script(mut w: World, u: Who, v: Who, to: u64, sp: content.Spell, n: u64, data: content.Content) {
@@ -466,10 +502,21 @@ priv fn World.kit_script(mut w: World, u: Who, v: Who, to: u64, sp: content.Spel
             w.players[i].set(U_HEALTH, w.players[i].fields[U_HEALTH] - cost)
             let _ = w.set_off(u, 31818, me, .Some((cost + w.players[i].stats.spell_power / 2).to_i32()), data)
         }
+        52041 => { let much = std.num.max(w.worth(u, sp, n, data), 1); let _ = w.set_off(u, 52042, to, .Some(much), data) }
+        // The fire totem bursts where it stands.
+        1535 => if u is .One(i) && w.totem(i, 1) is .Some(k) {
+            let r = std.num.clamp(sp.rank.to_u64(), 1, NOVAS.len())
+            let c = Cast.of(NOVAS[r - 1], 0, Targets.none())
+            c.triggered = true
+            c.targets.mask = AT_GROUND
+            c.targets.ground = Spot { ship: 0, at: w.creatures[k].at() }
+            let _ = w.begin_cast(u, move c, data)
+        }
         6201 => if u is .One(i) { let r = std.num.clamp(sp.rank.to_u64(), 1, HEALTHSTONES.len()); let _ = w.give_item(i, HEALTHSTONES[r - 1], 1, .Made, data) }
         _ => ()
     }
 }
+priv const NOVAS: [u32; 9] = [8349, 8502, 8503, 11306, 11307, 25535, 25537, 61650, 61654]
 priv const HEALTHSTONES: [u32; 8] = [5512, 5511, 5509, 5510, 9421, 22103, 36889, 36892]
 
 /// Runs at a foe, faster than anyone, and starts to strike.
@@ -630,7 +677,7 @@ pub fn World.handle_kits(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
             let slot = r.u32()?
             if w.players[i].c.item_at(slot) is .Some(n) && slot < 19 { w.players[i].c.items[n].temp_ms = 0; w.tend_imbued(i, data) }
         }
-        _ => return false
+        _ => return w.handle_pets(i, op, mut r, data)?
     }
     true
 }
