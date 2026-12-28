@@ -46,7 +46,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 
 ## What it can't do yet
 
-Spells and talents, groups, guilds, mail, auctions, banks, flights, mounts, professions, dungeons, battlegrounds, pets, world events, wear on gear, falling and drowning damage. Creatures only walk about and hit; none cast or follow a script. Each ported file says at its top what was left out.
+Spells and talents, groups, guilds, mail, auctions, banks, flights, mounts, professions, dungeons, battlegrounds, pets, world events, wear on gear, falling and drowning damage. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, and nothing opens or uses objects for them. Each ported file says at its top what was left out.
 
 ## Working on it
 

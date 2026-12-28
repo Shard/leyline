@@ -1,0 +1,246 @@
+/// Who fights whom: creatures against players and against each other, how these notice their
+/// enemies, and how they come to each other's help.
+///
+/// Ported from AzerothCore's `Creature.cpp`, `CombatManager.cpp`, `SmartAI.cpp`, `Unit.cpp`,
+/// `PassiveAI.cpp` and `GridNotifiers.h` (GPL-2.0-or-later). Not ported: formations, creatures that
+/// see through stealth or don't, and threat that friends share.
+///
+/// Only creatures that some player has near look about them, each a little more than once a second.
+namespace game
+
+priv const FAMILY_REACH: f32 = 10.0
+/// How far off one helps a player against someone who attacks them.
+priv const AID_REACH: f32 = 30.0
+priv const CAN_ASSIST: u32 = 0x1000
+priv const TRIGGER_KIND: u32 = 0x80
+priv const NO_CALLS: u32 = 0x200_0000
+priv const DEAF_TO_CALLS: u32 = 0x400_0000
+priv const NOT_BY_CREATURES: u32 = 0x200
+pub const PASSIVE: u32 = 0
+pub const AGGRESSIVE: u32 = 2
+priv const CRITTER: u32 = 8
+priv const WATCH_MS: u64 = 1200
+
+/// How far two are apart, their sizes left out.
+pub fn World.gap(w: World, a: Who, b: Who) -> f32 { std.num.max(ground.apart(w.place_of(a).1, w.place_of(b).1) - w.reach_of(a) - w.reach_of(b), 0.0) }
+pub fn World.reach_of(w: World, u: Who) -> f32 { match u { .One(_) => 1.5, .Beast(k) => w.creatures[k].reach * w.creatures[k].size } }
+pub fn World.level_of(w: World, u: Who) -> u32 { match u { .One(i) => w.players[i].c.level, .Beast(k) => w.creatures[k].level } }
+pub fn World.health_of(w: World, u: Who) -> (u32, u32) { match u { .One(i) => (w.players[i].fields[U_HEALTH], w.players[i].stats.health), .Beast(k) => (w.creatures[k].health, w.creatures[k].max_health) } }
+pub fn World.side_of(w: World, u: Who) -> u32 { match u { .One(i) => w.players[i].fields[U_FACTIONTEMPLATE], .Beast(k) => w.creatures[k].faction } }
+pub fn World.sees(w: World, a: Who, b: Who) -> bool { let x = w.place_of(a); w.ground.sees(x.0, eyes(x.1), eyes(w.place_of(b).1)) }
+
+pub fn World.hates(w: World, a: Who, b: Who, data: content.Content) -> bool {
+    let .Some(x) = data.factions.lookup(w.side_of(a)) else { return false }
+    let .Some(y) = data.factions.lookup(w.side_of(b)) else { return false }
+    x.hates(y)
+}
+pub fn World.is_friend(w: World, a: Who, b: Who, data: content.Content) -> bool {
+    let .Some(x) = data.factions.lookup(w.side_of(a)) else { return false }
+    let .Some(y) = data.factions.lookup(w.side_of(b)) else { return false }
+    x.likes(y) || y.likes(x)
+}
+/// Whether two creatures may harm each other: they fight, or one hates the other.
+pub fn World.at_odds(w: World, k: u64, n: u64, data: content.Content) -> bool {
+    let a = w.creatures[k].guid
+    let b = w.creatures[n].guid
+    w.creatures[k].foes.any { f => f.guid == b } || w.creatures[n].foes.any { f => f.guid == a } || w.hates(.Beast(k), .Beast(n), data) || w.hates(.Beast(n), .Beast(k), data)
+}
+
+/// Makes a creature an enemy of someone, and starts the fight if it wasn't in one.
+pub fn World.provoke(mut w: World, k: u64, foe: Who, threat: f32, data: content.Content) {
+    if w.creatures[k].mode == .Dead || w.creatures[k].mode == .Gone || w.creatures[k].mode == .Home || foe == Who.Beast(k) { return }
+    let them = w.guid_of(foe)
+    if w.creatures[k].foes.find_index({ f => f.guid == them }) is .Some(n) { w.creatures[k].foes[n].threat += threat } else { w.creatures[k].foes.push(Foe { guid: them, threat: threat }) }
+    if foe is .One(i) { w.set_fighting(i, true) }
+    if w.creatures[k].mode == .Fight { return }
+    let _ = w.follow(k)
+    if !w.creatures[k].mind.begun { w.begin_mind(k, data) }
+    // Time passed at rest counts as such.
+    w.settle(k, data)
+    let guid = w.creatures[k].guid
+    let s = data.spawns[w.creatures[k].spawn.to_u64()]
+    let home = w.creatures[k].home
+    w.creatures[k].mode = .Fight
+    w.creatures[k].left = if s.movement == 2 && w.creatures[k].mind.walk.is_none() { w.creatures[k].at() } else { engine.Vec3 { x: home.x, y: home.y, z: home.z } }
+    w.creatures[k].path = .None
+    w.creatures[k].hurt_ms = w.now_ms
+    w.creatures[k].lost_ms = 0
+    w.creatures[k].call_ms = w.now_ms + CALL_MS
+    w.creatures[k].next_ms = 0
+    w.creatures[k].target = them
+    if w.creatures[k].mind.order is .Point(_, _, _) { w.creatures[k].mind.order = .None }
+    w.stir(k)
+    let p = wire.Packet.new(SMSG_AI_REACTION)
+    p.u64(guid); p.u32(2)
+    w.around(guid, p, false)
+    let p = wire.Packet.new(SMSG_ATTACKSTART)
+    p.u64(guid); p.u64(them)
+    w.around(guid, p, false)
+    let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
+    // A rabbit runs, and nothing else.
+    if kind.kind == CRITTER { w.creatures[k].mind.order = .Flee(w.now_ms + FLEE_MS, them) }
+    w.show_state(k, data)
+    w.creatures[k].mind.wake_ms = w.now_ms
+    w.hear(k, AGGRO, them, 0, 0, 0, data)
+}
+
+/// Harm to a creature, whoever dealt it; none still makes an enemy. `threat` is how much it is resented.
+pub fn World.hurt_by(mut w: World, k: u64, by: Who, damage: u32, threat: f32, data: content.Content) {
+    if w.creatures[k].mode == .Dead || w.creatures[k].mode == .Gone || w.creatures[k].mode == .Home { return }
+    w.provoke(k, by, threat, data)
+    w.creatures[k].hurt_ms = w.now_ms
+    if damage == 0 { return }
+    let them = w.guid_of(by)
+    w.hear(k, HARMED, them, damage, 0, 0, data)
+    // Its script may have ended it, or the fight.
+    if w.creatures[k].health == 0 || w.creatures[k].mode != .Fight { return }
+    if by is .One(i) {
+        if w.creatures[k].owner == 0 { w.creatures[k].owner = w.players[i].guid; w.creatures[k].sharers = [w.players[n].guid for n in w.party(i)]; w.show_marks(k, data) }
+        w.creatures[k].dealt += std.num.min(damage, w.creatures[k].health)
+    }
+    w.lose_health(k, damage, them, data)
+}
+
+/// Takes health off a creature, and its life when none is left.
+pub fn World.lose_health(mut w: World, k: u64, damage: u32, by: u64, data: content.Content) {
+    let had = w.creatures[k].health
+    let left = had - std.num.min(damage, had)
+    // Some can't be brought below a point.
+    left = std.num.max(left, std.num.min(w.creatures[k].mind.floor, had))
+    if left == had { return }
+    w.creatures[k].health = left
+    w.show(k, [(U_HEALTH, left)])
+    if left > 0 { return }
+    w.creatures[k].mind.slayer = by
+    w.fell(k, data)
+    if w.by_guid.lookup(by) is .Some(n) { let guid = w.creatures[k].guid; w.hear(n, KILLED, guid, 0, 0, 0, data) }
+}
+
+/// A creature's blow with what it holds, at a player or another creature.
+pub fn World.blow(mut w: World, k: u64, v: Who, data: content.Content) {
+    let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
+    let me = w.creatures[k].at()
+    let guid = w.creatures[k].guid
+    let level = w.creatures[k].level
+    let f = w.creatures[k].fighter(kind)
+    w.creatures[k].swing_ms = w.now_ms + f.swing_ms.to_u64()
+    let other: Option<(Fighter, bool)> = match v {
+        .One(i) => { let m = w.players[i].move_; .Some((w.players[i].fighter(data), is_ahead(m.x, m.y, m.o, me.x, me.y, 1.5707964))) }
+        .Beast(n) => if data.kinds.get_view(w.creatures[n].kind) is .Some(o) { let c = w.creatures[n]; .Some((c.fighter(o), is_ahead(c.x, c.y, c.o, me.x, me.y, 1.5707964))) } else { .None }
+    }
+    let .Some(o) = other else { return }
+    let b = swing(f, o.0, o.1, mut w.rng)
+    let health = w.health_of(v).0
+    let kept = 0u32
+    if b.damage > 0 { let s = w.soak(v, w.lessened(v, b.damage), 1, data); b.damage = s.left; kept = s.absorbed }
+    let them = w.guid_of(v)
+    w.around(guid, swing_packet(guid, them, b, health, kept), false)
+    if v is .One(i) { w.players[i].practise(data, false, level, mut w.rng) }
+    if b.damage > 0 {
+        w.shaken(v, b.damage, 0, true, data)
+        w.hear(k, HARMED_FOE, them, b.damage, 0, 0, data)
+        match v { .One(i) => w.hurt_player(i, b.damage), .Beast(n) => w.hurt_by(n, .Beast(k), b.damage, b.damage.to_f32(), data) }
+        if v is .One(i) { if !w.players[i].is_alive() { w.hear(k, KILLED, them, 0, 0, 0, data) } }
+    } else if v is .Beast(n) { w.hurt_by(n, .Beast(k), 0, 0.0, data) }
+    if b.outcome is .Miss | .Dodge | .Parry { return }
+    w.thorns(v, .Beast(k), data)
+    w.answer(v, .Beast(k), 0x8 | if b.damage > 0 { 0x10_0000 } else { 0 }, b.outcome == .Crit, .None, data)
+}
+
+/// Whether a creature may be drawn into someone else's fight.
+priv fn World.is_free(w: World, n: u64, data: content.Content) -> bool {
+    let c = w.creatures[n]
+    if c.mode != .Rest || c.hidden || c.mind.react != AGGRESSIVE || c.flags & (UNTOUCHABLE | NOT_BY_CREATURES) != 0 || c.stay.by != 0 && w.player(c.stay.by).is_some() { return false }
+    if data.kinds.get_view(c.kind) is .Some(o) { o.flags_extra & (CIVILIAN | DEAF_TO_CALLS) == 0 } else { false }
+}
+
+/// Every creature within `reach` of another that would come to its help against `foe`; `kin` asks
+/// that they are of one faction, not just friends.
+priv fn World.helpers_near(w: World, k: u64, foe: Who, reach: f32, kin: bool, data: content.Content) -> Vec<u64> {
+    let me = Who.Beast(k)
+    let at = w.place_of(me)
+    let v: Vec<u64> = []
+    let xs = (content.cell_index(at.1.x - reach), content.cell_index(at.1.x + reach))
+    let ys = (content.cell_index(at.1.y - reach), content.cell_index(at.1.y + reach))
+    for a in xs.0..xs.1 + 1 { for b in ys.0..ys.1 + 1 {
+        let .Some(list) = w.grid.get_view(content.cell_of(at.0, a, b)) else { continue }
+        for n32 in list {
+            let n = n32.to_u64()
+            if n == k || w.creatures[n].mode != .Rest || ground.apart(at.1, w.creatures[n].at()) > reach || !w.is_free(n, data) { continue }
+            if kin && w.creatures[n].faction != w.creatures[k].faction || !kin && !w.is_friend(.Beast(n), me, data) || !w.hates(.Beast(n), foe, data) { continue }
+            v.push(n)
+        }
+    } }
+    v
+}
+
+/// Others of its kind close by join in, once.
+pub fn World.call_kin(mut w: World, k: u64, foe: Who, data: content.Content) {
+    if data.kinds.get_view(w.creatures[k].kind) is .Some(o) && o.flags_extra & NO_CALLS != 0 { return }
+    let near = w.helpers_near(k, foe, FAMILY_REACH, true, data)
+    for n in near { if w.sees(.Beast(k), .Beast(n)) { w.provoke(n, foe, 0.0, data) } }
+}
+
+/// A call that all its friends within `reach` hear.
+pub fn World.call_help(mut w: World, k: u64, reach: f32, data: content.Content) {
+    let .Some(foe) = w.who(w.creatures[k].target) else { return }
+    let near = w.helpers_near(k, foe, std.num.min(reach, 200.0), false, data)
+    for n in near { if w.sees(.Beast(n), foe) { w.provoke(n, foe, 0.0, data) } }
+}
+
+/// The nearest that would help, for one that runs.
+pub fn World.nearest_helper(w: World, k: u64, foe: Who, reach: f32, data: content.Content) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far: f32 = 1.0e9
+    for n in w.helpers_near(k, foe, reach, true, data) { let d = ground.apart(w.creatures[k].at(), w.creatures[n].at()); if d < far && w.sees(.Beast(k), .Beast(n)) { far = d; best = .Some(n) } }
+    best
+}
+
+/// Whether a creature has anyone but players to look out for.
+pub fn is_wary(kind: content.Kind, faction: u32, data: content.Content) -> bool {
+    if kind.flags_extra & (CIVILIAN | TRIGGER_KIND) != 0 || kind.kind == CRITTER || kind.detection < 1.0 { return false }
+    let .Some(f) = data.factions.lookup(faction) else { return false }
+    kind.type_flags & CAN_ASSIST != 0 || f.hostile & 0xE != 0 || f.enemies[0] != 0
+}
+
+/// How near someone may come to a creature before it attacks.
+pub fn World.sight_of(w: World, k: u64, detection: f32, level: u32) -> f32 {
+    let gap = std.num.max(level.to_i64() - w.creatures[k].level.to_i64(), -25).to_f32()
+    std.num.clamp(detection - gap, 5.0, 45.0) + w.creatures[k].reach * w.creatures[k].size
+}
+
+/// Looks about for creatures to fight: its enemies, and those who attack a player it is a friend of.
+pub fn World.watch(mut w: World, k: u64, data: content.Content) {
+    if w.now_ms < w.creatures[k].mind.watch_ms { return }
+    // Not all at once.
+    w.creatures[k].mind.watch_ms = w.now_ms + WATCH_MS + k % 8 * 50
+    let c = w.creatures[k]
+    if c.mind.react != AGGRESSIVE || c.hidden || c.flags & (UNTOUCHABLE | NOT_BY_CREATURES) != 0 || w.now_ms < c.born_ms + 5000 { return }
+    let .Some(kind) = data.kinds.get_view(c.kind) else { return }
+    let .Some(mine) = data.factions.lookup(c.faction) else { return }
+    let aids = kind.type_flags & CAN_ASSIST != 0
+    let map = c.home.map
+    let at = c.at()
+    let tall = 3.0 + c.reach * c.size
+    let reach = std.num.max(std.num.min(kind.detection + 5.0, 45.0), if aids { AID_REACH } else { 0.0 })
+    let foe: Option<u64> = .None
+    let xs = (content.cell_index(at.x - reach), content.cell_index(at.x + reach))
+    let ys = (content.cell_index(at.y - reach), content.cell_index(at.y + reach))
+    for a in xs.0..xs.1 + 1 { for b in ys.0..ys.1 + 1 {
+        let .Some(list) = w.grid.get_view(content.cell_of(map, a, b)) else { continue }
+        for n32 in list {
+            let n = n32.to_u64()
+            let o = w.creatures[n]
+            if n == k || foe.is_some() || o.faction == c.faction || !near(at.x, at.y, o.x, o.y, reach) || o.mode != .Rest && o.mode != .Fight || o.hidden { continue }
+            if std.f32.abs(at.z - o.z) > tall || o.flags & (UNTOUCHABLE | NOT_BY_CREATURES) != 0 { continue }
+            let .Some(theirs) = data.factions.lookup(o.faction) else { continue }
+            let far = ground.apart(at, o.at())
+            let wants = mine.hates(theirs) && far <= w.sight_of(k, kind.detection, o.level)
+            if !wants && aids && o.mode == .Fight && far <= AID_REACH && !mine.likes(theirs) && w.player(o.target) is .Some(i) { wants = w.is_friend(.Beast(k), .One(i), data) }
+            if !wants { continue }
+            if data.kinds.get_view(o.kind) is .Some(ok) && ok.flags_extra & TRIGGER_KIND != 0 { continue }
+            if w.sees(.Beast(k), .Beast(n)) { foe = .Some(n) }
+        }
+    } }
+    if foe is .Some(n) { w.provoke(k, .Beast(n), 0.0, data) }
+}

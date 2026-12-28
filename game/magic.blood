@@ -146,13 +146,12 @@ pub fn World.feelings(w: World, a: Who, b: Who, data: content.Content) -> (bool,
             // Players don't fight each other yet.
             .One(k) => (false, team_of(w.players[i], data) == team_of(w.players[k], data))
             .Beast(k) => {
-                let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return (false, false) }
-                (w.may_attack(i, k, data), !w.is_enemy(i, kind.faction, data) && w.likes(i, kind.faction, data))
+                (w.may_attack(i, k, data), !w.is_enemy(i, w.creatures[k].faction, data) && w.likes(i, w.creatures[k].faction, data))
             }
         }
         .Beast(k) => match b {
-            .One(i) => (w.may_attack(i, k, data), false)
-            .Beast(n) => (false, w.creatures[k].kind == w.creatures[n].kind || same_side(w.creatures[k].kind, w.creatures[n].kind, data))
+            .One(i) => { let foe = w.may_attack(i, k, data); (foe, !foe && w.is_friend(a, b, data)) }
+            .Beast(n) => { let foe = w.at_odds(k, n, data); (foe, !foe && (w.creatures[k].kind == w.creatures[n].kind || w.is_friend(a, b, data))) }
         }
     }
 }
@@ -161,14 +160,8 @@ priv fn World.likes(w: World, i: u64, faction: u32, data: content.Content) -> bo
     let .Some(theirs) = data.factions.lookup(faction) else { return false }
     mine.likes(theirs) || theirs.likes(mine)
 }
-priv fn same_side(a: u32, b: u32, data: content.Content) -> bool {
-    let .Some(x) = data.kinds.get_view(a) else { return false }
-    let .Some(y) = data.kinds.get_view(b) else { return false }
-    x.faction == y.faction
-}
-
 /// Everything alive or dead within `reach` of a point, itself included.
-priv fn World.nearby(w: World, map: u32, at: engine.Vec3, reach: f32) -> Vec<Who> {
+pub fn World.nearby(w: World, map: u32, at: engine.Vec3, reach: f32) -> Vec<Who> {
     let v: Vec<Who> = []
     for i in 0..w.players.len() { if !w.players[i].away && w.players[i].c.map == map && ground.apart(w.players[i].at(), at) <= reach { v.push(.One(i)) } }
     let xs = (content.cell_index(at.x - reach), content.cell_index(at.x + reach))
@@ -249,7 +242,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
     if !c.triggered {
         let guid = note.caster
         w.around(guid, spell_start(sp, note, ms, c.targets), true)
-        match u { .One(i) => w.players[i].magic.waits.start_global(sp, ca, w.now_ms), .Beast(k) => w.creatures[k].magic.waits.start_global(sp, ca, w.now_ms) }
+        match u { .One(i) => w.players[i].magic.waits.start_global(sp, ca, w.now_ms), .Beast(_) => () }
         w.wear(u, content.AURA_INTERRUPT_CAST, sp.id, data)
     }
     if sp.is_next_swing() && u is .One(i) { w.players[i].magic.next = .Some(move c); return true }
@@ -370,7 +363,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
                 if owed { w.show_things(i, data) }
                 if sp.is_finisher() { w.set_combo(i, 0, 0) }
             }
-            .Beast(k) => if price > 0 && sp.power == POWER_MANA { w.creatures[k].mana -= std.num.min(price, w.creatures[k].mana); let m = w.creatures[k].mana; w.show(k, [(U_POWER1, m)]) }
+            .Beast(k) => if price > 0 && sp.power == POWER_MANA { w.creatures[k].mana -= std.num.min(price, w.creatures[k].mana); w.creatures[k].spent_ms = w.now_ms; let m = w.creatures[k].mana; w.show(k, [(U_POWER1, m)]) }
         }
         let swing = me.ranged.swing_ms
         if !sp.cools_after() {
@@ -445,10 +438,13 @@ priv fn World.land(mut w: World, f: Flight, data: content.Content) {
     if hostile {
         w.wear(v, BY_SPELL_HIT, sp.id, data)
         // Harm without damage makes an enemy as well.
-        if !harmed && !sp.has(NO_THREAT) && u is .Some(.One(i)) && v is .Beast(k) { w.hurt_creature(k, i, 0, data) }
+        if !harmed && !sp.has(NO_THREAT) && u is .Some(x) && v is .Beast(k) { if x is .One(i) { w.hurt_creature(k, i, 0, data) } else if x != v { w.hurt_by(k, x, 0, 0.0, data) } }
+        if u is .Some(.Beast(k)) && v is .One(i) { w.rouse(k, i, 0.0, data) }
     }
     for d in list { w.carry_out(d, f.caster, f.target, sp, f, .None, data) }
     if u is .Some(x) { w.answer_spell(x, v, sp, hostile, harmed, data) }
+    if v is .Beast(k) { w.hear(k, SPELL_HIT, f.caster, 0, 0, sp.id, data) }
+    if u is .Some(.Beast(k)) { w.hear(k, SPELL_HIT_FOE, f.target, 0, 0, sp.id, data) }
 }
 priv const NO_THREAT: u32 = 1 * 32 + 10
 
@@ -511,13 +507,14 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
             w.creatures[k].target = from
             w.show_state(k, data)
         }
-        .Kill => match v { .One(i) => w.hurt_player(i, w.players[i].fields[U_HEALTH]), .Beast(k) => if u is .Some(.One(i)) { let n = w.creatures[k].health; w.hurt_creature(k, i, n, data) } }
+        .Kill => match v { .One(i) => w.hurt_player(i, w.players[i].fields[U_HEALTH]), .Beast(k) => if u is .Some(.One(i)) { let n = w.creatures[k].health; w.hurt_creature(k, i, n, data) } else { w.end_life(k, data) } }
         .Raise(health, _) => if v is .One(i) { w.revive(i, std.num.min(health.to_f32() / std.num.max(w.players[i].stats.health, 1).to_f32(), 1.0)) }
         .Learn(spell) => if v is .One(i) { w.teach(i, spell, data) }
         .Trigger(spell, value) => if u is .Some(x) { let c = Cast.of(spell, 0, Targets.unit(to)); c.triggered = true; c.value = value; if w.depth < 4 { w.depth += 1; let _ = w.begin_cast(x, move c, data); w.depth -= 1 } }
         .Teleport(p) => if v is .One(i) { w.move_to(i, p) }
         .Create(item, n) => if v is .One(i) { let _ = w.give_item(i, item, n, .Made, data) }
-        .Summon(_, _) => ()
+        // Players' own companions need more than this.
+        .Summon(kind, sort) => if u is .Some(.Beast(k)) && kind > 0 { w.call_up(k, v, sp, kind.to_u32(), sort, data) }
         .Other(kind, n) => w.named_deed(u, v, sp, kind, n, f, data)
     }
 }
@@ -600,12 +597,15 @@ priv fn World.deal(mut w: World, u: Option<Who>, from: u64, v: Who, h: Harm, sp:
     w.shaken(v, r.left, sp.id, tick.is_none(), data)
     let harm = std.num.min(r.left, health)
     match v {
-        .One(i) => w.hurt_player(i, r.left)
+        .One(i) => {
+            w.hurt_player(i, r.left)
+            if u is .Some(.Beast(k)) { if w.players[i].is_alive() { w.hear(k, HARMED_FOE, to, r.left, 0, 0, data) } else { w.hear(k, KILLED, to, 0, 0, 0, data) } }
+        }
         .Beast(k) => {
             if u is .Some(.One(i)) {
                 let more = threat_of(w, i, sp, r.left, data)
                 w.hurt_creature_as(k, i, r.left, more, data)
-            } else { w.wound(k, r.left, data) }
+            } else if u is .Some(x) && x != v { w.hurt_by(k, x, r.left, r.left.to_f32(), data) } else { w.wound(k, r.left, data) }
         }
     }
     harm
@@ -625,7 +625,7 @@ priv fn World.mend(mut w: World, u: Option<Who>, from: u64, v: Who, amount: u32,
     let full = match v { .One(i) => w.players[i].stats.health, .Beast(k) => w.creatures[k].max_health }
     let got = std.num.min(amount, full - std.num.min(had, full))
     w.around(to, if tick is .Some(t) { tick_heal_log(to, t.0, t.1, amount, amount - got, 0, crit) } else { heal_log(to, from, sp.id, amount, amount - got, 0, crit) }, true)
-    match v { .One(i) => w.players[i].heal(got), .Beast(k) => { w.creatures[k].health = had + got; w.show(k, [(U_HEALTH, had + got)]) } }
+    match v { .One(i) => w.players[i].heal(got), .Beast(k) => { w.creatures[k].health = had + got; w.show(k, [(U_HEALTH, had + got)]); w.hear(k, HEALED, from, got, 0, 0, data) } }
     // Those who fight the healed resent the healer.
     if got == 0 || !(u is .Some(.One(_))) { return }
     let foes: Vec<u64> = []
@@ -910,7 +910,7 @@ pub fn World.thorns(mut w: World, v: Who, by: Who, data: content.Content) {
         let p = wire.Packet.new(SMSG_SPELLDAMAGESHIELD)
         p.u64(me); p.u64(them); p.u32(sp.id); p.u32(r.left); p.u32(if r.left > health { r.left - health } else { 0 }); p.u32(sp.school)
         w.around(me, p, true)
-        match by { .One(i) => w.hurt_player(i, r.left), .Beast(n) => if v is .One(i) { w.hurt_creature(n, i, r.left, data) } }
+        match by { .One(i) => w.hurt_player(i, r.left), .Beast(n) => if v is .One(i) { w.hurt_creature(n, i, r.left, data) } else { w.hurt_by(n, v, r.left, r.left.to_f32(), data) } }
     } }
 }
 
@@ -989,6 +989,23 @@ pub fn World.teach(mut w: World, i: u64, spell: u32, data: content.Content) {
     // One that teaches more, as weapon skills and professions do.
     for e in sp.effects { if e.kind == content.EFFECT_LEARN_SPELL && e.trigger != 0 && e.trigger != spell { w.teach(i, e.trigger, data) } }
     w.reckon(.One(i), data)
+}
+
+/// Leaves a spell's auras on someone without a cast, as if `by` had cast it.
+pub fn World.give_aura(mut w: World, v: Who, spell: u32, by: Who, data: content.Content) {
+    let .Some(sp) = data.spells.get(spell) else { return }
+    if !sp.has_any_aura() { return }
+    let effects = 0u32
+    for n in 0..3u64 { if sp.effects[n].is_aura() { effects |= 1u32 << n.to_u32() } }
+    let plan = aura_plan(data.spells, sp, effects, w.actor(by, data), w.auras_of(by), w.actor(v, data), w.auras_of(v), false, 0, mut w.rng)
+    w.put_aura(v, sp, plan, data)
+}
+/// Takes a spell's auras off, or every one when `spell` is zero.
+pub fn World.strip_auras(mut w: World, v: Who, spell: u32, data: content.Content) {
+    let a = w.lift_auras(v)
+    let gone = a.take { x => spell == 0 && !x.passive || x.spell == spell }
+    w.put_auras(v, a)
+    w.lost_auras(v, gone, data)
 }
 
 /// Puts on what a player's own passive spell gives, without a word to the client.
@@ -1074,10 +1091,18 @@ pub fn World.handle_magic(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
 }
 
 /// Effects that no general rule covers.
+priv const KILL_CREDIT: u32 = 90
+priv const KILL_CREDIT_ALL: u32 = 134
 priv fn World.named_deed(mut w: World, u: Option<Who>, v: Who, sp: content.Spell, kind: u32, n: u64, f: Flight, data: content.Content) {
     match kind {
         // Without a place of its own it leads home.
         content.EFFECT_TELEPORT_UNITS => if v is .One(i) { let h = w.players[i].c.home_of(data); w.move_to(i, h.0) }
+        // It counts as a kill of some kind, for one or for all near.
+        KILL_CREDIT | KILL_CREDIT_ALL => if v is .One(i) && data.kinds.get_view((sp.effects[n].misc & 0xFF_FFFF).to_u32()) is .Some(o) {
+            let at = w.place_of(v)
+            let to: Vec<u64> = if kind == KILL_CREDIT { [i] } else { w.sharers(i, at.0, at.1) }
+            for m in to { w.credit_kill(m, f.caster, o, data) }
+        }
         _ => ()
     }
 }
