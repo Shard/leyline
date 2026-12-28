@@ -5,6 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, held
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -42,12 +43,18 @@ export async function up(held: boolean, extra: Record<string, string> = {}) {
   });
   writeFileSync(`${HOME}/leyline`, readFileSync(`${ROOT}/out/leyline`), { mode: 0o755 });
   const log = openSync(`${HOME}/server.log`, "w");
-  const p = spawn(`${HOME}/leyline`, ["serve"], { cwd: ROOT, env, detached: true, stdio: ["ignore", log, log] });
-  p.unref();
-  writeFileSync(`${HOME}/server.pid`, String(p.pid));
-  for (let i = 0; i < 100; i++) {
-    if (await health().then((h) => h.ok, () => false)) return;
-    await Bun.sleep(100);
+  // Its ports may be somebody's outgoing ones for a moment, so it tries more than once.
+  for (let n = 0; n < 10; n++) {
+    const p = spawn(`${HOME}/leyline`, ["serve"], { cwd: ROOT, env, detached: true, stdio: ["ignore", log, log] });
+    let gone = false;
+    p.on("exit", () => { gone = true; });
+    p.unref();
+    writeFileSync(`${HOME}/server.pid`, String(p.pid));
+    for (let i = 0; i < 100 && !gone; i++) {
+      if (await health().then((h) => h.ok, () => false)) return;
+      await Bun.sleep(100);
+    }
+    await Bun.sleep(1000);
   }
   throw new Error(`the server never answered; see ${HOME}/server.log`);
 }
@@ -66,7 +73,10 @@ export async function down() {
 }
 
 const token = (name: string) => `door-try-${name}-${crypto.randomUUID()}`;
-const connect = (name: string, more: object = {}) => sdk.connect({ baseUrl: BASE, token: token(name), secret: SECRET, account: name.toUpperCase(), ...more });
+const connect = async (name: string, more: object = {}) => {
+  const t = token(name);
+  return Object.assign(await sdk.connect({ baseUrl: BASE, token: t, secret: SECRET, account: name.toUpperCase(), ...more }), { tag: t });
+};
 const letters = (n: number) => { let s = ""; for (; n > 0; n = Math.floor(n / 26)) s += String.fromCharCode(97 + (n % 26)); return s; };
 /** A name nobody has yet. */
 const fresh = (start: string) => (start + letters(Date.now() % 1e9)).slice(0, 12);
@@ -159,15 +169,265 @@ async function firstQuests() {
   await c.logout();
 }
 
+/** A character made for one check, with the owner's commands in reach (`.levelup`, `.go`). */
+async function made(name: string, race: number, klass: number, level = 1) {
+  const c = await connect(name, { allowGm: true });
+  await c.createSession({ character: fresh(name.slice(0, 2)[0]!.toUpperCase() + name[1]), race, class: klass });
+  const say = async (t: string, ms = 300) => { await c.say(t); await Bun.sleep(ms); };
+  if (level > 1) { await say(`.levelup ${level - 1}`); await say(".learnall", 600); }
+  return Object.assign(c, { order: say });
+}
+const heard = (c: any, opcode: string, test: (d: any) => boolean = () => true, timeout = 8000) =>
+  c.events.waitFor((e: any) => e.opcode === opcode && test(e.data), { timeout, includeBuffered: false }).then((e: any) => e.data, () => undefined);
+const point = (p: any) => ({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10, z: Math.round(p.z * 10) / 10 });
+
+/** Spells, on oneself and on others, and what cuts them short. */
+async function spells() {
+  const c = await made("caster", 1, 8, 8);
+  const armor = heard(c, "SMSG_AURA_UPDATE", (d) => d.auras.some((a: any) => a.name === "Frost Armor"));
+  await c.castSpell(c.state.spells().filter((s: any) => s.name === "Frost Armor").at(-1).spellId);
+  check("a spell on oneself", await armor);
+  const ball = c.state.spells().filter((s: any) => s.name === "Fireball").at(-1).spellId;
+  await c.order(".go -8780 -150 82", 1500);
+  const k = await c.waitForNearby(alive(6), { timeout: 10_000 }).then(() => c.state.closest(alive(6)));
+  await c.setTarget(k); await c.face({ x: k.x, y: k.y });
+  const hit = heard(c, "SMSG_SPELLNONMELEEDAMAGELOG", (d) => d.targetGuid === k.guid);
+  await c.castSpell(ball, k);
+  check("a spell that hurts", (await hit)?.damage > 0);
+  const killed = await c.killTarget(k, { spells: [ball] } as any).catch((e: any) => ({ status: String(e) }));
+  check("a kill", killed.ok, killed.status);
+  const water = c.state.spells().filter((s: any) => s.name === "Conjure Water").at(-1).spellId;
+  const cut = heard(c, "SMSG_SPELL_FAILURE");
+  await Bun.sleep(1600);
+  await c.castSpell(water);
+  await Bun.sleep(400); await c.cancelCast(water);
+  check("a cast called off", await cut);
+  const tree = await c.queryTalentTree();
+  check("the talent window", tree.tabs?.length === 3, tree.tabs?.map((t: any) => t.name));
+  await c.logout();
+}
+
+/** Buying, wearing, selling, learning and speaking. */
+async function shop() {
+  const c = await made("shopper", 1, 1, 4);
+  await c.order(".money 20000");
+  await c.order(".go -8901 -119 82", 1500);
+  const seller = c.state.units().find((u: any) => u.roles?.includes("vendor"));
+  check("somebody who sells", seller, seller?.name);
+  if (!seller) return;
+  await c.moveTo(seller, { timeout: 30_000 });
+  const list = heard(c, "SMSG_LIST_INVENTORY");
+  await c.vendorList(seller);
+  const wares = (await list)?.items ?? [];
+  const had = c.state.money?.value;
+  const bought = heard(c, "SMSG_ITEM_PUSH_RESULT");
+  await c.buyItem(seller, wares[0].itemId, wares[0].slot, 1);
+  check("buys", (await bought)?.itemId === wares[0].itemId, { wares: wares.length });
+  await Bun.sleep(300);
+  check("and pays", c.state.money!.value < had, `${had} to ${c.state.money?.value}`);
+  const thing = c.state.bag().items.find((i: any) => i.entry === wares[0].itemId || i.itemId === wares[0].itemId) ?? c.state.bag().items.at(-1);
+  const sold = await c.sellItem(seller, thing.guid).catch((e: any) => ({ status: String(e) }));
+  check("sells", sold.ok, sold.status ?? "");
+  await c.order(".additem 2361", 500);
+  const worn = await c.equipItem("Battleworn Hammer").catch((e: any) => ({ status: String(e) }));
+  check("wears", worn.ok, worn.status ?? "");
+  const teacher = c.state.units().find((u: any) => u.name?.includes?.("Llane") );
+  if (teacher) { const t = await c.trainerList(teacher).catch((e: any) => ({ status: String(e) })); check("a trainer's list", t.ok ?? t.spells?.length > 0, t.status ?? t.spells?.length); }
+  const mine = c.state.self.guid;
+  const said = heard(c, "SMSG_MESSAGECHAT", (d) => d.message === "hello there" && d.senderGuid === mine);
+  await c.say("hello there");
+  check("speaks", await said);
+  await c.logout();
+}
+
+/** Dying, the way back, and rising. */
+async function death() {
+  const c = await made("dead", 1, 1);
+  await c.order(".go -8949 -132 84", 800);
+  const freed = heard(c, "MSG_CORPSE_QUERY", (d) => d.found);
+  await c.order(".die", 500);
+  check("dies", c.state.self.health?.value.current === 0);
+  await c.repop();
+  const body = await freed;
+  check("a ghost is told where its body is", body, body && point(body));
+  await Bun.sleep(500);
+  const at = c.state.self.position?.value;
+  let way = await c.moveTo({ x: body.x, y: body.y, z: body.z }, { timeout: 90_000 });
+  check("walks back", way.ok, { from: point(at), status: way.status });
+  const up = await c.reclaimCorpse(undefined, { timeout: 45_000 }).catch((e: any) => ({ status: String(e) }));
+  check("and rises", up.ok, up.status ?? "");
+  await c.logout();
+}
+
+/** On a held clock nothing waits for time to pass: each answer comes at once, and time only when asked for. */
+async function held() {
+  const c = await made("held", 1, 1);
+  const before = (await health()).clock;
+  const act = async (body: object) => { const a = performance.now(); const r = await post("/action", { token: c.tag, ...body }); return { ...r.body, ms: performance.now() - a }; };
+  const step = (ms: number, stopOnEvent = false) => post("/advance", { token: c.tag, untilMs: now + ms, stopOnEvent }).then((r) => { now = r.body.nowMs; return r.body; });
+  let now = before.nowMs as number;
+  check("the clock is held", before.held === true);
+  const ends: any[] = [];
+  c.events.on("WB_MOVE_RESULT", (e: any) => { ends.push(e.data); });
+  const m = await act({ action: "move_to", x: -8913.2, y: -137.6, z: 80.9 });
+  check("the first walk is planned at once", m.pathLength > 30, m);
+  await Bun.sleep(300);
+  check("no time passed", (await health()).clock.nowMs === now);
+  let r = await step(2000);
+  check("time passes when asked for", r.reason === "until" && r.nowMs === before.nowMs + 2000, r);
+  r = await step(60_000, true);
+  check("and stops for an event", r.reason === "event" && r.nowMs < before.nowMs + 62_000, r);
+  while (ends.length === 0 && now < before.nowMs + 60_000) await step(500);
+  check("the walk took the time it takes", ends[0]?.status === "arrived" && Math.abs(now - before.nowMs - m.etaMs) < 700, { ms: now - before.nowMs, etaMs: m.etaMs });
+  await c.say(".go -9465 62 56");
+  const n = await act({ action: "move_to", x: -9440, y: 60, z: 56 });
+  check("and so is one after going elsewhere", n.pathLength > 20, n);
+  await Bun.sleep(200);
+  check("whose people are there already", c.state.nearbyUnits().length > 5, c.state.nearbyUnits().length);
+  await c.logout();
+}
+
+/** Ways of moving, and why one can't. */
+async function ways() {
+  const c = await made("walker", 1, 1, 30);
+  const here = () => c.state.self.position.value;
+  const start = here();
+  const raw = async (body: object) => {
+    const ends: any[] = [];
+    const off = c.events.on("WB_MOVE_RESULT", (e: any) => { ends.push(e.data); });
+    const ack = await post("/action", { token: c.tag, action: "move_to", ...body });
+    for (let i = 0; i < 1200 && !ends.some((e) => e.moveId === ack.body.moveId); i++) await Bun.sleep(50);
+    off?.();
+    return { ack: ack.body, end: ends.find((e) => e.moveId === ack.body.moveId) ?? { status: "never" } };
+  };
+  const far = await raw({ x: start.x + 400, y: start.y, z: start.z });
+  check("too far", far.end.status === "too_far" && far.ack.moveId === far.end.moveId, far.end.status);
+  const wall = await raw({ x: -8965, y: -300, z: 200 });
+  check("nowhere to stand", ["target_off_mesh", "path_incomplete", "arrived"].includes(wall.end.status), wall.end.status);
+  const jump = await c.jump({ forward: true });
+  check("jumps", jump.ok, jump.status);
+  check("turns", (await c.face(1.5)).orientation === 1.5);
+  const first = c.moveToAsync({ x: -8913.2, y: -137.6, z: 80.9 });
+  await Bun.sleep(800);
+  await first;
+  const stopped = heard(c, "WB_MOVE_RESULT");
+  await c.stop();
+  check("stops", (await stopped)?.status === "stopped");
+  const wolf = await c.waitForNearby((o: any) => o.name?.value?.includes?.("Wolf") || o.entry?.value === 299, { timeout: 8000 }).then(() => c.state.closest(alive(299)));
+  const after = await c.moveTo(wolf, { timeout: 60_000 });
+  const now = c.state.units().find((u: any) => u.guid === wolf.guid);
+  check("comes up to one that wanders", after.ok && now?.distance < 8, { status: after.status, yards: now?.distance });
+  // Crystal Lake, south of Goldshire: out to its middle, down, and across.
+  await c.order(".go -9381.4 -447.6 64", 1500);
+  const swim = await raw({ x: -9425, y: -400, z: 58 });
+  check("swims", swim.end.status === "arrived" && swim.end.swimming, { ...swim.end });
+  const dive = await raw({ x: -9425, y: -395, z: swim.end.pos.z - 4 });
+  check("dives", dive.end.status === "arrived" && dive.end.pos.z < swim.end.pos.z - 3, dive.end);
+  const shore = await raw({ x: -9484, y: -395.8, z: 58.5 });
+  check("and lands on the far shore", shore.end.status === "arrived" && !shore.end.swimming, shore.end);
+  // The Deadmines, on foot through its door.
+  await c.order(".go -11208 1672 24.7", 2000);
+  const gone = heard(c, "SMSG_NEW_WORLD", () => true, 20_000);
+  const door = await raw({ x: -11208.5, y: 1685.3, z: 25.7 });
+  check("walks into a dungeon", door.end.status === "transferred" && (await gone)?.map === 36, door.end.status);
+  await Bun.sleep(1500);
+  check("and knows where it is", c.state.self.map?.value?.id === 36 || c.state.self.map?.value === 36, { map: c.state.self.map?.value, zone: c.state.self.zone?.value });
+  const inside = here();
+  const deeper = await c.moveTo({ x: -36.5, y: -374.2, z: 61 }, { timeout: 60_000 });
+  check("walks on indoors", deeper.ok, { from: point(inside), to: deeper.status });
+  check("nothing it was told failed to read", c.state.anomalies.length === 0, c.state.anomalies.slice(0, 3));
+  await c.logout();
+}
+
+/**
+ * Lets a program that waits by timers and the wall clock play on a held one: its timers run on the
+ * world's time, which moves on whenever everything it asked for is answered and it only waits.
+ */
+async function pace(seconds: number) {
+  const real = { now: Date.now, set: globalThis.setTimeout, clear: globalThis.clearTimeout, fetch: globalThis.fetch, perf: () => performance.now() };
+  let now = (await health()).clock.nowMs as number;
+  let flying = 0, asked = 0, count = 0, seen = -1, frames = 0, bytes = 0;
+  const due = new Map<number, { at: number; f: () => void; every?: number }>();
+  const put = (f: any, ms = 0, every: boolean, a: any[]) => { const id = ++count; due.set(id, { at: now + Math.max(ms, 1), f: () => f(...a), every: every ? Math.max(ms, 1) : undefined }); return id as any; };
+  const drop = (id: any) => { due.delete(Number(id)); };
+  Object.assign(globalThis, {
+    setTimeout: Object.assign((f: any, ms?: number, ...a: any[]) => ({ id: put(f, ms, false, a), ref() { return this; }, unref() { return this; }, hasRef: () => true, [Symbol.toPrimitive]() { return this.id; } }), {}),
+    clearTimeout: (t: any) => drop(t), setInterval: (f: any, ms?: number, ...a: any[]) => put(f, ms, true, a), clearInterval: drop,
+    fetch: Object.assign((...a: Parameters<typeof fetch>) => { flying++; asked++; return real.fetch(...a).finally(() => { flying--; }); }, real.fetch),
+  });
+  Date.now = () => Math.floor(now);
+  Bun.sleep = ((ms: number) => new Promise((f) => put(f, ms, false, []))) as any;
+  const Socket = globalThis.WebSocket;
+  globalThis.WebSocket = class extends Socket {
+    constructor(...a: ConstructorParameters<typeof Socket>) { super(...a); this.addEventListener("message", (m) => { frames++; bytes += (m.data as string).length; seen = Number(/^\{"seq":(\d+)/.exec(m.data as string)?.[1] ?? seen); }); }
+  } as any;
+  const turn = () => new Promise<void>((f) => setImmediate(f));
+
+  const lost: Record<string, number> = {};
+  let over = false, deaths = 0, kills = 0, copper = 0, walked = 0, fights = 0, c: any;
+  const play = (async () => {
+    c = await connect("pacer", { allowGm: true });
+    await c.createSession({ character: fresh("Pa"), race: 1, class: 1 });
+    await c.say(".levelup 7"); await c.say(".learnall"); await c.say(".go -8780 -150 82");
+    await Bun.sleep(1500);
+    while (!over) {
+      if (c.state.self.health?.value.current === 0) { deaths++; await c.say(".revive"); await c.say(".go -8780 -150 82"); await Bun.sleep(1500); continue; }
+      const k = await c.waitForNearby(alive(6), { timeout: 30_000 }).then(() => c.state.closest(alive(6)), () => undefined);
+      if (!k) { await Bun.sleep(1000); continue; }
+      const way = await c.moveTo(k, { timeout: 60_000 }); if (way.ok) walked++;
+      fights++;
+      const f = await c.killTarget(k).catch((e: any) => ({ ok: false, status: String(e) }));
+      if (!f.ok) { lost[f.status] = (lost[f.status] ?? 0) + 1; if (process.env.WHY) console.log(now, c.state.self.position.value, c.events.buffered?.length, way.status, way.ok, JSON.stringify(f).slice(0, 400)); await Bun.sleep(500); continue; }
+      kills++;
+      const l = await c.lootCorpse(k).catch(() => ({}));
+      copper += l.gold ?? 0;
+    }
+  })();
+  play.catch((e) => { over = true; console.log("FAIL the program ended", e); });
+
+  const quiet = async () => {
+    for (let still = 0; still < 3; ) { const was = asked; await turn(); still = flying === 0 && asked === was ? still + 1 : 0; }
+  };
+  const start = now, began = real.perf();
+  let advances = 0, waiting = 0;
+  while (real.perf() - began < seconds * 1000 && !over) {
+    await quiet();
+    let next = now + 1000;
+    for (const t of due.values()) next = Math.min(next, t.at);
+    if (!c?.tag || !(c.state?.self?.guid)) { await turn(); if (next > now) now = Math.min(next, now + 1); for (const [id, t] of [...due]) if (t.at <= now) { due.delete(id); t.f(); } continue; }
+    const a = real.perf();
+    const r = (await (await real.fetch(`${BASE}/advance`, { method: "POST", headers: HAND, body: JSON.stringify({ token: c.tag, untilMs: Math.ceil(next), stopOnEvent: process.env.STOP !== "0" }) })).json()) as any;
+    while (seen < r.seq) await turn();
+    waiting += real.perf() - a; advances++;
+    now = r.nowMs;
+    for (const [id, t] of [...due].sort((x, y) => x[1].at - y[1].at)) if (t.at <= now && due.has(id)) { if (t.every) t.at = now + t.every; else due.delete(id); t.f(); }
+  }
+  const took = (real.perf() - began) / 1000, played = (now - start) / 1000;
+  over = true;
+  console.log(`${played.toFixed(0)} s of game in ${took.toFixed(1)} s: ${(played / took).toFixed(0)} times as fast`);
+  console.log(`${kills} kills of ${fights} fights, ${deaths} deaths, ${walked} walks, ${copper} copper; level ${c.state.self.level?.value}; not won: ${JSON.stringify(lost)}`);
+  console.log(`${advances} advances (${(waiting / 1000).toFixed(1)} s until answered and read), ${asked} other requests, ${frames} events, ${(bytes / 1e6).toFixed(1)} MB`);
+  Object.assign(globalThis, { setTimeout: real.set, clearTimeout: real.clear, fetch: real.fetch });
+  Bun.sleep = ((ms: number) => new Promise((f) => real.set(f, ms))) as any;
+  await down();
+  console.log(readFileSync(`${HOME}/server.log`, "utf8").split("\n").filter((l) => l.includes("held for")).join("\n"));
+  process.exit(0);
+}
+
 const what = process.argv[2] ?? "all";
 if (what === "down") await down();
 else if (what === "up") {
   await up(process.argv[3] === "held");
   console.log(`WRATHBENCH_MODULE_URL=${BASE} WRATHBENCH_MODULE_SECRET=${SECRET}`);
+} else if (what === "pace") {
+  await up(true);
+  await pace(Number(process.argv[3] ?? 30));
 } else {
   await up(false);
   // Side by side, each on an account of its own.
-  await Promise.all([entrance, firstQuests].map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
+  const all = [entrance, firstQuests, spells, shop, death, ways];
+  await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
+  if (what === "all" || process.argv.includes("held")) { await up(true); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
   if (process.env.KEEP !== "1") await down();
   console.log(failed === 0 ? "all passed" : `${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
