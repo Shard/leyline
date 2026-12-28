@@ -2,7 +2,8 @@
 /// turns, swimming, ledges, jumps and the places that do something when walked into.
 ///
 /// Statuses, limits and what a ledge is follow wrath-mcp's `WbManager.cpp` (MIT) and its
-/// `PROTOCOL.md`. Not covered: flying, doors that are shut, ships, vehicles and way round steep hills.
+/// `PROTOCOL.md`. Doors are in `doors.blood`.
+/// Not covered: flying, ships, vehicles, and walking on past the end of the mesh to an edge.
 namespace door
 
 priv const FORWARD: u32 = 1
@@ -17,6 +18,11 @@ priv const LIFT: f32 = 2.1
 /// A way that ends this near what was asked for, seen from above, has arrived; and this near in height.
 priv const NEAR_ENOUGH: f32 = 4.0
 priv const LEVEL_ENOUGH: f32 = 7.0
+/// How far from what was asked for the nearest ground is looked for, and from where one stands.
+priv const NEAREST: f32 = 20.0
+priv const SNAP: f32 = 10.0
+/// Doors this far beside a walk are kept in mind.
+priv const DOORS_NEAR: f32 = 40.0
 /// A step higher than this and steeper than the next is a ledge, not a slope.
 priv const LEDGE: f32 = 2.0
 priv const STEEP: f32 = 1.2
@@ -57,7 +63,12 @@ pub struct Walk {
     near: Vec<u32> = []
     inside: Vec<u32> = []
     arc: Option<Arc> = .None
+    /// Doors near the way, which may shut while one walks.
+    leaves: Vec<Leaf> = []
 }
+
+/// A way as planned: its points, and the stretches that are straight lines through water.
+priv struct Way { points: Vec<engine.Vec3>, rise: u64, dive: u64, whole: bool, goal: engine.Vec3 }
 
 priv fn turn(a: engine.Vec3, b: engine.Vec3) -> f32 { let o = std.f32.atan2(b.y - a.y, b.x - a.x); if o < 0.0 { o + 6.2831855 } else { o } }
 priv fn flat(a: engine.Vec3, b: engine.Vec3) -> f32 { let x = a.x - b.x; let y = a.y - b.y; std.f32.sqrt(x * x + y * y) }
@@ -169,74 +180,54 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     if flat(from, want) > FARTHEST { return d.refuse(k, i, "too_far", w, { _j => () }) }
     if !w.ground.has_mesh(map) && !w.ground.has_mesh(ground.land(map)) { return d.refuse(k, i, "no_mesh", w, { _j => () }) }
 
-    let goal = want
-    if !f.text("guid").is_empty() && deep(w.ground, map, want).is_none() && w.ground.floor(map, want) is .Some(h) && h < want.z + LIFT && want.z - h < 50.0 { goal.z = h }
+    let unit = !f.text("guid").is_empty()
     let swims = w.players[i].move_.flags & SWIMMING != 0
     let here = deep(w.ground, map, from)
-    let there = deep(w.ground, map, want)
-    let under = there is .Some(level) && want.z < level - HOLD - 1.0
-    let low = here is .Some(level) && from.z < level - HOLD - 1.0
-    let points: Vec<engine.Vec3> = []
-    let rise: u64 = 0
-    let dive: u64 = 0xFFFF_FFFF
-    let whole = true
-    if (under || low) && here.is_some() && there.is_some() && w.ground.sees(map, above(from), above(want)) {
-        // Through open water, straight there.
-        if there is .Some(level) && want.z > level - HOLD { goal.z = level - HOLD }
-        points = [from, goal]
-        dive = 1
-    } else {
-        let start = from
-        if low && here is .Some(level) { start.z = level; rise = 1 }
-        let end = goal
-        if under && there is .Some(level) { end.z = level }
-        let p = w.ground.plan(map, start, end)
-        // With no way there it may be the height that is wrong: the ground's own is tried, or for a
-        // unit, whose ground was tried already, the height that was given.
-        if (p.points.is_empty() || !p.whole && goal.z != want.z) && !under && w.ground.stands(map, start) {
-            let other = want
-            if goal.z == want.z { if w.ground.floor(map, want) is .Some(h) && h < want.z + LIFT { other.z = h } }
-            if std.f32.abs(other.z - goal.z) > 0.5 {
-                let q = w.ground.plan(map, start, other)
-                if !q.points.is_empty() && (q.whole || p.points.is_empty()) { p = move q; goal = other; end = other }
-            }
+    let way = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
+    match lead(mut w, map, from, want, unit, false, mut way) {
+        1 => return d.refuse(k, i, "start_off_mesh", w, { _j => () })
+        2 => {
+            let p = want
+            if w.ground.floor(map, want) is .Some(h) && h < want.z + LIFT { p.z = h }
+            let near = w.ground.nearest(map, .Some(from), p, NEAREST)
+            return d.refuse(k, i, "target_off_mesh", w, { j => if near is .Some(q) { point(mut j, "nearest", q) } else { j.field_null("nearest") } })
         }
-        if p.points.is_empty() {
-            // One point is a way too: it stands there already. Else, which of the two ends lies nowhere?
-            if flat(start, end) < 1.0 && std.f32.abs(start.z - end.z) < 4.0 && w.ground.stands(map, start) { p = ground.Plan { points: [start, end], whole: true } }
-        }
-        if p.points.is_empty() {
-            if !w.ground.stands(map, start) { return d.refuse(k, i, "start_off_mesh", w, { _j => () }) }
-            return d.refuse(k, i, "target_off_mesh", w, { j => j.field_null("nearest") })
-        }
-        whole = p.whole
-        if rise == 1 { points.push(from) }
-        // The mesh runs a little over or under what is really there, enough to look like a ledge.
-        for q in p.points {
-            let r = q
-            if deep(w.ground, map, q).is_none() && w.ground.floor(map, q) is .Some(h) && std.f32.abs(h - q.z) < 3.0 { r.z = h }
-            points.push(r)
-        }
-        if under { dive = points.len(); points.push(goal) }
+        _ => ()
     }
-    let last = points[points.len() - 1]
-    // As near as the mesh comes will do when that is near enough.
-    if !whole && (flat(last, goal) > NEAR_ENOUGH || std.f32.abs(last.z - goal.z) > LEVEL_ENOUGH) { return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", last) }) }
+    let run = w.players[i].speeds()[1]
+    // A way over a ledge is tried once more, round what is steep.
+    if ledge(w, map, way, force) is .Some(_) {
+        let other = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
+        if lead(mut w, map, from, want, unit, true, mut other) == 0 && other.arrives() && ledge(w, map, other, force).is_none() { way = move other }
+    }
+    if !way.arrives() { let last = way.points[way.points.len() - 1]; return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", last) }) }
+    if ledge(w, map, way, force) is .Some(n) {
+        let a = way.points[n - 1]
+        let up = way.points[n].z - a.z
+        return d.refuse(k, i, if up > 0.0 { "path_incomplete" } else { "drop" }, w, { j => point(mut j, "reachedPos", a); number(mut j, "dz", up); point(mut j, "target", want) })
+    }
+    // A ghost goes through doors.
+    let leaves: Vec<Leaf> = []
+    if !w.players[i].c.ghost {
+        let mid = between(from, way.goal, 0.5)
+        leaves = doors_near(w, data, map, mid.x, mid.y, flat(from, way.goal) / 2.0 + DOORS_NEAR)
+        if past_doors(mut w, map, mut way.points, leaves, way.rise, mut way.dive) is .Some(s) {
+            let at = s.short(way.points[s.leg - 1], way.points[s.leg])
+            return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", at); write_door(mut j, s.leaf) })
+        }
+    }
+    let rise = way.rise
+    let dive = way.dive
+    let points = move way.points
     let length: f32 = 0.0
     let ms: f32 = 0.0
-    let run = w.players[i].speeds()[1]
     for n in 1..points.len() {
         let a = points[n - 1]
         let b = points[n]
         let wet = deep(w.ground, map, between(a, b, 0.5)).is_some()
         let far = ground.apart(a, b)
         length += far
-        if !wet && n > rise && n < dive && is_ledge(a, b) && deep(w.ground, map, a).is_none() {
-            let up = b.z - a.z
-            if up > 0.0 { return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", a); number(mut j, "dz", up); point(mut j, "target", want) }) }
-            if !force { return d.refuse(k, i, "drop", w, { j => point(mut j, "reachedPos", a); number(mut j, "dz", up); point(mut j, "target", want) }) }
-            ms += std.num.max(fall_ms(-up).to_f32(), flat(a, b) / run * 1000.0)
-        } else { ms += far / (if wet { game.SPEEDS[3] } else { run }) * 1000.0 }
+        ms += if !wet && n > rise && n < dive && is_ledge(a, b) && deep(w.ground, map, a).is_none() { std.num.max(fall_ms(a.z - b.z).to_f32(), flat(a, b) / run * 1000.0) } else { far / (if wet { game.SPEEDS[3] } else { run }) * 1000.0 }
     }
     let near: Vec<u32> = []
     let inside: Vec<u32> = []
@@ -250,7 +241,7 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     if flat(from, points[1]) < 0.01 { o = w.players[i].move_.o }
     let a = Walk {
         active: true, rooted: false, id: d.next_move, at: from, z: from.z, o: o, swims: swims, rise: rise, dive: dive, length: length, eta_ms: ms.to_u64(), last_ms: w.now_ms, beat_ms: w.now_ms, told_ms: w.now_ms
-        want: want, near: move near, inside: move inside, points: move points
+        want: want, near: move near, inside: move inside, points: move points, leaves: move leaves
     }
     d.agents[k].walk = a
     if w.players[i].c.ghost || w.players[i].fields[74] & 255 != 0 { w.receive(data, d.agents[k].sid, 0x101, [0, 0, 0, 0]) }
@@ -261,6 +252,83 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     let r = good()
     r.field_str("action", "move_to"); r.field_u64("moveId", d.next_move); number(mut r, "pathLength", length); r.field_u64("etaMs", ms.to_u64())
     done(move r)
+}
+
+/// Whether a way comes near enough to what was asked for: as near as the mesh comes will do.
+priv fn Way.arrives(y: Way) -> bool {
+    let last = y.points[y.points.len() - 1]
+    y.whole || flat(last, y.goal) <= NEAR_ENOUGH && std.f32.abs(last.z - y.goal.z) <= LEVEL_ENOUGH
+}
+
+/// The point after the first ledge a walk can't take: any up, and any down unless it is `force`d.
+priv fn ledge(w: game.World, map: u32, y: Way, force: bool) -> Option<u64> {
+    for n in y.rise + 1..std.num.min(y.points.len(), y.dive) {
+        let a = y.points[n - 1]
+        let b = y.points[n]
+        if is_ledge(a, b) && (b.z > a.z || !force) && deep(w.ground, map, a).is_none() && deep(w.ground, map, between(a, b, 0.5)).is_none() { return .Some(n) }
+    }
+    .None
+}
+
+/// Plans a way into `y`. 0 when there is one, if only as far as the mesh goes; 1 when the start lies
+/// nowhere on the mesh, 2 when the end does. `unit` is whether somebody stands at the end.
+priv fn lead(mut w: game.World, map: u32, from: engine.Vec3, want: engine.Vec3, unit: bool, gentle: bool, mut y: Way) -> u8 needs { nav.Ways } {
+    let goal = want
+    let here = deep(w.ground, map, from)
+    let there = deep(w.ground, map, want)
+    if unit && there.is_none() && w.ground.floor(map, want) is .Some(h) && h < want.z + LIFT && want.z - h < 50.0 { goal.z = h }
+    let under = there is .Some(level) && want.z < level - HOLD - 1.0
+    let low = here is .Some(level) && from.z < level - HOLD - 1.0
+    if (under || low) && here.is_some() && there.is_some() && w.ground.sees(map, above(from), above(want)) {
+        // Through open water, straight there.
+        if there is .Some(level) && want.z > level - HOLD { goal.z = level - HOLD }
+        y.points = [from, goal]
+        y.dive = 1
+        y.whole = true
+        y.goal = goal
+        return 0
+    }
+    let start = from
+    if low && here is .Some(level) { start.z = level; y.rise = 1 }
+    if !w.ground.stands(map, start) {
+        // Beside the mesh: straight onto it first, as only the planning is bound to it.
+        let .Some(q) = w.ground.nearest(map, .None, start, SNAP) else { return 1 }
+        if ground.apart(start, q) > SNAP { return 1 }
+        start = q
+        y.rise = 1
+    }
+    let end = goal
+    if under && there is .Some(level) { end.z = level }
+    let p = w.ground.plan_so(map, start, end, gentle)
+    // With no way there it may be the height that is wrong: the ground's own is tried, or for a
+    // unit, whose ground was tried already, the height that was given.
+    if (p.points.is_empty() || !p.whole && goal.z != want.z) && !under {
+        let other = want
+        if goal.z == want.z { if w.ground.floor(map, want) is .Some(h) && h < want.z + LIFT { other.z = h } }
+        if std.f32.abs(other.z - goal.z) > 0.5 {
+            let q = w.ground.plan_so(map, start, other, gentle)
+            if !q.points.is_empty() && (q.whole || p.points.is_empty()) { p = move q; goal = other; end = other }
+        }
+    }
+    // One point is a way too: it stands there already.
+    if p.points.is_empty() && flat(start, end) < 1.0 && std.f32.abs(start.z - end.z) < 4.0 { p = ground.Plan { points: [start, end], whole: true } }
+    if p.points.is_empty() { return 2 }
+    if !p.whole && !under && w.ground.nearest(map, .Some(start), end, LEVEL_ENOUGH) is .Some(q) && ground.apart(q, end) <= LEVEL_ENOUGH {
+        // It lies on a piece of the mesh of its own: the nearest that can be reached will do.
+        let r = w.ground.plan_so(map, start, q, gentle)
+        if r.whole { p = move r; goal = q }
+    }
+    y.whole = p.whole
+    y.goal = goal
+    if y.rise == 1 { y.points.push(from) }
+    // The mesh runs a little over or under what is really there, enough to look like a ledge.
+    for q in p.points {
+        let r = q
+        if deep(w.ground, map, q).is_none() && w.ground.floor(map, q) is .Some(h) && std.f32.abs(h - q.z) < 3.0 { r.z = h }
+        y.points.push(r)
+    }
+    if under { y.dive = y.points.len(); y.points.push(goal) }
+    0
 }
 
 /// Takes a walk or a jump as far as the time since the last step allows.
@@ -309,6 +377,23 @@ pub fn Door.step_walk(mut d: Door, k: u64, mut w: game.World, data: content.Cont
         }
         let far = ground.apart(at, to)
         let step = speed * s
+        // A door that shut since the walk was planned, or was unknown then: up to it and no farther.
+        if !w.players[i].c.ghost && far > 0.001 {
+            let shut: Option<Stop> = .None
+            for l in d.agents[k].walk.leaves {
+                let ahead = between(at, to, std.num.min(1.0, (step + 1.0) / far))
+                if l.blocks(w, at, ahead) is .Some(h) && !(l.box(w) is .Some(b) && within(b, at)) { shut = .Some(Stop { leg: n, along: h, leaf: l }) }
+            }
+            if shut is .Some(x) {
+                let p = x.short(at, to)
+                d.agents[k].walk.at = p
+                d.agents[k].walk.z = p.z
+                let o = d.agents[k].walk.o
+                d.send_move(k, mut w, data, 0x0B7, if d.agents[k].walk.swims { SWIMMING } else { 0u32 }, p, o, .None)
+                d.finish(k, "path_incomplete", w, { j => point(mut j, "reachedPos", p); write_door(mut j, x.leaf) })
+                return
+            }
+        }
         if step < far { d.agents[k].walk.at = between(at, to, step / far); s = 0.0 } else { d.agents[k].walk.at = to; s -= far / speed; d.agents[k].walk.leg = n + 1 }
         // How high the body is: held in deep water, else on the ground.
         let p = d.agents[k].walk.at

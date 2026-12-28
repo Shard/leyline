@@ -18,7 +18,7 @@ priv const AGENT_DOOR: u64 = 1 << 43
 /// The most that one request may move a held clock.
 priv const ADVANCE_MOST: u64 = 3_600_000
 
-priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, pvp: bool, mods: str, seasons: bool, field_min: u64, field_ready: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, held: bool, epoch: Option<u64> }
+priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, pvp: bool, mods: str, seasons: bool, field_min: u64, field_ready: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64> }
 
 priv fn setting(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? other.clone() }
 priv fn number(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -56,6 +56,13 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         seed: number("LEYLINE_SEED")
         // The door for agents, shut without a port and a secret of 32 characters.
         agent_port: port("LEYLINE_MODULE_PORT", 0), agent_secret: setting("LEYLINE_MODULE_SECRET", "")
+        // Which accounts may be played through it (all, unless some are named), and how much one who
+        // holds only a lease may ask; 0 is no limit, as WrathBench's module has it.
+        agent_rules: door.Rules {
+            accounts: [std.text.ascii_upper_str(a.trim()) for a in setting("LEYLINE_MODULE_ACCOUNTS", "").split(",") if !a.trim().is_empty()]
+            rate: number("LEYLINE_MODULE_RATE") ?? 0, burst: number("LEYLINE_MODULE_BURST") ?? 40
+            lines: number("LEYLINE_MODULE_LINES") ?? 4096, lines_each: number("LEYLINE_MODULE_LINES_PER_LEASE") ?? 0
+        }
         // Held, the world's time stands still until somebody at that door moves it on.
         held: setting("LEYLINE_CLOCK", "") == "held"
         // Seconds since 1970 when the world begins, for a run that is to be repeated.
@@ -207,7 +214,7 @@ priv fn Host.accept(mut h: Host, mut poll: std.sys.Poller, listener: i32, kind: 
         let c = Conn { talk: .Login(auth.Login.new()), inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), closing: false }
         let seed: Option<[u8; 32]> = try random32()
         let .Some(r) = seed else { close(fd); continue }
-        if kind == AGENT_DOOR { c.talk = .Agent; h.door.open(fd.to_u64()) } else if kind == WORLD_DOOR {
+        if kind == AGENT_DOOR { c.talk = .Agent; if !h.door.open(fd.to_u64()) { close(fd); continue } } else if kind == WORLD_DOOR {
             h.next_sid += 1
             c.talk = .World { gate: auth.Gate.open(r, mut c.outbox), sid: h.next_sid }
         } else { h.read_accounts() }
@@ -433,7 +440,9 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         if !now.is_empty() { let t = ""; for n in now { if !t.is_empty() { t.push("; ") }; t.push(n) }; say("leyline: on today: $t") }
     }
     say("leyline: login on ${set.listen}:${set.login_port}, world on ${set.address}:${set.world_port}")
+    if agents && !loader.load_looks(mut h.world.ground, set.data) { say("leyline: no usable GameObjectModels.dtree among the vmaps; agents walk through doors") }
     if agents { say("leyline: agents on ${set.listen}:${set.agent_port}${if set.held { ", the clock held" } else { "" }}") }
+    h.door.rules = set.agent_rules.clone()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     let next: u64 = 0
     loop {
@@ -442,7 +451,11 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         let asleep = h.world.sessions.is_empty() || set.held
         // What isn't saved yet still has to be, whoever is on.
         let wait: Option<u64> = if asleep && h.world.unsaved { .Some((std.num.max(h.save_at_ms, now + 20) - now) * 1_000_000) } else if asleep { .None } else if next > now { .Some((next - now) * 1_000_000) } else { .Some(0) }
+        h.door.real_ms = now
+        if h.door.watch() is .Some(at) { let ns = (std.num.max(at, now + 20) - now) * 1_000_000; wait = .Some(std.num.min(wait ?? ns, ns)) }
+        if !h.door.ending.is_empty() { wait = .Some(0) }
         let _ = std.sys.Poll.wait(mut poll, mut ready, wait)?
+        h.door.real_ms = h.now_ms()
         for i in 0..ready.len() {
             let ev = ready[i]
             if ev.token.raw == STOP { h.save(mut kept); let odd: Vec<(u16, u64)> = []

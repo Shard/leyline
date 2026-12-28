@@ -51,8 +51,12 @@ pub struct Sight {
     priv early: Vec<(u32, u32, u32)>
     priv tiles: Set<u64>
     priv models: Vec<Model>
+    /// Things' models by how they look (GameObjectDisplayInfo.dbc): file and bounds.
+    priv looks: Map<u32, Look>
     priv named: Map<str, u32>
 }
+
+priv struct Look { file: str, box: Bounds }
 
 /// Where a point is, inside a building.
 @derive(Copy)
@@ -69,7 +73,7 @@ pub struct Place {
     pub liquid: Option<(u32, f32)>
 }
 
-pub fn Sight.new() -> Sight { Sight { wanted: [], asked: Map.new(), realms: Map.new(), early: [], tiles: Set.new(), models: [], named: Map.new() } }
+pub fn Sight.new() -> Sight { Sight { wanted: [], asked: Map.new(), realms: Map.new(), early: [], tiles: Set.new(), models: [], looks: Map.new(), named: Map.new() } }
 
 priv const GRID: f32 = 533.3333
 priv const MIDDLE: f32 = 32.0 * GRID
@@ -307,6 +311,72 @@ pub fn Sight.sees(s: Sight, map: u32, from: (f32, f32, f32), to: (f32, f32, f32)
     if far < 0.0000000001 { return true }
     let f = 1.0 / far
     !s.ray(r, a, [d[0] * f, d[1] * f, d[2] * f], mut far, true, no_doodads)
+}
+
+// ---- Doors and other things that come and go; their holder says which stand where.
+
+/// Which model each look of a thing has: the file `GameObjectModels.dtree`. False when it is damaged.
+pub fn Sight.put_looks(mut s: Sight, b: [u8]) -> bool {
+    (try {
+        let at: u64 = 0
+        expect(b, mut at, "VMAP_4.8")?
+        while at < b.len() {
+            let id = word(b, mut at)?
+            if at >= b.len() { fail BadFile {} }
+            at += 1
+            let n = count(b, mut at, 1)?
+            let .Ok(file) = try std.bytes.to_str(b[at..at + n]) else { fail BadFile {} }
+            at += n
+            let box = bounds(b, mut at)?
+            if !file.contains("/") { file.push(".vmo"); s.looks.insert(id, Look { file, box }) }
+        }
+    }).is_ok()
+}
+
+/// Asks for the model of a look.
+pub fn Sight.ask_look(mut s: Sight, look: u32) {
+    let .Some(l) = s.looks.get_view(look) else { return }
+    if s.named.contains(l.file) { return }
+    let at = s.models.len().to_u32()
+    let file = l.file.clone()
+    s.models.push(no_model())
+    s.named.insert(file.clone(), at)
+    s.want(file, Want.Model { at })
+}
+
+/// The box about a thing in the world: its low and its high corner.
+pub fn Sight.look_box(s: Sight, look: u32, at: (f32, f32, f32), facing: f32, scale: f32) -> Option<((f32, f32, f32), (f32, f32, f32))> {
+    let .Some(l) = s.looks.get_view(look) else { return .None }
+    let c = std.f32.cos(facing)
+    let n = std.f32.sin(facing)
+    let lo: [f32; 2] = [INF, INF]
+    let hi: [f32; 2] = [-INF, -INF]
+    for x in [l.box.lo[0], l.box.hi[0]] { for y in [l.box.lo[1], l.box.hi[1]] {
+        let p: [f32; 2] = [(x * c - y * n) * scale, (x * n + y * c) * scale]
+        for k in 0..2u64 { lo[k] = std.num.min(lo[k], p[k]); hi[k] = std.num.max(hi[k], p[k]) }
+    } }
+    .Some(((at.0 + lo[0], at.1 + lo[1], at.2 + l.box.lo[2] * scale), (at.0 + hi[0], at.1 + hi[1], at.2 + l.box.hi[2] * scale)))
+}
+
+/// How far along from one point to another a thing stands in the way, if it does.
+/// Follows AzerothCore's `GameObjectModel::intersectRay`.
+pub fn Sight.blocks(s: Sight, look: u32, at: (f32, f32, f32), facing: f32, scale: f32, from: (f32, f32, f32), to: (f32, f32, f32)) -> Option<f32> {
+    let .Some(l) = s.looks.get_view(look) else { return .None }
+    let .Some(m) = s.named.lookup(l.file) else { return .None }
+    let .Some(b) = s.look_box(look, at, facing, scale) else { return .None }
+    let org: [f32; 3] = [from.0, from.1, from.2]
+    let d = sub([to.0, to.1, to.2], org)
+    let far = std.f32.sqrt(dot(d, d))
+    if !(far > 0.0000000001 && far < 100000.0) || !(scale > 0.0) { return .None }
+    let dir: [f32; 3] = [d[0] / far, d[1] / far, d[2] / far]
+    if !met(Bounds { lo: [b.0.0, b.0.1, b.0.2], hi: [b.1.0, b.1.1, b.1.2] }, org, dir) { return .None }
+    let c = std.f32.cos(facing)
+    let n = std.f32.sin(facing)
+    let turn: [f32; 9] = [c, n, 0.0, -n, c, 0.0, 0.0, 0.0, 1.0]
+    let q = turned(turn, sub(org, [at.0, at.1, at.2]))
+    let near = far / scale
+    if !model_ray(s.models[m.to_u64()], [q[0] / scale, q[1] / scale, q[2] / scale], turned(turn, dir), mut near, false) { return .None }
+    .Some(near * scale)
 }
 
 /// The highest floor, or roof, or table, at most `down` yards under a point.
