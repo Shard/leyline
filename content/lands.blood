@@ -1,0 +1,119 @@
+/// What places are to spells: which area a part of a building is, which areas go together, which maps
+/// are raids or battlegrounds, and the spells that belong to an area, a quest or another aura.
+///
+/// Meanings follow AzerothCore's `DBCStores.cpp`, `DBCStructure.h`, `Map.cpp`, `SpellInfoCorrections.cpp`
+/// and `SpellMgr.cpp` (GPL-2.0-or-later). Of the checks that `LoadSpellAreas` makes only those are here
+/// that its own table needs: rows about a spell, area or quest that isn't there would never match.
+namespace content
+
+/// A part of a building: its area, or zero, and flags that say whether it is indoors.
+@derive(Copy)
+pub struct Chamber { pub area: u32, pub flags: u32 }
+
+/// Ties a spell to an area, to how far quests are, to another aura, and to races and a gender. What is
+/// zero asks nothing; one that comes by itself is put on whoever fits.
+@derive(Copy)
+pub struct Tie {
+    pub spell: u32
+    pub area: u32 = 0
+    /// Quests, and in which states of theirs it holds, a bit each by AzerothCore's `QuestStatus`.
+    pub quest: u32 = 0
+    pub quest_in: u32 = 0
+    pub until: u32 = 0
+    pub until_in: u32 = 0
+    /// An aura that has to be on, or below zero one that mustn't be.
+    pub aura: i32 = 0
+    pub races: u32 = 0
+    /// 2 is either.
+    pub gender: u32 = 2
+    pub comes: bool = false
+}
+
+pub struct Lands {
+    priv rooms: Map<u64, Chamber> = []
+    /// Kind of each map, and the zone it is part of where nothing else names one.
+    pub maps: Map<u32, (u32, u32)> = []
+    pub groups: Map<u32, Vec<u32>> = []
+    /// The continent that a zone counts to, where that isn't the map it lies on.
+    pub counts_to: Map<u32, u32> = []
+    pub ties: Vec<Tie> = []
+    /// Places in `ties`, by what they are about.
+    pub of_spell: Map<u32, Vec<u32>> = []
+    pub of_area: Map<u32, Vec<u32>> = []
+    pub of_aura: Map<u32, Vec<u32>> = []
+    pub of_quest: Map<u32, Vec<u32>> = []
+    pub of_until: Map<u32, Vec<u32>> = []
+    /// Spells that come by themselves; nobody clicks these away.
+    pub come: Set<u32> = []
+}
+
+pub const MAP_DUNGEON: u32 = 1
+pub const MAP_RAID: u32 = 2
+pub const MAP_FIELD: u32 = 3
+pub const MAP_ARENA: u32 = 4
+
+/// AzerothCore's own setting: what the two sides get in Icecrown Citadel.
+priv const ICECROWN: u32 = 4812
+priv const ICECROWN_GIFTS: [(u32, u32); 2] = [(73822, 690), (73828, 1101)]
+
+/// Kept in as many bits as AzerothCore keeps them in.
+priv fn room_key(root: i32, adt: i32, group: i32) -> u64 { (root.to_u32() & 0xFFFF).to_u64() << 40 | (adt.to_u32() & 0xFF).to_u64() << 32 | group.to_u32().to_u64() }
+pub fn Lands.room(l: Lands, root: i32, adt: i32, group: i32) -> Option<Chamber> { l.rooms.lookup(room_key(root, adt, group)) }
+pub fn Lands.put_room(mut l: Lands, root: i32, adt: i32, group: i32, r: Chamber) { l.rooms.insert(room_key(root, adt, group), r) }
+
+/// The continent a zone counts to, by the map it lies on.
+pub fn Lands.continent(l: Lands, map: u32, zone: u32) -> u32 { if map != 530 && map != 571 { map } else { l.counts_to.lookup(zone) ?? map } }
+pub fn Lands.kind(l: Lands, map: u32) -> Option<u32> { if l.maps.lookup(map) is .Some(m) { .Some(m.0) } else { .None } }
+
+pub fn Lands.tie(mut l: Lands, t: Tie) {
+    let n = l.ties.len().to_u32()
+    l.ties.push(t)
+    l.of_spell.push_entry(t.spell, n)
+    if t.area != 0 { l.of_area.push_entry(t.area, n) }
+    if t.aura != 0 { l.of_aura.push_entry(t.aura.to_i64().abs().to_u32(), n) }
+    if t.quest != 0 { l.of_quest.push_entry(t.quest, n) }
+    if t.until != 0 { l.of_until.push_entry(t.until, n) }
+    if t.comes { let _ = l.come.insert(t.spell) }
+}
+
+pub fn load_lands(content: str, dbc: str) -> Lands needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let d = Dir { content: content.clone(), dbc: dbc.clone() }
+    let l = Lands {}
+    let t = d.table("WMOAreaTable")?
+    for i in 0..t.rows { l.put_room(t.u32(i, 1).to_i32(), t.u32(i, 2).to_i32(), t.u32(i, 3).to_i32(), Chamber { area: t.u32(i, 10), flags: t.u32(i, 9) }) }
+    let t = d.table("Map")?
+    for i in 0..t.rows { l.maps.insert(t.u32(i, 0), (t.u32(i, 2), t.u32(i, 22))) }
+    let t = d.table("WorldMapArea")?
+    for i in 0..t.rows { l.counts_to.insert(t.u32(i, 2), if t.u32(i, 8).to_i32() >= 0 { t.u32(i, 8) } else { t.u32(i, 1) }) }
+    let r = d.rows("worldmaparea_dbc")?
+    let c = (r.col("AreaID")?, r.col("DisplayMapID")?, r.col("MapID")?)
+    while r.next() { l.counts_to.insert(r.u32(c.0), if r.i64(c.1) >= 0 { r.u32(c.1) } else { r.u32(c.2) }) }
+    // A group goes on in the next; one flat list of each is quicker to ask.
+    let t = d.table("AreaGroup")?
+    let at: Map<u32, u64> = Map.new()
+    for i in 0..t.rows { at.insert(t.u32(i, 0), i) }
+    for i in 0..t.rows {
+        let all: Vec<u32> = []
+        let k = i
+        for _n in 0..t.rows {
+            for c in 1..7u64 { all.push(t.u32(k, c)) }
+            let .Some(next) = at.lookup(t.u32(k, 7)) else { break }
+            k = next
+        }
+        l.groups.insert(t.u32(i, 0), move all)
+    }
+    let r = d.rows("spell_area")?
+    let c = (r.col("spell")?, r.col("area")?, r.col("quest_start")?, r.col("quest_start_status")?, r.col("quest_end")?, r.col("quest_end_status")?, r.col("aura_spell")?, r.col("racemask")?, r.col("gender")?, r.col("autocast")?)
+    while r.next() {
+        l.tie(Tie { spell: r.u32(c.0), area: r.u32(c.1), quest: r.u32(c.2), quest_in: r.u32(c.3), until: r.u32(c.4), until_in: r.u32(c.5), aura: r.i64(c.6).to_i32(), races: r.u32(c.7), gender: r.u32(c.8), comes: r.u32(c.9) != 0 })
+    }
+    for g in ICECROWN_GIFTS { l.tie(Tie { spell: g.0, area: ICECROWN, quest_in: 64, until_in: 11, races: g.1, comes: true }) }
+    l
+}
+
+/// Whether a map has room for mounts: all do but most dungeons and raids.
+pub fn Content.has_room_to_ride(c: Content, land: u32) -> bool {
+    if c.halls.get_view(land) is .Some(h) { return h.mounts }
+    let k = c.lands.kind(land) ?? 0
+    k != MAP_DUNGEON && k != MAP_RAID
+}

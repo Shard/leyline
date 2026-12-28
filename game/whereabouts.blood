@@ -1,0 +1,341 @@
+/// Where one is, and what that means for spells: indoors or out, which area and zone, in the water; the
+/// spells that may only be used in some places, the auras that go when their bearer leaves these, and
+/// those that come by themselves.
+///
+/// Ported from AzerothCore's `Map.cpp`, `Object.cpp`, `Player.cpp`, `PlayerUpdates.cpp`, `PlayerQuest.cpp`,
+/// `DBCStores.cpp`, `SpellInfo.cpp`, `SpellMgr.cpp`, `SpellAuras.cpp` and `Spell.cpp` (GPL-2.0-or-later). Not
+/// ported: buildings that come and go (the dynamic tree), Wintergrasp and Isle of Conquest, whose rules
+/// answer here as if nobody held them, Icecrown Citadel's gifts being switched off by its script, resting
+/// in cities, and disguises too odd to ride in.
+namespace game
+
+/// One spot. A player's is kept until they are at another, as `World.here` says.
+@derive(Copy)
+pub struct Stand {
+    /// False where the ground wasn't loaded: then nothing is forbidden, and nothing changes.
+    pub known: bool
+    pub map: u32
+    pub at: engine.Vec3
+    /// The zone is the area itself where that is no part of one. Both are zero where nothing has a name.
+    pub zone: u32
+    pub area: u32
+    pub outdoors: bool
+    pub wet: bool
+}
+pub fn nowhere() -> Stand { Stand { known: false, map: 0, at: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, zone: 0, area: 0, outdoors: true, wet: false } }
+
+priv const UNEVEN: f32 = 0.05
+priv const ROOM_OUTDOORS: u32 = 0x8
+priv const ROOM_INDOORS: u32 = 0x2000
+priv const AREA_INSIDE: u32 = 0x200_0000
+priv const AREA_OUTSIDE: u32 = 0x400_0000
+priv const FLYABLE: u32 = 0x400
+priv const NO_FLYING: u32 = 0x2000_0000
+priv const COLD_WEATHER_FLYING: u32 = 54197
+priv const NORTHREND: u32 = 571
+priv const WINTERGRASP_ZONE: u32 = 4197
+/// A kind that no aura has: set for a bearer of one that is for indoors or outdoors only.
+pub const UNDER_THE_SKY: u32 = 319
+
+/// G3D's comparisons, which leave room for rounding.
+priv fn slack(a: f32) -> f64 { 0.0000005 * (std.f64.abs(a.to_f64()) + 1.0) }
+priv fn is_least(a: f32, b: f32) -> bool { a.to_f64() > b.to_f64() - slack(a) }
+priv fn is_below(a: f32, b: f32) -> bool { a.to_f64() < b.to_f64() - slack(a) }
+
+/// `Map::GetFullTerrainStatusForPosition`.
+pub fn stand_at(g: ground.Ground, map: u32, p: engine.Vec3, data: content.Content) -> Stand {
+    let q = g.point(map, p)
+    let s = Stand { known: true, map: map, at: p, ..nowhere() }
+    let h = q.height
+    let roofed = false
+    let floor = terrain_none()
+    if q.room is .Some(r) && r.floor > terrain_none() && is_least(p.z, r.floor - UNEVEN) && (is_below(p.z, h - UNEVEN) || r.floor > h) {
+        roofed = true
+        floor = r.floor
+        s.outdoors = r.flags & ROOM_OUTDOORS != 0
+        if data.lands.room(r.root, r.adt, r.group) is .Some(m) {
+            s.area = m.area
+            if m.flags & 4 != 0 { s.outdoors = true } else if m.flags & 2 != 0 { s.outdoors = false }
+        }
+        if s.area == 0 { s.area = q.area }
+        if r.liquid is .Some(l) && l.1 > r.floor { s.wet = l.1 - p.z > 0.0 }
+    } else {
+        s.area = q.area
+        if data.places.areas.lookup(q.area) is .Some(a) { s.outdoors = a.flags & (AREA_INSIDE | AREA_OUTSIDE) != AREA_INSIDE }
+    }
+    if s.area == 0 && data.lands.maps.lookup(ground.land(map)) is .Some(m) { s.area = m.1 }
+    s.zone = s.area
+    if data.places.areas.lookup(s.area) is .Some(a) && a.zone != 0 { s.zone = a.zone }
+    // Water outside doesn't reach into a building's rooms.
+    if !(roofed && q.room is .Some(r) && r.flags & ROOM_INDOORS != 0) && q.water is .Some(level) && (!roofed || level > floor) { s.wet = level - p.z > 0.0 }
+    s
+}
+priv fn terrain_none() -> f32 { -100000.0 }
+
+/// Where someone is. A player's last answer serves while they stay, and while the ground is on its way.
+pub fn World.whereabouts(w: World, u: Who, data: content.Content) -> Stand {
+    match u {
+        .One(i) => {
+            let p = w.players[i]
+            let s = p.stand
+            let at = p.at()
+            if s.known && s.map == p.c.map && s.at.x == at.x && s.at.y == at.y && s.at.z == at.z { return s }
+            if !w.ground.is_known(p.c.map, at.x, at.y) { return if s.map == p.c.map { s } else { nowhere() } }
+            stand_at(w.ground, p.c.map, at, data)
+        }
+        .Beast(k) => {
+            let at = w.place_of(u)
+            if w.ground.is_known(at.0, at.1.x, at.1.y) { stand_at(w.ground, at.0, at.1, data) } else { nowhere() }
+        }
+    }
+}
+/// The same for a player, and keeps it.
+pub fn World.here(mut w: World, i: u64, data: content.Content) -> Stand {
+    let s = w.whereabouts(.One(i), data)
+    w.players[i].stand = s
+    s
+}
+
+// ---- What a place allows
+
+/// `SpellArea::IsFitToRequirements`, for a player.
+pub fn Player.suits(p: Player, t: content.Tie, zone: u32, area: u32, data: content.Content) -> bool {
+    if t.gender != 2 && t.gender != p.c.gender { return false }
+    if t.races != 0 && (p.c.race == 0 || t.races >> (p.c.race - 1) & 1 == 0) { return false }
+    if t.area != 0 && t.area != zone && t.area != area { return false }
+    if t.quest != 0 && t.quest_in >> quest_state(p.c.quests, t.quest, data) & 1 == 0 { return false }
+    if t.until != 0 && t.until_in >> quest_state(p.c.quests, t.until, data) & 1 == 0 { return false }
+    let a = p.magic.auras
+    if t.aura > 0 && !a.has_spell(t.aura.to_u32()) || t.aura < 0 && a.has_spell((-t.aura).to_u32()) { return false }
+    match t.spell {
+        // Nobody flies over Dalaran, but for those with an elixir of the Underbelly's in its sewers.
+        58600 => {
+            let forbidden = if data.places.areas.lookup(p.stand.area) is .Some(x) { x.flags & NO_FLYING != 0 } else { false }
+            forbidden && (a.has(content.AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED) || a.has(content.AURA_FLY)) && !(p.move_.z < 637.0 && a.has(content.AURA_TRANSFORM))
+        }
+        _ => outside_help(t.spell)
+    }
+}
+/// The same for who isn't one: whatever asks something of a player says no.
+priv fn suits_anyone(t: content.Tie, zone: u32, area: u32) -> bool {
+    t.gender == 2 && t.races == 0 && (t.area == 0 || t.area == zone || t.area == area) && t.quest == 0 && t.until == 0 && t.aura == 0 && t.spell != 58600 && t.spell != 74411 && outside_help(t.spell)
+}
+/// Spells whose rule asks a battlefield or a raid's script that isn't here.
+priv fn outside_help(spell: u32) -> bool {
+    match spell { 58730 | 57940 | 58045 | 68719 | 68720 | 56618 | 56617 | 73816 | 73818 | 73819 | 73820 | 73821 | 73822 | 73762 | 73824 | 73825 | 73826 | 73827 | 73828 => false, _ => true }
+}
+
+/// The state of a quest by AzerothCore's number for it.
+priv fn quest_state(l: QuestLog, quest: u32, data: content.Content) -> u32 { match l.status_of(quest, data.quests) { .None => 0, .Ready => 1, .Open => 3, .Failed => 5, .Done => 6 } }
+
+/// `SpellInfo::CheckLocation`: why a spell can't be used in a place, or an aura not be there. `strict` is for casts,
+/// which flying zones refuse that let one through who flies already.
+pub fn World.misplaced(w: World, u: Who, sp: content.Spell, map: u32, zone: u32, area: u32, strict: bool, data: content.Content) -> Option<u8> {
+    let land = ground.land(map)
+    if sp.area.to_i32() > 0 {
+        let ok = if data.lands.groups.get_view(sp.area) is .Some(g) { g.contains(zone) || g.contains(area) } else { false }
+        if !ok { return .Some(content.FAIL_INCORRECT_AREA) }
+    }
+    if sp.has(content.ATTR4_ONLY_FLYING_AREAS) && (area != 0 || zone != 0) {
+        let .Some(a) = if data.places.areas.lookup(area) is .Some(a) { Option.Some(a) } else { data.places.areas.lookup(zone) } else { return .Some(content.FAIL_INCORRECT_AREA) }
+        if a.flags & FLYABLE == 0 || strict && a.flags & NO_FLYING != 0 { return .Some(content.FAIL_INCORRECT_AREA) }
+        if u is .One(i) && !sp.has(content.ATTR7_IGNORES_COLD_WEATHER) && data.lands.continent(land, zone) == NORTHREND && !w.players[i].c.spells.contains(COLD_WEATHER_FLYING) { return .Some(content.FAIL_INCORRECT_AREA) }
+    }
+    if sp.has(content.ATTR6_NOT_IN_RAID_INSTANCES) && (data.lands.kind(land) ?? content.MAP_RAID) == content.MAP_RAID { return .Some(content.FAIL_NOT_IN_RAID_INSTANCE) }
+    if data.lands.of_spell.get_view(sp.id) is .Some(list) {
+        for n in list {
+            let t = data.lands.ties[n.to_u64()]
+            if if u is .One(i) { w.players[i].suits(t, zone, area, data) } else { suits_anyone(t, zone, area) } { return .None }
+        }
+        return .Some(content.FAIL_INCORRECT_AREA)
+    }
+    let kind = data.lands.kind(land)
+    let ok = match sp.id {
+        // Flags, those who wait for a spirit healer, and the marks of arena teams.
+        23333 | 23335 => land == 489 && w.is_fielded(u)
+        34976 => land == 566 && w.is_fielded(u)
+        2584 | 22011 | 22012 | 42792 | 43681 | 44535 => { if kind.is_none() { return .Some(content.FAIL_INCORRECT_AREA) }; zone == WINTERGRASP_ZONE || kind == Option.Some(content.MAP_FIELD) && w.is_fielded(u) }
+        32724 | 32725 | 35774 | 35775 => { if kind.is_none() { return .Some(content.FAIL_INCORRECT_AREA) }; kind == Option.Some(content.MAP_ARENA) && w.is_fielded(u) }
+        _ => true
+    }
+    if ok { .None } else { .Some(content.FAIL_REQUIRES_AREA) }
+}
+/// Whether they are a player in a match.
+priv fn World.is_fielded(w: World, u: Who) -> bool { if u is .One(i) { w.match_on(w.players[i].c.map).is_some() } else { false } }
+
+/// Why the place someone is in, or the match, forbids them a spell.
+pub fn World.place_refuses(w: World, u: Who, sp: content.Spell, data: content.Content) -> Option<u8> {
+    if u is .One(i) {
+        if sp.has(content.ATTR3_ONLY_BATTLEGROUNDS) && !w.is_fielded(u) { return .Some(content.FAIL_ONLY_BATTLEGROUNDS) }
+        if w.barred_spell(i, sp) { return .Some(NOT_IN_ARENA) }
+    }
+    if !(sp.area.to_i32() > 0 || sp.has(content.ATTR4_ONLY_FLYING_AREAS) || sp.has(content.ATTR6_NOT_IN_RAID_INSTANCES) || data.lands.of_spell.contains(sp.id) || only_in_battle(sp.id)) { return .None }
+    let s = w.whereabouts(u, data)
+    if s.known { w.misplaced(u, sp, s.map, s.zone, s.area, true, data) } else { .None }
+}
+priv const NOT_IN_ARENA: u8 = 151
+priv fn only_in_battle(spell: u32) -> bool { match spell { 23333 | 23335 | 34976 | 2584 | 22011 | 22012 | 42792 | 43681 | 44535 | 32724 | 32725 | 35774 | 35775 => true, _ => false } }
+
+/// Why the place forbids an aura that a spell leaves: mounts, and wings.
+pub fn World.place_grounds(w: World, u: Who, sp: content.Spell, data: content.Content) -> Option<u8> {
+    let rides = sp.has_aura(content.AURA_MOUNTED)
+    let flies = sp.has_aura(content.AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED)
+    if !rides && !flies && !sp.has_aura(content.AURA_FLY) { return .None }
+    let s = w.whereabouts(u, data)
+    for e in sp.effects {
+        if e.aura == content.AURA_MOUNTED {
+            if s.wet && flies { return .Some(content.FAIL_ONLY_ABOVEWATER) }
+            let .One(i) = u else { continue }
+            if sp.area.to_i32() <= 0 && !data.has_room_to_ride(ground.land(w.players[i].c.map)) { return .Some(content.FAIL_NO_MOUNTS_ALLOWED) }
+            let form = w.players[i].magic.auras.control().form
+            if form != 0 && (if data.spells.forms.lookup(form) is .Some(f) { f.flags & 1 == 0 } else { true }) { return .Some(content.FAIL_NOT_SHAPESHIFT) }
+        }
+        if e.aura == content.AURA_FLY || e.aura == content.AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED {
+            if s.wet { return .Some(content.FAIL_ONLY_ABOVEWATER) }
+            if u is .One(_) && w.lives(u) && data.places.areas.lookup(s.area) is .Some(a) && a.flags & NO_FLYING != 0 { return .Some(content.FAIL_NOT_HERE) }
+        }
+    }
+    .None
+}
+
+// ---- Going from place to place
+
+/// Once a second, and wherever else someone may have come to another area.
+pub fn World.tread(mut w: World, i: u64, data: content.Content) {
+    let s = w.here(i, data)
+    if !s.known { return }
+    if w.players[i].is_alive() { w.pass_door(i, s.outdoors, data) }
+    if s.zone == 0 { return }
+    w.players[i].c.zone = s.zone
+    if s.zone == w.players[i].trod_zone && s.area == w.players[i].trod_area { return }
+    let far = s.zone != w.players[i].trod_zone
+    w.players[i].trod_zone = s.zone
+    w.players[i].trod_area = s.area
+    w.weigh_place(i, s, far, data)
+}
+
+/// Whoever carries what is for indoors or outdoors only is looked at with every step.
+pub fn World.watch_door(mut w: World, i: u64, data: content.Content) {
+    if !w.players[i].magic.auras.has(UNDER_THE_SKY) && w.players[i].shut.is_empty() || !w.players[i].is_alive() { return }
+    let s = w.here(i, data)
+    if s.known { w.pass_door(i, s.outdoors, data) }
+}
+
+/// The aura half of `Player::CheckAreaExploreAndOutdoor`. One's own passive spells stop working and work again;
+/// anything else is gone.
+priv fn World.pass_door(mut w: World, i: u64, out: bool, data: content.Content) {
+    if w.players[i].was_out == out { return }
+    w.players[i].was_out = out
+    if w.players[i].magic.auras.has(UNDER_THE_SKY) {
+        let bad = if out { content.ATTR0_ONLY_INDOORS } else { content.ATTR0_ONLY_OUTDOORS }
+        let a = w.lift_auras(.One(i))
+        let gone = a.take { x => x.sky && (if data.spells.get(x.spell) is .Some(sp) { sp.has(bad) } else { false }) }
+        w.put_auras(.One(i), a)
+        for x in gone { if x.passive && x.caster == w.players[i].guid { w.players[i].shut.push(x.spell) } }
+        w.lost_auras(.One(i), gone, data)
+    }
+    if w.players[i].shut.is_empty() { return }
+    // Those that still don't suit go straight back to the list.
+    for s in std.mem.take(mut w.players[i].shut) { w.apply_own(i, s, data) }
+    w.reckon(.One(i), data)
+}
+/// Whether a passive spell of one's own has to wait for the open, or for a roof.
+pub fn World.shuts(mut w: World, i: u64, sp: content.Spell, data: content.Content) -> bool {
+    let sky = sp.has(content.ATTR0_ONLY_OUTDOORS)
+    if !sky && !sp.has(content.ATTR0_ONLY_INDOORS) || !sp.is_passive() { return false }
+    let s = w.here(i, data)
+    if !s.known { return false }
+    w.players[i].was_out = s.outdoors
+    if s.outdoors == sky { return false }
+    w.players[i].shut.push(sp.id)
+    true
+}
+
+/// `UpdateAreaDependentAuras` and, for a new zone, `UpdateZoneDependentAuras`: what may not be here goes, and what
+/// belongs here comes.
+priv fn World.weigh_place(mut w: World, i: u64, s: Stand, new_zone: bool, data: content.Content) {
+    w.shed_misplaced(.One(i), s, data)
+    let me = w.players[i].guid
+    // A companion keeps its own; totems, guardians and the like don't.
+    for k in w.kept.clone() { let c = w.creatures[k.to_u64()]; if c.master() == me && c.keep.sort != PET { w.shed_misplaced(.Beast(k.to_u64()), s, data) } }
+    w.bring_tied(i, s.area, s.zone, s.area, data)
+    if new_zone { w.bring_tied(i, s.zone, s.zone, 0, data) }
+}
+
+priv fn World.shed_misplaced(mut w: World, u: Who, s: Stand, data: content.Content) {
+    let me = w.guid_of(u)
+    let list: Vec<(u32, bool)> = match u { .One(i) => [(x.spell, x.spreads && x.caster != me) for x in w.players[i].magic.auras.list], .Beast(k) => [(x.spell, x.spreads && x.caster != me) for x in w.creatures[k].magic.auras.list] }
+    let bad: Vec<u32> = []
+    for x in list {
+        // What someone else hands round is theirs to lose.
+        if x.0 == 0 || x.1 || bad.contains(x.0) { continue }
+        if data.spells.get(x.0) is .Some(sp) && w.misplaced(u, sp, s.map, s.zone, s.area, !(u is .One(_)), data).is_some() { bad.push(x.0) }
+    }
+    if bad.is_empty() { return }
+    let a = w.lift_auras(u)
+    let gone = a.take { x => bad.contains(x.spell) && !(x.spreads && x.caster != me) }
+    w.put_auras(u, a)
+    w.lost_auras(u, gone, data)
+}
+
+/// Casts what comes by itself where they are, by the ties of one area.
+priv fn World.bring_tied(mut w: World, i: u64, by: u32, zone: u32, area: u32, data: content.Content) {
+    let .Some(list) = data.lands.of_area.get_view(by) else { return }
+    for n in list { let t = data.lands.ties[n.to_u64()]; if t.comes && w.players[i].suits(t, zone, area, data) { w.bestow(i, t.spell, data) } }
+}
+priv fn World.bestow(mut w: World, i: u64, spell: u32, data: content.Content) {
+    if w.players[i].magic.auras.has_spell(spell) { return }
+    let me = w.players[i].guid
+    let _ = w.set_off(.One(i), spell, me, .None, data)
+}
+
+// ---- What else ties a spell
+
+/// An aura is on someone: spells that belong to it may come (`Aura::HandleAuraSpecificMods`).
+pub fn World.aura_came(mut w: World, v: Who, sp: content.Spell, data: content.Content) {
+    let .One(i) = v else { return }
+    if w.players[i].magic.auras.has(UNDER_THE_SKY) && (sp.has(content.ATTR0_ONLY_OUTDOORS) || sp.has(content.ATTR0_ONLY_INDOORS)) { let s = w.here(i, data); if s.known { w.players[i].was_out = s.outdoors } }
+    let .Some(list) = data.lands.of_aura.get_view(sp.id) else { return }
+    let _ = w.here(i, data)
+    for n in list { let t = data.lands.ties[n.to_u64()]; if t.comes { w.bestow(i, t.spell, data) } }
+}
+/// It went: so do those, but where another tie holds them.
+pub fn World.aura_went(mut w: World, v: Who, spell: u32, data: content.Content) {
+    let .Some(list) = data.lands.of_aura.get_view(spell) else { return }
+    let s = if v is .One(i) { w.here(i, data) } else { w.whereabouts(v, data) }
+    for n in list {
+        let t = data.lands.ties[n.to_u64()]
+        let ok = if v is .One(i) { w.players[i].suits(t, s.zone, s.area, data) } else { false }
+        if !ok { if w.bears(v, t.spell, 0) { w.strip_auras(v, t.spell, data) } } else if t.comes && v is .One(i) { w.bestow(i, t.spell, data) }
+    }
+}
+
+/// Which of the quests that ties ask about are in what state, for those in the log.
+priv fn tied_quests(l: QuestLog, data: content.Content) -> Vec<(u32, u32)> { [(t.id, quest_state(l, t.id, data)) for t in l.taken if data.lands.of_quest.contains(t.id) || data.lands.of_until.contains(t.id)] }
+
+/// The log changed in some way: finds the quests that ties ask about and whose state is another now.
+pub fn World.follow_quests(mut w: World, i: u64, data: content.Content) {
+    let now = tied_quests(w.players[i].c.quests, data)
+    if now.is_empty() && w.players[i].tied.is_empty() { return }
+    let was = std.mem.replace(mut w.players[i].tied, now)
+    let turned: Vec<u32> = [q.0 for q in w.players[i].tied if !was.contains(q)]
+    for q in was { if !turned.contains(q.0) && !w.players[i].tied.contains(q) { turned.push(q.0) } }
+    for q in turned { w.quest_turned(i, q, data) }
+}
+
+/// `Player::SendQuestUpdate` and what follows it: a quest was taken, done, failed, handed in or dropped.
+pub fn World.quest_turned(mut w: World, i: u64, quest: u32, data: content.Content) {
+    let begins = data.lands.of_quest.get_view(quest)
+    let ends = data.lands.of_until.get_view(quest)
+    if begins.is_none() && ends.is_none() { return }
+    let s = w.here(i, data)
+    if !s.known { return }
+    if begins is .Some(list) { for n in list { let t = data.lands.ties[n.to_u64()]; if t.comes && w.players[i].suits(t, s.zone, s.area, data) { w.bestow(i, t.spell, data) } } }
+    if ends is .Some(list) {
+        // A spell goes when none of its ties that end with this quest holds it.
+        let holds: Vec<u32> = []
+        for n in list { let t = data.lands.ties[n.to_u64()]; if w.players[i].suits(t, s.zone, s.area, data) { holds.push(t.spell) } }
+        for n in list { let t = data.lands.ties[n.to_u64()].spell; if !holds.contains(t) && w.bears(.One(i), t, 0) { w.strip_auras(.One(i), t, data) } }
+    }
+    if s.zone != 0 { w.weigh_place(i, s, true, data) }
+}

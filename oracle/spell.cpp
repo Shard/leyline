@@ -5,6 +5,7 @@
 //
 //   oracle-spell fixes DBC CONTENT   what SpellInfoCorrections.cpp changes, as spell, column, value
 //   oracle-spell spells DBC CONTENT  everything it works out about each spell, one line each
+//   oracle-spell where DBC CONTENT   where each may be used, see where.inc
 //   oracle-spell rules DBC CONTENT   costs, times, values and rolls, one line for each spell and caster
 #include "Define.h"
 #include <algorithm>
@@ -99,6 +100,7 @@ static Store<SpellEntry> sSpellStore; static Store<SpellCastTimesEntry> sSpellCa
 static Store<SpellRadiusEntry> sSpellRadiusStore; static Store<SpellRangeEntry> sSpellRangeStore; static Store<SpellShapeshiftFormEntry> sSpellShapeshiftFormStore; static Store<SpellVisualEntry> sSpellVisualStore;
 static Store<SpellItemEnchantmentEntry> sSpellItemEnchantmentStore; static Store<TalentEntry> sTalentStore; static Store<SkillLineEntry> sSkillLineStore; static Store<SkillLineAbilityEntry> sSkillLineAbilityStore;
 static Store<GtNPCManaCostScalerEntry> sGtNPCManaCostScalerStore;
+static Store<AreaGroupEntry> sAreaGroupStore; static Store<AreaTableEntry> sAreaTableStore; static Store<MapEntry> sMapStore; static Store<WorldMapAreaEntry> sWorldMapAreaStore;
 
 // Queries over the exported files: SELECT columns FROM table [ORDER BY ...].
 struct Field { std::string v; template <class T> T Get() const { if constexpr (std::is_same_v<T, float>) return strtof(v.c_str(), nullptr); else return T(strtoll(v.c_str(), nullptr, 10)); } };
@@ -126,7 +128,7 @@ struct {
 #include "SpellInfo.h"
 #include "spell_mgr_types.inc"
 
-struct ScriptMgr { void OnLoadSpellCustomAttr(SpellInfo*) {} bool OnIsAffectedBySpellModCheck(...) { return true; } } static scripts, *sScriptMgr = &scripts;
+struct ScriptMgr { void OnLoadSpellCustomAttr(SpellInfo*) {} bool OnIsAffectedBySpellModCheck(...) { return true; } bool OnPlayerCanFlyInZone(...) { return true; } } static scripts, *sScriptMgr = &scripts;
 struct SpellModifier { SpellModOp op; uint32 spellId; flag96 mask; };
 class SpellMgr {
 public:
@@ -146,7 +148,9 @@ public:
     uint32 GetNextSpellInChain(uint32 id) const { auto i = mSpellChains.find(id); return i == mSpellChains.end() || !i->second.next ? 0 : i->second.next->Id; } bool IsSpellMemberOfSpellGroup(uint32, SpellGroup) const; void GetSetOfSpellsInSpellGroup(SpellGroup, std::set<uint32>&) const; void GetSetOfSpellsInSpellGroup(SpellGroup, std::set<uint32>&, std::set<SpellGroup>&) const;
     SpellGroupStackRule CheckSpellGroupStackRules(SpellInfo const*, SpellInfo const*) const; SpellBonusEntry const* GetSpellBonusData(uint32) const;
     void LoadSpellCooldownOverrides(); void LoadSpellInfoCorrections(); void LoadSpellTalentRanks(); void LoadSpellRanks(); void LoadSpellSpecificAndAuraState(); void LoadSkillLineAbilityMap(); void LoadSpellInfoCustomAttributes();
-    void LoadSpellGroups(); void LoadSpellGroupStackRules(); void LoadSpellBonuses();
+    void LoadSpellGroups(); void LoadSpellGroupStackRules(); void LoadSpellBonuses(); void LoadSpellAreas();
+    SpellAreaMap mSpellAreaMap; SpellAreaForQuestMap mSpellAreaForQuestMap, mSpellAreaForQuestEndMap; SpellAreaForAuraMap mSpellAreaForAuraMap; SpellAreaForAreaMap mSpellAreaForAreaMap;
+    SpellAreaMapBounds GetSpellAreaMapBounds(uint32) const; SpellAreaForAuraMapBounds GetSpellAreaForAuraMapBounds(uint32) const;
 } static manager, *sSpellMgr = &manager;
 static uint32 GetTalentSpellCost(uint32 id) { static std::set<uint32> t; if (t.empty()) for (auto e : sTalentStore) for (auto r : e->RankID) t.insert(r); return id && t.count(id); }
 bool IsPrimaryProfessionSkill(uint32 skill);
@@ -157,8 +161,9 @@ bool IsPartOfSkillLine(uint32, uint32);
 // Units: the numbers the picked functions ask for. Every aura total is what `auras` says of its type.
 struct CreatureTemplate { uint32 flags_extra = 0, expansion = 0; };
 struct CreatureBaseStats { float BaseDamage[3]; };
-struct { CreatureBaseStats s; CreatureBaseStats const* GetCreatureBaseStats(uint8 level, uint8) { for (auto& d : s.BaseDamage) d = 10.0f + level; return &s; } } static objects, *sObjectMgr = &objects;
-struct { bool getBoolConfig(int) { return true; } int32 getRate(int r) { return r == 1 ? 7 : 11; } } static world, *sWorld = &world;
+struct { CreatureBaseStats s; CreatureBaseStats const* GetCreatureBaseStats(uint8 level, uint8) { for (auto& d : s.BaseDamage) d = 10.0f + level; return &s; } bool GetQuestTemplate(uint32 id) { static std::set<uint32> all; if (all.empty()) for (auto r = WorldDatabase.Query("SELECT ID FROM quest_template"); r;) { all.insert(r->Fetch()[0].Get<uint32>()); if (!r->NextRow()) break; } return all.count(id); } } static objects, *sObjectMgr = &objects;
+struct { bool getBoolConfig(int) { return true; } int32 getRate(int r) { return r == 1 ? 7 : 11; } uint32 getIntConfig(int c) { return c == 101 ? 73822 : c == 102 ? 73828 : 1; } } static world, *sWorld = &world;
+enum { CONFIG_ICC_BUFF_HORDE = 101, CONFIG_ICC_BUFF_ALLIANCE, CONFIG_WINTERGRASP_ENABLE, CONFIG_WINTERGRASP_ESSENCE_BOTH_FACTIONS };
 enum { CONFIG_MISS_CHANCE_MULTIPLIER_ONLY_FOR_PLAYERS, RATE_MISS_CHANCE_MULTIPLIER_TARGET_PLAYER, RATE_MISS_CHANCE_MULTIPLIER_TARGET_CREATURE, CREATURE_FLAG_EXTRA_NO_DODGE = 0x800000, CREATURE_FLAG_EXTRA_NO_CRUSHING_BLOWS = 0x20, CREATURE_FLAG_EXTRA_NO_CRIT = 0x20000, CREATURE_FLAG_EXTRA_NO_PARRY = 4, CREATURE_FLAG_EXTRA_NO_BLOCK = 16, UNIT_MOD_CAST_SPEED = 0, UNIT_FIELD_POWER_COST_MODIFIER = 100, UNIT_FIELD_POWER_COST_MULTIPLIER = 200, WORLD_TRIGGER = 12999, CR_HIT_TAKEN_SPELL = 0, CR_ARMOR_PENETRATION = 1 };
 struct AuraBase { bool IsUsingCharges() const { return false; } };
 class AuraEffect { public: int32 GetAmount() const { return 0; } int32 GetMiscValue() const { return 0; } bool IsAffectedOnSpell(SpellInfo const*) const { return false; } uint32 GetId() const { return 0; } SpellInfo const* GetSpellInfo() const { return nullptr; } bool HasSpellClassMask() const { return false; } AuraBase* GetBase() const { return nullptr; } };
@@ -187,7 +192,13 @@ public:
     static float GetEffectiveResistChance(Unit const*, SpellSchoolMask, Unit const*, SpellInfo const* = nullptr); static uint32 CalcArmorReducedDamage(Unit const*, Unit const*, uint32 const, SpellInfo const*, uint8 = 0, WeaponAttackType = BASE_ATTACK); static bool IsDamageReducedByArmor(SpellSchoolMask, SpellInfo const* = nullptr, uint8 = MAX_SPELL_EFFECTS);
     float CalculateDefaultCoefficient(SpellInfo const*, DamageEffectType) const; float CalculateLevelPenalty(SpellInfo const*) const; uint32 GetCastingTimeForBonus(SpellInfo const*, DamageEffectType, uint32) const; int32 CalcSpellDuration(SpellInfo const*);
 };
-class Player : public Unit { public: template <class... A> void ApplySpellMod(A&&...) {} float GetRatingBonusValue(int) const { return 0; } float GetExpertiseDodgeOrParryReduction(int) const { return 0; } bool HasItemFitToSpellRequirements(SpellInfo const*) const { return true; } int32 GetSpellPenetrationItemMod() const { return 0; } };
+class Player : public Unit { public: template <class... A> void ApplySpellMod(A&&...) {} float GetRatingBonusValue(int) const { return 0; } float GetExpertiseDodgeOrParryReduction(int) const { return 0; } bool HasItemFitToSpellRequirements(SpellInfo const*) const { return true; } int32 GetSpellPenetrationItemMod() const { return 0; }
+    bool HasSpell(uint32) const; uint8 getGender() const; uint32 getRaceMask() const; uint32 GetQuestStatus(uint32) const; bool HasAura(uint32) const; uint32 GetAreaId() const; uint32 GetZoneId() const; float GetPositionZ() const; bool InBattleground() const;
+    bool HasIncreaseMountedFlightSpeedAura() const; bool HasFlyAura() const; bool HasTransformAura() const; bool canFlyInZone(uint32, uint32, SpellInfo const*); TeamId GetTeamId() const { return TEAM_ALLIANCE; } struct Battleground* GetBattleground() const { return nullptr; } struct InstanceScript* GetInstanceScript() { return nullptr; } };
+struct Battlefield { bool CanFlyIn() { return true; } bool IsWarTime() { return false; } uint32 GetData(uint32) { return 0; } TeamId GetDefenderTeam() { return TEAM_ALLIANCE; } uint32 GetTypeId() { return 0; } };
+struct Battleground { uint32 GetBgTypeID(bool) { return 0; } Battleground* ToBattlegroundIC() { return this; } uint8 GetNodeState(uint8) { return 0; } }; struct InstanceScript { uint32 GetData(uint32) { return 0; } };
+struct { Battlefield* GetBattlefieldToZoneId(uint32) { return nullptr; } Battlefield* GetBattlefieldByBattleId(uint32) { return nullptr; } } static battlefields, *sBattlefieldMgr = &battlefields; struct { uint32 GetPlayableRaceMask() { return 1791; } } static races, *sRaceMgr = &races;
+enum { BATTLEFIELD_BATTLEID_WG = 1, BATTLEFIELD_WG = 1, NODE_TYPE_REFINERY, NODE_TYPE_QUARRY, NODE_STATE_CONTROLLED_A, NODE_STATE_CONTROLLED_H };
 
 #include "spell_picked.inc"
 
@@ -258,6 +269,8 @@ static void rules() {
     for (auto& p : pairs) printf("pair %u %u %d\n", p.first, p.second, int(manager.CheckSpellGroupStackRules(manager.GetSpellInfo(p.first), manager.GetSpellInfo(p.second))));
 }
 
+#include "where.inc"
+
 int main(int, char** argv) {
     std::string what = argv[1]; dbcDir = argv[2]; sqlDir = argv[3];
     loadStores();
@@ -270,6 +283,7 @@ int main(int, char** argv) {
         return 0;
     }
     manager.LoadSpellRanks(); manager.LoadSpellSpecificAndAuraState(); manager.LoadSkillLineAbilityMap(); manager.LoadSpellInfoCustomAttributes(); manager.LoadSpellGroups(); manager.LoadSpellBonuses(); manager.LoadSpellGroupStackRules();
+    if (what == "where") { where(); return 0; }
     if (what == "rules") { rules(); return 0; }
     for (auto s : manager.mSpellInfoMap) if (s) {
         uint64 h = 14695981039346656037ull; for (auto& c : columns(s)) if (c.first != 999 && c.first != 225) h = mix(mix(h, c.first), c.second);

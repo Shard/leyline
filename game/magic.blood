@@ -17,7 +17,6 @@ pub const INTERRUPTED: u8 = 40
 priv const ITEM_GONE: u8 = 43
 priv const NOT_READY_ITEM: u8 = 45
 priv const NO_AMMO: u8 = 75
-priv const NOT_IN_ARENA: u8 = 151
 /// Says nothing.
 priv const NO_HANDS: u8 = 27
 priv const IN_PROGRESS: u8 = 105
@@ -242,8 +241,8 @@ priv fn World.attempt(w: World, u: Who, sp: content.Spell, c: Cast, v: Option<Wh
     let sight = if v is .Some(t) { t == u || w.ground.reaches(here.0, eyes(here.1), eyes(w.place_of(t).1)) } else { true }
     let t = Attempt {
         now_ms: w.now_ms, cast_ms: cast_ms, ending: ending, triggered: c.triggered, known: true, aimed: v.is_some(), hostile: feel.0, friendly: feel.1, in_sight: sight
-        ground: if c.targets.mask & AT_GROUND != 0 { .Some(c.targets.ground.at) } else { .None }, outdoors: true, thing: c.targets.mask & (AT_OBJECT | AT_ITEM) != 0
-        has_weapon: true, has_reagents: true, has_tools: true, has_focus: true
+        ground: if c.targets.mask & AT_GROUND != 0 { .Some(c.targets.ground.at) } else { .None }, outdoors: if sp.has(content.ATTR0_ONLY_OUTDOORS) || sp.has(content.ATTR0_ONLY_INDOORS) { w.whereabouts(u, data).outdoors } else { true }, thing: c.targets.mask & (AT_OBJECT | AT_ITEM) != 0
+        has_weapon: true, has_reagents: true, has_tools: true, has_focus: true, misplaced: w.place_refuses(u, sp, data), unfit: w.place_grounds(u, sp, data)
     }
     if u is .One(i) {
         let p = w.players[i]
@@ -297,7 +296,6 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
     if u is .One(i) && !c.triggered && w.players[i].lacks_runes(sp, ca, w.now_ms) { w.fails(u, sp, c, content.FAIL_NO_POWER, 0); return false }
     if w.kit_refuses(u, sp, v, c, data) is .Some(why) { w.fails(u, sp, c, why, 0); return false }
     if u is .One(i) && !c.triggered && w.hands_full(i) { w.fails(u, sp, c, NO_HANDS, 0); return false }
-    if u is .One(i) && !c.triggered && w.barred_spell(i, sp) { w.fails(u, sp, c, NOT_IN_ARENA, 0); return false }
     if u is .One(i) && w.hindrance(i, sp, c, data) is .Some(h) { if h.0 == 27 { w.refuse(i, 50, 0, 0, 0) }; w.fails(u, sp, c, h.0, h.1); return false }
     if u is .One(i) && sp.has(content.ATTR0_USES_RANGED_SLOT) && w.players[i].needs_ammo(data) && w.players[i].ammo(data).is_none() { w.fails(u, sp, c, NO_AMMO, 0); return false }
     c.began_ms = w.now_ms
@@ -822,7 +820,7 @@ pub fn World.put_aura(mut w: World, v: Who, sp: content.Spell, plan: AuraPlan, d
     }
     w.reckon(v, data)
     if sp.has_aura(content.AURA_CONTROL_VEHICLE) { w.boards(v, sp, plan.caster, data) }
-    if r.landing == .New { w.kit_on(v, sp, plan, data); w.follow_links(sp.id, 2, v, v, data) }
+    if r.landing == .New { w.aura_came(v, sp, data); w.kit_on(v, sp, plan, data); w.follow_links(sp.id, 2, v, v, data) }
     if data.plots.spell_parts.contains(sp.id) { let _ = w.spell_plays(sp.id, .Puts(plan.caster, v), data) }
 }
 
@@ -848,7 +846,7 @@ pub fn World.lost_auras(mut w: World, v: Who, gone: Vec<Aura>, data: content.Con
         if x.parts[0].kind == content.AURA_MOD_SHAPESHIFT { w.change_shape(v, data) }
     }
     w.reckon(v, data)
-    for x in gone { if x.spell != 0 { w.kit_off(v, x, data) } }
+    for x in gone { if x.spell != 0 { w.kit_off(v, x, data); w.aura_went(v, x.spell, data) } }
     for x in gone { if data.plots.spell_parts.contains(x.spell) { let _ = w.spell_plays(x.spell, .Leaves(x.caster, v), data) } }
 }
 
@@ -1152,6 +1150,7 @@ pub fn World.apply_own(mut w: World, i: u64, spell: u32, data: content.Content) 
     let u: Who = .One(i)
     if !sp.has_any_aura() { return }
     if sp.stances != 0 && sp.is_passive() { let form = w.players[i].magic.auras.control().form; if form == 0 || form > 32 || sp.stances >> (form - 1) & 1 == 0 { return } }
+    if w.shuts(i, sp, data) { return }
     let me = w.actor(u, data)
     let ca = w.auras_of(u)
     let effects = 0u32
@@ -1168,6 +1167,7 @@ pub fn World.apply_own(mut w: World, i: u64, spell: u32, data: content.Content) 
 /// Takes a player's own passive spell off again.
 pub fn World.drop_own(mut w: World, i: u64, spell: u32, data: content.Content) {
     let me = w.players[i].guid
+    w.players[i].shut.retain { s => s != spell }
     let a = w.lift_auras(.One(i))
     let gone = a.take_spell(spell, me)
     w.put_auras(.One(i), a)
@@ -1234,7 +1234,8 @@ pub fn World.handle_magic(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
         CMSG_CANCEL_AURA => {
             let spell = read_cancel(mut r)?
             let a = w.lift_auras(u)
-            let gone = a.cancel(data.spells, spell)
+            // What a place puts on stays while one is there.
+            let gone = if data.lands.come.contains(spell) { [] } else { a.cancel(data.spells, spell) }
             w.put_auras(u, a)
             w.lost_auras(u, gone, data)
         }

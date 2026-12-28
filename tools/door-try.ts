@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, shed, again, held, back, limits
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, riding, shed, again, held, back, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -507,6 +507,58 @@ async function road() {
   }
 }
 
+/** Someone of twenty learns to ride, buys a horse and is quicker on it, but not indoors. */
+async function riding() {
+  const c = await made("yonder", 1, 1, 20);
+  await c.order(".money 1000000");
+  await c.order(".go -9441 -1391 47", 2000);
+  const near = (n: number) => c.state.units().find((u: any) => u.entry === n);
+  const teacher = near(4732), seller = near(384);
+  check("someone who teaches riding and someone with horses", teacher && seller, [teacher?.name, seller?.name]);
+  if (!teacher || !seller) return;
+  await c.moveTo(teacher, { timeout: 30_000 });
+  const list = await c.trainerList(teacher).catch((e: any) => ({ status: String(e) }));
+  check("the lessons in riding", list.spells?.length === 2, list.spells ?? list.status);
+  const had = c.state.money!.value;
+  const taught = await c.buySpell(teacher, 33388).catch((e: any) => ({ status: String(e) }));
+  await Bun.sleep(400);
+  check("learns to ride", taught.ok && c.state.money!.value < had && c.state.skills?.()?.some((k: any) => (k.skillId ?? k.id) === 762), [taught.status, had - c.state.money!.value]);
+  await c.moveTo(seller, { timeout: 30_000 });
+  const wares = heard(c, "SMSG_LIST_INVENTORY");
+  await c.vendorList(seller);
+  const ware = (await wares)?.items?.find((i: any) => i.itemId === 2414);
+  const bought = heard(c, "SMSG_ITEM_PUSH_RESULT");
+  if (ware) await c.buyItem(seller, ware.itemId, ware.slot, 1);
+  check("buys a horse", ware && (await bought)?.itemId === 2414, ware);
+  await Bun.sleep(400);
+  const learned = await c.useItem("Pinto Bridle").catch((e: any) => ({ status: String(e) }));
+  await Bun.sleep(4500);
+  check("learns to call it", learned.ok && c.state.spells().some((x: any) => x.spellId === 472), learned.status);
+  // Out of the stable, where nobody mounts, onto the road.
+  const from = { x: -9475, y: -1370, z: 46 }, to = { x: -9530, y: -1330, z: 45 };
+  await c.moveTo(from, { timeout: 30_000 });
+  const pace = async () => { const a = c.state.self.position.value; const t = Date.now(); const r = await c.moveTo(c.state.self.position.value.x < -9500 ? from : to, { timeout: 30_000 }); return { yards: r.pathLength, ms: Date.now() - t, status: r.status, a }; };
+  const foot = await pace();
+  const up = await c.castSpell(472, c.state.self.guid).catch((e: any) => ({ status: String(e) }));
+  await Bun.sleep(2500);
+  check("sits on it", c.state.self.mounted?.value ?? c.state.self.mounted, up);
+  const ride = await pace();
+  const quicker = ride.yards / ride.ms / (foot.yards / foot.ms);
+  check("rides, six tenths quicker", quicker > 1.45 && quicker < 1.75, [up.status, foot, ride, quicker]);
+  // Up to an inn and in at its door: the horse stays outside, and doesn't come in.
+  const mounted = () => c.state.self.mounted?.value ?? c.state.self.mounted;
+  await c.order(".go -9450 56 57", 2500);
+  const outside = mounted();
+  const way = await c.moveTo({ x: -9462, y: 16, z: 57 }, { timeout: 30_000 });
+  await Bun.sleep(500);
+  check("the horse is gone once one is inside", outside && !mounted() && way.status === "arrived", [outside, mounted(), way.status, c.state.self.position.value]);
+  const refused = heard(c, "SMSG_CAST_FAILED");
+  await c.castSpell(472, c.state.self.guid).catch(() => {});
+  const why = await refused;
+  await Bun.sleep(2500);
+  check("and can't be called there", !mounted() && why?.spellId === 472, why);
+}
+
 /** At a shed whose floor lies a yard over the bare ground: one stands on it, not in it, or no way leads on. */
 async function shed() {
   const c = await made("vines", 1, 2, 5);
@@ -623,7 +675,7 @@ else if (what === "up") {
   await up(false, { LEYLINE_SAVE: "none" });
   // Side by side, each on an account of its own.
   // Each run begins with nobody: an account holds ten characters.
-  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, shed, again];
+  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, riding, shed, again];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   if (what === "all" || process.argv.includes("held")) { await up(true, { LEYLINE_SAVE: "none" }); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
   if (what === "all" || process.argv.includes("back")) { await up(true, { LEYLINE_SAVE: "none" }); try { await back(); } catch (e) { failed++; console.log("FAIL back", e); } }

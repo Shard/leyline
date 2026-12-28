@@ -1,0 +1,181 @@
+/// Places and what they do to spells, on made-up spells and a plain cut into strips: open land up to a
+/// hundred yards, then a hall, land one may fly over, and land where nobody may.
+namespace game
+
+/// A spell on oneself that lasts for good, with an aura and whatever else.
+priv fn worn(aura: u32, amount: u32, more: Vec<(u64, u32)>) -> Vec<(u64, u32)> { let v = [(28u64, 1u32), (40, 3), (71, 6), (95, aura), (80, amount - 1), (74, 1), (86, 1)]; for m in more { v.push(m) }; v }
+
+priv fn strips(rows: Vec<(u32, Vec<(u64, u32)>)>, move known: Vec<u32>) -> content.Content fails { std.sys.IoError, content.BadContent } {
+    let c = arena(rows, move known)?
+    for a in [(1u32, 0u32, 0u32), (2, 1, 0), (3, 0, 0x400), (4, 0, 0x2000_0400)] { c.places.areas.insert(a.0, content.Area { map: 0, zone: a.1, bit: 5000, flags: a.2, level: 0, team: 0 }) }
+    c
+}
+priv fn abroad(c: content.Content) -> World needs { nav.Ways } {
+    let w = begun(c)
+    w.ground.lay_field(-1000.0, 100.0, 1, false)
+    w.ground.lay_field(100.0, 200.0, 2, true)
+    w.ground.lay_field(200.0, 300.0, 3, false)
+    w.ground.lay_field(300.0, 400.0, 4, false)
+    w.pass(c, 1100)
+    w
+}
+/// A step as the client tells of it.
+priv fn World.strides(mut w: World, c: content.Content, x: f32) {
+    let m = w.players[0].move_
+    m.x = x
+    let b = wire.Packet.new(0xEE)
+    b.packed(w.players[0].guid)
+    m.write(mut b.body)
+    w.receive(c, 1, 0xEE, b.body.into_vec())
+}
+/// Why a cast on oneself fails, or zero.
+priv fn World.refusal(mut w: World, c: content.Content, spell: u32) -> u8 {
+    w.players[0].magic.waits = Cooldowns.new()
+    if w.does(c, spell, false) { return 0 }
+    let b = last_body(w, SMSG_CAST_FAILED)
+    if b.len() > 5 { b[5] } else { 255 }
+}
+
+test "what is for outdoors only is refused under a roof, and ends with the step that leads there" {
+    provide { nav.Ways.None } {
+        let c = strips([(500, worn(content.AURA_MOUNTED, 1, [attr(content.ATTR0_ONLY_OUTDOORS)])), (501, worn(29, 5, [attr(content.ATTR0_ONLY_INDOORS)]))], [500, 501])?
+        let w = abroad(c)
+        assert w.refusal(c, 501) == content.FAIL_ONLY_INDOORS
+        assert w.refusal(c, 500) == 0 && w.players[0].magic.auras.has(content.AURA_MOUNTED)
+        w.strides(c, 99.0)
+        assert w.players[0].magic.auras.has_spell(500)
+        w.strides(c, 101.0)
+        assert !w.players[0].magic.auras.has_spell(500)
+        w.pass(c, 2000)
+        assert w.refusal(c, 500) == content.FAIL_ONLY_OUTDOORS && w.refusal(c, 501) == 0
+        w.strides(c, 99.0)
+        assert !w.players[0].magic.auras.has_spell(501)
+    }
+}
+
+test "a passive spell for outdoors rests indoors and works again after" {
+    provide { nav.Ways.None } {
+        let c = strips([(502, worn(29, 5, [(4, 0x40 | 0x8000)]))], [502])?
+        let w = abroad(c)
+        let had = w.players[0].fields[U_STAT0]
+        assert w.players[0].magic.auras.has_spell(502)
+        w.strides(c, 150.0)
+        assert !w.players[0].magic.auras.has_spell(502) && w.players[0].fields[U_STAT0] == had - 5
+        w.pass(c, 3000)
+        assert !w.players[0].magic.auras.has_spell(502)
+        w.strides(c, 50.0)
+        assert w.players[0].magic.auras.has_spell(502) && w.players[0].fields[U_STAT0] == had && w.players[0].shut.is_empty()
+        // One forgotten meanwhile stays away.
+        w.strides(c, 150.0)
+        w.drop_own(0, 502, c)
+        w.strides(c, 50.0)
+        assert !w.players[0].magic.auras.has_spell(502)
+    }
+}
+
+test "a spell of an area works there and in its parts, and its aura goes a moment after one leaves" {
+    provide { nav.Ways.None } {
+        let c = strips([(503, worn(29, 5, [(224, 9)])), (504, worn(29, 5, [(224, 8)]))], [503, 504])?
+        c.lands.groups.insert(9, [1, 77])
+        c.lands.groups.insert(8, [2])
+        let w = abroad(c)
+        assert w.refusal(c, 504) == content.FAIL_INCORRECT_AREA && w.refusal(c, 503) == 0
+        w.strides(c, 150.0)
+        w.pass(c, 1100)
+        assert w.players[0].c.zone == 1 && w.players[0].magic.auras.has_spell(503) && w.refusal(c, 504) == 0
+        w.strides(c, 250.0)
+        w.pass(c, 1100)
+        assert w.players[0].c.zone == 3 && !w.players[0].magic.auras.has_spell(503) && !w.players[0].magic.auras.has_spell(504)
+    }
+}
+
+test "wings need the right land, and a mount a map that has room for it" {
+    provide { nav.Ways.None } {
+        let wings: Vec<(u64, u32)> = [(28u64, 1u32), (40, 3), (71, 6), (95, content.AURA_MOUNTED), (86, 1), (72, 6), (96, content.AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED), (81, 59), (75, 1), (87, 1)]
+        let bound = wings.clone()
+        bound.push(attr(content.ATTR4_ONLY_FLYING_AREAS))
+        let c = strips([(505, bound), (506, wings), (507, worn(content.AURA_MOUNTED, 1, []))], [505, 506, 507])?
+        let w = abroad(c)
+        assert w.refusal(c, 505) == content.FAIL_INCORRECT_AREA && w.refusal(c, 506) == 0
+        w.strip_auras(.One(0), 506, c)
+        w.strides(c, 250.0)
+        assert w.refusal(c, 505) == 0
+        // Who comes on wings may go on to where nobody can spread them.
+        w.strides(c, 350.0)
+        w.pass(c, 1100)
+        assert w.players[0].magic.auras.has_spell(505)
+        w.strip_auras(.One(0), 505, c)
+        assert w.refusal(c, 505) == content.FAIL_INCORRECT_AREA && w.refusal(c, 506) == content.FAIL_NOT_HERE && w.refusal(c, 507) == 0
+        w.strip_auras(.One(0), 507, c)
+        c.halls.insert(0, content.Hall { raid: false, door: .None, parent: 0, mounts: false, rigors: [] })
+        assert w.refusal(c, 507) == content.FAIL_NO_MOUNTS_ALLOWED
+    }
+}
+
+test "an area's own aura comes and goes with the area, and nobody clicks it away" {
+    provide { nav.Ways.None } {
+        let c = strips([(510, worn(29, 5, [])), (511, worn(29, 7, [])), (512, worn(29, 9, []))], [512])?
+        c.lands.tie(content.Tie { spell: 510, area: 2, comes: true })
+        c.lands.tie(content.Tie { spell: 511, area: 2, races: 2, comes: true })
+        // Comes with another aura, and leaves with it.
+        c.lands.tie(content.Tie { spell: 511, area: 1, aura: 512, comes: true })
+        let w = abroad(c)
+        assert !w.players[0].magic.auras.has_spell(510)
+        w.strides(c, 150.0)
+        w.pass(c, 1100)
+        assert w.players[0].magic.auras.has_spell(510) && !w.players[0].magic.auras.has_spell(511)
+        w.receive(c, 1, CMSG_CANCEL_AURA.to_u32(), words([510]))
+        assert w.players[0].magic.auras.has_spell(510)
+        assert w.refusal(c, 512) == 0 && w.players[0].magic.auras.has_spell(511)
+        w.strip_auras(.One(0), 512, c)
+        assert !w.players[0].magic.auras.has_spell(511)
+        w.strides(c, 50.0)
+        w.pass(c, 1100)
+        assert !w.players[0].magic.auras.has_spell(510)
+    }
+}
+
+test "an aura of a quest comes when it is taken and goes when it is done" {
+    provide { nav.Ways.None } {
+        let c = strips([(513, worn(29, 5, []))], [])?
+        let q = odd_quest()
+        q.id = 60; q.min_level = 1; q.next_offered = 0; q.flags = 0
+        c.quests.all.insert(60, q)
+        // Bits of being done, underway and handed in.
+        c.lands.tie(content.Tie { spell: 513, area: 1, quest: 60, quest_in: 1 << 1 | 1 << 3 | 1 << 6, until: 60, until_in: 1 << 1 | 1 << 3, comes: true })
+        let w = abroad(c)
+        assert !w.players[0].magic.auras.has_spell(513)
+        w.players[0].c.quests.taken.push(Taken { id: 60, slot: 0 })
+        w.players[0].show_quests()
+        w.pass(c, 100)
+        assert w.players[0].magic.auras.has_spell(513)
+        w.players[0].c.quests.taken.clear()
+        w.players[0].c.quests.done.push(60)
+        w.players[0].show_quests()
+        w.pass(c, 100)
+        assert !w.players[0].magic.auras.has_spell(513)
+    }
+}
+
+test "flying speed takes the best of each kind, slows after, and the least speed last" {
+    let a = Auras.new()
+    a.give(content.AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED, 60, 0)
+    a.give(content.AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED, 280, 0)
+    a.settle()
+    assert (a.flight(true) - 3.8).abs() < 0.001 && a.flight(false) == 1.0
+    a.give(content.AURA_MOD_MOUNTED_FLIGHT_SPEED_ALWAYS, 10, 0)
+    a.give(content.AURA_MOD_MOUNTED_FLIGHT_SPEED_NOT_STACK, 5, 0)
+    a.settle()
+    assert (a.flight(true) - 1.1 * 3.8).abs() < 0.001
+    a.give(content.AURA_MOD_DECREASE_SPEED, -50, 0)
+    a.settle()
+    assert (a.flight(true) - 0.55 * 3.8).abs() < 0.001
+    let b = Auras.new()
+    b.give(content.AURA_MOD_INCREASE_FLIGHT_SPEED, 150, 0)
+    b.give(content.AURA_MOD_DECREASE_SPEED, -90, 0)
+    b.settle()
+    assert (b.flight(false) - 0.25).abs() < 0.001
+    b.give(content.AURA_MOD_MINIMUM_SPEED, 80, 0)
+    b.settle()
+    assert (b.flight(false) - 0.8).abs() < 0.001
+}
