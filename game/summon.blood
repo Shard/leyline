@@ -17,10 +17,11 @@ pub const UNTIL_DEAD: u32 = 7
 pub const TILL_DISMISSED: u32 = 8
 pub const TIMED_AT_REST_ALIVE: u32 = 10
 
-/// `kind` is zero for a creature with a spawn row, which comes back by itself.
+/// `kind` is zero for a creature with a spawn row, which comes back by itself. One that is `bound`
+/// goes when its maker does.
 @derive(Copy)
-pub struct Stay { pub kind: u32, pub ms: u64, pub until_ms: u64, pub by: u64 }
-pub fn Stay.none() -> Stay { Stay { kind: 0, ms: 0, until_ms: 0, by: 0 } }
+pub struct Stay { pub kind: u32, pub ms: u64, pub until_ms: u64, pub by: u64, pub bound: bool }
+pub fn Stay.none() -> Stay { Stay { kind: 0, ms: 0, until_ms: 0, by: 0, bound: false } }
 
 /// Whether its time runs out though nobody is near.
 pub fn Stay.is_timed(s: Stay) -> bool { s.kind != 0 && s.kind != UNTIL_DEAD && s.kind != TILL_DISMISSED && s.kind != UNTIL_CORPSE }
@@ -43,7 +44,7 @@ pub fn World.summon(mut w: World, kind: u32, place: content.Place, by: u64, stay
     }
     let s = content.Spawn { id: id, kind: kind, place: place, ..content.Spawn.none() }
     let .Some(c) = Creature.of(s, 0, data, mut w.rng, w.now_ms) else { return .None }
-    c.stay = Stay { kind: std.num.max(stay, 1), ms: ms, until_ms: w.now_ms + ms, by: by }
+    c.stay = Stay { kind: std.num.max(stay, 1), ms: ms, until_ms: w.now_ms + ms, by: by, bound: false }
     // It needs no time to find its feet, as one that respawned does.
     c.born_ms = 0
     let k = w.creatures.len()
@@ -65,20 +66,28 @@ pub fn World.summon(mut w: World, kind: u32, place: content.Place, by: u64, stay
 /// Kinds of summoning that call as many as the spell's amount says; all others call one.
 priv const BY_NUMBER: [i32; 15] = [61, 64, 66, 181, 629, 648, 713, 715, 833, 1061, 1101, 1161, 1261, 1562, 2301]
 
+priv const SMALL_PET: i32 = 41
+
 /// What a creature's spell calls, close to whom it was cast on.
 pub fn World.call_up(mut w: World, k: u64, v: Who, sp: content.Spell, kind: u32, sort: i32, data: content.Content) {
     let from = w.creatures[k].guid
     let many = 1
     if sort > 0 && BY_NUMBER.any({ x => x == sort }) { for n in 0..3u64 { if sp.effects[n].misc == kind.to_i32() { many = effect_value(data.spells, sp, n, w.actor(.Beast(k), data), w.auras_of(.Beast(k)), mut w.rng) } } }
     let at = w.place_of(v)
+    for e in sp.effects { if e.misc == kind.to_i32() && content.target_kind(e.target_a).from == 1 { at = w.place_of(.Beast(k)) } }
     let lasts = std.num.max(sp.duration_ms[0], 0).to_u64()
+    // A companion for good takes the place of the one before it, and goes with its master.
+    let bound = lasts == 0 && (sort == 0 || sort == SMALL_PET)
+    if bound { w.free_bound(k, kind, data) }
     let foe = w.creatures[k].target
     let turn = w.creatures[k].o
     for m in 0..std.num.clamp(many, 1, 10) {
         let o = m.to_f32() * 2.1 + turn
         let place = content.Place { map: at.0, x: at.1.x + std.f32.cos(o) * 2.0, y: at.1.y + std.f32.sin(o) * 2.0, z: at.1.z, o: turn }
         let .Some(b) = w.summon(kind, place, from, if lasts > 0 { TIMED } else { UNTIL_DEAD }, lasts, data) else { return }
-        if w.who(foe) is .Some(x) { w.provoke(b, x, 0.0, data) }
+        w.creatures[b].stay.bound = bound
+        if sort == 0 || sort == SMALL_PET { w.creatures[b].mind.order = .Follow(from, 2.0, 1.5707964) }
+        if w.creatures[b].mind.react != PASSIVE && w.who(foe) is .Some(x) { w.provoke(b, x, 0.0, data) }
     }
 }
 
@@ -93,6 +102,7 @@ pub fn World.dismiss(mut w: World, k: u64, back_s: u32, data: content.Content) {
     w.creatures[k].foes.clear()
     w.creatures[k].target = 0
     w.creatures[k].mode = .Gone
+    w.free_bound(k, 0, data)
     for i in 0..w.players.len() { if w.players[i].attacking == guid { w.stop_attack(i, guid) }; if w.players[i].seen.contains(guid) { w.players[i].look_at_ms = 0 } }
     if w.creatures[k].stay.kind == 0 {
         let s = data.spawns[w.creatures[k].spawn.to_u64()]
@@ -101,6 +111,12 @@ pub fn World.dismiss(mut w: World, k: u64, back_s: u32, data: content.Content) {
     }
     let entry = w.creatures[k].kind
     if w.by_guid.lookup(w.creatures[k].stay.by) is .Some(m) { w.creatures[m].mind.summons.retain { g => g != guid }; w.hear(m, SUMMON_LEFT, guid, entry, 0, 0, data) }
+}
+
+/// Dismisses those that are bound to a creature: of one kind, or all when that is zero.
+pub fn World.free_bound(mut w: World, k: u64, kind: u32, data: content.Content) {
+    if w.creatures[k].mind.summons.is_empty() { return }
+    for g in w.creatures[k].mind.summons.clone() { if w.by_guid.lookup(g) is .Some(n) { let c = w.creatures[n]; if c.stay.bound && (kind == 0 || c.kind == kind) { w.dismiss(n, 0, data) } } }
 }
 
 /// Whether the time of a summoned creature is up.
