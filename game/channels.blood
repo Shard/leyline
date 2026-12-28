@@ -1,45 +1,431 @@
-/// Chat channels: General, Trade and those people make.
+/// Chat channels: General, Trade and those people make, with their owners, moderators, passwords and bans.
 ///
-/// Ported from AzerothCore's `Channel.cpp` and `ChannelHandler.cpp` (GPL-2.0-or-later).
-/// Not ported: passwords, moderators and bans.
+/// Ported from AzerothCore's `Channel.cpp`, `ChannelMgr.cpp`, `ChannelHandler.cpp` and
+/// `Player::UpdateLocalChannels` (GPL-2.0-or-later). In AzerothCore moderation can be turned on but does
+/// nothing; here only moderators speak on a moderated channel. Not ported: voice, silent game masters, and
+/// the table of rights of single channels, which is empty.
 namespace game
 
-pub fn World.join_channel(mut w: World, i: u64, mut r: wire.Reader) fails { wire.Short } {
+priv const CMSG_CHANNEL_LIST: u16 = 0x09A
+priv const CMSG_CHANNEL_PASSWORD: u16 = 0x09C
+priv const CMSG_CHANNEL_SET_OWNER: u16 = 0x09D
+priv const CMSG_CHANNEL_OWNER: u16 = 0x09E
+priv const CMSG_CHANNEL_MODERATOR: u16 = 0x09F
+priv const CMSG_CHANNEL_UNMODERATOR: u16 = 0x0A0
+priv const CMSG_CHANNEL_MUTE: u16 = 0x0A1
+priv const CMSG_CHANNEL_UNMUTE: u16 = 0x0A2
+priv const CMSG_CHANNEL_INVITE: u16 = 0x0A3
+priv const CMSG_CHANNEL_KICK: u16 = 0x0A4
+priv const CMSG_CHANNEL_BAN: u16 = 0x0A5
+priv const CMSG_CHANNEL_UNBAN: u16 = 0x0A6
+priv const CMSG_CHANNEL_ANNOUNCEMENTS: u16 = 0x0A7
+priv const CMSG_CHANNEL_MODERATE: u16 = 0x0A8
+priv const CMSG_CHANNEL_DISPLAY_LIST: u16 = 0x3D2
+priv const CMSG_GET_CHANNEL_MEMBER_COUNT: u16 = 0x3D4
+priv const CMSG_SET_CHANNEL_WATCH: u16 = 0x3EF
+priv const CMSG_CLEAR_CHANNEL_WATCH: u16 = 0x3F3
+priv const CMSG_DECLINE_CHANNEL_INVITE: u16 = 0x410
+priv const SMSG_CHANNEL_LIST: u16 = 0x09B
+priv const SMSG_CHANNEL_MEMBER_COUNT: u16 = 0x3D5
+priv const SMSG_USERLIST_ADD: u16 = 0x3F0
+priv const SMSG_USERLIST_REMOVE: u16 = 0x3F1
+priv const SMSG_USERLIST_UPDATE: u16 = 0x3F2
+
+/// What `SMSG_CHANNEL_NOTIFY` tells.
+priv const SOMEONE_JOINED: u8 = 0
+priv const SOMEONE_LEFT: u8 = 1
+priv const YOU_JOINED: u8 = 2
+priv const YOU_LEFT: u8 = 3
+priv const WRONG_PASSWORD: u8 = 4
+priv const NOT_ON_IT: u8 = 5
+priv const NO_MODERATOR: u8 = 6
+priv const NEW_PASSWORD: u8 = 7
+priv const NEW_OWNER: u8 = 8
+priv const NOBODY_BY_THAT_NAME: u8 = 9
+priv const NO_OWNER: u8 = 10
+priv const OWNER_IS: u8 = 11
+priv const NEW_MODE: u8 = 12
+priv const ANNOUNCES: u8 = 13
+priv const ANNOUNCES_NOT: u8 = 14
+priv const MODERATED: u8 = 15
+priv const MODERATED_NOT: u8 = 16
+priv const MAY_NOT_SPEAK: u8 = 17
+priv const KICKED: u8 = 18
+priv const YOU_ARE_BANNED: u8 = 19
+priv const BANNED: u8 = 20
+priv const UNBANNED: u8 = 21
+priv const ALREADY_ON_IT: u8 = 23
+priv const INVITES_YOU: u8 = 24
+priv const ON_OTHER_SIDE: u8 = 25
+priv const INVITED: u8 = 29
+priv const INVITED_BANNED: u8 = 30
+
+/// What a channel is.
+priv const CUSTOM: u8 = 0x01
+priv const FOR_TRADE: u8 = 0x04
+priv const NOT_FOR_GROUPS: u8 = 0x08
+priv const BUILT_IN: u8 = 0x10
+priv const IN_CITIES: u8 = 0x20
+priv const FOR_GROUPS: u8 = 0x40
+
+/// What a member is.
+priv const OWNS: u8 = 1
+priv const MODERATES: u8 = 2
+priv const MUTED: u8 = 8
+
+/// Flags of the client's own channels, and of the zones they are for.
+priv const BY_ZONE: u32 = 0x2
+priv const EVERYWHERE: u32 = 0x4
+priv const TRADES: u32 = 0x8
+priv const CITY_ONLY: u32 = 0x10
+priv const CITY_ONLY_2: u32 = 0x20
+priv const WITHOUT_GUILD: u32 = 0x2_0000
+priv const FINDS_GROUPS: u32 = 0x4_0000
+priv const PART_OF_CITY: u32 = 0x8
+priv const ARENA_GROUND: u32 = 0x80
+
+priv const BAN_S: u64 = 86_400
+/// A channel somebody made is kept this long after its last use.
+priv const KEPT_S: u64 = 14 * 86_400
+priv const MOST_KEPT: u64 = 1000
+priv const MOST_BANS: u64 = 1000
+priv const MOST_JOINED: u64 = 20
+priv const LONGEST_PASSWORD: u64 = 31
+
+@derive(Copy, std.Json)
+pub struct Listener { pub guid: u64, pub marks: u8 = 0, pub watches: bool = false }
+@derive(Copy, std.Json)
+pub struct ChannelBan { pub guid: u64, pub until_s: u64 }
+
+/// Each side has channels of its own, whatever their names. Members are in the order they came.
+@derive(std.Json)
+pub struct Channel {
+    pub name: str
+    pub side: u32
+    /// The client's number for one of its own, or zero for one somebody made.
+    pub id: u32 = 0
+    pub flags: u8 = 0
+    pub announces: bool = true
+    pub moderated: bool = false
+    pub password: str = ""
+    pub owner: u64 = 0
+    pub bans: Vec<ChannelBan> = []
+    pub used_s: u64 = 0
+    pub members: Vec<Listener> = []
+}
+
+priv fn Channel.at(c: Channel, guid: u64) -> Option<u64> { c.members.find_index { m => m.guid == guid } }
+pub fn Channel.is_banned(c: Channel, guid: u64, now_s: u64) -> bool { c.bans.any { b => b.guid == guid && b.until_s > now_s } }
+priv fn Channel.note(c: Channel, what: u8) -> wire.Packet { note_of(c.name, what) }
+priv fn Channel.note_on(c: Channel, what: u8, guid: u64) -> wire.Packet { let p = c.note(what); p.u64(guid); p }
+/// Whether there is anything about it that a new one of its name wouldn't have.
+priv fn Channel.is_plain(c: Channel) -> bool { c.id != 0 || c.announces && c.password.is_empty() && c.bans.is_empty() }
+priv fn note_of(name: str, what: u8) -> wire.Packet { let p = wire.Packet.new(SMSG_CHANNEL_NOTIFY); p.u8(what); p.text(name); p }
+
+priv fn World.channel_named(w: World, side: u32, name: str) -> Option<u64> {
+    let n = name.ascii_lower_str()
+    w.channels.find_index { c => c.side == side && c.name.len() == n.len() && c.name.ascii_lower_str() == n }
+}
+priv fn World.to_channel(mut w: World, n: u64, p: wire.Packet) { for m in w.channels[n].members.clone() { if w.player(m.guid) is .Some(k) { let sid = w.players[k].sid; w.send(sid, p.clone()) } } }
+/// To those who have its list of members open.
+priv fn World.to_watchers(mut w: World, n: u64, p: wire.Packet) { for m in w.channels[n].members.clone() { if m.watches && w.player(m.guid) is .Some(k) { let sid = w.players[k].sid; w.send(sid, p.clone()) } } }
+priv fn World.list_change(mut w: World, n: u64, op: u16, guid: u64, marks: u8) {
+    let p = wire.Packet.new(op)
+    let c = w.channels[n]
+    p.u64(guid)
+    if op != SMSG_USERLIST_REMOVE { p.u8(marks) }
+    p.u8(c.flags); p.u32(c.members.len().to_u32()); p.text(c.name)
+    w.to_watchers(n, p)
+}
+
+/// Joins a channel, which is made when there is none of that name.
+priv fn World.enter_channel(mut w: World, i: u64, name: str, id: u32, password: str, data: content.Content) {
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    let now = w.clock_s()
+    let side = team_of(w.players[i], data)
+    let n: u64 = 0
+    if w.channel_named(side, name) is .Some(x) { n = x } else {
+        let c = Channel { name: name.clone(), side: side, id: id, flags: CUSTOM, used_s: now }
+        if id != 0 && data.odds.rooms.get_view(id) is .Some(r) {
+            c.announces = false
+            c.flags = BUILT_IN | (if r.flags & TRADES != 0 { FOR_TRADE } else { 0 }) | (if r.flags & CITY_ONLY_2 != 0 { IN_CITIES } else { 0 }) | (if r.flags & FINDS_GROUPS != 0 { FOR_GROUPS } else { NOT_FOR_GROUPS })
+        }
+        n = w.channels.len()
+        w.channels.push(move c)
+    }
+    if w.channels[n].at(me).is_some() { if w.channels[n].id == 0 { let p = w.channels[n].note_on(ALREADY_ON_IT, me); w.send(sid, p) }; return }
+    if w.channels[n].is_banned(me, now) { let p = w.channels[n].note(YOU_ARE_BANNED); w.send(sid, p); return }
+    if !w.channels[n].password.is_empty() && w.channels[n].password != password { let p = w.channels[n].note(WRONG_PASSWORD); w.send(sid, p); return }
+    if w.channels[n].announces { let p = w.channels[n].note_on(SOMEONE_JOINED, me); w.to_channel(n, p) }
+    w.channels[n].members.push(Listener { guid: me })
+    let p = w.channels[n].note(YOU_JOINED)
+    p.u8(w.channels[n].flags); p.u32(w.channels[n].id); p.u32(0)
+    w.send(sid, p)
+    w.list_change(n, SMSG_USERLIST_ADD, me, 0)
+    if w.channels[n].id != 0 { return }
+    w.channels[n].used_s = now
+    if w.channels[n].owner == 0 { w.own_channel(n, me, false) }
+}
+
+priv fn World.let_go(mut w: World, i: u64, n: u64) { let sid = w.players[i].sid; let p = w.channels[n].note(YOU_LEFT); p.u32(w.channels[n].id); p.u8(if w.channels[n].id != 0 { 1 } else { 0 }); w.send(sid, p) }
+
+/// Takes someone off a channel, who is told with `told`. One that is left empty and plain goes.
+priv fn World.exit_channel(mut w: World, i: u64, n: u64, told: bool) {
+    let me = w.players[i].guid
+    if told { w.let_go(i, n) }
+    w.channels[n].members.retain { m => m.guid != me }
+    if w.channels[n].announces { let p = w.channels[n].note_on(SOMEONE_LEFT, me); w.to_channel(n, p) }
+    w.list_change(n, SMSG_USERLIST_REMOVE, me, 0)
+    w.channels[n].used_s = w.clock_s()
+    if w.channels[n].owner == me { w.next_owner(n) }
+    w.drop_channel(n)
+}
+priv fn World.next_owner(mut w: World, n: u64) { let next = if w.channels[n].members.is_empty() { 0u64 } else { w.channels[n].members[0].guid }; w.own_channel(n, next, true) }
+priv fn World.drop_channel(mut w: World, n: u64) {
+    if !w.channels[n].is_plain() { w.unsaved = true }
+    if w.channels[n].members.is_empty() && w.channels[n].is_plain() { let _ = w.channels.swap_remove(n) ?? return }
+}
+
+/// Makes someone the owner, or nobody; `aloud` says it to all.
+priv fn World.own_channel(mut w: World, n: u64, guid: u64, aloud: bool) {
+    let old = w.channels[n].owner
+    if old != 0 && w.channels[n].at(old) is .Some(k) {
+        w.channels[n].members[k].marks &= ~OWNS
+        let marks = w.channels[n].members[k].marks
+        w.list_change(n, SMSG_USERLIST_UPDATE, old, marks)
+    }
+    w.channels[n].owner = guid
+    let .Some(k) = w.channels[n].at(guid) else { return }
+    let was = w.channels[n].members[k].marks | MODERATES
+    w.channels[n].members[k].marks = was | OWNS
+    w.list_change(n, SMSG_USERLIST_UPDATE, guid, was | OWNS)
+    let p = w.channels[n].note_on(NEW_MODE, guid)
+    p.u8(was); p.u8(was | OWNS)
+    w.to_channel(n, p)
+    if aloud { let p = w.channels[n].note_on(NEW_OWNER, guid); w.to_channel(n, p) }
+}
+
+/// Everyone who leaves the world leaves their channels.
+pub fn World.leave_channels(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    let n = w.channels.len()
+    while n > 0 { n -= 1; if w.channels[n].at(me).is_some() { w.exit_channel(i, n, false) } }
+}
+
+/// Whether one of the client's own channels is for someone in this zone.
+priv fn room_is_for(r: content.Room, zone: u32, guild: u32) -> bool {
+    !(r.flags & BY_ZONE != 0 && zone & ARENA_GROUND != 0) && !(r.flags & CITY_ONLY != 0 && zone & PART_OF_CITY == 0) && !(r.flags & WITHOUT_GUILD != 0 && guild != 0)
+}
+
+/// In another zone the client's own channels are others. A client joins them itself when it has loaded, and
+/// is told of the new ones later.
+pub fn World.change_channels(mut w: World, i: u64, zone: u32, data: content.Content) {
+    let .Some(z) = data.places.areas.lookup(zone) else { return }
+    let me = w.players[i].guid
+    let guild = w.players[i].fields[P_GUILD]
+    for id in data.odds.room_ids {
+        let .Some(r) = data.odds.rooms.get_view(id) else { continue }
+        let on = w.channels.find_index { c => c.id == id && c.at(me).is_some() }
+        if !room_is_for(r, z.flags, guild) { if on is .Some(n) { w.exit_channel(i, n, true) }; continue }
+        // Those of cities have one name, and so have those for everywhere.
+        if on.is_some() && r.flags & (CITY_ONLY | EVERYWHERE) != 0 { continue }
+        let name = r.name.replace("%s", if r.flags & CITY_ONLY != 0 { "City" } else { data.places.names.get_cloned(zone) ?? "" })
+        if on is .Some(n) && w.channels[n].name == name { continue }
+        w.enter_channel(i, name, id, "", data)
+        // Its client has put the new one in the old one's place already.
+        if w.channels.find_index({ c => c.id == id && c.name != name && c.at(me).is_some() }) is .Some(n) { w.exit_channel(i, n, false) }
+    }
+}
+
+pub fn World.join_channel(mut w: World, i: u64, mut r: wire.Reader, data: content.Content) fails { wire.Short } {
     let id = r.u32()?
     let _ = r.u16()?
     let name = r.text()?
-    if name.is_empty() || name.len() >= 100 || w.players[i].channels.len() >= 10 { return }
+    let password = r.text()?
+    if name.is_empty() || name.len() >= 100 || name.contains("|") { return }
     let c = name.byte(0)
     if c >= '0' && c <= '9' { return }
-    let known = w.players[i].channels.contains(name)
-    if !known { w.players[i].channels.push(name.clone()) }
-    let p = wire.Packet.new(SMSG_CHANNEL_NOTIFY)
-    // Joined, or already in it.
-    if known { p.u8(0x17); p.text(name); p.u64(w.players[i].guid) } else { p.u8(2); p.text(name); p.u8(if id != 0 { 0x18 } else { 1 }); p.u32(id); p.u32(0) }
-    let sid = w.players[i].sid
-    w.send(sid, p)
+    if id != 0 {
+        let .Some(room) = data.odds.rooms.get_view(id) else { return }
+        let zone = if data.places.areas.lookup(w.zone_at(i, data)) is .Some(a) { a.flags } else { 0 }
+        if !room_is_for(room, zone, w.players[i].fields[P_GUILD]) { return }
+    }
+    let me = w.players[i].guid
+    if w.channels.count({ x => x.at(me).is_some() }) >= MOST_JOINED { return }
+    w.enter_channel(i, name, id, password, data)
 }
-
-pub fn World.leave_channel(mut w: World, i: u64, mut r: wire.Reader) fails { wire.Short } {
-    let id = r.u32()?
-    let name = r.text()?
-    if !w.players[i].channels.contains(name) { return }
-    w.players[i].channels.retain { c => c != name }
-    let p = wire.Packet.new(SMSG_CHANNEL_NOTIFY)
-    p.u8(3); p.text(name); p.u32(id); p.u8(if id != 0 { 1 } else { 0 })
-    let sid = w.players[i].sid
-    w.send(sid, p)
+/// The zone a player stands in, by the ground, or by their client where the ground doesn't say.
+priv fn World.zone_at(w: World, i: u64, data: content.Content) -> u32 {
+    let p = w.players[i]
+    let area = w.ground.area(p.c.map, p.move_.x, p.move_.y)
+    if data.places.areas.lookup(area) is .Some(a) { if a.zone != 0 { a.zone } else { area } } else { p.c.zone }
 }
 
 pub fn World.channel_line(mut w: World, i: u64, language: u32, name: str, text: str, data: content.Content) {
-    if !w.players[i].channels.contains(name) { return }
     let from = w.players[i].guid
+    let sid = w.players[i].sid
+    let .Some(n) = w.channel_named(team_of(w.players[i], data), name) else { w.send(sid, note_of(name, NOT_ON_IT)); return }
+    let .Some(k) = w.channels[n].at(from) else { let p = w.channels[n].note(NOT_ON_IT); w.send(sid, p); return }
+    let marks = w.channels[n].members[k].marks
+    if marks & MUTED != 0 || w.channels[n].moderated && marks & MODERATES == 0 { let p = w.channels[n].note(MAY_NOT_SPEAK); w.send(sid, p); return }
     let p = wire.Packet.new(SMSG_MESSAGECHAT)
-    p.u8(17); p.u32(language); p.u64(from); p.u32(0); p.text(name); p.u64(from)
+    p.u8(17); p.u32(language); p.u64(from); p.u32(0); p.text(w.channels[n].name); p.u64(from)
     p.u32(text.len().to_u32() + 1); p.text(text); p.u8(w.tag_of(i))
-    let to: Vec<u64> = []
-    // Each side has channels of its own, whatever their names.
-    let side = team_of(w.players[i], data)
-    for q in w.players { if q.channels.contains(name) && team_of(q, data) == side { to.push(q.sid) } }
-    for t in to { w.send(t, p.clone()) }
+    // Who shuns someone hears them only as a moderator.
+    for m in w.channels[n].members.clone() { if w.player(m.guid) is .Some(q) && (marks & MODERATES != 0 || !w.players[q].c.shuns(from)) { let to = w.players[q].sid; w.send(to, p.clone()) } }
 }
+
+/// Changes what a member is, and says so.
+priv fn World.mark_listener(mut w: World, n: u64, guid: u64, mark: u8, on: bool) {
+    let .Some(k) = w.channels[n].at(guid) else { return }
+    let was = w.channels[n].members[k].marks
+    let new = if on { was | mark } else { was & ~mark }
+    if new == was { return }
+    w.channels[n].members[k].marks = new
+    let p = w.channels[n].note_on(NEW_MODE, guid)
+    p.u8(was); p.u8(new)
+    w.to_channel(n, p)
+    if mark == MODERATES { w.list_change(n, SMSG_USERLIST_UPDATE, guid, new) }
+}
+
+/// Kicks someone off a channel, for a day with `ban`.
+priv fn World.kick_off(mut w: World, i: u64, n: u64, name: str, ban: bool) {
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    let on = w.players.find_index { q => q.c.name == name && w.channels[n].at(q.guid).is_some() }
+    let .Some(k) = on else { let p = w.channels[n].note(NOBODY_BY_THAT_NAME); p.text(name); w.send(sid, p); return }
+    let whom = w.players[k].guid
+    let owned = w.channels[n].owner == whom
+    if owned && whom != me { let p = w.channels[n].note(NO_OWNER); w.send(sid, p); return }
+    let now = w.clock_s()
+    if ban {
+        w.channels[n].bans.retain { b => b.until_s > now }
+        if w.channels[n].bans.len() < MOST_BANS { w.channels[n].bans.push(ChannelBan { guid: whom, until_s: now + BAN_S }) }
+        w.unsaved = true
+    }
+    let p = w.channels[n].note_on(if ban { BANNED } else { KICKED }, whom)
+    p.u64(me)
+    w.to_channel(n, p)
+    // AzerothCore leaves it at that, but then their client holds on to the channel and never asks to join again.
+    w.let_go(k, n)
+    w.channels[n].members.retain { m => m.guid != whom }
+    w.list_change(n, SMSG_USERLIST_REMOVE, whom, 0)
+    if owned { w.next_owner(n) }
+    w.drop_channel(n)
+}
+
+/// Messages about channels, but for joining, leaving and speaking. False when it is about something else.
+pub fn World.handle_channels(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let named = match op {
+        CMSG_CHANNEL_SET_OWNER | CMSG_CHANNEL_MODERATOR | CMSG_CHANNEL_UNMODERATOR | CMSG_CHANNEL_MUTE | CMSG_CHANNEL_UNMUTE | CMSG_CHANNEL_INVITE | CMSG_CHANNEL_KICK | CMSG_CHANNEL_BAN | CMSG_CHANNEL_UNBAN => true
+        CMSG_LEAVE_CHANNEL | CMSG_CHANNEL_LIST | CMSG_CHANNEL_DISPLAY_LIST | CMSG_CHANNEL_PASSWORD | CMSG_CHANNEL_OWNER | CMSG_CHANNEL_ANNOUNCEMENTS | CMSG_CHANNEL_MODERATE | CMSG_GET_CHANNEL_MEMBER_COUNT | CMSG_SET_CHANNEL_WATCH | CMSG_CLEAR_CHANNEL_WATCH | CMSG_DECLINE_CHANNEL_INVITE => false
+        _ => return false
+    }
+    if op == CMSG_LEAVE_CHANNEL { let _ = r.u32()? }
+    let name = r.text()?
+    let who = if named { let .Some(x) = proper(r.text()?) else { return true }; x } else { "" }
+    if op == CMSG_DECLINE_CHANNEL_INVITE { return true }
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    if op == CMSG_SET_CHANNEL_WATCH { for c in mut w.channels { for m in mut c.members { if m.guid == me { m.watches = false } } } }
+    if name.is_empty() || name.len() >= 100 { return true }
+    let quiet = op == CMSG_SET_CHANNEL_WATCH || op == CMSG_CLEAR_CHANNEL_WATCH
+    let side = team_of(w.players[i], data)
+    let .Some(n) = w.channel_named(side, name) else { if !quiet { w.send(sid, note_of(name, NOT_ON_IT)) }; return true }
+    if op == CMSG_GET_CHANNEL_MEMBER_COUNT {
+        let p = wire.Packet.new(SMSG_CHANNEL_MEMBER_COUNT)
+        p.text(w.channels[n].name); p.u8(w.channels[n].flags); p.u32(w.channels[n].members.len().to_u32())
+        w.send(sid, p)
+        return true
+    }
+    let .Some(k) = w.channels[n].at(me) else { if !quiet { let p = w.channels[n].note(NOT_ON_IT); w.send(sid, p) }; return true }
+    let marks = w.channels[n].members[k].marks
+    let must_moderate = op is CMSG_CHANNEL_PASSWORD | CMSG_CHANNEL_MODERATOR | CMSG_CHANNEL_UNMODERATOR | CMSG_CHANNEL_MUTE | CMSG_CHANNEL_UNMUTE | CMSG_CHANNEL_KICK | CMSG_CHANNEL_BAN | CMSG_CHANNEL_UNBAN | CMSG_CHANNEL_ANNOUNCEMENTS | CMSG_CHANNEL_MODERATE
+    if op == CMSG_CHANNEL_PASSWORD { let t = r.text()?; if t.len() > LONGEST_PASSWORD { return true }; if marks & MODERATES != 0 { w.channels[n].password = t; w.unsaved = true; let p = w.channels[n].note_on(NEW_PASSWORD, me); w.to_channel(n, p); return true } }
+    if must_moderate && marks & MODERATES == 0 { let p = w.channels[n].note(NO_MODERATOR); w.send(sid, p); return true }
+    match op {
+        CMSG_LEAVE_CHANNEL => w.exit_channel(i, n, true)
+        CMSG_CHANNEL_LIST | CMSG_CHANNEL_DISPLAY_LIST => {
+            let p = wire.Packet.new(SMSG_CHANNEL_LIST)
+            let c = w.channels[n]
+            p.u8(1); p.text(c.name); p.u8(c.flags); p.u32(c.members.len().to_u32())
+            for m in c.members { p.u64(m.guid); p.u8(m.marks) }
+            w.send(sid, p)
+        }
+        CMSG_CHANNEL_OWNER => {
+            let owner = w.channels[n].owner
+            let p = w.channels[n].note(OWNER_IS)
+            p.text(if w.player(owner) is .Some(o) && owner != 0 { w.players[o].c.name } else { "Nobody" })
+            w.send(sid, p)
+        }
+        CMSG_CHANNEL_ANNOUNCEMENTS => {
+            let on = !w.channels[n].announces
+            w.channels[n].announces = on
+            w.unsaved = true
+            let p = w.channels[n].note_on(if on { ANNOUNCES } else { ANNOUNCES_NOT }, me)
+            w.to_channel(n, p)
+        }
+        CMSG_CHANNEL_MODERATE => {
+            let on = !w.channels[n].moderated
+            w.channels[n].moderated = on
+            let p = w.channels[n].note_on(if on { MODERATED } else { MODERATED_NOT }, me)
+            w.to_channel(n, p)
+        }
+        CMSG_SET_CHANNEL_WATCH => w.channels[n].members[k].watches = true
+        CMSG_CLEAR_CHANNEL_WATCH => w.channels[n].members[k].watches = false
+        CMSG_CHANNEL_KICK => w.kick_off(i, n, who, false)
+        CMSG_CHANNEL_BAN => w.kick_off(i, n, who, true)
+        CMSG_CHANNEL_UNBAN => {
+            let now = w.clock_s()
+            let bans = w.channels[n].bans.clone()
+            // They may well be out of the world.
+            let at = bans.find_index { b => b.until_s > now && (if w.characters.get_view(b.guid.to_u32()) is .Some(c) { c.name == who } else { false }) }
+            let .Some(x) = at else { let p = w.channels[n].note(NOBODY_BY_THAT_NAME); p.text(who); w.send(sid, p); return true }
+            let whom = bans[x].guid
+            w.channels[n].bans.retain { b => b.guid != whom }
+            w.unsaved = true
+            let p = w.channels[n].note_on(UNBANNED, whom)
+            p.u64(me)
+            w.to_channel(n, p)
+        }
+        CMSG_CHANNEL_INVITE => w.invite_to(i, n, who, data)
+        _ => {
+            // The rest is about another member.
+            let owner = w.channels[n].owner
+            if op == CMSG_CHANNEL_SET_OWNER && me != owner { let p = w.channels[n].note(NO_OWNER); w.send(sid, p); return true }
+            let moderating = op == CMSG_CHANNEL_MODERATOR || op == CMSG_CHANNEL_UNMODERATOR
+            if moderating && me == owner && who == w.players[i].c.name { return true }
+            let whom = if w.players.find_index({ q => q.c.name == who }) is .Some(q) { w.players[q].guid } else { 0 }
+            if w.channels[n].at(whom).is_none() { let p = w.channels[n].note(NOBODY_BY_THAT_NAME); p.text(who); w.send(sid, p); return true }
+            if op == CMSG_CHANNEL_SET_OWNER { w.own_channel(n, whom, true); return true }
+            if whom == owner && me != owner { let p = w.channels[n].note(NO_OWNER); w.send(sid, p); return true }
+            w.mark_listener(n, whom, if moderating { MODERATES } else { MUTED }, op == CMSG_CHANNEL_MODERATOR || op == CMSG_CHANNEL_MUTE)
+        }
+    }
+    true
+}
+
+priv fn World.invite_to(mut w: World, i: u64, n: u64, who: str, data: content.Content) {
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    let .Some(k) = w.players.find_index { q => q.c.name == who } else { let p = w.channels[n].note(NOBODY_BY_THAT_NAME); p.text(who); w.send(sid, p); return }
+    let whom = w.players[k].guid
+    if w.channels[n].is_banned(whom, w.clock_s()) { let p = w.channels[n].note(INVITED_BANNED); p.text(who); w.send(sid, p); return }
+    if team_of(w.players[k], data) != w.channels[n].side { let p = w.channels[n].note(ON_OTHER_SIDE); w.send(sid, p); return }
+    if w.channels[n].at(whom).is_some() { let p = w.channels[n].note_on(ALREADY_ON_IT, whom); w.send(sid, p); return }
+    if !w.players[k].c.shuns(me) { let p = w.channels[n].note_on(INVITES_YOU, me); let to = w.players[k].sid; w.send(to, p) }
+    let p = w.channels[n].note(INVITED)
+    p.text(who)
+    w.send(sid, p)
+}
+
+/// The channels worth keeping while nobody is on them.
+pub fn World.keep_channels(w: World) -> Vec<Channel> {
+    let now = w.clock_s()
+    let all = [c.clone() for c in w.channels if !c.is_plain() && now < c.used_s + KEPT_S]
+    if all.len() > MOST_KEPT { all.sort_by_key { c => 0xFFFF_FFFF_FFFFu64 - std.num.min(c.used_s, 0xFFFF_FFFF_FFFF) }; all.truncate(MOST_KEPT) }
+    for c in mut all { c.members = []; c.owner = 0; c.moderated = false }
+    all
+}
+pub fn World.restore_channels(mut w: World, move all: Vec<Channel>) { let now = w.clock_s(); for c in all { if now < c.used_s + KEPT_S { w.channels.push(c.clone()) } } }
