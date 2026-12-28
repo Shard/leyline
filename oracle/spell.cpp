@@ -235,7 +235,8 @@ static void loadStores() {
 static uint64 mix(uint64 h, uint64 v) { return (h ^ v) * 1099511628211ull; }
 
 static void rules() {
-    // Every spell by casters of a few levels, the same casters `spell_check.blood` makes.
+    // Every spell by casters of a few levels, the same casters `game/spell_lines.blood` makes. Durations differ on
+    // purpose where the target's aura decides: passive ones last for good, and haste shortens a few.
     for (auto s : manager.mSpellInfoMap) if (s) for (uint32 k = 0; k < 6; ++k) {
         uint32 const levels[6] = {1, 5, 10, 38, 80, 9};
         Unit a, v; a.level = levels[k]; a.player = k != 5; a.skill = a.level * 5; a.combo = k % 3 * 2; a.castSpeed = k == 3 ? 0.8f : 1.0f; a.speed = 1500 + k * 400;

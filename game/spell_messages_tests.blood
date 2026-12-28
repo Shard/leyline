@@ -1,0 +1,194 @@
+/// Each message against bytes written out by hand.
+///
+/// Ids: 0x15 packs to `01 15`, 0xF130000000000027 to `C1 27 30 F1`.
+namespace game
+
+priv const HERO: u64 = 0x15
+priv const BEAST: u64 = 0xF130_0000_0000_0027
+
+priv fn nibble(c: u8) -> u8 { if c >= 97 { c - 87 } else { c - 48 } }
+/// Bytes from hex, spaces for the eye.
+priv fn hex(text: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let half: Option<u8> = .None
+    for c in std.bytes.of_str(text) {
+        if c == 32 { continue }
+        if half is .Some(h) { v.push(h * 16 + nibble(c)); half = .None } else { half = .Some(nibble(c)) }
+    }
+    v
+}
+priv fn says(p: wire.Packet, op: u16, text: str) -> bool {
+    let b = p.body.clone().into_vec()
+    p.op == op && b == hex(text)
+}
+priv fn heard(text: str) -> wire.Reader { wire.Reader.new(hex(text)) }
+
+/// 133 costs mana and takes time, 75 shoots, 700 stacks, 701 has charges, 702 is a paladin's aura.
+priv fn told() -> content.Spells fails { std.sys.IoError, content.BadContent } {
+    content.made_spells([
+        (133, [(28, 3), (46, 3), (71, 2), (86, 6), (205, 133), (206, 1500), (18, 7), (68, 2), (69, 0x8000), (50, 12), (51, 0)])
+        (75, [(28, 1), (46, 4), (71, 2), (86, 6), (4, 2), (6, 0x20), (213, 3)])
+        (700, [(40, 1), (71, 6), (95, 3), (98, 3000), (86, 6), (49, 5)])
+        (701, [(40, 3), (71, 6), (72, 6), (95, 29), (96, 29), (86, 1), (87, 1), (36, 3)])
+        (702, [(40, 3), (71, 65), (95, 22), (86, 1), (208, 10), (209, 0), (33, 0), (92, 1), (6, 0)])
+    ], "", "")?
+}
+
+test "a cast begins" {
+    let s = told()?
+    let n = CastNote.of(HERO, 3)
+    n.power_left = .Some(100)
+    // Caster twice, count, spell, flags 0x802, time, one unit, power left.
+    assert says(spell_start(sp(s, 133)?, n, 2500, Targets.unit(BEAST)), 0x131, "0115 0115 03 85000000 02080000 c4090000 02000000 c12730f1 64000000")
+}
+
+test "a shot carries what flies, and an item stands before its user" {
+    let s = told()?
+    let n = CastNote.of(HERO, 1)
+    n.ammo = (5996, 24)
+    n.item = 0x4000_0000_0000_0009
+    assert says(spell_start(sp(s, 75)?, n, 0, Targets.none()), 0x131, "810940 0115 01 4b000000 22000000 00000000 00000000 6c170000 18000000")
+}
+
+test "a cast is done: hits, misses, and one thrown back" {
+    let s = told()?
+    let p = spell_go(sp(s, 133)?, CastNote.of(HERO, 3), 0x01020304, [BEAST], [(9, .Miss), (8, .Reflect)], .Hit, Targets.unit(BEAST))
+    assert says(p, 0x132, "0115 0115 03 85000000 00010000 04030201 01 27000000000030f1 02 0900000000000000 01 0800000000000000 0b 00 02000000 c12730f1")
+}
+
+test "a cast at the ground ends with one byte more" {
+    let s = told()?
+    let t = Targets.none()
+    t.mask = AT_GROUND
+    t.ground.at = engine.Vec3 { x: 1.0, y: -2.0, z: 0.5 }
+    let n = CastNote.of(HERO, 0)
+    n.triggered = true
+    // Set off by another spell and instant, it isn't shown; without a global cooldown it says so.
+    assert says(spell_go(sp(s, 700)?, n, 0, [], [], .Hit, t), 0x132, "0115 0115 00 bc020000 01010400 00000000 00 00 40000000 00 0000803f 000000c0 0000003f 00")
+}
+
+test "refusals say what they need" {
+    let s = told()?
+    let a = sp(s, 133)?
+    assert says(cast_failed(a, 3, content.FAIL_NO_POWER, 0), 0x130, "03 85000000 55")
+    assert says(cast_failed(a, 3, content.FAIL_REQUIRES_SPELL_FOCUS, 0), 0x130, "03 85000000 66 07000000")
+    assert says(cast_failed(a, 3, content.FAIL_EQUIPPED_ITEM_CLASS, 0), 0x130, "03 85000000 1d 02000000 00800000")
+    assert says(cast_failed(a, 3, content.FAIL_REAGENTS, 17), 0x130, "03 85000000 64 11000000")
+    assert says(cast_failed(a, 3, content.FAIL_TOTEMS, 0), 0x130, "03 85000000 83 0c000000")
+}
+
+test "a cast broken off, set back, or channeled" {
+    assert says(spell_failure(HERO, 3, 133, 40), 0x133, "0115 03 85000000 28")
+    assert says(spell_failed_other(HERO, 3, 133, 40), 0x2A6, "0115 03 85000000 28")
+    assert says(spell_delayed(HERO, 500), 0x1E2, "0115 f4010000")
+    assert says(channel_start(HERO, 133, 5000), 0x139, "0115 85000000 88130000")
+    assert says(channel_update(HERO, 0), 0x13A, "0115 00000000")
+    assert says(cancel_auto_repeat(HERO), 0x29C, "0115")
+}
+
+test "cooldowns and the book" {
+    assert says(spell_cooldowns(HERO, 1, [(133, 6000), (75, 0)]), 0x134, "1500000000000000 01 85000000 70170000 4b000000 00000000")
+    assert says(cooldown_event(133, HERO), 0x135, "85000000 1500000000000000")
+    assert says(clear_cooldown(133, HERO), 0x1DE, "85000000 1500000000000000")
+    assert says(learned_spell(133), 0x12B, "85000000 0000")
+    assert says(superceded_spell(133, 143), 0x12C, "85000000 8f000000")
+    assert says(removed_spell(133), 0x203, "85000000")
+    assert says(spell_modifier(false, 5, 14, -10), 0x266, "05 0e f6ffffff") && spell_modifier(true, 0, 0, 0).op == 0x267
+}
+
+test "what a blow and a heal did" {
+    let h = Harm { damage: 250, resisted: 5, blocked: 7, crit: true, school: 4 }
+    assert says(damage_log(BEAST, HERO, 133, h, 10, 210), 0x250, "c12730f1 0115 85000000 fa000000 28000000 04 0a000000 05000000 00 00 07000000 02000000 00")
+    assert says(heal_log(HERO, HERO, 2, 120, 25, 35, true), 0x150, "0115 0115 02000000 78000000 19000000 23000000 01 00")
+    assert says(energize_log(HERO, BEAST, 2, 1, 100), 0x151, "0115 c12730f1 02000000 01000000 64000000")
+    assert says(miss_log(HERO, 133, [(BEAST, .Resist)]), 0x24B, "85000000 1500000000000000 00 01000000 27000000000030f1 02")
+    assert says(immune_log(HERO, BEAST, 133), 0x263, "1500000000000000 27000000000030f1 85000000 00")
+    assert says(dispel_log(BEAST, HERO, 2, [133, 75]), 0x27B, "c12730f1 0115 02000000 00 02000000 85000000 00 4b000000 00")
+    assert says(dispel_failed(HERO, BEAST, 2, [133]), 0x262, "1500000000000000 27000000000030f1 02000000 85000000")
+}
+
+priv fn put_on(s: content.Spells, id: u32, caster: u64, effects: u32, ms: i32) -> Auras fails { std.NotFound } {
+    let a = Auras.new()
+    let _ = a.apply(s, sp(s, id)?, AuraPlan { amounts: [1, 1, 1], effects: effects, max_ms: ms, charges: 3, haste: 1.0, caster: caster, caster_level: 9, item: 0, by_friend: false }, 1000)
+    a
+}
+
+test "what a tick did, by its kind" {
+    let s = told()?
+    let x = put_on(s, 700, HERO, 1, 10000)?.list[0]
+    let h = Harm { damage: 100, resisted: 0, blocked: 0, crit: true, school: 32 }
+    assert says(tick_damage_log(BEAST, x, 0, h, 30, 80), 0x24E, "c12730f1 0115 bc020000 01000000 03000000 64000000 14000000 20000000 1e000000 00000000 01")
+    x.parts[0].kind = content.AURA_PERIODIC_HEAL
+    assert says(tick_heal_log(BEAST, x, 0, 120, 25, 0, false), 0x24E, "c12730f1 0115 bc020000 01000000 08000000 78000000 19000000 00000000 00")
+    x.parts[0].kind = content.AURA_PERIODIC_ENERGIZE
+    assert says(tick_energize_log(BEAST, x, 0, 6, 140), 0x24E, "c12730f1 0115 bc020000 01000000 18000000 06000000 8c000000")
+    x.parts[0].kind = content.AURA_PERIODIC_MANA_LEECH
+    assert says(tick_drain_log(BEAST, x, 0, 0, 150, 1.5), 0x24E, "c12730f1 0115 bc020000 01000000 40000000 00000000 96000000 0000c03f")
+}
+
+test "an aura comes, all are listed, one goes" {
+    let s = told()?
+    // An enemy's: harm, timed, its caster named, one of a stack.
+    let a = put_on(s, 700, HERO, 1, 10000)?
+    assert says(aura_update(BEAST, a.list[0], 3000), 0x496, "c12730f1 00 bc020000 a1 09 01 0115 10270000 401f0000")
+    // One's own for good: two effects, three charges, no time.
+    let b = put_on(s, 701, HERO, 3, -1)?
+    assert says(aura_update_all(HERO, b, 3000), 0x495, "0115 00 bd020000 1b 09 03")
+    assert says(aura_gone(HERO, 7), 0x496, "0115 07 00000000")
+    // A paladin's aura isn't shown as welcome on anyone else.
+    let c = put_on(s, 702, HERO, 1, -1)?
+    c.list[0].specific = content.SPECIFIC_AURA
+    assert says(aura_update(BEAST, c.list[0], 0), 0x496, "c12730f1 00 be020000 01 09 03 0115") && says(aura_update(HERO, c.list[0], 0), 0x496, "0115 00 be020000 19 09 03")
+    b.give(content.AURA_MOD_STAT, 5, 0)
+    assert aura_update_all(HERO, b, 3000).body.into_vec().len() == 10
+}
+
+test "a client's cast, with each thing it can point at" {
+    let r = heard("03 85000000 00 02000000 c12730f1")
+    let c = read_cast(mut r)?
+    assert c.count == 3 && c.spell == 133 && c.targets.mask == AT_UNIT && c.targets.thing == BEAST && c.arc.is_none() && r.left() == 0
+    r = heard("01 85000000 00 00000000")
+    assert read_cast(mut r)?.targets.mask == 0 && r.left() == 0
+    r = heard("01 85000000 00 40000000 00 0000803f 000000c0 0000003f")
+    assert read_cast(mut r)?.targets.ground.at.y == -2.0 && r.left() == 0
+    r = heard("01 85000000 00 10200000 0115 6869 00")
+    let t = read_cast(mut r)?.targets
+    assert t.item == 0x15 && t.text == "hi" && r.left() == 0
+    // On board of a ship, thrown, and moving on: the movement stays in the reader.
+    r = heard("01 85000000 02 60000000 0101 00000000 00000000 00000000 0102 00000000 00000000 0000803f 0000003f 00004041 01 b5000000")
+    let d = read_cast(mut r)?
+    assert d.targets.source.ship == 1 && d.targets.ground.ship == 2 && d.targets.ground.at.z == 1.0 && d.arc == .Some((0.5, 12.0)) && d.moves && r.left() == 4
+}
+
+test "a client uses an item, and cancels" {
+    let r = heard("ff 17 02 85000000 0900000000000040 00000000 00 02000000 0115")
+    let u = read_use_item(mut r)?
+    assert u.bag == 255 && u.slot == 23 && u.item == 0x4000_0000_0000_0009 && u.cast.count == 2 && u.cast.spell == 133 && u.cast.targets.thing == HERO && r.left() == 0
+    r = heard("00 85000000")
+    assert read_cancel_cast(mut r)? == 133
+    r = heard("85000000")
+    assert read_cancel(mut r)? == 133
+}
+
+test "a cast cut short is refused" {
+    let whole = hex("03 85000000 00 02000000 c12730f1")
+    for n in 0..whole.len() {
+        let part: Vec<u8> = []
+        for i in 0..n { part.push(whole[i]) }
+        let r = wire.Reader.new(move part)
+        assert (try read_cast(mut r)).is_err()
+    }
+}
+
+test "what a client sends back is what it was told" {
+    let t = Targets.unit(BEAST)
+    t.mask |= AT_GROUND | AT_SOURCE | AT_TEXT | AT_ITEM
+    t.item = 77
+    t.text = "there"
+    t.ground = Spot { ship: 5, at: engine.Vec3 { x: 1.0, y: 2.0, z: 3.0 } }
+    let p = wire.Packet.new(0)
+    put_targets(mut p, t)
+    let r = wire.Reader.new(p.body.into_vec())
+    let b = read_targets(mut r)?
+    assert b.mask == t.mask && b.thing == BEAST && b.item == 77 && b.ground.ship == 5 && b.ground.at.z == 3.0 && b.source.ship == 0 && b.text == t.text && r.left() == 0
+}
