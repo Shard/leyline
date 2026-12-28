@@ -2,7 +2,7 @@
 
 A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory. It aims to stand in for AzerothCore one proven piece at a time: for evals and training, for WrathPlus and mods, and later for servers that link together.
 
-You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, and change the rules with Lua while it runs. Most of the game is still missing: see [what it can't do yet](#what-it-cant-do-yet).
+You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
 
 ## Playing
 
@@ -22,7 +22,7 @@ tools/play                     # in another terminal: opens the game
 tools/play agent claude 17990  # an account without a window, for an agent to play through that port
 ```
 
-The first `server` takes a minute or two to prepare the world tables. Characters are kept in `state/`. The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
+The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, and `LEYLINE_SEASONS=0` turns holidays off. The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
 ## Mods
 
@@ -37,6 +37,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 | `game/` | The rules. A world takes messages and time and gives packets: no files, sockets or clock, so the same input always gives the same world. |
 | `content/` | AzerothCore's tables and the client's, in memory. `tools/content` exports them to `out/`. |
 | `server/` | The one thread that owns the sockets, the files and the clock. |
+| `store/` | What is kept, in a SQLite file: a save writes what changed, all of it or none. `tools/crash` kills it in the middle and checks. |
 | `ground/`, `terrain/`, `nav/`, `sight/`, `loader/` | Heights, routes over AzerothCore's navmesh through Detour, line of sight and floors; and the loading of all that. |
 | `wire/`, `auth/` | Packets, ciphers and the login server. |
 | `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
@@ -46,7 +47,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 
 ## What it can't do yet
 
-Spells and talents, groups, guilds, mail, auctions, banks, flights, mounts, professions, dungeons, battlegrounds, pets, world events, wear on gear, falling and drowning damage. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, and nothing opens or uses objects for them. Each ported file says at its top what was left out.
+Talents and most class spells above level 20, pets and totems, mounts, achievements, honor, battlegrounds and arenas, vehicles, the dungeon finder, guild banks and charters, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
 
 ## Working on it
 
@@ -59,4 +60,4 @@ tools/check              # everything, with the comparisons if .env names the da
 
 ## Licence
 
-GPL-3.0-or-later (`LICENSE`), because parts are ported from AzerothCore. `third_party/` holds Detour (zlib licence) and Lua (MIT). No game data, or anything made from it, belongs in this repository.
+GPL-3.0-or-later (`LICENSE`), because parts are ported from AzerothCore. `third_party/` holds Detour (zlib licence), Lua (MIT) and two packages of Blood's own (MIT). No game data, or anything made from it, belongs in this repository.
