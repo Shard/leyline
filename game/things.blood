@@ -1,7 +1,7 @@
 /// Objects that stand in the world, and using them.
 ///
 /// Ported from AzerothCore's `GameObject.cpp`, `QueryHandler.cpp` and `SpellHandler.cpp`
-/// (GPL-2.0-or-later). Not ported: locks and keys, traps, transports, fishing, scripts, and
+/// (GPL-2.0-or-later). Not ported: locks and keys, traps, fishing, scripts, and
 /// buttons that set off something else.
 namespace game
 
@@ -23,7 +23,7 @@ priv const STANDS: u16 = 0x350
 /// A thing that isn't as its spawn says: open, or used up for a while.
 pub struct Used { pub until_ms: u64, pub open: bool, pub gone: bool, pub loot: Loot, pub by: u64 }
 
-pub fn thing_guid(t: content.Thing) -> u64 { THING_ID | t.kind.to_u64() << 24 | (t.id & 0xFF_FFFF).to_u64() }
+pub fn thing_guid(t: content.Thing) -> u64 { (if t.moves { FERRY_ID } else { THING_ID }) | t.kind.to_u64() << 24 | (t.id & 0xFF_FFFF).to_u64() }
 
 pub fn thing_answer(entry: u32, all: content.Things) -> wire.Packet {
     let p = wire.Packet.new(SMSG_GAMEOBJECT_QUERY_RESPONSE)
@@ -42,13 +42,14 @@ priv fn thing_bytes(t: content.Thing, k: content.ThingKind, open: bool) -> u32 {
 }
 
 /// The create block of a thing.
-priv fn Updates.create_thing(mut u: Updates, t: content.Thing, k: content.ThingKind, open: bool, shine: u32) {
+priv fn Updates.create_thing(mut u: Updates, t: content.Thing, k: content.ThingKind, open: bool, shine: u32, now_ms: u64) {
     let f: Vec<u32> = Vec.filled(G_END, 0)
     let guid = thing_guid(t)
     f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32(); f[O_GUID + 1] = (guid >> 32).to_u32()
     f[O_TYPE] = 0x21; f[O_ENTRY] = t.kind; f[O_SCALE_X] = k.size.to_bits()
     f[G_DISPLAYID] = k.display; f[G_FLAGS] = k.flags; f[G_FACTION] = k.faction
-    f[G_PARENTROTATION + 3] = (1.0f32).to_bits()
+    f[G_PARENTROTATION + 2] = if t.moves { t.roll[0].to_bits() } else { 0 }
+    f[G_PARENTROTATION + 3] = if t.moves { t.roll[1].to_bits() } else { (1.0f32).to_bits() }
     // Its flags of the moment, and no way along a path.
     f[G_DYNAMIC] = 0xFFFF_0000 | shine
     f[G_BYTES_1] = thing_bytes(t, k, open)
@@ -56,8 +57,10 @@ priv fn Updates.create_thing(mut u: Updates, t: content.Thing, k: content.ThingK
     m.push_byte(0)
     for v in [t.place.x, t.place.y, t.place.z, t.place.x, t.place.y, t.place.z, t.place.o, 0.0] { m.push_u32_le(v.to_bits()) }
     m.push_u32_le(t.id & 0xFF_FFFF)
+    // One that moves by itself says how long it has been at it.
+    if t.moves { m.push_u32_le((now_ms & 0xFFFF_FFFF).to_u32()) }
     m.push_u64_le(t.turn)
-    u.create_still(guid, TYPE_THING, STANDS, m, f)
+    u.create_still(guid, TYPE_THING, if t.moves { STANDS | 0x2 } else { STANDS }, m, f)
 }
 
 /// The things in view of a place, for `World.look`: adds what is new to `u`.
@@ -65,10 +68,12 @@ pub fn World.look_at_things(w: World, i: u64, data: content.Content, map: u32, x
     let cx = (content.cell_index(x - SIGHT), content.cell_index(x + SIGHT))
     let cy = (content.cell_index(y - SIGHT), content.cell_index(y + SIGHT))
     let who: Option<Seeker> = .None
+    let rigor = w.rigor_of(map)
     for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
-        let .Some(list) = data.things.cells.get_view(content.cell_of(map, a, b)) else { continue }
+        let .Some(list) = data.things.cells.get_view(content.cell_of(ground.land(map), a, b)) else { continue }
         for n in list {
-            let t = data.things.all[n.to_u64()]
+            let t = housed(data.things.all[n.to_u64()], map)
+            if t.modes.to_u32() >> rigor & 1 == 0 { continue }
             if !near(x, y, t.place.x, t.place.y, SIGHT) { continue }
             if !w.is_chosen(map, content.member_key(content.POOL_THING, n.to_u64()), data) { continue }
             let guid = thing_guid(t)
@@ -82,10 +87,25 @@ pub fn World.look_at_things(w: World, i: u64, data: content.Content, map: u32, x
                     if who.is_none() { who = .Some(w.seeker(i, data)) }
                     if who is .Some(s) { shine_ = shine(k, w.players[i].c.quests, s, data) }
                 }
-                u.create_thing(t, k, open, shine_)
+                u.create_thing(t, k, open, shine_, w.now_ms)
             }
         }
     } }
+}
+
+/// Lifts and trams near a place, by where they are now.
+pub fn World.look_at_movers(w: World, data: content.Content, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates) {
+    let .Some(list) = data.things.movers.get_view(ground.land(map)) else { return }
+    for n in list {
+        let t = housed(data.things.all[n.to_u64()], map)
+        let .Some(f) = data.ferries.get_view(t.kind) else { continue }
+        if !near(x, y, t.place.x, t.place.y, SIGHT + f.reach) { continue }
+        let p = mover_place(t, f, w.now_ms)
+        if !near(x, y, p.x, p.y, SIGHT) { continue }
+        let guid = thing_guid(t)
+        let _ = now.insert(guid)
+        if !seen.contains(guid) && data.things.kinds.get_view(t.kind) is .Some(k) { u.create_thing(t, k, false, 0, w.now_ms) }
+    }
 }
 
 /// The thing a client names, when it is near the player and may be used.
@@ -95,8 +115,8 @@ pub fn World.thing_near(w: World, i: u64, guid: u64, data: content.Content) -> O
     let cx = (content.cell_index(m.x - 20.0), content.cell_index(m.x + 20.0))
     let cy = (content.cell_index(m.y - 20.0), content.cell_index(m.y + 20.0))
     for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
-        let .Some(list) = data.things.cells.get_view(content.cell_of(w.players[i].c.map, a, b)) else { continue }
-        for n in list { let t = data.things.all[n.to_u64()]; if thing_guid(t) == guid && near(m.x, m.y, t.place.x, t.place.y, 10.0) { return .Some(t) } }
+        let .Some(list) = data.things.cells.get_view(content.cell_of(ground.land(w.players[i].c.map), a, b)) else { continue }
+        for n in list { let t = housed(data.things.all[n.to_u64()], w.players[i].c.map); if thing_guid(t) == guid && near(m.x, m.y, t.place.x, t.place.y, 10.0) { return .Some(t) } }
     } }
     .None
 }
@@ -176,6 +196,17 @@ priv fn World.show_thing(mut w: World, t: content.Thing, k: content.ThingKind, o
     w.around(guid, u.packet(), false)
 }
 
+/// The map a thing of a pool is on, a copy's too, and which thing it is.
+priv fn World.pooled_thing(w: World, guid: u64, data: content.Content) -> Option<(u32, u64)> {
+    let id = (guid & 0xFF_FFFF).to_u32()
+    if id & 0x80_0000 == 0 { return if data.pools.things.lookup(id) is .Some(n) { .Some((data.things.all[n].place.map, n)) } else { .None } }
+    for c in w.copies {
+        if c.map >> 16 != id >> 12 & 0x7FF { continue }
+        if data.pools.housed.lookup(ground.land(c.map).to_u64() << 32 | (id & 0xFFF).to_u64()) is .Some(n) { return .Some((c.map, n)) }
+    }
+    .None
+}
+
 /// Closes what was opened, and brings back what was used up, when its time comes.
 pub fn World.tend_things(mut w: World, data: content.Content) {
     if w.used.is_empty() || w.now_ms < w.tend_ms { return }
@@ -188,7 +219,7 @@ pub fn World.tend_things(mut w: World, data: content.Content) {
         let _ = w.used.remove(g)
         if !was {
             // One of a pool may come back elsewhere.
-            if data.pools.things.lookup((g & 0xFF_FFFF).to_u32()) is .Some(n) { let _ = w.redraw(data.things.all[n].place.map, content.member_key(content.POOL_THING, n), data) }
+            if w.pooled_thing(g, data) is .Some(x) { let _ = w.redraw(x.0, content.member_key(content.POOL_THING, x.1), data) }
             continue
         }
         // Only a thing in someone's view needs saying.
@@ -238,7 +269,7 @@ pub fn World.focus_near(w: World, i: u64, focus: u32, data: content.Content) -> 
     let cx = (content.cell_index(m.x - 20.0), content.cell_index(m.x + 20.0))
     let cy = (content.cell_index(m.y - 20.0), content.cell_index(m.y + 20.0))
     for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
-        let .Some(list) = data.things.cells.get_view(content.cell_of(w.players[i].c.map, a, b)) else { continue }
+        let .Some(list) = data.things.cells.get_view(content.cell_of(ground.land(w.players[i].c.map), a, b)) else { continue }
         for n in list {
             let t = data.things.all[n.to_u64()]
             let .Some(k) = data.things.kinds.get_view(t.kind) else { continue }

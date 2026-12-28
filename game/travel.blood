@@ -2,8 +2,7 @@
 /// through doors that lead to other places and other maps.
 ///
 /// Ported from AzerothCore's `Player.cpp`, `PlayerUpdates.cpp`, `MiscHandler.cpp` and
-/// `MovementHandler.cpp` (GPL-2.0-or-later). Not ported: fatigue, lava and slime, who may enter a
-/// dungeon, and a copy of a dungeon for each party: there is one, and everyone shares it.
+/// `MovementHandler.cpp` (GPL-2.0-or-later). Not ported: fatigue, lava and slime.
 namespace game
 
 priv const SMSG_TRANSFER_PENDING: u16 = 0x03F
@@ -52,6 +51,7 @@ pub fn World.fall(mut w: World, i: u64, op: u16) {
 
 /// Once a second or so: the area underfoot, breath, and rest.
 pub fn World.look_around(mut w: World, i: u64, ms: u64, data: content.Content) {
+    if w.players[i].ride.is_some() { return }
     w.mind_trade(i)
     let m = w.players[i].move_
     let map = w.players[i].c.map
@@ -88,7 +88,7 @@ pub fn World.look_around(mut w: World, i: u64, ms: u64, data: content.Content) {
     w.players[i].deep = deep
 
     if w.players[i].inn is .Some(t) {
-        let stays = if data.places.triggers.lookup(t) is .Some(x) { near(m.x, m.y, x.place.x, x.place.y, INN_REACH) && x.place.map == map } else { false }
+        let stays = if data.places.triggers.lookup(t) is .Some(x) { near(m.x, m.y, x.place.x, x.place.y, INN_REACH) && x.place.map == ground.land(map) } else { false }
         if stays { w.players[i].rested(ms.to_f32() / 1000.0, false, data) } else { w.players[i].inn = .None; w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] & ~RESTING) }
     }
 }
@@ -138,7 +138,7 @@ priv fn World.walk_into(mut w: World, i: u64, id: u32, data: content.Content) {
     let m = w.players[i].move_
     let inn = data.places.inns.contains(id)
     // A little slack, for where the client has got to since it last said.
-    if !t.holds(w.players[i].c.map, m.x, m.y, m.z, 5.0) { return }
+    if !t.holds(ground.land(w.players[i].c.map), m.x, m.y, m.z, 5.0) { return }
     if w.players[i].is_alive() && data.places.quests.lookup(id) is .Some(q) {
         let s = w.seeker(i, data)
         if w.players[i].c.quests.explore(q, s, data.quests) {
@@ -153,12 +153,20 @@ priv fn World.walk_into(mut w: World, i: u64, id: u32, data: content.Content) {
         w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] | RESTING)
         return
     }
-    if data.places.doors.lookup(id) is .Some(to) { w.move_to(i, to) }
+    if data.places.doors.lookup(id) is .Some(to) { if w.may_enter(i, to.map, data) { w.move_to(i, to, data) } }
 }
 
-/// Puts a player anywhere, on this map or another.
-pub fn World.move_to(mut w: World, i: u64, to: content.Place) {
+/// Puts a player anywhere, on this map or another; into a dungeon, that is their copy of it.
+pub fn World.move_to(mut w: World, i: u64, to: content.Place, data: content.Content) {
+    let .Some(to) = w.way_in(i, to, data) else { return }
     if to.map == w.players[i].c.map { w.teleport(i, to); return }
+    w.end_ride(i)
+    w.cross(i, to, .None)
+}
+
+/// Takes a player to another map. One aboard a ship, by its kind, keeps their place on it.
+pub fn World.cross(mut w: World, i: u64, to: content.Place, aboard: Option<(u32, Movement)>) {
+    let from = w.players[i].c.map
     let guid = w.players[i].guid
     let sid = w.players[i].sid
     let t = w.players[i].attacking
@@ -174,14 +182,17 @@ pub fn World.move_to(mut w: World, i: u64, to: content.Place) {
     w.players[i].talking = 0
     w.players[i].c.map = to.map
     w.players[i].move_ = Movement.at(to)
+    if aboard is .Some(a) { w.players[i].move_.on = a.1.on; w.players[i].move_.off = a.1.off; w.players[i].move_.seat = a.1.seat; w.players[i].move_.flags = ON_TRANSPORT }
     w.players[i].fall_z = to.z
     // Until the client has loaded the other map it is nowhere.
     w.players[i].away = true
     let p = wire.Packet.new(SMSG_TRANSFER_PENDING)
-    p.u32(to.map)
+    p.u32(ground.land(to.map))
+    if aboard is .Some(a) { p.u32(a.0); p.u32(ground.land(from)) }
     w.send(sid, p)
     let p = wire.Packet.new(SMSG_NEW_WORLD)
-    p.u32(to.map); p.f32(to.x); p.f32(to.y); p.f32(to.z); p.f32(to.o)
+    p.u32(ground.land(to.map))
+    if aboard is .Some(a) { for v in a.1.off { p.f32(v) } } else { p.f32(to.x); p.f32(to.y); p.f32(to.z); p.f32(to.o) }
     w.send(sid, p)
 }
 
@@ -191,6 +202,7 @@ priv fn World.arrive(mut w: World, i: u64, data: content.Content) {
     w.players[i].away = false
     let sid = w.players[i].sid
     let guid = w.players[i].guid
+    w.show_boats(i, data)
     let u = Updates.new()
     let _ = w.players[i].show_objects(data, mut u)
     w.players[i].move_.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
@@ -198,10 +210,12 @@ priv fn World.arrive(mut w: World, i: u64, data: content.Content) {
     let _ = w.players[i].take_changed()
     w.send(sid, u.packet())
     let p = wire.Packet.new(SMSG_INIT_WORLD_STATES)
-    p.u32(w.players[i].c.map); p.u32(w.players[i].c.zone); p.u32(0); p.u16(0)
+    p.u32(ground.land(w.players[i].c.map)); p.u32(w.players[i].c.zone); p.u32(0); p.u16(0)
     w.send(sid, p)
     w.players[i].look_at_ms = 0
     w.players[i].givers_stale = true
+    w.enter_hall(i, data)
+    w.fly_on(i)
 }
 
 /// Messages about getting about. False when it is about something else.

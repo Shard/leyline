@@ -153,7 +153,8 @@ pub fn World.respawn(mut w: World, k: u64, data: content.Content) {
     let old = w.creatures[k].cell
     let spawn = w.creatures[k].spawn
     let near = w.creatures[k].near_ms
-    let .Some(c) = Creature.new(spawn, data, mut w.rng, w.now_ms) else { return }
+    let map = w.creatures[k].home.map
+    let .Some(c) = w.spawned(spawn, map, w.rigor_of(map), data) else { return }
     if w.grid.index_of_opt(old) is .Some(i) { w.grid.with_value_mut(i) { v => v.retain { e => e.to_u64() != k } } }
     w.grid.push_entry(c.cell, k.to_u32())
     c.near_ms = near
@@ -268,7 +269,7 @@ pub fn World.notices(mut w: World, k: u64, i: u64, data: content.Content) -> boo
     let c = w.creatures[k]
     if c.mode != .Rest || c.hidden || c.mind.react != AGGRESSIVE || w.now_ms < c.born_ms + 5000 || c.flags & UNTOUCHABLE != 0 { return false }
     let .Some(kind) = data.kinds.get_view(c.kind) else { return false }
-    if kind.flags_extra & CIVILIAN != 0 || kind.detection < 1.0 || !w.players[i].is_alive() { return false }
+    if kind.flags_extra & CIVILIAN != 0 || kind.detection < 1.0 || !w.players[i].is_alive() || w.players[i].ride.is_some() { return false }
     let a = c.at()
     let b = w.players[i].at()
     if std.f32.abs(a.z - b.z) > 3.0 + c.reach * c.size || ground.apart(a, b) > w.sight_of(k, kind.detection, w.players[i].c.level) { return false }
@@ -591,8 +592,7 @@ priv fn World.fill_corpse(mut w: World, k: u64, who: Vec<u64>, kind: content.Kin
     w.creatures[k].loot = move l
     w.creatures[k].sharers = [a.0 for a in asks]
     w.creatures[k].turn = 0
-    if asks.len() < 2 { return }
-    if w.group_of(asks[0].0) is .Some(n) && w.groups[n].method != 0 { w.groups[n].turn += 1; w.creatures[k].turn = asks[w.groups[n].turn % asks.len()].0 }
+    w.allot(k, data)
 }
 
 /// An empty corpse goes sooner.
@@ -696,15 +696,16 @@ pub fn World.release(mut w: World, i: u64, data: content.Content) {
     for look in [area, zone] {
         if at.is_some() || look == 0 { continue }
         for g in data.graves {
-            if g.zone != look || g.place.map != map || g.team != 0 && g.team != team { continue }
+            if g.zone != look || g.place.map != ground.land(map) || g.team != 0 && g.team != team { continue }
             let d = flat(g.place.x, g.place.y, m.x, m.y)
             if d < best { best = d; at = .Some(g.place) }
         }
     }
+    if at.is_none() && w.grave_outside(i, data) is .Some(g) { w.move_to(i, content.Place { o: m.o, ..g }, data); return }
     let .Some(g) = at else { return }
     w.teleport(i, content.Place { map: map, x: g.x, y: g.y, z: g.z, o: m.o })
     let p = wire.Packet.new(SMSG_DEATH_RELEASE_LOC)
-    p.u32(map); p.f32(g.x); p.f32(g.y); p.f32(g.z)
+    p.u32(ground.land(map)); p.f32(g.x); p.f32(g.y); p.f32(g.z)
     w.send(sid, p)
 }
 
@@ -735,6 +736,7 @@ pub fn World.reclaim(mut w: World, i: u64) {
 
 /// Moves a player within a map at once.
 pub fn World.teleport(mut w: World, i: u64, to: content.Place) {
+    w.end_ride(i)
     let m = Movement.at(to)
     m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
     w.players[i].move_ = m
@@ -767,7 +769,13 @@ pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
     if w.by_guid.lookup(guid) is .Some(k) {
         let c = w.creatures[k]
         ok = w.players[i].is_alive() && c.mode == .Dead && c.is_open_to(w.players[i].guid) && c.has_for(w.players[i].guid) && ground.apart(c.at(), w.players[i].at()) < TAKE_REACH
-        if ok { let p = c.loot.packet(guid, w.players[i].guid, data); w.send(sid, p); w.players[i].looting = guid; w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | 0x400) }
+        if ok {
+            w.look_into(i, k, data)
+            let c = w.creatures[k]
+            let master = if w.group_of(w.players[i].guid) is .Some(n) { w.groups[n].master } else { 0 }
+            let p = c.loot.packet_among(guid, w.players[i].guid, c.turn, master, data)
+            w.send(sid, p)
+            w.players[i].looting = guid; w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | 0x400) }
     }
     if !ok { let p = wire.Packet.new(SMSG_LOOT_RESPONSE); p.u64(guid); p.u8(0); p.u8(0); w.send(sid, p) }
 }
@@ -814,15 +822,12 @@ pub fn World.take_item(mut w: World, i: u64, slot: u8, data: content.Content) {
     let .Some(l) = w.loot_of(from) else { return }
     let n = slot.to_u64()
     if n >= l.lots.len() || !l.lots[n].is_for(w.players[i].guid) { return }
-    if w.by_guid.lookup(from) is .Some(k) { let c = w.creatures[k]; if c.turn != 0 && c.turn != w.players[i].guid && l.lots[n].whose == 0 { return } }
+    if l.lots[n].held != 0 || w.by_guid.lookup(from) is .Some(k) && !l.lots[n].is_open(w.players[i].guid, w.creatures[k].turn) { return }
     let lot = l.lots[n]
     if !w.give_item(i, lot.item, lot.count, .Looted, data) { return }
     l.lots[n].taken = true
     w.put_loot(from, l)
-    let p = wire.Packet.new(SMSG_LOOT_REMOVED)
-    p.u8(slot)
-    let sid = w.players[i].sid
-    w.send(sid, p)
+    w.lot_gone(from, slot)
 }
 
 pub fn World.close_loot(mut w: World, i: u64, data: content.Content) {

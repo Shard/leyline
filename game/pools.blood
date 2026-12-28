@@ -5,7 +5,7 @@
 namespace game
 
 /// What the pools of one map chose: members that are there, and how many each pool has.
-pub struct Lots { up: Set<u64>, many: Map<u64, u32> }
+pub struct Lots { rigor: u32, up: Set<u64>, many: Map<u64, u32> }
 
 /// What changed: members now there, and members no longer there.
 priv struct Turn { came: Vec<u64>, left: Vec<u64> }
@@ -15,6 +15,8 @@ pub const NEVER_MS: u64 = 0xFFFF_FFFF_FFFF_FFFF
 priv const NOBODY: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
 priv fn Lots.has(l: Lots, key: u64) -> bool { l.up.contains(key) }
+/// One that isn't there yet and could be, as hard as the map is.
+priv fn Lots.may(l: Lots, m: content.Member) -> bool { !l.has(m.key) && m.modes.to_u32() >> l.rigor & 1 != 0 }
 priv fn Lots.count(l: Lots, pool: u64) -> u32 { l.many.lookup(pool) ?? 0 }
 
 /// Fills a pool up to its limit, those it holds included.
@@ -33,10 +35,10 @@ priv fn Lots.choose(mut l: Lots, pool: u64, kind: u64, from: u64, all: content.P
         let roll = (rng.next() % 1_000_000).to_f32() / 10_000.0
         for m in p.chanced[kind] {
             roll -= m.chance
-            if roll < 0.0 && (m.key == from || !l.has(m.key)) { picked.push(m.key); break }
+            if roll < 0.0 && (m.key == from || l.may(m)) { picked.push(m.key); break }
         }
         if picked.is_empty() {
-            let free: Vec<u64> = [m.key for m in p.equal[kind] if m.key == from || !l.has(m.key)]
+            let free: Vec<u64> = [m.key for m in p.equal[kind] if m.key == from || l.may(m)]
             // Each is kept with the chance that leaves the right number.
             let keep = count.to_u64()
             let left = free.len()
@@ -87,19 +89,18 @@ pub fn World.is_chosen(w: World, map: u32, key: u64, data: content.Content) -> b
 /// Fills the pools of a map nobody has looked at yet.
 pub fn World.open_pools(mut w: World, map: u32, data: content.Content) {
     if w.lots.contains(map) { return }
-    let l = Lots { up: Set.new(), many: Map.new() }
+    let l = Lots { rigor: w.rigor_of(map), up: Set.new(), many: Map.new() }
     let t = Turn { came: [], left: [] }
-    if data.pools.roots.get_view(map) is .Some(list) { for p in list { l.fill(p.to_u64(), data.pools, mut w.rng, mut t) } }
+    if data.pools.roots.get_view(ground.land(map)) is .Some(list) { for p in list { l.fill(p.to_u64(), data.pools, mut w.rng, mut t) } }
     w.lots.insert(map, move l)
-    for p in data.seasons.pools { if data.pools.all[p.1].map == .Some(map) && (p.0 > 0) == w.seasons.contains(p.0.abs().to_u32()) { w.season_pool(p.1, true, data) } }
+    for p in data.seasons.pools { if data.pools.all[p.1].map == .Some(ground.land(map)) && (p.0 > 0) == w.seasons.contains(p.0.abs().to_u32()) { w.season_pool(map, p.1, true, data) } }
 }
 
 /// Fills or empties a pool that comes with an event, where someone has been.
-pub fn World.season_pool(mut w: World, pool: u64, on: bool, data: content.Content) {
-    let .Some(map) = data.pools.all[pool].map else { return }
+pub fn World.season_pool(mut w: World, map: u32, pool: u64, on: bool, data: content.Content) {
     let .Some(i) = w.lots.index_of_opt(map) else { return }
     let t = Turn { came: [], left: [] }
-    let l = Lots { up: Set.new(), many: Map.new() }
+    let l = Lots { rigor: 0, up: Set.new(), many: Map.new() }
     w.lots.with_value_mut(i) { v => std.mem.swap(mut v, mut l) }
     if on { l.fill(pool, data.pools, mut w.rng, mut t) } else { l.empty(pool, data.pools, mut t) }
     w.lots.insert(map, move l)
@@ -112,7 +113,7 @@ pub fn World.redraw(mut w: World, map: u32, key: u64, data: content.Content) -> 
     let .Some(pool) = data.pools.of.lookup(key) else { return true }
     let .Some(i) = w.lots.index_of_opt(map) else { return true }
     let t = Turn { came: [], left: [] }
-    let l = Lots { up: Set.new(), many: Map.new() }
+    let l = Lots { rigor: 0, up: Set.new(), many: Map.new() }
     w.lots.with_value_mut(i) { v => std.mem.swap(mut v, mut l) }
     if data.pools.of.lookup(content.member_key(content.POOL_POOL, pool)) is .Some(mother) {
         let _ = l.choose(mother, content.POOL_POOL, content.member_key(content.POOL_POOL, pool), data.pools, mut w.rng, mut t)
@@ -135,7 +136,7 @@ pub fn World.bring(mut w: World, map: u32, key: u64, data: content.Content) {
     if w.creatures.find_index({ c => c.spawn.to_u64() == at && c.home.map == map }) is .Some(k) {
         w.respawn(k, data)
         w.stir(k)
-    } else { w.wake_spawn(at.to_u32(), data) }
+    } else { w.wake_spawn(at.to_u32(), map, data) }
     w.look_again(s.place.x, s.place.y, map)
 }
 
@@ -143,7 +144,7 @@ pub fn World.bring(mut w: World, map: u32, key: u64, data: content.Content) {
 pub fn World.withdraw(mut w: World, map: u32, key: u64, data: content.Content) {
     let at = key & 0xFFFF_FFFF
     if key >> 32 == content.POOL_THING {
-        let t = data.things.all[at]
+        let t = housed(data.things.all[at], map)
         let _ = w.used.remove(thing_guid(t))
         w.look_again(t.place.x, t.place.y, map)
         return

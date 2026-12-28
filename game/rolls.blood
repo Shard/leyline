@@ -1,0 +1,226 @@
+/// Sharing what a corpse holds: rolling for the better things, and a master who hands them out.
+///
+/// Ported from AzerothCore's `Group.cpp`, `GroupHandler.cpp`, `LootHandler.cpp` and `LootMgr.cpp`
+/// (GPL-2.0-or-later). Not ported: disenchanting as a choice, rolls for what chests hold, and
+/// winnings sent by mail when there is no room for them.
+namespace game
+
+priv const SMSG_LOOT_ALL_PASSED: u16 = 0x29E
+priv const SMSG_LOOT_ROLL_WON: u16 = 0x29F
+priv const CMSG_LOOT_ROLL: u16 = 0x2A0
+priv const SMSG_LOOT_START_ROLL: u16 = 0x2A1
+priv const SMSG_LOOT_ROLL: u16 = 0x2A2
+priv const CMSG_LOOT_MASTER_GIVE: u16 = 0x2A3
+priv const SMSG_LOOT_MASTER_LIST: u16 = 0x2A4
+priv const SMSG_LOOT_LIST: u16 = 0x3F9
+priv const CMSG_OPT_OUT_OF_LOOT: u16 = 0x409
+priv const ROLL_MS: u64 = 60_000
+
+/// Ways to share, as the client numbers them.
+pub const FREE_FOR_ALL: u8 = 0
+pub const IN_TURN: u8 = 1
+pub const BY_MASTER: u8 = 2
+pub const BY_ROLL: u8 = 3
+pub const NEED_FIRST: u8 = 4
+
+/// Why a lot can't simply be taken: it is rolled for, or the master gives it.
+pub const ROLLED_FOR: u8 = 1
+pub const MASTERS: u8 = 2
+
+priv const PASS: u8 = 0
+priv const NEED: u8 = 1
+priv const GREED: u8 = 2
+priv const NO_VOTE: u8 = 255
+
+/// One thing being rolled for.
+pub struct Roll {
+    /// The id clients name it by; no item has it.
+    pub item: u64
+    pub from: u64
+    pub slot: u8
+    pub entry: u32
+    pub count: u32
+    pub votes: Vec<(u64, u8)>
+    pub until_ms: u64
+}
+
+priv fn World.tell_rollers(mut w: World, r: Roll, p: wire.Packet) { for v in r.votes { if w.player(v.0) is .Some(k) { let sid = w.players[k].sid; w.send(sid, p.clone()) } } }
+
+priv fn vote_packet(r: Roll, item: u64, who: u64, number: u8, vote: u8, by_itself: bool) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_LOOT_ROLL)
+    p.u64(item); p.u32(r.slot.to_u32()); p.u64(who); p.u32(r.entry); p.u32(0); p.u32(0); p.u8(number); p.u8(vote); p.u8(if by_itself { 1 } else { 0 })
+    p
+}
+
+/// Whether someone could ever put it to use.
+priv fn could_use(p: Player, it: content.Item) -> bool {
+    let skill = skill_of(it)
+    it.classes >> (p.c.class - 1) & 1 != 0 && it.races >> (p.c.race - 1) & 1 != 0 && (skill == 0 || p.c.skills.any { k => k.id == skill })
+}
+
+/// How a party shares a fresh corpse: whose turn it is, and what is rolled for or for the master.
+pub fn World.allot(mut w: World, k: u64, data: content.Content) {
+    let who = w.creatures[k].sharers.clone()
+    if who.len() < 2 { return }
+    let .Some(n) = w.group_of(who[0]) else { return }
+    let method = w.groups[n].method
+    if method == FREE_FOR_ALL { return }
+    w.groups[n].turn += 1
+    let turn = who[w.groups[n].turn % who.len()]
+    w.creatures[k].turn = turn
+    let better = false
+    if method != IN_TURN {
+        for l in mut w.creatures[k].loot.lots {
+            if l.quest || (if data.items.lookup(l.item) is .Some(it) { it.quality < w.groups[n].threshold } else { true }) { continue }
+            l.held = if method == BY_MASTER { MASTERS } else { ROLLED_FOR }
+            l.common = true
+            better = true
+        }
+    }
+    let p = wire.Packet.new(SMSG_LOOT_LIST)
+    p.u64(w.creatures[k].guid); p.packed(if method == BY_MASTER && better { w.groups[n].master } else { 0 }); p.packed(turn)
+    for g in who { if w.player(g) is .Some(i) { let sid = w.players[i].sid; w.send(sid, p.clone()) } }
+}
+
+/// Someone looks into a corpse: rolls that wait for that begin, and the master learns who may be given things.
+pub fn World.look_into(mut w: World, i: u64, k: u64, data: content.Content) {
+    let c = w.creatures[k].loot.clone()
+    let from = w.creatures[k].guid
+    let who = [g for g in w.creatures[k].sharers if w.player(g).is_some()]
+    if c.lots.any({ l => l.held == MASTERS && !l.taken }) {
+        let p = wire.Packet.new(SMSG_LOOT_MASTER_LIST)
+        p.u8((who.len() & 255).to_u8())
+        for g in who { p.u64(g) }
+        let sid = w.players[i].sid
+        w.send(sid, p)
+    }
+    for n in 0..c.lots.len() {
+        let l = c.lots[n]
+        if l.held != ROLLED_FOR || l.taken || w.rolls.any({ r => r.from == from && r.slot.to_u64() == n }) { continue }
+        let .Some(it) = data.items.lookup(l.item) else { continue }
+        let need_first = if w.group_of(w.players[i].guid) is .Some(g) { w.groups[g].method == NEED_FIRST } else { false }
+        w.next_roll += 1
+        let r = Roll { item: 0x4000_0000_0000_0000 | 0xF000_0000 | (w.next_roll & 0xFFF_FFFF), from: from, slot: n.to_u8(), entry: l.item, count: l.count, votes: [], until_ms: w.now_ms + ROLL_MS }
+        for g in who {
+            let .Some(m) = w.player(g) else { continue }
+            let cant = it.unique > 0 && w.players[m].c.count(l.item) >= it.unique
+            r.votes.push((g, if cant || w.players[m].passes { PASS } else { NO_VOTE }))
+        }
+        for v in r.votes { if v.1 == PASS { w.tell_rollers(r, vote_packet(r, r.item, v.0, 128, PASS, true)) } }
+        for v in r.votes {
+            if v.1 != NO_VOTE { continue }
+            let .Some(m) = w.player(v.0) else { continue }
+            // Where need goes first, only those who could use it may need it.
+            let may_need = !need_first || could_use(w.players[m], it)
+            let p = wire.Packet.new(SMSG_LOOT_START_ROLL)
+            p.u64(r.item); p.u32(ground.land(w.players[m].c.map)); p.u32(r.slot.to_u32()); p.u32(r.entry); p.u32(0); p.u32(0); p.u32(r.count); p.u32(ROLL_MS.to_u32())
+            p.u8(if may_need { 7 } else { 5 })
+            let sid = w.players[m].sid
+            w.send(sid, p)
+        }
+        // The corpse stays for as long as they take.
+        w.creatures[k].back_ms += std.num.max(w.creatures[k].gone_ms, r.until_ms + 5000) - w.creatures[k].gone_ms
+        w.creatures[k].gone_ms = std.num.max(w.creatures[k].gone_ms, r.until_ms + 5000)
+        w.rolls.push(r)
+    }
+    w.count_rolls(data)
+}
+
+/// Someone took a lot, or it was given away: whoever looks at it sees it go.
+pub fn World.lot_gone(mut w: World, from: u64, slot: u8) {
+    let p = wire.Packet.new(SMSG_LOOT_REMOVED)
+    p.u8(slot)
+    let to = [q.sid for q in w.players if q.looting == from]
+    for sid in to { w.send(sid, p.clone()) }
+}
+
+/// Hands a lot of a corpse to someone, or keeps it there for them when they have no room.
+priv fn World.award(mut w: World, i: u64, from: u64, slot: u8, data: content.Content) -> bool {
+    let .Some(k) = w.by_guid.lookup(from) else { return false }
+    let n = slot.to_u64()
+    if n >= w.creatures[k].loot.lots.len() || w.creatures[k].loot.lots[n].taken { return false }
+    let l = w.creatures[k].loot.lots[n]
+    if !w.give_item(i, l.item, l.count, .Looted, data) { return false }
+    w.creatures[k].loot.lots[n].taken = true
+    w.lot_gone(from, slot)
+    if w.creatures[k].loot.is_empty() { w.emptied(k) }
+    w.show_marks(k, data)
+    true
+}
+
+/// Ends the rolls everyone has voted in, and those whose time is up.
+priv fn World.count_rolls(mut w: World, data: content.Content) {
+    let now = w.now_ms
+    let over: Vec<Roll> = []
+    let open: Vec<Roll> = []
+    for r in move std.mem.take(mut w.rolls) { if now >= r.until_ms || r.votes.all({ v => v.1 != NO_VOTE || w.player(v.0).is_none() }) { over.push(r) } else { open.push(r) } }
+    w.rolls = open
+    for r in over {
+        let .Some(k) = w.by_guid.lookup(r.from) else { continue }
+        let n = r.slot.to_u64()
+        if w.creatures[k].mode != .Dead || n >= w.creatures[k].loot.lots.len() { continue }
+        w.creatures[k].loot.lots[n].held = 0
+        let want = if r.votes.any({ v => v.1 == NEED && w.player(v.0).is_some() }) { NEED } else { GREED }
+        let best: (u64, u8) = (0, 0)
+        for v in r.votes {
+            if v.1 != want || w.player(v.0).is_none() { continue }
+            let number = (w.rng.next() % 100 + 1).to_u8()
+            w.tell_rollers(r, vote_packet(r, 0, v.0, number, want, false))
+            if number > best.1 { best = (v.0, number) }
+        }
+        let .Some(i) = w.player(best.0) else {
+            // Nobody wants it, so it is anyone's.
+            let p = wire.Packet.new(SMSG_LOOT_ALL_PASSED)
+            p.u64(r.item); p.u32(r.slot.to_u32()); p.u32(r.entry); p.u32(0); p.u32(0)
+            w.tell_rollers(r, p)
+            w.show_marks(k, data)
+            continue
+        }
+        let p = wire.Packet.new(SMSG_LOOT_ROLL_WON)
+        p.u64(0); p.u32(r.slot.to_u32()); p.u32(r.entry); p.u32(0); p.u32(0); p.u64(best.0); p.u8(best.1); p.u8(want)
+        w.tell_rollers(r, p)
+        if !w.award(i, r.from, r.slot, data) { w.creatures[k].loot.lots[n].whose = best.0; w.show_marks(k, data) }
+    }
+}
+
+pub fn World.tend_rolls(mut w: World, data: content.Content) { if !w.rolls.is_empty() { w.count_rolls(data) } }
+
+priv fn World.vote(mut w: World, i: u64, item: u64, said: u8, data: content.Content) {
+    let me = w.players[i].guid
+    let .Some(n) = w.rolls.find_index { r => r.item == item } else { return }
+    let .Some(v) = w.rolls[n].votes.find_index { v => v.0 == me && v.1 == NO_VOTE } else { return }
+    // Nobody can take things apart yet.
+    let vote = if said > GREED { GREED } else { said }
+    w.rolls[n].votes[v] = (me, vote)
+    let r = w.rolls[n].clone()
+    w.tell_rollers(r, vote_packet(r, 0, me, if vote == NEED { 0 } else { 128 }, if vote == NEED { 0 } else { vote }, false))
+    w.count_rolls(data)
+}
+
+/// The master gives something away.
+priv fn World.hand_out(mut w: World, i: u64, from: u64, slot: u8, to: u64, data: content.Content) {
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    let ok = if w.group_of(me) is .Some(n) { w.groups[n].method == BY_MASTER && w.groups[n].master == me && w.groups[n].has(to) } else { false }
+    let k = w.by_guid.lookup(from) ?? 0
+    let n = slot.to_u64()
+    // How the client tells it: 0 "you may not", 10 "no such player", 12 "no room".
+    let why: u8 = if !ok || w.players[i].looting != from || !w.by_guid.contains(from) || !w.creatures[k].sharers.contains(to) { 0 }
+        else if w.player(to).is_none() { 10 }
+        else if n >= w.creatures[k].loot.lots.len() || w.creatures[k].loot.lots[n].taken || w.creatures[k].loot.lots[n].held != MASTERS { return }
+        else if w.player(to) is .Some(t) && w.award(t, from, slot, data) { return } else { 12 }
+    let p = wire.Packet.new(SMSG_LOOT_RESPONSE)
+    p.u64(from); p.u8(0); p.u8(why)
+    w.send(sid, p)
+}
+
+/// Messages about sharing loot. False when it is about something else.
+pub fn World.handle_rolls(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_LOOT_ROLL => { let item = r.u64()?; let _ = r.u32()?; w.vote(i, item, r.u8()?, data) }
+        CMSG_LOOT_MASTER_GIVE => { let from = r.u64()?; let slot = r.u8()?; w.hand_out(i, from, slot, r.u64()?, data) }
+        CMSG_OPT_OUT_OF_LOOT => w.players[i].passes = r.u32()? != 0
+        _ => return false
+    }
+    true
+}

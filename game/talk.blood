@@ -3,7 +3,7 @@
 ///
 /// Ported from AzerothCore's `QuestHandler.cpp`, `NPCHandler.cpp`, `ItemHandler.cpp`, `Player.cpp`,
 /// `PlayerQuest.cpp`, `PlayerStorage.cpp` and `ReputationMgr.cpp` (GPL-2.0-or-later). Not ported:
-/// banks, flights, auctions, mail, repairs (nothing wears out yet), refunds, standing that spills
+/// banks, auctions, mail, repairs (nothing wears out yet), refunds, standing that spills
 /// over to allied factions, and prices in honor or arena points.
 namespace game
 
@@ -54,12 +54,13 @@ pub fn Character.earned(c: Character, faction: u32) -> i32 { for e in c.standing
 
 pub fn World.seeker(w: World, i: u64, data: content.Content) -> Seeker {
     let s = seeker(w.players[i].c, w.clock_s().to_u32())
+    s.raid = w.in_raid(w.players[i].guid)
     for r in data.reputations { let v = born_with(w.players[i].c, r) + w.players[i].c.earned(r.faction); if v != 0 { s.standing.insert(r.faction, v) } }
     s
 }
 
 /// Someone near enough to deal with who has one of `roles`, or an object when `roles` is zero.
-priv fn World.giver(w: World, i: u64, guid: u64, roles: u32, data: content.Content) -> Option<Giver> {
+pub fn World.giver(w: World, i: u64, guid: u64, roles: u32, data: content.Content) -> Option<Giver> {
     if w.by_guid.lookup(guid) is .Some(k) {
         let c = w.creatures[k]
         if c.mode != .Rest || c.home.map != w.players[i].c.map || !w.players[i].seen.contains(guid) { return .None }
@@ -67,7 +68,7 @@ priv fn World.giver(w: World, i: u64, guid: u64, roles: u32, data: content.Conte
         let .Some(kind) = data.kinds.get_view(c.kind) else { return .None }
         let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
         if roles != 0 && flags & roles == 0 || w.is_enemy(i, c.faction, data) { return .None }
-        return .Some(Giver { guid: guid, entry: c.kind, flags: flags, extra: w.season_quests(c.kind, false, data) })
+        return .Some(Giver { guid: guid, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data) })
     }
     if roles & ~(NPC_GOSSIP | NPC_QUESTS) != 0 { return .None }
     if w.thing_near(i, guid, data) is .Some(t) { return .Some(Giver { guid: guid, entry: t.kind, flags: 0, is_object: true, extra: w.season_quests(t.kind, true, data) }) }
@@ -81,7 +82,7 @@ pub fn World.is_enemy(w: World, i: u64, faction: u32, data: content.Content) -> 
 }
 
 /// The part of the price this player pays there.
-priv fn discount(g: Giver, s: Seeker, data: content.Content) -> f32 {
+pub fn discount(g: Giver, s: Seeker, data: content.Content) -> f32 {
     if data.kinds.get_view(g.entry) is .Some(k) && data.factions.lookup(k.faction) is .Some(f) { price_share(s.stands(f.faction)) } else { 1.0 }
 }
 
@@ -99,7 +100,7 @@ pub fn World.show_givers(mut w: World, i: u64, data: content.Content) {
             let .Some(kind) = data.kinds.get_view(c.kind) else { continue }
             let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
             if flags & NPC_QUESTS == 0 { continue }
-            marks.push((g, if w.is_enemy(i, c.faction, data) { 0 } else { giver_mark(Giver { guid: g, entry: c.kind, flags: flags, extra: w.season_quests(c.kind, false, data) }, l, s, data.quests) }))
+            marks.push((g, if w.is_enemy(i, c.faction, data) { 0 } else { giver_mark(Giver { guid: g, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data) }, l, s, data.quests) }))
         } else if g >> 48 == THING_ID >> 48 {
             let entry = (g >> 24 & 0xFF_FFFF).to_u32()
             let .Some(k) = data.things.kinds.get_view(entry) else { continue }
@@ -171,7 +172,7 @@ priv fn World.show_progress(mut w: World, i: u64, guid: u64, made: Vec<Progress>
 pub fn World.credit_kill(mut w: World, i: u64, guid: u64, kind: content.Kind, data: content.Content) {
     if w.players[i].c.quests.taken.is_empty() { return }
     let s = w.seeker(i, data)
-    let made = w.players[i].c.quests.kill(kind.entry, kind.credit, s, data.quests)
+    let made = w.players[i].c.quests.kill(if w.by_guid.lookup(guid) is .Some(k) { w.creatures[k].entry() } else { kind.entry }, kind.credit, s, data.quests)
     w.show_progress(i, guid, made)
 }
 
@@ -471,7 +472,7 @@ priv fn World.settle_in(mut w: World, i: u64, guid: u64, data: content.Content) 
     if w.giver(i, guid, NPC_INN, data).is_none() { return }
     let m = w.players[i].move_
     let zone = w.players[i].c.zone
-    w.players[i].c.home = [w.players[i].c.map, zone, m.x.to_bits(), m.y.to_bits(), m.z.to_bits()]
+    w.players[i].c.home = [ground.land(w.players[i].c.map), zone, m.x.to_bits(), m.y.to_bits(), m.z.to_bits()]
     w.tell_home(i, data)
     let p = wire.Packet.new(SMSG_PLAYERBOUND)
     p.u64(guid); p.u32(zone)
@@ -500,6 +501,7 @@ priv fn World.pick_line(mut w: World, i: u64, a: GossipPick, data: content.Conte
     let name = match kind {
         PICK_VENDOR => { w.show_wares(i, a.npc, stock, data); return }
         PICK_TRAINER => { w.show_lessons(i, a.npc, data); return }
+        PICK_TAXI => { w.show_flights(i, a.npc, data); return }
         PICK_INN => SMSG_BINDER_CONFIRM
         PICK_BANK => SMSG_SHOW_BANK
         _ => return

@@ -101,6 +101,8 @@ pub struct Kind {
     pub ai: str
     /// Whether its health comes back by itself.
     pub heals: bool
+    /// The kinds it is in heroic dungeons and bigger raids, or zero.
+    pub harder: [u32; 3] = [0, 0, 0]
 }
 
 @derive(Copy)
@@ -121,6 +123,9 @@ pub struct Spawn {
     pub emote: u32
     pub mount: u32
     pub route: u32
+    /// A bit for each rigor of its map at which it is there, and which of its map's it is.
+    pub modes: u8 = 1
+    pub nth: u16 = 0
 }
 
 /// No spawn: a creature someone summoned is as its kind says.
@@ -175,9 +180,13 @@ pub struct Content {
     pub quests: Quests
     pub npcs: Npcs
     pub places: Places
+    pub roads: Roads
     pub things: Things
     pub pools: Pools
     pub seasons: Seasons
+    pub halls: Map<u32, Hall>
+    pub boats: Vec<Boat>
+    pub ferries: Map<u32, Ferry>
     pub curves: Curves
     pub drops: Map<u32, Vec<Drop>>
     /// Loot tables that others refer to.
@@ -261,14 +270,18 @@ pub fn load(content: str, dbc: str) -> Content needs { std.sys.Fs } fails { std.
     let em = d.table("EmotesText")?
     let emotes: Map<u32, u32> = Map.new()
     for i in 0..em.rows { emotes.insert(em.u32(i, 0), em.u32(i, 2)) }
+    let spells = load_spells(content, dbc)?
+    let roads = load_roads(content, dbc, spells)?
     let things = load_things(content)?
+    let boats = load_boats(content, roads, things)?
     let pools = load_pools(content, live, things)?
     let seasons = load_seasons(content, dbc, live, things, pools)?
     let sorts = kinds(d)?
     Content {
         scripts: load_scripts(content, sorts)?
-        spells: load_spells(content, dbc)?, first_casts: first_casts(d)?
-        quests: load_quests(content, dbc)?, npcs: load_npcs(content, dbc)?, places: load_places(content, dbc)?, things: move things, pools: move pools, seasons: move seasons
+        spells: move spells, roads: move roads, first_casts: first_casts(d)?
+        quests: load_quests(content, dbc)?, npcs: load_npcs(content, dbc)?, places: load_places(content, dbc)?, things: move things, halls: load_halls(content, dbc)?, boats: move boats, ferries: load_ferries(dbc)?
+        pools: move pools, seasons: move seasons
         curves: Curves { crit: d.table("gtChanceToMeleeCrit")?, crit_base: d.table("gtChanceToMeleeCritBase")?, health: d.table("gtOCTRegenHP")?, health_more: d.table("gtRegenHPPerSpt")?, mana: d.table("gtRegenMPPerSpt")? }
         drops: drops(d, "creature_loot_template")?, shared_drops: drops(d, "reference_loot_template")?, graves: graves(d)?
         starts: starts(d)?, outfits: outfits(d)?, races: races(d)?, powers: powers(d)?
@@ -498,6 +511,7 @@ priv fn kinds(d: Dir) -> Map<u32, Kind> needs { std.sys.Fs } fails { std.sys.IoE
         "detection_range", "DamageModifier", "BaseAttackTime", "BaseVariance", "HealthModifier", "ManaModifier", "ArmorModifier", "ExperienceModifier", "lootid", "mingold"
         "maxgold", "KillCredit1", "KillCredit2", "RacialLeader", "movementId", "MovementType", "AIName", "RegenHealth", "ScriptName"] { c.push(r.col(n)?) }
     let m: Map<u32, Kind> = Map.with_capacity(30000)
+    let h = (r.col("difficulty_entry_1")?, r.col("difficulty_entry_2")?, r.col("difficulty_entry_3")?)
     while r.next() {
         m.insert(r.u32(c[0]), Kind {
             entry: r.u32(c[0]), name: r.text(c[1]), title: r.text(c[2]), icon: r.text(c[3]), min_level: r.u32(c[4]), max_level: r.u32(c[5])
@@ -506,7 +520,7 @@ priv fn kinds(d: Dir) -> Map<u32, Kind> needs { std.sys.Fs } fails { std.sys.IoE
             expansion: r.u32(c[17]), walk: r.f32(c[18]), run: r.f32(c[19]), detection: r.f32(c[20]), damage: r.f32(c[21]), attack_ms: r.u32(c[22])
             variance: r.f32(c[23]), health: r.f32(c[24]), mana: r.f32(c[25]), armor: r.f32(c[26]), xp: r.f32(c[27]), loot: r.u32(c[28])
             min_gold: r.u32(c[29]), max_gold: r.u32(c[30]), credit: (r.u32(c[31]), r.u32(c[32])), racial_leader: r.u32(c[33]) != 0
-            movement_id: r.u32(c[34]), movement: r.u32(c[35]), models: [], bytes1: 0, bytes2: 1, emote: 0, mount: 0
+            movement_id: r.u32(c[34]), movement: r.u32(c[35]), models: [], bytes1: 0, bytes2: 1, emote: 0, mount: 0, harder: [r.u32(h.0), r.u32(h.1), r.u32(h.2)]
             ai: r.text(c[36]), heals: r.u32(c[37]) != 0
         })
     }
@@ -536,14 +550,17 @@ priv fn spawns(d: Dir) -> Vec<Spawn> needs { std.sys.Fs } fails { std.sys.IoErro
     for n in ["guid", "id", "map", "position_x", "position_y", "position_z", "orientation", "spawntimesecs", "wander_distance", "MovementType", "equipment_id", "curhealth", "npcflag", "unit_flags", "spawnMask", "phaseMask"] { c.push(r.col(n)?) }
     let v: Vec<Spawn> = [Spawn.none()]
     let at: Map<u32, u64> = Map.new()
+    let many: Map<u32, u16> = Map.new()
     while r.next() {
         let id = r.u32(c[0])
-        if r.u32(c[14]) & 1 == 0 || r.u32(c[15]) & 1 == 0 { continue }
+        if r.u32(c[14]) & 15 == 0 || r.u32(c[15]) & 1 == 0 { continue }
         at.insert(id, v.len())
+        let nth = many.lookup(r.u32(c[2])) ?? 0
+        many.insert(r.u32(c[2]), nth.wrapping_add(1))
         v.push(Spawn {
             id: id, kind: r.u32(c[1]), place: Place { map: r.u32(c[2]), x: r.f32(c[3]), y: r.f32(c[4]), z: r.f32(c[5]), o: r.f32(c[6]) }
             respawn_s: r.u32(c[7]), wander: r.f32(c[8]), movement: r.u32(c[9]).to_u8(), equipment: (r.u32(c[10]) & 255).to_u8(), health: r.u32(c[11])
-            npc_flags: r.u32(c[12]), unit_flags: r.u32(c[13]), bytes1: 0, bytes2: 0xFFFF_FFFF, emote: 0, mount: 0, route: 0
+            npc_flags: r.u32(c[12]), unit_flags: r.u32(c[13]), bytes1: 0, bytes2: 0xFFFF_FFFF, emote: 0, mount: 0, route: 0, modes: (r.u32(c[14]) & 15).to_u8(), nth: nth
         })
     }
     let a = d.rows("creature_addon")?
