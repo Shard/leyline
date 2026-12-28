@@ -1,0 +1,199 @@
+/// Being saved to a raid or a heroic dungeon: whoever was inside when a boss died comes back to that
+/// copy, with that boss dead, until the dungeon resets. A copy itself goes when it was empty for a
+/// while, and with the server; what is kept here is enough to make it again.
+///
+/// Ported from AzerothCore's `InstanceSaveMgr.cpp`, `InstanceScript.cpp`, `Map.cpp` and
+/// `PlayerStorage.cpp` (GPL-2.0-or-later). Not ported: extending a lock, the warnings before a reset,
+/// and the calendar's notes of it. Resets fall at four in the morning on days counted from a
+/// Wednesday, not from when the server was first started.
+namespace game
+
+priv const SMSG_INSTANCE_SAVE_CREATED: u16 = 0x2CB
+priv const SMSG_INSTANCE_LOCK_WARNING_QUERY: u16 = 0x147
+priv const CMSG_INSTANCE_LOCK_RESPONSE: u16 = 0x13F
+/// How long one has to say whether to be saved to a raid others began.
+priv const ASK_MS: u64 = 60_000
+
+/// A creature that was dead, by its spawn's id, and when it would come back.
+@derive(Copy, std.Json)
+pub struct Fallen { pub id: u32, pub back_s: u64 }
+/// A number the dungeon's scripts keep.
+@derive(Copy, std.Json)
+pub struct Noted { pub key: u32, pub value: u32 }
+/// What is kept of one copy.
+@derive(std.Json)
+pub struct Saved {
+    pub id: u32
+    pub map: u32
+    pub rigor: u32
+    pub bound: Vec<u64>
+    pub states: Vec<u32>
+    pub facts: Vec<Noted>
+    pub fallen: Vec<Fallen>
+    pub until_s: u64
+}
+
+/// When a dungeon that resets every so many seconds does so next.
+pub fn next_reset(now_s: u64, zone_s: i64, every_s: u32) -> u64 {
+    let days = std.num.max(every_s.to_u64() / DAY_S, 1)
+    // The seventh day of 1970 was the first Wednesday; four in the morning.
+    let start = 6 * DAY_S.to_i64() + 4 * 3600 - zone_s
+    let gone = std.num.max(now_s.to_i64() - start, 0).to_u64()
+    (start + ((gone / (days * DAY_S) + 1) * days * DAY_S).to_i64()).to_u64()
+}
+
+/// The lock that someone has on a dungeon.
+pub fn World.lock_of(w: World, guid: u64, base: u32, rigor: u32) -> Option<u32> {
+    let now = w.clock_s()
+    for s in w.saved { if s.map == base && s.rigor == rigor && s.until_s > now && s.bound.contains(guid) { return .Some(s.id) } }
+    .None
+}
+priv fn World.saved_at(w: World, id: u32) -> Option<u64> { if id == 0 { .None } else { w.saved.find_index { s => s.id == id } } }
+
+/// An encounter is over: all inside are saved to the copy, if it is of a kind that saves.
+pub fn World.save_copy(mut w: World, map: u32, data: content.Content) {
+    let .Some(n) = w.copy_at(map) else { return }
+    let base = ground.land(map)
+    let .Some(h) = data.halls.get_view(base) else { return }
+    let rigor = w.copies[n].rigor
+    if !h.raid && rigor == 0 { return }
+    if w.copies[n].lock == 0 {
+        let every: u32 = if h.raid { 7 * 86_400 } else { 86_400 }
+        for r in h.rigors { if r.mode == rigor && r.reset_s != 0 { every = r.reset_s } }
+        w.next_saved += 1
+        let id = w.next_saved
+        w.copies[n].lock = id
+        w.saved.push(Saved { id: id, map: base, rigor: rigor, bound: [], states: [], facts: [], fallen: [], until_s: next_reset(w.clock_s(), w.zone_s, every) })
+    }
+    let id = w.copies[n].lock
+    for i in w.visitors(map) { w.lock_in(i, id) }
+    w.note_copy(n, data)
+}
+/// Saves one player to a copy, in place of any other of its kind.
+priv fn World.lock_in(mut w: World, i: u64, id: u32) {
+    let .Some(s) = w.saved_at(id) else { return }
+    let me = w.players[i].guid
+    w.players[i].ask_ms = 0
+    if w.saved[s].bound.contains(me) { return }
+    let kind = (w.saved[s].map, w.saved[s].rigor)
+    for x in mut w.saved { if x.map == kind.0 && x.rigor == kind.1 { x.bound.retain { g => g != me } } }
+    w.saved[s].bound.push(me)
+    let p = wire.Packet.new(SMSG_INSTANCE_SAVE_CREATED)
+    p.u32(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Writes down how a copy stands.
+pub fn World.note_copy(mut w: World, n: u64, data: content.Content) {
+    let .Some(s) = w.saved_at(w.copies[n].lock) else { return }
+    let map = w.copies[n].map
+    if !w.copies[n].memory.open { return }
+    // An encounter under way begins again.
+    w.saved[s].states = [if x == OVER || x == SPECIAL { x } else { NOT_BEGUN } for x in w.copies[n].memory.states]
+    w.saved[s].facts = [Noted { key: f.0, value: f.1 } for f in w.copies[n].memory.facts]
+    let clock = w.clock_s()
+    let fallen: Vec<Fallen> = []
+    let until = w.saved[s].until_s
+    for k in 0..w.creatures.len() {
+        let c = w.creatures[k]
+        if c.home.map != map || c.spawn == 0 || c.mode != .Dead && c.mode != .Gone { continue }
+        let back = if w.stays_dead(k, data) { until } else { clock + std.num.min(if c.back_ms > w.now_ms { (c.back_ms - w.now_ms) / 1000 } else { 0 }, 30 * DAY_S) }
+        fallen.push(Fallen { id: data.spawns[c.spawn.to_u64()].id, back_s: back })
+    }
+    fallen.sort_by { a, b => a.id.cmp(b.id) }
+    w.saved[s].fallen = move fallen
+}
+/// All copies' notes, for the store.
+pub fn World.keep_saved(mut w: World, data: content.Content) -> Vec<Saved> { for n in 0..w.copies.len() { if w.copies[n].lock != 0 { w.note_copy(n, data) } }; w.saved.clone() }
+pub fn World.restore_saved(mut w: World, move all: Vec<Saved>) { for s in move all { w.next_saved = std.num.max(w.next_saved, s.id); w.saved.push(s) } }
+
+/// A copy that is made again remembers what was.
+pub fn World.recall(mut w: World, map: u32) {
+    let .Some(n) = w.copy_at(map) else { return }
+    let .Some(s) = w.saved_at(w.copies[n].lock) else { return }
+    let states = w.saved[s].states.clone()
+    for i in 0..std.num.min(states.len(), 101) { while w.copies[n].memory.states.len() <= i { w.copies[n].memory.states.push(NOT_BEGUN) }; w.copies[n].memory.states[i] = states[i] }
+    w.copies[n].memory.facts = [(f.key, f.value) for f in w.saved[s].facts]
+}
+/// Its dead are dead, once its creatures are there.
+pub fn World.lay_out(mut w: World, map: u32, data: content.Content) {
+    let .Some(n) = w.copy_at(map) else { return }
+    let .Some(s) = w.saved_at(w.copies[n].lock) else { return }
+    let clock = w.clock_s()
+    let fallen = w.saved[s].fallen.clone()
+    for f in fallen {
+        let .Some(x) = data.spawn_of(f.id) else { continue }
+        let kind = data.spawns[x].kind
+        let .Some(k) = w.by_guid.lookup(CREATURE_ID | kind.to_u64() << 24 | copied_id(map, data.spawns[x].nth).to_u64()) else { continue }
+        if f.back_s <= clock { continue }
+        w.creatures[k].mode = .Gone
+        w.creatures[k].health = 0
+        w.creatures[k].back_ms = w.now_ms + (f.back_s - clock) * 1000
+        w.creatures[k].foes.clear()
+        w.stir(k)
+    }
+}
+
+/// One who isn't saved comes into a raid where bosses are dead: they are asked first.
+pub fn World.ask_lock(mut w: World, i: u64) {
+    w.players[i].ask_ms = 0
+    let .Some(n) = w.copy_at(w.players[i].c.map) else { return }
+    let .Some(s) = w.saved_at(w.copies[n].lock) else { return }
+    if w.saved[s].bound.contains(w.players[i].guid) { return }
+    w.players[i].ask_ms = w.now_ms + ASK_MS
+    let done: u32 = 0
+    for b in 0..std.num.min(w.saved[s].states.len(), 32) { if w.saved[s].states[b] == OVER { done |= 1 << b.to_u32() } }
+    let p = wire.Packet.new(SMSG_INSTANCE_LOCK_WARNING_QUERY)
+    p.u32(ASK_MS.to_u32()); p.u32(done); p.u8(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.answer_lock(mut w: World, i: u64, yes: bool, data: content.Content) {
+    if w.players[i].ask_ms == 0 { return }
+    w.players[i].ask_ms = 0
+    let .Some(n) = w.copy_at(w.players[i].c.map) else { return }
+    if yes { let id = w.copies[n].lock; w.lock_in(i, id); return }
+    if w.grave_outside(i, data) is .Some(g) { w.move_to(i, g, data) }
+}
+
+/// Who doesn't answer is saved; and a dungeon whose time has come turns everyone out.
+pub fn World.tend_saved(mut w: World, data: content.Content) {
+    for i in 0..w.players.len() { let t = w.players[i].ask_ms; if t != 0 && w.now_ms >= t && !w.players[i].away { w.answer_lock(i, true, data) } }
+    let now = w.clock_s()
+    if !w.saved.any({ s => s.until_s <= now }) { return }
+    let over = [s.id for s in w.saved if s.until_s <= now]
+    w.saved.retain { s => s.until_s > now }
+    for n in 0..w.copies.len() {
+        if !over.contains(w.copies[n].lock) || w.copies[n].lock == 0 { continue }
+        w.copies[n].lock = 0
+        w.copies[n].bound.clear()
+        let map = w.copies[n].map
+        for i in w.visitors(map) { w.players[i].evict_ms = w.now_ms + 60_000; w.tell_at_door(i, "This instance has been reset. You will be sent out in a minute.") }
+    }
+}
+
+/// The raids someone is saved to, as their client lists them.
+priv fn World.show_locks(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    let now = w.clock_s()
+    let mine = [n for n in 0..w.saved.len() if w.saved[n].bound.contains(me) && w.saved[n].until_s > now]
+    let p = wire.Packet.new(SMSG_RAID_INSTANCE_INFO)
+    p.u32(mine.len().to_u32())
+    for n in mine {
+        let s = w.saved[n]
+        p.u32(s.map); p.u32(s.rigor); p.u64(s.id.to_u64()); p.u8(1); p.u8(0); p.u32(std.num.min(s.until_s - now, 0x7FFF_FFFF).to_u32())
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Messages about being saved. False when it is about something else.
+pub fn World.handle_saved(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_REQUEST_RAID_INFO => w.show_locks(i)
+        CMSG_INSTANCE_LOCK_RESPONSE => { let yes = r.u8()? != 0; w.answer_lock(i, yes, data) }
+        _ => return false
+    }
+    true
+}
