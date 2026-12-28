@@ -1,0 +1,130 @@
+/// Vehicles: their seats, who sits in them from the start, how one gets in, and what their drivers cast.
+///
+/// Meanings follow AzerothCore's `DBCStructure.h`, `DBCEnums.h` and `ObjectMgr.cpp` (GPL-2.0-or-later).
+namespace content
+
+@derive(Copy)
+pub struct Seat {
+    pub id: u32
+    pub flags: u32
+    pub flags_b: u32
+    /// Where it is on what carries it, and how its rider is turned.
+    pub at: [f32; 3]
+    pub turn: f32
+    /// Where one lands who gets out: 0 where the vehicle is, 1 so far from it, 2 at that very place.
+    pub leaves: u32 = 0
+    pub out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+/// Bits of `Seat.flags` and of `Seat.flags_b`.
+priv const SEAT_ANIMATED: u32 = 0x3
+priv const SEAT_CONTROLS: u32 = 0x800
+priv const SEAT_ANYHOW: u32 = 0x2_2000
+priv const SEAT_ATTACKS: u32 = 0x4000
+pub const SEAT_HIDES: u32 = 0x10_0000
+priv const SEAT_OPEN: u32 = 0x200_0000
+priv const SEAT_SWITCHES: u32 = 0x400_0000
+priv const SEAT_FORCED: u32 = 0x200_0142
+priv const SEAT_EJECTS: u32 = 0x20
+
+pub fn Seat.is_open(s: Seat) -> bool { s.flags & (SEAT_OPEN | SEAT_ANIMATED) != 0 }
+pub fn Seat.is_usable(s: Seat) -> bool { s.is_open() || s.flags & SEAT_ANYHOW != 0 || s.flags_b & SEAT_FORCED != 0 }
+pub fn Seat.controls(s: Seat) -> bool { s.flags & SEAT_CONTROLS != 0 }
+pub fn Seat.switches(s: Seat) -> bool { s.flags & SEAT_SWITCHES != 0 }
+pub fn Seat.attacks(s: Seat) -> bool { s.flags & SEAT_ATTACKS != 0 }
+pub fn Seat.ejects(s: Seat) -> bool { s.flags_b & SEAT_EJECTS != 0 }
+
+@derive(Copy)
+pub struct Ride { pub id: u32, pub flags: u32, pub seats: [u32; 8], pub power: u32 }
+
+/// A way in: a spell that whoever clicks casts, or has cast on them.
+@derive(Copy)
+pub struct Click { pub spell: u32, pub flags: u32, pub who: u32 }
+pub const BY_CLICKER: u32 = 1
+pub const AT_CLICKER: u32 = 2
+
+/// Someone who comes with a vehicle.
+@derive(Copy)
+pub struct Rider { pub kind: u32, pub seat: u32, pub minion: bool, pub stay: u32, pub ms: u64 }
+
+pub struct Rides {
+    pub all: Map<u32, Ride> = []
+    pub seats: Map<u32, Seat> = []
+    /// Which vehicle a kind of creature is.
+    pub of_kind: Map<u32, u32> = []
+    pub clicks: Map<u32, Vec<Click>> = []
+    /// What clicking asks for, by `kind << 32 | spell`.
+    pub needs: Map<u64, Vec<Need>> = []
+    /// Who sits in it, by its kind; by its spawn, that comes first.
+    pub riders: Map<u32, Vec<Rider>> = []
+    pub crews: Map<u32, Vec<Rider>> = []
+    /// The spells of vehicles' bars, eight each.
+    pub bars: Map<u32, [u32; 8]> = []
+    /// What each vehicle runs on, when that isn't mana.
+    pub fuels: Map<u32, u32> = []
+    /// Those that fly.
+    pub flies: Set<u32> = []
+    /// Kinds of summoning: their category.
+    pub summons: Map<u32, u32> = []
+}
+
+/// The seat in one of a vehicle's eight places.
+pub fn Rides.seat(r: Rides, ride: u32, n: u64) -> Option<Seat> {
+    if n >= 8 { return .None }
+    if r.all.lookup(ride) is .Some(x) { r.seats.lookup(x.seats[n]) } else { .None }
+}
+/// Whether anyone may get into it at all.
+pub fn Rides.is_open(r: Rides, ride: u32) -> bool { for n in 0..8u64 { if r.seat(ride, n) is .Some(s) { if s.is_open() { return true } } }; false }
+pub fn Rides.is_driven(r: Rides, ride: u32) -> bool { for n in 0..8u64 { if r.seat(ride, n) is .Some(s) { if s.controls() { return true } } }; false }
+
+pub fn load_rides(content: str, dbc: str) -> Rides needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let d = Dir { content: content.clone(), dbc: dbc.clone() }
+    let o = Rides {}
+    let t = d.table("Vehicle")?
+    for i in 0..t.rows {
+        let v = Ride { id: t.u32(i, 0), flags: t.u32(i, 1), seats: [0u32; 8], power: t.u32(i, 37) }
+        for n in 0..8u64 { v.seats[n] = t.u32(i, 6 + n) }
+        o.all.insert(v.id, v)
+    }
+    let more: Map<u32, (f32, u32, [f32; 4])> = Map.new()
+    let r = d.rows("vehicle_seat_addon")?
+    let c = (r.col("SeatEntry")?, r.col("SeatOrientation")?, r.col("ExitParamX")?, r.col("ExitParamValue")?)
+    while r.next() { more.insert(r.u32(c.0), (r.f32(c.1), r.u32(c.3), [r.f32(c.2), r.f32(c.2 + 1), r.f32(c.2 + 2), r.f32(c.2 + 3)])) }
+    let t = d.table("VehicleSeat")?
+    for i in 0..t.rows {
+        let s = Seat { id: t.u32(i, 0), flags: t.u32(i, 1), flags_b: t.u32(i, 45), at: [t.f32(i, 3), t.f32(i, 4), t.f32(i, 5)], turn: 0.0 }
+        if more.lookup(s.id) is .Some(a) { s.turn = a.0; s.leaves = a.1; s.out = a.2 }
+        o.seats.insert(s.id, s)
+    }
+    let r = d.rows("creature_template")?
+    let c = (r.col("entry")?, r.col("VehicleId")?)
+    while r.next() { if r.u32(c.1) != 0 { o.of_kind.insert(r.u32(c.0), r.u32(c.1)) } }
+    let r = d.rows("creature_template_spell")?
+    let c = (r.col("CreatureID")?, r.col("Index")?, r.col("Spell")?)
+    while r.next() {
+        let kind = r.u32(c.0)
+        if !o.of_kind.contains(kind) || r.u32(c.1) > 7 { continue }
+        let bar = o.bars.lookup(kind) ?? [0u32; 8]
+        bar[r.u32(c.1).to_u64()] = r.u32(c.2)
+        o.bars.insert(kind, bar)
+    }
+    let r = d.rows("npc_spellclick_spells")?
+    let c = (r.col("npc_entry")?, r.col("spell_id")?, r.col("cast_flags")?, r.col("user_type")?)
+    while r.next() { o.clicks.push_entry(r.u32(c.0), Click { spell: r.u32(c.1), flags: r.u32(c.2), who: r.u32(c.3) }) }
+    let r = d.rows("creature_template_movement")?
+    let c = (r.col("CreatureId")?, r.col("Flight")?)
+    while r.next() { if r.u32(c.1) != 0 && o.of_kind.contains(r.u32(c.0)) { let _ = o.flies.insert(r.u32(c.0)) } }
+    o.needs = needs_of(content, 18)?
+    for n in 0..2u32 {
+        let r = d.rows(if n == 0 { "vehicle_template_accessory" } else { "vehicle_accessory" })?
+        let c = (r.col(if n == 0 { "entry" } else { "guid" })?, r.col("accessory_entry")?, r.col("seat_id")?, r.col("minion")?, r.col("summontype")?, r.col("summontimer")?)
+        while r.next() {
+            let x = Rider { kind: r.u32(c.1), seat: r.u32(c.2), minion: r.u32(c.3) != 0, stay: r.u32(c.4), ms: r.u32(c.5).to_u64() }
+            if n == 0 { o.riders.push_entry(r.u32(c.0), x) } else { o.crews.push_entry(r.u32(c.0), x) }
+        }
+    }
+    let t = d.table("PowerDisplay")?
+    for i in 0..t.rows { o.fuels.insert(t.u32(i, 0), t.u32(i, 1)) }
+    let t = d.table("SummonProperties")?
+    for i in 0..t.rows { o.summons.insert(t.u32(i, 0), t.u32(i, 1)) }
+    o
+}

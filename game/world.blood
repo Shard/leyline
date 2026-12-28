@@ -161,6 +161,8 @@ pub struct World {
     pub hindered: bool = false
     /// Tips each account was shown, and whether what accounts keep has changed.
     pub tips: Map<str, Vec<u32>> = []
+    /// Vehicles with someone in them.
+    pub rides: Vec<Carriage> = []
     pub desks_changed: bool = false
     /// Charters and guilds' banks; see `charter.blood` and `guild_bank.blood`.
     pub guildhall: Guildhall = Guildhall {}
@@ -215,6 +217,7 @@ pub fn World.leave(mut w: World, sid: u64) {
     w.put_pet_by(i, true)
     let guid = w.players[i].guid
     w.lift_placed(guid, 0)
+    w.unseat(guid, true)
     w.stop_waiting(guid)
     w.leave_channels(i)
     let _ = w.drop_mate(guid)
@@ -269,7 +272,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
     let .Some(i) = w.player_of(sid) else { return }
     if is_movement(op) { if w.players[i].ride.is_none() { w.moved(i, op, mut r, data)?; w.moves(i, data) }; return }
     if w.is_aloft(i, op, mut r, data)? { return }
-    if w.handle_saved(i, op, mut r, data)? || w.handle_matches(i, op, mut r, data)? || w.handle_queues(i, op, mut r, data)? || w.handle_teams(i, op, mut r, data)? || w.handle_odds(i, op, mut r, data)? || w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_crafts(i, op, mut r, data)? || w.handle_works(i, op, mut r, data)? || w.handle_bank(i, op, mut r, data)? || w.handle_mail(i, op, mut r, data)? || w.handle_auction(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? || w.handle_rolls(i, op, mut r, data)? || w.handle_raid(i, op, mut r, data)? || w.handle_duels(i, op, mut r, data)? || w.handle_friends(i, op, mut r, data)? || w.handle_guild(i, op, mut r, data)? { return }
+    if w.handle_saved(i, op, mut r, data)? || w.handle_matches(i, op, mut r, data)? || w.handle_vehicles(i, op, mut r, data)? || w.handle_queues(i, op, mut r, data)? || w.handle_teams(i, op, mut r, data)? || w.handle_odds(i, op, mut r, data)? || w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_crafts(i, op, mut r, data)? || w.handle_works(i, op, mut r, data)? || w.handle_bank(i, op, mut r, data)? || w.handle_mail(i, op, mut r, data)? || w.handle_auction(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? || w.handle_rolls(i, op, mut r, data)? || w.handle_raid(i, op, mut r, data)? || w.handle_duels(i, op, mut r, data)? || w.handle_friends(i, op, mut r, data)? || w.handle_guild(i, op, mut r, data)? { return }
     match op {
         CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
         CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
@@ -620,7 +623,12 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
 
 pub fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) fails { wire.Short } {
     let guid = r.packed()?
-    if guid != w.players[i].guid { return }
+    if guid != w.players[i].guid {
+        if w.driven_by(w.players[i].guid) is .Some(k) && w.creatures[k].guid == guid { let m = Movement.read_with(mut r, if w.creatures[k].wings { CAN_FLY | FLYING } else { 0 })?; w.drive(i, k, op, m) }
+        return
+    }
+    // Whoever sits in a vehicle goes where it goes.
+    if w.ridden_by(guid).is_some() { return }
     let m = Movement.read_with(mut r, w.players[i].grants)?
     if !m.is_sane() { return }
     if m.flags & ON_TRANSPORT != 0 && !w.may_ride(i, m, data) { return }
@@ -696,6 +704,11 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
     w.look_at_corpses(map, x, y, w.players[i].seen, mut now, mut u, data)
     w.look_at_traps(map, x, y, w.players[i].seen, mut now, mut u, data)
     w.look_at_areas(map, x, y, w.players[i].seen, mut now, mut u)
+    // What carries someone has to be there before them; and a wheel is only for those who may use it.
+    let no_wheel: Vec<u64> = []
+    let last: Vec<u64> = []
+    for g in new { if w.by_guid.lookup(g) is .Some(k) { if w.creatures[k].on != 0 { last.push(g) }; if w.creatures[k].roles & CLICKABLE != 0 && !w.shows_wheel(i, k, data) { no_wheel.push(g) } } }
+    if last.len() > 0 { new.retain { g => !last.contains(g) }; for g in last { new.push(g) } }
     let lost: Vec<u64> = []
     for g in w.players[i].seen.items_view() { if !now.contains(g) { lost.push(g) } }
     u.gone(lost)
@@ -705,7 +718,10 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
             if data.kinds.get_view(c.kind) is .Some(kind) { {
                 let f = c.fields(data)
                 f[U_DYNAMIC_FLAGS] = c.marks(kind, me)
-                u.create_unit(g, TYPE_UNIT, false, c.movement(kind, w.now_ms), f)
+                if f[U_NPC_FLAGS] & CLICKABLE != 0 && no_wheel.contains(g) { f[U_NPC_FLAGS] &= ~CLICKABLE }
+                let b = c.movement(kind, w.now_ms)
+                c.push_vehicle(mut b)
+                u.create_unit(g, TYPE_UNIT, false, b, f, if c.ride != 0 { DRIVABLE } else { 0 })
             } }
         } else if w.player(g) is .Some(k) {
             u.create_unit(g, TYPE_PLAYER, false, w.players[k].shape(w.now_ms), w.players[k].fields)
@@ -723,7 +739,7 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
     w.haunt(i, data)
     for k in close {
         w.stir(k)
-        if w.notices(k, i, data) { w.rouse(k, i, 0.0, data) }
+        if w.notices(k, i, data) { if w.ridden_by(me) is .Some(v) { w.provoke(k, .Beast(v), 0.0, data) } else { w.rouse(k, i, 0.0, data) } }
         let event = if w.creatures[k].mode == .Fight { SEEN_FIGHTING } else { SEEN_AT_REST }
         if w.creatures[k].mind.asks(event) && w.lives(.Beast(k)) { w.hear(k, event, me, 0, 0, 0, data) }
     }

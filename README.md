@@ -61,7 +61,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 
 ## What it can't do yet
 
-Class spells and talents are whole to about level 20 and patchy above. Glyphs, a second set of talents, the stable, vehicles, the dungeon finder, the calendar, Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp are missing. Dungeons from Deadmines to Outland run their bosses' scripts; Northrend's and the raids follow only what AzerothCore's tables say. Ground that was loaded stays loaded, about 3 GB for the whole world. Each ported file says at its top what was left out.
+Class spells and talents are whole to about level 20 and patchy above. Glyphs, a second set of talents, the stable, the dungeon finder, Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp are missing. Dungeons from Deadmines to Outland, Molten Core, Onyxia's Lair and Zul'Gurub run their bosses' scripts; Northrend's and the other raids follow only what AzerothCore's tables say. Ground that was loaded stays loaded, about 3 GB for the whole world. Each ported file says at its top what was left out.
 
 `spike/` is a trial, not an integration: WrathBench runs on a clock that stands still while the model thinks.
 
