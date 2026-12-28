@@ -1,8 +1,8 @@
 /// Guilds: ranks and what each may do, the roster, notes, the message of the day, chat, and their log.
 ///
 /// Ported from AzerothCore's `Guild.cpp`, `GuildHandler.cpp` and `GuildPackets.cpp`
-/// (GPL-2.0-or-later). Not ported: the charter and its signatures (the owner's `.guild create NAME`
-/// makes one), the bank, the tabard's design, and the calendar.
+/// (GPL-2.0-or-later). Charters and tabards are in `charter.blood`, the bank in `guild_bank.blood`; the
+/// owner's `.guild create NAME` makes one without a charter. Not ported: the calendar.
 namespace game
 
 priv const CMSG_GUILD_QUERY: u16 = 0x054
@@ -95,9 +95,23 @@ priv const SIGNED_ON: u8 = 12
 priv const SIGNED_OFF: u8 = 13
 
 @derive(std.Json)
-pub struct Rank { pub name: str, pub rights: u32 }
+pub struct Rank {
+    pub name: str
+    pub rights: u32
+    /// Money it may take from the bank in a day, and what it may do with each tab.
+    pub gold: u32 = 0
+    pub tabs: Vec<TabRight> = []
+}
 @derive(std.Json)
-pub struct Mate { pub id: u32, pub rank: u32, pub note: str = "", pub officer_note: str = "" }
+pub struct Mate {
+    pub id: u32
+    pub rank: u32
+    pub note: str = ""
+    pub officer_note: str = ""
+    /// Stacks taken from each tab of the bank, and last the money, on one day.
+    pub drawn: Vec<u32> = []
+    pub drawn_day: u64 = 0
+}
 /// Something that happened: 1 invited, 2 joined, 3 promoted, 4 demoted, 5 removed, 6 left.
 @derive(Copy, std.Json)
 pub struct GuildDeed { pub kind: u8, pub who: u32, pub whom: u32, pub rank: u32, pub at_s: u64 }
@@ -113,11 +127,13 @@ pub struct Guild {
     pub ranks: Vec<Rank> = []
     pub mates: Vec<Mate> = []
     pub log: Vec<GuildDeed> = []
+    /// The tabard: the sign and its color, the border and its color, the cloth. Empty until one is chosen.
+    pub emblem: Vec<u32> = []
 }
 
-priv fn Guild.mate(g: Guild, id: u32) -> Option<u64> { g.mates.find_index { m => m.id == id } }
+pub fn Guild.mate(g: Guild, id: u32) -> Option<u64> { g.mates.find_index { m => m.id == id } }
 pub fn Guild.leader(g: Guild) -> u32 { for m in g.mates { if m.rank == 0 { return m.id } }; 0 }
-priv fn Guild.may(g: Guild, id: u32, right: u32) -> bool {
+pub fn Guild.may(g: Guild, id: u32, right: u32) -> bool {
     let .Some(n) = g.mate(id) else { return false }
     let r = g.mates[n].rank.to_u64()
     r < g.ranks.len() && g.ranks[r].rights & right != 0
@@ -126,6 +142,8 @@ priv fn Guild.note_down(mut g: Guild, kind: u8, who: u32, whom: u32, rank: u32, 
     if g.log.len() >= 100 { let _ = try g.log.remove(0) }
     g.log.push(GuildDeed { kind: kind, who: who, whom: whom, rank: rank, at_s: at_s })
 }
+/// A limit from the client. One below zero, which it sends for none at all, lets nothing out.
+priv fn bounded(v: u32) -> u32 { if v > 0x7FFF_FFFF { 0 } else { v } }
 priv fn low_id(guid: u64) -> u32 { (guid & 0xFFFF_FFFF).to_u32() }
 
 pub fn World.restore_guilds(mut w: World, move all: Vec<Guild>) {
@@ -148,7 +166,7 @@ priv fn Guild.needs_leader(mut g: Guild) {
 
 /// Where the guild of a character is in `World.guilds`.
 pub fn World.guild_of(w: World, id: u32) -> Option<u64> { w.guilds.find_index { g => g.mates.any { m => m.id == id } } }
-priv fn World.my_guild(w: World, i: u64) -> Option<u64> { let id = w.players[i].fields[P_GUILD]; if id == 0 { .None } else { w.guilds.find_index { g => g.id == id } } }
+pub fn World.my_guild(w: World, i: u64) -> Option<u64> { let id = w.players[i].fields[P_GUILD]; if id == 0 { .None } else { w.guilds.find_index { g => g.id == id } } }
 pub fn World.guild_name(w: World, p: Player) -> str {
     let id = p.fields[P_GUILD]
     if id != 0 { for g in w.guilds { if g.id == id { return g.name.clone() } } }
@@ -157,13 +175,13 @@ pub fn World.guild_name(w: World, p: Player) -> str {
 
 // ---- Telling
 
-priv fn World.guild_result(mut w: World, i: u64, what: u32, name: str, why: u32) {
+pub fn World.guild_result(mut w: World, i: u64, what: u32, name: str, why: u32) {
     let p = wire.Packet.new(SMSG_GUILD_COMMAND_RESULT)
     p.u32(what); p.text(name); p.u32(why)
     let sid = w.players[i].sid
     w.send(sid, p)
 }
-priv fn World.to_guild(mut w: World, n: u64, p: wire.Packet) {
+pub fn World.to_guild(mut w: World, n: u64, p: wire.Packet) {
     let id = w.guilds[n].id
     let to = [q.sid for q in w.players if q.fields[P_GUILD] == id]
     for sid in to { w.send(sid, p.clone()) }
@@ -175,14 +193,28 @@ priv fn guild_event(what: u8, words: Vec<str>, guid: u64) -> wire.Packet {
     if what is MATE_JOINED | MATE_LEFT | SIGNED_ON | SIGNED_OFF { p.u64(guid) }
     p
 }
-priv fn World.guild_news(mut w: World, n: u64, what: u8, words: Vec<str>, guid: u64) { w.unsaved = true; w.to_guild(n, guild_event(what, words, guid)) }
+pub fn World.guild_news(mut w: World, n: u64, what: u8, words: Vec<str>, guid: u64) { w.unsaved = true; w.to_guild(n, guild_event(what, words, guid)) }
+
+/// What anyone may know of a guild: its name, its ranks and its tabard.
+pub fn Guild.card(g: Guild) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_GUILD_QUERY_RESPONSE)
+    p.u32(g.id); p.text(g.name)
+    for k in 0..MOST_RANKS { p.text(if k < g.ranks.len() { g.ranks[k].name } else { "" }) }
+    for k in 0..5u64 { p.u32(if k < g.emblem.len() { g.emblem[k] } else { 0 }) }
+    p.u32(g.ranks.len().to_u32())
+    p
+}
 
 priv fn World.send_roster(mut w: World, i: u64, n: u64) {
     let g = w.guilds[n].clone()
     let sees = g.may(low_id(w.players[i].guid), SEES_OFFICER_NOTES)
     let p = wire.Packet.new(SMSG_GUILD_ROSTER)
     p.u32(g.mates.len().to_u32()); p.text(g.motd); p.text(g.info); p.u32(g.ranks.len().to_u32())
-    for r in g.ranks { p.u32(r.rights); p.u32(0); p.zeros(BANK_TABS * 8) }
+    let tabs = w.tabs_of(g.id)
+    for k in 0..g.ranks.len() {
+        p.u32(g.ranks[k].rights); p.u32(g.gold_right(k.to_u32()))
+        for t in 0..BANK_TABS { let r = if t < tabs { g.tab_right(k.to_u32(), t) } else { TabRight { rights: 0, stacks: 0 } }; p.u32(r.rights); p.u32(r.stacks) }
+    }
     for m in g.mates {
         let guid = m.id.to_u64()
         let c = w.sheet(m.id)
@@ -219,19 +251,28 @@ pub fn World.wake_guild(mut w: World, i: u64) {
     w.to_guild(n, guild_event(SIGNED_ON, [name], id.to_u64()))
 }
 /// Someone left the world.
-pub fn World.sleep_guild(mut w: World, id: u32, name: str) { if w.guild_of(id) is .Some(n) { w.to_guild(n, guild_event(SIGNED_OFF, [name.clone()], id.to_u64())) } }
+pub fn World.sleep_guild(mut w: World, id: u32, name: str) { w.guildhall.onlookers.retain { x => x != id }; if w.guild_of(id) is .Some(n) { w.to_guild(n, guild_event(SIGNED_OFF, [name.clone()], id.to_u64())) } }
 
 // ---- Coming and going
+
+/// Whether a name is one that a guild or a team may have. Letters beyond the plain ones aren't taken.
+pub fn is_charter_name(name: str) -> bool {
+    if name.len() < 2 || name.len() > 24 || name.starts_with(" ") || name.ends_with(" ") { return false }
+    for k in 0..name.len() { let c = std.text.ascii_lower(name.byte(k)); if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != ' ' { return false } }
+    true
+}
+/// Why a guild can't be called so, or zero.
+pub fn World.guild_name_barred(w: World, name: str) -> u32 {
+    let same = name.ascii_lower_str()
+    if w.guilds.any({ g => g.name.ascii_lower_str() == same }) { NAME_TAKEN } else if is_charter_name(name) { 0 } else { NAME_INVALID }
+}
 
 /// Founds a guild. False when the name won't do or the founder has one already.
 pub fn World.found_guild(mut w: World, i: u64, name: str) -> bool {
     let id = low_id(w.players[i].guid)
     if w.guild_of(id).is_some() { w.guild_result(i, DID_CREATE, name, ALREADY_IN); return false }
-    let bad = name.len() < 2 || name.len() > 24 || name.starts_with(" ") || name.ends_with(" ")
-    for k in 0..name.len() { let c = std.text.ascii_lower(name.byte(k)); if (c < 'a' || c > 'z') && c != ' ' { bad = true } }
-    if bad { w.guild_result(i, DID_CREATE, name, NAME_INVALID); return false }
-    let same = name.ascii_lower_str()
-    if w.guilds.any({ g => g.name.ascii_lower_str() == same }) { w.guild_result(i, DID_CREATE, name, NAME_TAKEN); return false }
+    let why = w.guild_name_barred(name)
+    if why != 0 { w.guild_result(i, DID_CREATE, name, why); return false }
     w.next_guild += 1
     let talks = ANY_RIGHT | HEARS | SPEAKS
     let ranks = [Rank { name: "Guild Master", rights: EVERYTHING }, Rank { name: "Officer", rights: EVERYTHING }, Rank { name: "Veteran", rights: talks }, Rank { name: "Member", rights: talks }, Rank { name: "Initiate", rights: talks }]
@@ -244,6 +285,7 @@ pub fn World.found_guild(mut w: World, i: u64, name: str) -> bool {
 
 priv fn World.join_guild(mut w: World, i: u64, n: u64, rank: u32) {
     let id = low_id(w.players[i].guid)
+    w.drop_papers(id)
     let now = w.clock_s()
     let name = w.players[i].c.name.clone()
     w.guilds[n].mates.push(Mate { id: id, rank: rank })
@@ -253,18 +295,35 @@ priv fn World.join_guild(mut w: World, i: u64, n: u64, rank: u32) {
     w.guild_news(n, MATE_JOINED, [name], id.to_u64())
 }
 
+/// Takes in someone who signed the charter, also while they are away. Those in a guild by now stay there.
+pub fn World.take_in(mut w: World, n: u64, id: u32) {
+    if w.guild_of(id).is_some() { return }
+    let last = w.guilds[n].ranks.len().to_u32() - 1
+    if w.player(id.to_u64()) is .Some(k) { w.join_guild(k, n, last); return }
+    let .Some(c) = w.characters.get_view(id) else { return }
+    let name = c.name.clone()
+    w.drop_papers(id)
+    let now = w.clock_s()
+    w.guilds[n].mates.push(Mate { id: id, rank: last })
+    w.guilds[n].note_down(2, id, 0, 0, now)
+    w.guild_news(n, MATE_JOINED, [name], id.to_u64())
+}
+
 /// Takes someone out. The guild must have others left in it.
 priv fn World.part_guild(mut w: World, n: u64, id: u32) { w.guilds[n].mates.retain { m => m.id != id }; w.unsaved = true; w.show_rank(id) }
 
 priv fn World.disband_guild(mut w: World, n: u64) {
     w.guild_news(n, DISBANDED, [], 0)
     let ids = [m.id for m in w.guilds[n].mates]
+    let gone = w.guilds[n].id
+    w.drop_vault(gone)
     let _ = try w.guilds.remove(n)
     for id in ids { w.show_rank(id) }
 }
 
 /// A character is deleted, and leaves its guild with it.
 pub fn World.forget_mate(mut w: World, id: u32, name: str) {
+    w.forget_signer(id)
     let .Some(n) = w.guild_of(id) else { return }
     if w.guilds[n].mates.len() < 2 { w.disband_guild(n); return }
     w.part_guild(n, id)
@@ -341,19 +400,13 @@ pub fn World.guild_chat(mut w: World, i: u64, kind: u32, language: u32, text: st
 
 /// Messages about guilds. False when it is about something else.
 pub fn World.handle_guild(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if w.handle_papers(i, op, mut r, data)? || w.handle_vault(i, op, mut r, data)? || w.handle_favors(i, op, mut r)? { return true }
     let me = low_id(w.players[i].guid)
     let sid = w.players[i].sid
     match op {
         CMSG_GUILD_QUERY => {
             let id = r.u32()?
-            if w.guilds.find_index({ g => g.id == id }) is .Some(n) {
-                let g = w.guilds[n]
-                let p = wire.Packet.new(SMSG_GUILD_QUERY_RESPONSE)
-                p.u32(id); p.text(g.name)
-                for k in 0..MOST_RANKS { p.text(if k < g.ranks.len() { g.ranks[k].name } else { "" }) }
-                p.zeros(20); p.u32(g.ranks.len().to_u32())
-                w.send(sid, p)
-            }
+            if w.guilds.find_index({ g => g.id == id }) is .Some(n) { let p = w.guilds[n].card(); w.send(sid, p) }
             return true
         }
         CMSG_GUILD_ACCEPT => {
@@ -445,10 +498,16 @@ pub fn World.handle_guild(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
             let k = r.u32()?.to_u64()
             let rights = r.u32()?
             let name = r.text()?
+            let gold = r.u32()?
+            let tabs: Vec<TabRight> = []
+            for _t in 0..BANK_TABS { let rights = r.u32()? & 255; let stacks = r.u32()?; tabs.push(TabRight { rights: rights, stacks: bounded(stacks) }) }
             if !leads { w.guild_result(i, DID_RANK, "", NOT_PERMITTED); return true }
             if k >= w.guilds[n].ranks.len() || name.is_empty() || name.len() > 60 { return true }
             // The leader's rank can't lose anything.
-            w.guilds[n].ranks[k] = Rank { name: name.clone(), rights: if k == 0 { EVERYTHING } else { rights & EVERYTHING | ANY_RIGHT } }
+            // Rights for tabs there aren't yet come to nothing.
+            let has = w.tabs_of(w.guilds[n].id)
+            while tabs.len() > has { let _ = (try tabs.pop()).ok() }
+            w.guilds[n].ranks[k] = Rank { name: name.clone(), rights: if k == 0 { EVERYTHING } else { rights & EVERYTHING | ANY_RIGHT }, gold: bounded(gold), tabs: tabs }
             w.guild_news(n, RANK_UPDATED, ["$k", name, "${w.guilds[n].ranks.len()}"], 0)
         }
         CMSG_GUILD_ADD_RANK => {
@@ -468,13 +527,7 @@ pub fn World.handle_guild(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
             for id in fallen { w.show_rank(id) }
             w.guild_news(n, RANK_DELETED, ["${k - 1}"], 0)
         }
-        MSG_GUILD_PERMISSIONS => {
-            let .Some(m) = w.guilds[n].mate(me) else { return true }
-            let rank = w.guilds[n].mates[m].rank
-            let p = wire.Packet.new(MSG_GUILD_PERMISSIONS)
-            p.u32(rank); p.u32(w.guilds[n].ranks[rank.to_u64()].rights); p.u32(0); p.u8(0); p.zeros(BANK_TABS * 8)
-            w.send(sid, p)
-        }
+        MSG_GUILD_PERMISSIONS => w.tell_rights(i, n)
         MSG_GUILD_EVENT_LOG_QUERY => {
             let p = wire.Packet.new(MSG_GUILD_EVENT_LOG_QUERY)
             p.u8(w.guilds[n].log.len().to_u8())

@@ -1,0 +1,628 @@
+/// A guild's bank: up to six tabs that everyone in it shares, a purse, what each rank may see, put in
+/// and take out in a day, and a log of who did.
+///
+/// Ported from AzerothCore's `Guild.cpp`, `GuildHandler.cpp` and `GuildPackets.cpp`
+/// (GPL-2.0-or-later). Stricter than there, where a client alone keeps people from it: money is only
+/// for ranks that may take money, tabs are named by the leader, their texts are written by those who
+/// may, and logs and texts are read by those who see the tab. One who may not is told so. Mending all
+/// at the guild's cost is one line in the log, not one for each thing. Not ported: charges left on
+/// things, which nothing here keeps.
+namespace game
+
+priv const CMSG_VAULT_OPEN: u16 = 0x3E6
+priv const CMSG_VAULT_TAB: u16 = 0x3E7
+priv const SMSG_VAULT_LIST: u16 = 0x3E8
+priv const CMSG_VAULT_MOVE: u16 = 0x3E9
+priv const CMSG_VAULT_BUY_TAB: u16 = 0x3EA
+priv const CMSG_VAULT_NAME_TAB: u16 = 0x3EB
+priv const CMSG_VAULT_DEPOSIT: u16 = 0x3EC
+priv const CMSG_VAULT_WITHDRAW: u16 = 0x3ED
+priv const MSG_VAULT_LOG: u16 = 0x3EE
+priv const MSG_VAULT_MONEY_LEFT: u16 = 0x3FE
+priv const MSG_VAULT_TEXT: u16 = 0x40A
+priv const CMSG_VAULT_SET_TEXT: u16 = 0x40B
+
+/// The kind of thing whose window this is.
+priv const VAULT_DOOR: u32 = 34
+priv const VAULT_SLOTS: u32 = 98
+/// The money and its log count as one more tab after the six that can be bought.
+priv const PURSE_TAB: u32 = 6
+priv const TAB_PRICES: [u32; 6] = [1_000_000, 2_500_000, 5_000_000, 10_000_000, 25_000_000, 50_000_000]
+priv const MOST_IN_PURSE: u64 = 0x7_FFFF_FFFF_FFFF
+priv const MOST_CARRIED: u64 = 2_147_483_646
+priv const MOST_VAULT_DEEDS: u64 = 25
+/// The hour at which a day's limits begin anew, by the server's clock on the wall.
+priv const NEW_DAY_S: i64 = 21600
+
+/// What a rank may do with a tab.
+priv const SEES_TAB: u32 = 0x1
+priv const FILLS_TAB: u32 = 0x3
+priv const WRITES_TAB: u32 = 0x4
+priv const ALL_OF_TAB: u32 = 0xFF
+priv const PAYS_REPAIRS: u32 = 0x4_0000
+priv const TAKES_MONEY: u32 = 0x8_0000
+priv const NO_LIMIT: u32 = 0xFFFF_FFFF
+
+priv const DID_LOOK: u32 = 21
+priv const DID_MOVE: u32 = 22
+priv const LIMIT_REACHED: u32 = 25
+priv const PURSE_TOO_LIGHT: u32 = 26
+priv const PURSE_FULL: u32 = 28
+
+/// What members hear about, as `guild.blood` tells the rest.
+priv const TAB_BOUGHT: u8 = 15
+priv const TAB_NAMED: u8 = 16
+priv const PURSE_CHANGED: u8 = 17
+priv const LIMITS_RENEWED: u8 = 18
+
+priv const PUT_IN: u32 = 1
+priv const TOOK_OUT: u32 = 2
+priv const MOVED_OVER: u32 = 3
+priv const PAID_IN: u32 = 4
+priv const PAID_OUT: u32 = 5
+priv const PAID_REPAIR: u32 = 6
+
+/// What a rank may do with one tab, and how many stacks it may take out in a day.
+@derive(Copy, std.Json)
+pub struct TabRight { pub rights: u32, pub stacks: u32 }
+
+/// Something done with the bank: `what` is an item, or an amount of money.
+@derive(Copy, std.Json)
+pub struct VaultDeed { pub kind: u32, pub who: u32, pub what: u32, pub count: u32 = 0, pub to: u32 = 0, pub at_s: u64 }
+
+/// One tab as it is kept, or the purse. A thing's slot is its place in the tab.
+@derive(std.Json)
+pub struct Shelf {
+    pub guild: u32
+    pub tab: u32
+    pub name: str = ""
+    pub icon: str = ""
+    pub text: str = ""
+    pub money: u64 = 0
+    pub items: Vec<Held> = []
+    pub log: Vec<VaultDeed> = []
+}
+
+/// The bank of one guild.
+pub struct Vault {
+    pub guild: u32
+    pub shelves: Vec<Shelf>
+    pub purse: Shelf
+    /// Each tab, and last the purse, as it was written out before; empty once that is out of date.
+    priv kept: Vec<str>
+}
+priv fn Vault.empty(guild: u32) -> Vault { Vault { guild: guild, shelves: [], purse: Shelf { guild: guild, tab: PURSE_TAB }, kept: Vec.filled(PURSE_TAB.to_u64() + 1, "") } }
+priv fn Vault.has(v: Vault, tab: u32) -> bool { tab.to_u64() < v.shelves.len() }
+priv fn Vault.note_down(mut v: Vault, tab: u32, d: VaultDeed) {
+    v.kept[tab.to_u64()] = ""
+    let log = if tab == PURSE_TAB { v.purse.log.clone() } else { v.shelves[tab.to_u64()].log.clone() }
+    if log.len() >= MOST_VAULT_DEEDS { let _ = try log.remove(0) }
+    log.push(d)
+    if tab == PURSE_TAB { v.purse.log = log } else { v.shelves[tab.to_u64()].log = log }
+}
+
+/// The banks as rows to keep, one for each tab, so that a busy tab costs only itself.
+pub fn World.keep_vaults(mut w: World) -> Vec<(str, str)> {
+    let rows: Vec<(str, str)> = []
+    for v in mut w.guildhall.vaults {
+        for n in 0..v.shelves.len() {
+            if v.kept[n].is_empty() { v.kept[n] = std.json.encode(v.shelves[n]) }
+            rows.push(("${v.guild}/$n", v.kept[n].clone()))
+        }
+        let last = PURSE_TAB.to_u64()
+        if v.kept[last].is_empty() { v.kept[last] = std.json.encode(v.purse) }
+        rows.push(("${v.guild}/$last", v.kept[last].clone()))
+    }
+    rows
+}
+/// Puts kept banks back, after the guilds they belong to.
+pub fn World.restore_vaults(mut w: World, move all: Vec<Shelf>) {
+    all.sort_by_key { s => (s.guild, s.tab) }
+    for s in move all {
+        for h in s.items { w.next_item = std.num.max(w.next_item, h.id) }
+        if s.tab > PURSE_TAB || !w.guilds.any({ g => g.id == s.guild }) { continue }
+        let v = w.vault_of(s.guild)
+        if s.tab == PURSE_TAB { w.guildhall.vaults[v].purse = s; continue }
+        while w.guildhall.vaults[v].shelves.len() < s.tab.to_u64() { let n = w.guildhall.vaults[v].shelves.len().to_u32(); w.guildhall.vaults[v].shelves.push(Shelf { guild: s.guild, tab: n }) }
+        w.guildhall.vaults[v].shelves.push(s)
+    }
+}
+
+/// Where a guild's bank is in `Guildhall.vaults`; a guild that has none yet gets one.
+priv fn World.vault_of(mut w: World, guild: u32) -> u64 {
+    if w.guildhall.vaults.find_index({ v => v.guild == guild }) is .Some(n) { return n }
+    w.guildhall.vaults.push(Vault.empty(guild))
+    w.guildhall.vaults.len() - 1
+}
+pub fn World.tabs_of(w: World, guild: u32) -> u64 { for v in w.guildhall.vaults { if v.guild == guild { return v.shelves.len() } }; 0 }
+/// A guild is no more, and its bank with it.
+pub fn World.drop_vault(mut w: World, guild: u32) { w.guildhall.vaults.retain { v => v.guild != guild } }
+
+// ---- Who may do what
+
+/// Which day it is for the limits: they begin anew at six in the morning.
+priv fn World.vault_day(w: World) -> u64 { (std.num.max(w.clock_s().to_i64() + w.zone_s - NEW_DAY_S, 0) / 86400).to_u64() }
+
+/// What a rank may do with a tab the guild has. The leader's may do anything.
+pub fn Guild.tab_right(g: Guild, rank: u32, tab: u64) -> TabRight {
+    if rank == 0 { return TabRight { rights: ALL_OF_TAB, stacks: NO_LIMIT } }
+    if rank.to_u64() < g.ranks.len() && tab < g.ranks[rank.to_u64()].tabs.len() { g.ranks[rank.to_u64()].tabs[tab] } else { TabRight { rights: 0, stacks: 0 } }
+}
+/// What a rank may spend in a day.
+pub fn Guild.gold_right(g: Guild, rank: u32) -> u32 { if rank == 0 { NO_LIMIT } else if rank.to_u64() < g.ranks.len() { g.ranks[rank.to_u64()].gold } else { 0 } }
+
+priv fn Mate.drew(m: Mate, tab: u32, day: u64) -> u32 { if m.drawn_day != day || tab.to_u64() >= m.drawn.len() { 0 } else { m.drawn[tab.to_u64()] } }
+priv fn Mate.draw(mut m: Mate, tab: u32, n: u32, day: u64) {
+    if m.drawn_day != day || m.drawn.len() <= PURSE_TAB.to_u64() { m.drawn = Vec.filled(PURSE_TAB.to_u64() + 1, 0u32); m.drawn_day = day }
+    m.drawn[tab.to_u64()] = std.num.min(m.drawn[tab.to_u64()].to_u64() + n.to_u64(), 0x7FFF_FFFF).to_u32()
+}
+priv fn Guild.may_with_tab(g: Guild, id: u32, tab: u32, right: u32) -> bool { if g.mate(id) is .Some(m) { g.tab_right(g.mates[m].rank, tab.to_u64()).rights & right == right } else { false } }
+/// How many more stacks someone may take out of a tab today.
+priv fn Guild.stacks_left(g: Guild, id: u32, tab: u32, day: u64) -> u32 {
+    let .Some(m) = g.mate(id) else { return 0 }
+    let r = g.tab_right(g.mates[m].rank, tab.to_u64())
+    if r.stacks == NO_LIMIT || r.rights & SEES_TAB == 0 { return if r.rights & SEES_TAB == 0 { 0 } else { NO_LIMIT } }
+    r.stacks - std.num.min(g.mates[m].drew(tab, day), r.stacks)
+}
+/// How much more money someone may spend today, for repairs or as it is.
+priv fn Guild.money_left(g: Guild, id: u32, right: u32, day: u64) -> u32 {
+    let .Some(m) = g.mate(id) else { return 0 }
+    if g.mates[m].rank == 0 { return NO_LIMIT }
+    let most = g.gold_right(g.mates[m].rank)
+    if !g.may(id, right) { 0 } else { most - std.num.min(g.mates[m].drew(PURSE_TAB, day), most) }
+}
+
+// ---- Telling
+
+/// What is in some places of a tab, or all that is in it. The names of the tabs come with the first.
+priv fn World.vault_list(w: World, v: u64, tab: u32, all: bool, slots: Vec<u32>, left: u32) -> wire.Packet {
+    let x = w.guildhall.vaults[v]
+    let p = wire.Packet.new(SMSG_VAULT_LIST)
+    p.u64(x.purse.money); p.u8((tab & 255).to_u8()); p.u32(left); p.u8(if all { 1 } else { 0 })
+    if all && tab == 0 { p.u8(x.shelves.len().to_u8()); for s in x.shelves { p.text(s.name); p.text(s.icon) } }
+    if !x.has(tab) { p.u8(0); return p }
+    let items = x.shelves[tab.to_u64()].items
+    let show: Vec<u32> = []
+    for s in 0..VAULT_SLOTS { if if all { items.any({ h => h.slot == s }) } else { slots.contains(s) } { show.push(s) } }
+    p.u8(show.len().to_u8())
+    for s in show {
+        p.u8(s.to_u8())
+        let .Some(n) = items.find_index({ h => h.slot == s }) else { p.u32(0); continue }
+        let h = items[n]
+        p.u32(h.entry)
+        p.u32(if h.wraps != 0 { 8 } else { if h.open { 4 } else { 0 } | if h.text.is_empty() { 0 } else { 0xC0200u32 } })
+        p.u32(unsigned(h.random))
+        if h.random != 0 { p.u32(h.seed) }
+        p.u32(h.count)
+        let lasting = 0u32
+        for k in h.works { if k.at == WORK_LASTING { lasting = k.id } }
+        p.u32(lasting); p.u8(0)
+        let gems = [k for k in h.works if k.at >= WORK_GEMS && k.at < WORK_BONUS && k.id != 0]
+        p.u8(gems.len().to_u8())
+        for k in gems { p.u8((k.at - WORK_GEMS).to_u8()); p.u32(k.id) }
+    }
+    p
+}
+/// Tells all who have the window open, and see that tab, what changed in it.
+priv fn World.vault_changed(mut w: World, n: u64, v: u64, tab: u32, slots: Vec<u32>) {
+    let day = w.vault_day()
+    let to: Vec<(u64, u32)> = []
+    for q in w.players { if q.fields[P_GUILD] == w.guilds[n].id && w.guildhall.onlookers.contains(q.c.id) && w.guilds[n].may_with_tab(q.c.id, tab, SEES_TAB) { to.push((q.sid, w.guilds[n].stacks_left(q.c.id, tab, day))) } }
+    for x in to { let p = w.vault_list(v, tab, false, slots, x.1); w.send(x.0, p) }
+}
+/// Tells the guild how much is in the purse.
+priv fn World.purse_changed(mut w: World, n: u64, v: u64) {
+    w.guildhall.vaults[v].kept[PURSE_TAB.to_u64()] = ""
+    let money = w.guildhall.vaults[v].purse.money
+    let b: Vec<u8> = [(money >> (56 - k * 8) & 255).to_u8() for k in 0..8u32]
+    w.guild_news(n, PURSE_CHANGED, [std.enc.hex_str(b).ascii_upper_str()], 0)
+}
+
+/// What someone's rank may do, and what is left of it today.
+pub fn World.tell_rights(mut w: World, i: u64, n: u64) {
+    let me = w.players[i].c.id
+    let .Some(m) = w.guilds[n].mate(me) else { return }
+    // A client asks this when it has forgotten everything, so what it knew of the bank is gone too.
+    w.guildhall.onlookers.retain { x => x != me }
+    let g = w.guilds[n].clone()
+    let day = w.vault_day()
+    let rank = g.mates[m].rank
+    let has = w.tabs_of(g.id)
+    let p = wire.Packet.new(MSG_GUILD_PERMISSIONS)
+    p.u32(rank); p.u32(if rank.to_u64() < g.ranks.len() { g.ranks[rank.to_u64()].rights } else { 0 }); p.u32(g.gold_right(rank)); p.u8(has.to_u8())
+    for t in 0..BANK_TABS { p.u32(if t < has { g.tab_right(rank, t).rights } else { 0 }); p.u32(if t < has { g.stacks_left(me, t.to_u32(), day) } else { 0 }) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// At the turn of the day everyone may take out as much as before.
+pub fn World.tend_vaults(mut w: World) {
+    if w.now_ms < w.guildhall.day_ms { return }
+    w.guildhall.day_ms = w.now_ms + 60_000
+    let day = w.vault_day()
+    if w.guildhall.day == day { return }
+    let first = w.guildhall.day == 0
+    w.guildhall.day = day
+    if !first { for n in 0..w.guilds.len() { w.to_guild(n, guild_event(LIMITS_RENEWED, [], 0)) } }
+}
+
+// ---- Moving things
+
+/// One end of a move: a place on oneself, or one in a tab. Slot 255 is wherever there is room.
+@derive(Copy)
+priv enum End { Pack(u32), Shelf(u32, u32) }
+
+/// The bags and tabs a move is tried on. Only when all of it worked do they take the place of the real ones.
+priv struct Haul { c: Character, tabs: Vec<Vec<Held>>, touched: Vec<(u32, u32)> }
+
+priv fn Haul.look(x: Haul, e: End) -> Option<Held> {
+    match e {
+        .Pack(at) => if x.c.item_at(at) is .Some(n) { .Some(x.c.items[n].clone()) } else { .None }
+        .Shelf(t, s) => if x.tabs[t.to_u64()].find_index({ h => h.slot == s }) is .Some(n) { .Some(x.tabs[t.to_u64()][n].clone()) } else { .None }
+    }
+}
+/// Takes `count` off what is there.
+priv fn Haul.take(mut x: Haul, e: End, count: u32) {
+    match e {
+        .Pack(at) => { if x.c.item_at(at) is .Some(n) { x.c.items[n].count -= std.num.min(count, x.c.items[n].count) }; x.c.items.retain { h => h.count > 0 } }
+        .Shelf(t, s) => {
+            for h in mut x.tabs[t.to_u64()] { if h.slot == s { h.count -= std.num.min(count, h.count) } }
+            x.tabs[t.to_u64()].retain { h => h.count > 0 }
+            x.touched.push((t, s))
+        }
+    }
+}
+/// Puts something there, and what doesn't fit in that place elsewhere in the bags or the tab. Zero, or why it can't be.
+priv fn Haul.put(mut x: Haul, e: End, move h: Held, data: content.Content) -> u8 {
+    match e {
+        .Pack(at) => x.c.lay(move h, at, data)
+        .Shelf(t, s) => {
+            let .Some(it) = data.items.lookup(h.entry) else { return NOTHING_THERE }
+            // Bound to one, or gone in a while: not for sharing.
+            if h.bound { return BOUND_TO_ONE }
+            if data.item_u32(it, "duration") > 0 { return CANT_SWAP }
+            h.paid = .None
+            let slots: Vec<u32> = []
+            let why = shelve(mut x.tabs[t.to_u64()], it, move h, s, mut slots)
+            for k in slots { x.touched.push((t, k)) }
+            why
+        }
+    }
+}
+priv const BOUND_TO_ONE: u8 = 24
+priv const WONT_STACK: u8 = 19
+priv const ONE_ONLY: u8 = 17
+
+/// Puts a stack into a tab: to the place asked for, then onto others of its kind, then into the first free place.
+priv fn shelve(mut items: Vec<Held>, it: content.Item, move h: Held, at: u32, mut touched: Vec<u32>) -> u8 {
+    let most = std.num.max(it.stack, 1)
+    if at != NOWHERE {
+        let .Some(n) = items.find_index({ x => x.slot == at }) else { h.slot = at; items.push(h); touched.push(at); return 0 }
+        if items[n].entry != h.entry || items[n].count >= most { return WONT_STACK }
+        let k = std.num.min(most - items[n].count, h.count)
+        items[n].count += k; h.count -= k
+        touched.push(at)
+    }
+    if most > 1 { for s in 0..VAULT_SLOTS {
+        if h.count == 0 { return 0 }
+        let .Some(n) = items.find_index({ x => x.slot == s }) else { continue }
+        if items[n].entry != h.entry || items[n].count >= most { continue }
+        let k = std.num.min(most - items[n].count, h.count)
+        items[n].count += k; h.count -= k
+        touched.push(s)
+    } }
+    if h.count == 0 { return 0 }
+    for s in 0..VAULT_SLOTS { if items.find_index({ x => x.slot == s }).is_none() { h.slot = s; items.push(h); touched.push(s); return 0 } }
+    BANK_FULL
+}
+
+/// The same for one's own bags.
+priv fn Character.lay(mut c: Character, move h: Held, at: u32, data: content.Content) -> u8 {
+    let .Some(it) = data.items.lookup(h.entry) else { return NOTHING_THERE }
+    if it.unique > 0 && c.count_all(h.entry).to_u64() + h.count.to_u64() > it.unique.to_u64() { return ONE_ONLY }
+    let to = at
+    // Any place of one bag.
+    if at > 255 && at & 255 == 255 { to = NOWHERE; for s in c.spots(it, false, data) { if s >> 8 == at >> 8 && c.item_at(s).is_none() { to = s; break } } }
+    if to != NOWHERE {
+        if !c.has_place(to, data) || is_banked(to) { return WRONG_SLOT }
+        if !c.takes(it, to, data) { return NOT_IN_THAT_BAG }
+        let .Some(n) = c.item_at(to) else { h.slot = to; c.items.push(h); return 0 }
+        let most = std.num.max(it.stack, 1)
+        if c.items[n].entry != h.entry || c.items[n].count >= most || c.items[n].spent > 0 { return WONT_STACK }
+        let k = std.num.min(most - c.items[n].count, h.count)
+        c.items[n].count += k; h.count -= k
+    }
+    // Onto others of its kind, in the order of their places.
+    let most = std.num.max(it.stack, 1)
+    let like = [s for s in c.spots(it, false, data) if c.item_at(s) is .Some(n) && c.items[n].entry == h.entry && c.items[n].count < most && c.items[n].spent == 0]
+    for s in like { if h.count > 0 && c.item_at(s) is .Some(n) { let k = std.num.min(most - c.items[n].count, h.count); c.items[n].count += k; h.count -= k } }
+    if h.count == 0 || c.receive(move h, false, true, data) { 0 } else { BAGS_FULL }
+}
+
+/// Why something one carries can't go into the bank, or zero.
+priv fn Player.keeps(p: Player, h: Held) -> u8 {
+    let .Some(n) = p.c.items.find_index({ x => x.id == h.id }) else { return NOTHING_THERE }
+    if h.spent > 0 || h.inside.is_some() || p.looting == ITEM_ID | h.id.to_u64() { return ITEM_LOCKED }
+    if !p.c.is_free(n) { return BAG_NOT_EMPTY }
+    // Nor what is on offer to someone else just now.
+    if h.bound || p.offer.with != 0 && p.offer.items.contains(h.id) { return CANT_SWAP }
+    0
+}
+
+/// Moves a stack, or `split` of it, between the bank and one's bags or within the bank. Two that don't
+/// stack change places.
+priv fn World.shift(mut w: World, i: u64, n: u64, v: u64, from: End, to: End, split: u32, data: content.Content) {
+    let me = w.players[i].c.id
+    let g = w.guilds[n].clone()
+    let day = w.vault_day()
+    let blank = Haul { c: w.players[i].c.clone(), tabs: [[] for _s in w.guildhall.vaults[v].shelves], touched: [] }
+    for e in [from, to] { if e is .Shelf(t, _) { blank.tabs[t.to_u64()] = w.guildhall.vaults[v].shelves[t.to_u64()].items.clone() } }
+    let within = if from is .Shelf(a, _) && to is .Shelf(b, _) { a == b } else { false }
+    let .Some(h) = blank.look(from) else { w.refuse(i, NOTHING_THERE, 0, 0, 0); return }
+    let id = ITEM_ID | h.id.to_u64()
+    if split > h.count { w.refuse(i, TOO_MANY, id, 0, 0); return }
+    if from is .Pack(_) { let why = w.players[i].keeps(h); if why != 0 { w.refuse(i, why, id, 0, 0); return } }
+    let why = g.move_barred(me, from, to, within, day)
+    if why != 0 { w.refuse_vault(i, why, id); return }
+
+    let part = split > 0 && split < h.count
+    let count = if part { split } else { h.count }
+    let x = Haul { c: blank.c.clone(), tabs: blank.tabs.clone(), touched: [] }
+    let moved = h.clone()
+    moved.count = count
+    if part { moved.id = w.next_item + 1 }
+    // A part finds its place while the whole is still there.
+    if !part { x.take(from, count) }
+    let why = x.put(to, moved, data)
+    if part { x.take(from, count) }
+    let other: Option<Held> = .None
+    if why != 0 {
+        // Something else is there: the two change places, if all that may be.
+        other = if part { .None } else { blank.look(to) }
+        let .Some(o) = other else { w.refuse(i, why, id, 0, 0); return }
+        if to is .Pack(_) { let why = w.players[i].keeps(o); if why != 0 { w.refuse(i, why, ITEM_ID | o.id.to_u64(), 0, 0); return } }
+        let barred = g.move_barred(me, to, from, within, day)
+        if barred != 0 { w.refuse_vault(i, barred, id); return }
+        x = Haul { c: blank.c.clone(), tabs: blank.tabs.clone(), touched: [] }
+        x.take(from, count); x.take(to, o.count)
+        let why = x.put(to, h.clone(), data)
+        if why == 0 { why = x.put(from, o.clone(), data) }
+        if why != 0 { w.refuse(i, why, id, 0, 0); return }
+    } else if part { w.next_item += 1 }
+
+    // Both sides change here, and are kept in one and the same save.
+    w.unsaved = true
+    w.players[i].c = x.c.clone()
+    for e in [from, to] { if e is .Shelf(t, _) { w.guildhall.vaults[v].shelves[t.to_u64()].items = x.tabs[t.to_u64()].clone(); w.guildhall.vaults[v].kept[t.to_u64()] = "" } }
+    w.count_move(n, v, me, from, to, h.entry, count, day)
+    if other is .Some(o) { w.count_move(n, v, me, to, from, o.entry, o.count, day) }
+    let mine = if from is .Pack(_) { true } else if to is .Pack(_) { true } else { false }
+    if mine { w.show_things(i, data) }
+    for t in 0..blank.tabs.len() {
+        let slots: Vec<u32> = []
+        for k in x.touched { if k.0.to_u64() == t && !slots.contains(k.1) { slots.push(k.1) } }
+        if !slots.is_empty() { w.vault_changed(n, v, t.to_u32(), slots) }
+    }
+}
+/// Why a member may not move something from one end to the other, or zero. Within a tab all may who see it.
+priv fn Guild.move_barred(g: Guild, me: u32, from: End, to: End, within: bool, day: u64) -> u32 {
+    if within { return if from is .Shelf(t, _) && !g.may_with_tab(me, t, SEES_TAB) { NOT_PERMITTED } else { 0 } }
+    if to is .Shelf(t, _) && !g.may_with_tab(me, t, FILLS_TAB) { return NOT_PERMITTED }
+    if from is .Shelf(t, _) { if !g.may_with_tab(me, t, SEES_TAB) { return NOT_PERMITTED }; if g.stacks_left(me, t, day) == 0 { return LIMIT_REACHED } }
+    0
+}
+/// Says why, and lets the client put down what it holds.
+priv fn World.refuse_vault(mut w: World, i: u64, why: u32, item: u64) { w.guild_result(i, DID_MOVE, "", why); w.refuse(i, NO_REASON, item, 0, 0) }
+priv const NO_REASON: u8 = 59
+/// Writes down one way of a move, and counts it against the day's limit.
+priv fn World.count_move(mut w: World, n: u64, v: u64, me: u32, from: End, to: End, entry: u32, count: u32, day: u64) {
+    let d = VaultDeed { kind: PUT_IN, who: me, what: entry, count: count, at_s: w.clock_s() }
+    let .Shelf(a, _) = from else { if to is .Shelf(t, _) { w.guildhall.vaults[v].note_down(t, d) }; return }
+    if to is .Shelf(b, _) { if a == b { return }; d.kind = MOVED_OVER; d.to = b } else { d.kind = TOOK_OUT }
+    w.guildhall.vaults[v].note_down(a, d)
+    let .Some(m) = w.guilds[n].mate(me) else { return }
+    if w.guilds[n].mates[m].rank != 0 { w.guilds[n].mates[m].draw(a, 1, day) }
+}
+
+// ---- Money
+
+priv fn World.pay_in(mut w: World, i: u64, n: u64, v: u64, amount: u32) {
+    if amount == 0 { return }
+    if w.guildhall.vaults[v].purse.money + amount.to_u64() > MOST_IN_PURSE { w.guild_result(i, DID_MOVE, "", PURSE_FULL); return }
+    if !w.pay(i, amount) { return }
+    w.guildhall.vaults[v].purse.money += amount.to_u64()
+    let d = VaultDeed { kind: PAID_IN, who: w.players[i].c.id, what: amount, at_s: w.clock_s() }
+    w.guildhall.vaults[v].note_down(PURSE_TAB, d)
+    w.purse_changed(n, v)
+}
+/// Takes money out of the purse on someone's account. Zero, or why it can't be.
+priv fn World.draw_money(mut w: World, i: u64, n: u64, v: u64, amount: u32, right: u32, kind: u32) -> u32 {
+    let me = w.players[i].c.id
+    let day = w.vault_day()
+    let g = w.guilds[n]
+    if !g.may(me, right) { return NOT_PERMITTED }
+    if g.money_left(me, right, day) < amount { return LIMIT_REACHED }
+    if w.guildhall.vaults[v].purse.money < amount.to_u64() { return PURSE_TOO_LIGHT }
+    w.guildhall.vaults[v].purse.money -= amount.to_u64()
+    if w.guilds[n].mate(me) is .Some(m) && w.guilds[n].mates[m].rank != 0 { w.guilds[n].mates[m].draw(PURSE_TAB, amount, day) }
+    let d = VaultDeed { kind: kind, who: me, what: amount, at_s: w.clock_s() }
+    w.guildhall.vaults[v].note_down(PURSE_TAB, d)
+    w.purse_changed(n, v)
+    0
+}
+priv fn World.pay_out(mut w: World, i: u64, n: u64, v: u64, amount: u32) {
+    if amount == 0 { return }
+    if w.players[i].c.money.to_u64() + amount.to_u64() > MOST_CARRIED { w.refuse(i, TOO_MUCH_GOLD, 0, 0, 0); return }
+    let why = w.draw_money(i, n, v, amount, TAKES_MONEY, PAID_OUT)
+    if why != 0 { w.guild_result(i, DID_MOVE, "", why); return }
+    w.give_money(i, amount)
+}
+priv const TOO_MUCH_GOLD: u8 = 77
+
+/// What someone may still have mended at their guild's cost today, as far as there is money.
+pub fn World.mending_money(w: World, i: u64) -> u32 {
+    let .Some(n) = w.my_guild(i) else { return 0 }
+    let left = w.guilds[n].money_left(w.players[i].c.id, PAYS_REPAIRS, w.vault_day())
+    for v in w.guildhall.vaults { if v.guild == w.guilds[n].id { return std.num.min(v.purse.money, left.to_u64()).to_u32() } }
+    0
+}
+/// Pays for that. False, and nothing paid, when it can't.
+pub fn World.mend_by_guild(mut w: World, i: u64, amount: u32) -> bool {
+    let .Some(n) = w.my_guild(i) else { return false }
+    let v = w.vault_of(w.guilds[n].id)
+    w.draw_money(i, n, v, amount, PAYS_REPAIRS, PAID_REPAIR) == 0
+}
+
+// ---- Messages
+
+priv fn World.at_vault(w: World, i: u64, guid: u64, data: content.Content) -> bool {
+    if !w.players[i].is_alive() { return false }
+    if w.thing_near(i, guid, data) is .Some(t) && data.things.kinds.get_view(t.kind) is .Some(k) { k.kind == VAULT_DOOR } else { false }
+}
+
+/// Where in one's bags a client means, or nothing for what is worn or in one's own bank.
+priv fn in_bags(bag: u8, slot: u8) -> Option<u32> {
+    let s = slot.to_u32()
+    if bag == 255 { if s == NOWHERE || s >= FIRST_PACK && s < PACK_END || s >= KEYS_FROM && s < TOKENS_END { .Some(s) } else { .None } }
+    else if bag >= 19 && bag < 23 { .Some(place(bag, slot)) } else { .None }
+}
+
+/// What a client asks to be moved, and whether it stays within the bank.
+@derive(Copy)
+priv struct VaultMove { from: Option<End>, to: Option<End>, split: u32, tabs: (u32, u32), slots: (u32, u32) }
+priv fn read_vault_move(mut r: wire.Reader) -> VaultMove fails { wire.Short } {
+    let within = r.u8()? != 0
+    let tab = r.u8()?.to_u32()
+    let slot = r.u8()?.to_u32()
+    let _ = r.u32()?
+    if within {
+        let a = r.u8()?.to_u32()
+        let s = r.u8()?.to_u32()
+        let _ = r.u32()?; let _ = r.u8()?
+        return VaultMove { from: .Some(.Shelf(a, s)), to: .Some(.Shelf(tab, slot)), split: r.u32()?, tabs: (a, tab), slots: (s, slot) }
+    }
+    let own: Option<End> = .Some(.Pack(NOWHERE))
+    let out = true
+    let split = 0u32
+    if r.u8()? != 0 { let _ = r.u32()?; let _ = r.u8()?; let _ = r.u32()? } else {
+        let bag = r.u8()?
+        own = if in_bags(bag, r.u8()?) is .Some(at) { .Some(.Pack(at)) } else { .None }
+        out = r.u8()? != 0
+        split = r.u32()?
+    }
+    let theirs: Option<End> = .Some(.Shelf(tab, slot))
+    VaultMove { from: if out { theirs } else { own }, to: if out { own } else { theirs }, split: split, tabs: (tab, tab), slots: (slot, slot) }
+}
+
+/// Messages about a guild's bank. False when it is about something else.
+pub fn World.handle_vault(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_VAULT_OPEN | CMSG_VAULT_TAB | CMSG_VAULT_MOVE | CMSG_VAULT_BUY_TAB | CMSG_VAULT_NAME_TAB | CMSG_VAULT_DEPOSIT | CMSG_VAULT_WITHDRAW | MSG_VAULT_LOG | MSG_VAULT_MONEY_LEFT | MSG_VAULT_TEXT | CMSG_VAULT_SET_TEXT => ()
+        _ => return false
+    }
+    let me = w.players[i].c.id
+    let sid = w.players[i].sid
+    let by_door = op != MSG_VAULT_LOG && op != MSG_VAULT_MONEY_LEFT && op != MSG_VAULT_TEXT && op != CMSG_VAULT_SET_TEXT
+    if by_door && !w.at_vault(i, r.u64()?, data) { return true }
+    let .Some(n) = w.my_guild(i) else { if op == CMSG_VAULT_OPEN { w.guild_result(i, DID_LOOK, "", NOT_IN_GUILD) }; return true }
+    let v = w.vault_of(w.guilds[n].id)
+    let day = w.vault_day()
+    match op {
+        CMSG_VAULT_OPEN => {
+            let all = r.u8()? != 0
+            if !w.guildhall.onlookers.contains(me) { w.guildhall.onlookers.push(me) }
+            // The names of the tabs are for all; what is in the first only for those who see it.
+            let p = if w.guilds[n].may_with_tab(me, 0, SEES_TAB) { w.vault_list(v, 0, all, [], w.guilds[n].stacks_left(me, 0, day)) } else { w.vault_names(v, all) }
+            w.send(sid, p)
+        }
+        CMSG_VAULT_TAB => {
+            let tab = r.u8()?.to_u32()
+            let all = r.u8()? != 0
+            if !w.guildhall.vaults[v].has(tab) || !w.guilds[n].may_with_tab(me, tab, SEES_TAB) { return true }
+            let p = w.vault_list(v, tab, all, [], w.guilds[n].stacks_left(me, tab, day))
+            w.send(sid, p)
+        }
+        CMSG_VAULT_MOVE => {
+            let m = read_vault_move(mut r)?
+            for t in [m.tabs.0, m.tabs.1] { if !w.guildhall.vaults[v].has(t) { return true } }
+            for s in [m.slots.0, m.slots.1] { if s >= VAULT_SLOTS && s != NOWHERE { return true } }
+            let .Some(from) = m.from else { w.refuse(i, NO_REASON, 0, 0, 0); return true }
+            let .Some(to) = m.to else { w.refuse(i, NO_REASON, 0, 0, 0); return true }
+            if from is .Shelf(a, s) && to is .Shelf(b, t) && a == b && s == t { return true }
+            w.shift(i, n, v, from, to, m.split, data)
+        }
+        CMSG_VAULT_BUY_TAB => {
+            let tab = r.u8()?.to_u64()
+            let has = w.guildhall.vaults[v].shelves.len()
+            if tab != has || has >= BANK_TABS || !w.pay(i, TAB_PRICES[has]) { return true }
+            let g = w.guilds[n].id
+            w.guildhall.vaults[v].shelves.push(Shelf { guild: g, tab: has.to_u32() })
+            w.guild_news(n, TAB_BOUGHT, [], 0)
+            // So that the client looks at its rights again.
+            let looks = w.guildhall.onlookers.contains(me)
+            w.tell_rights(i, n)
+            if looks { w.guildhall.onlookers.push(me) }
+        }
+        CMSG_VAULT_NAME_TAB => {
+            let tab = r.u8()?.to_u32()
+            let name = r.text()?
+            let icon = r.text()?
+            if !w.guildhall.vaults[v].has(tab) || name.is_empty() || name.len() > 16 || name.contains("|") || icon.is_empty() || icon.len() > 100 { return true }
+            if w.guilds[n].leader() != me { w.guild_result(i, DID_LOOK, "", NOT_PERMITTED); return true }
+            w.guildhall.vaults[v].shelves[tab.to_u64()].name = name.clone()
+            w.guildhall.vaults[v].shelves[tab.to_u64()].icon = icon.clone()
+            w.guildhall.vaults[v].kept[tab.to_u64()] = ""
+            w.guild_news(n, TAB_NAMED, ["$tab", name, icon], 0)
+        }
+        CMSG_VAULT_DEPOSIT => w.pay_in(i, n, v, r.u32()?)
+        CMSG_VAULT_WITHDRAW => w.pay_out(i, n, v, r.u32()?)
+        MSG_VAULT_LOG => {
+            let tab = r.u8()?.to_u32()
+            if tab != PURSE_TAB && (!w.guildhall.vaults[v].has(tab) || !w.guilds[n].may_with_tab(me, tab, SEES_TAB)) { return true }
+            let log = if tab == PURSE_TAB { w.guildhall.vaults[v].purse.log.clone() } else { w.guildhall.vaults[v].shelves[tab.to_u64()].log.clone() }
+            let now = w.clock_s()
+            let p = wire.Packet.new(MSG_VAULT_LOG)
+            p.u8(tab.to_u8()); p.u8(log.len().to_u8())
+            for d in log {
+                p.u8((d.kind & 255).to_u8()); p.u64(d.who.to_u64()); p.u32(d.what)
+                if d.kind <= MOVED_OVER { p.u32(d.count) }
+                if d.kind == MOVED_OVER { p.u8((d.to & 255).to_u8()) }
+                p.u32(std.num.min(now - std.num.min(d.at_s, now), 0xFFFF_FFFF).to_u32())
+            }
+            w.send(sid, p)
+        }
+        MSG_VAULT_MONEY_LEFT => {
+            let p = wire.Packet.new(MSG_VAULT_MONEY_LEFT)
+            p.u32(w.guilds[n].money_left(me, PAYS_REPAIRS | TAKES_MONEY, day))
+            w.send(sid, p)
+        }
+        MSG_VAULT_TEXT => {
+            let tab = r.u8()?.to_u32()
+            if !w.guildhall.vaults[v].has(tab) || !w.guilds[n].may_with_tab(me, tab, SEES_TAB) { return true }
+            w.send(sid, w.vault_text(v, tab))
+        }
+        _ => {
+            let tab = r.u8()?.to_u32()
+            let text = r.text()?
+            if !w.guildhall.vaults[v].has(tab) || text.len() > 500 { return true }
+            if !w.guilds[n].may_with_tab(me, tab, WRITES_TAB) { w.guild_result(i, DID_LOOK, "", NOT_PERMITTED); return true }
+            w.guildhall.vaults[v].shelves[tab.to_u64()].text = text
+            w.guildhall.vaults[v].kept[tab.to_u64()] = ""
+            w.unsaved = true
+            let p = w.vault_text(v, tab)
+            let to = [q.sid for q in w.players if q.fields[P_GUILD] == w.guilds[n].id && w.guilds[n].may_with_tab(q.c.id, tab, SEES_TAB)]
+            for s in to { w.send(s, p.clone()) }
+        }
+    }
+    true
+}
+priv fn World.vault_text(w: World, v: u64, tab: u32) -> wire.Packet { let p = wire.Packet.new(MSG_VAULT_TEXT); p.u8((tab & 255).to_u8()); p.text(w.guildhall.vaults[v].shelves[tab.to_u64()].text); p }
+/// The first answer to one who may not see the first tab: the tabs there are, with nothing in them.
+priv fn World.vault_names(w: World, v: u64, all: bool) -> wire.Packet {
+    let x = w.guildhall.vaults[v]
+    let p = wire.Packet.new(SMSG_VAULT_LIST)
+    p.u64(x.purse.money); p.u8(0); p.u32(0); p.u8(if all { 1 } else { 0 })
+    if all { p.u8(x.shelves.len().to_u8()); for s in x.shelves { p.text(s.name); p.text(s.icon) } }
+    p.u8(0)
+    p
+}
