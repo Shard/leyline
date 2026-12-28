@@ -2,27 +2,20 @@
 /// lessons, and a bed at the inn. The rules are in `quest.blood` and `npc.blood`; this carries them out.
 ///
 /// Ported from AzerothCore's `QuestHandler.cpp`, `NPCHandler.cpp`, `ItemHandler.cpp`, `Player.cpp`,
-/// `PlayerQuest.cpp`, `PlayerStorage.cpp` and `ReputationMgr.cpp` (GPL-2.0-or-later). Not ported:
-/// flights, refunds, standing that spills
-/// over to allied factions, and prices in honor or arena points.
+/// `PlayerQuest.cpp` and `PlayerStorage.cpp` (GPL-2.0-or-later). Not ported:
+/// flights, and prices in arena points.
 namespace game
 
 /// Within reach of someone to talk to, their size and the player's own included.
 priv const TALK_REACH: f32 = 8.5
-priv const SMSG_SET_FACTION_VISIBLE: u16 = 0x123
-priv const SMSG_SET_FACTION_STANDING: u16 = 0x124
 priv const SMSG_PLAYERBOUND: u16 = 0x158
 priv const SMSG_BINDER_CONFIRM: u16 = 0x2EB
 priv const PF_BUYBACK_SLOT: u64 = 472
 priv const PF_BUYBACK_PRICE: u64 = 1201
 priv const PF_BUYBACK_TIME: u64 = 1213
 priv const NPC_INN: u32 = 0x1_0000
-priv const LEAST_STANDING: i32 = -42000
-priv const MOST_STANDING: i32 = 42999
-
-/// What was earned with a faction, on top of what its race and class start with.
-@derive(Copy, std.Json)
-pub struct Earned { pub faction: u32, pub points: i32 }
+/// A quest whose thanks don't reach a faction's kin.
+priv const NO_KIN: u32 = 0x40
 
 /// Something sold that can be had back, and for what.
 pub struct Sold { pub held: Held, pub price: u32, pub at_s: u32 }
@@ -39,22 +32,12 @@ pub struct Scarce { pub vendor: u64, pub line: u64, pub gone: u32, pub since_ms:
 priv fn signed(v: u32) -> i32 { (if v > 0x7FFF_FFFF { v.to_i64() - 0x1_0000_0000 } else { v.to_i64() }).to_i32() }
 pub fn unsigned(v: i32) -> u32 { (v.to_i64() & 0xFFFF_FFFF).to_u32() }
 
-/// A character's standing with a faction it is born into, or zero.
-priv fn born_with(c: Character, r: content.Reputation) -> i32 {
-    let race = 1u32 << (c.race - 1)
-    let class = 1u32 << (c.class - 1)
-    for i in 0..4u64 {
-        if (r.races[i] & race != 0 || r.races[i] == 0 && r.classes[i] != 0) && (r.classes[i] & class != 0 || r.classes[i] == 0) { return signed(r.base[i]) }
-    }
-    0
-}
-
-pub fn Character.earned(c: Character, faction: u32) -> i32 { for e in c.standing { if e.faction == faction { return e.points } }; 0 }
-
 pub fn World.seeker(w: World, i: u64, data: content.Content) -> Seeker {
     let s = seeker(w.players[i].c, w.clock_s().to_u32())
     s.raid = w.in_raid(w.players[i].guid)
-    for r in data.reputations { let v = born_with(w.players[i].c, r) + w.players[i].c.earned(r.faction); if v != 0 { s.standing.insert(r.faction, v) } }
+    s.zone_s = w.zone_s
+    for e in w.seasons.items_view() { s.seasons.push(e) }
+    for r in data.reputations { let v = w.players[i].c.stands(r); if v != 0 { s.standing.insert(r.faction, v) } }
     s
 }
 
@@ -66,7 +49,7 @@ pub fn World.giver(w: World, i: u64, guid: u64, roles: u32, data: content.Conten
         if ground.apart(c.at(), w.players[i].at()) > TALK_REACH || !w.players[i].is_alive() { return .None }
         let .Some(kind) = data.kinds.get_view(c.kind) else { return .None }
         let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
-        if roles != 0 && flags & roles == 0 || w.is_enemy(i, c.faction, data) { return .None }
+        if roles != 0 && flags & roles == 0 || w.regard(i, c.faction, data) <= UNFRIENDLY { return .None }
         return .Some(Giver { guid: guid, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data) })
     }
     if roles & ~(NPC_GOSSIP | NPC_QUESTS) != 0 { return .None }
@@ -75,9 +58,7 @@ pub fn World.giver(w: World, i: u64, guid: u64, roles: u32, data: content.Conten
 }
 
 pub fn World.is_enemy(w: World, i: u64, faction: u32, data: content.Content) -> bool {
-    let .Some(mine) = data.factions.lookup(w.players[i].fields[U_FACTIONTEMPLATE]) else { return false }
-    let .Some(theirs) = data.factions.lookup(faction) else { return false }
-    theirs.hates(mine)
+    w.regard(i, faction, data) <= HOSTILE
 }
 
 /// The part of the price this player pays there.
@@ -210,7 +191,7 @@ priv fn World.can_offer(w: World, i: u64, guid: u64, quest: u32, data: content.C
 }
 
 /// Takes a quest, or says why not. Nothing is sent when it worked but the log's own fields.
-priv fn World.accept(mut w: World, i: u64, quest: u32, data: content.Content) -> bool {
+pub fn World.accept(mut w: World, i: u64, quest: u32, data: content.Content) -> bool {
     let .Some(q) = data.quests.all.get_view(quest) else { return false }
     let sid = w.players[i].sid
     let s = w.seeker(i, data)
@@ -224,6 +205,7 @@ priv fn World.accept(mut w: World, i: u64, quest: u32, data: content.Content) ->
     w.players[i].show_quests()
     w.players[i].givers_stale = true
     w.report("quest_accept", w.players[i].guid, [.Num(quest.to_f64()), .Text(q.title.clone())])
+    w.offer_quest(i, quest, data)
     true
 }
 
@@ -239,12 +221,13 @@ priv fn World.say_window(mut w: World, i: u64, guid: u64, x: Said, data: content
 pub fn World.greet(mut w: World, i: u64, guid: u64, data: content.Content) {
     let .Some(g) = w.giver(i, guid, 0, data) else { return }
     if !g.is_object && g.flags & (NPC_GOSSIP | NPC_QUESTS) == 0 { return }
+    w.meet(i, guid, data)
     w.count_quests(i, data)
     let s = w.seeker(i, data)
     let l = w.players[i].c.quests.clone()
     let x = hello(g, l, s, data.quests, data.npcs, data.items)
     w.say_window(i, guid, x, data)
-    if w.by_guid.lookup(guid) is .Some(k) { w.hear(k, GREETED, w.players[i].guid, 0, 0, 0, data) }
+    if w.soul(guid) is .Some(k) && !w.creatures[k].is_spirit() { w.hear(k, GREETED, w.players[i].guid, 0, 0, 0, data) }
 }
 
 priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Content) {
@@ -267,7 +250,7 @@ priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Con
         if !ok { w.send(sid, quest_failed(a.quest, 4)); return }
     }
     for t in r.take { let n = std.num.min(t.1, w.players[i].c.count(t.0)); let _ = w.players[i].c.take(t.0, n) }
-    w.players[i].c.quests.finish(q)
+    w.players[i].c.quests.finish(q, if data.quests.yearly.contains(q.id) { .Some(w.clock_s()) } else { .None })
     w.unsaved = true
     w.show_things(i, data)
     for x in r.give { let _ = w.give_item(i, x.0, x.1, .Bought, data) }
@@ -275,31 +258,22 @@ priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Con
     w.players[i].show_quests()
     w.send(sid, quest_complete(q, r, s, data.quests))
     w.give_xp(i, (r.xp.to_f32() * w.quest_rate).to_u32(), 0, data)
-    for f in r.standing { w.earn(i, f.0, f.1, data) }
+    let from = if q.is_daily() { Repute.Daily } else if q.is_weekly() { Repute.Weekly } else if q.is_monthly() { Repute.Monthly } else if q.is_repeatable() { Repute.Again } else { Repute.Quest }
+    for f in r.standing {
+        // Never with those who are the other side's own.
+        if (data.odds.postures.lookup(f.0) ?? 0) & (if team_of(w.players[i], data) == 7 { 2 } else { 4 }) != 0 { continue }
+        let n = w.worth_of(i, f.0, f.1.to_f32(), from, data)
+        if n != 0.0 { w.spread(i, f.0, n, .None, q.special & NO_KIN == 0, data) }
+    }
+    if q.char_title != 0 { w.give_title(i, q.char_title, data) }
+    if r.honor != 0 { w.give_honor(i, r.honor, .None) }
     w.write_after(i, a.quest, g, data)
     w.report("quest_done", w.players[i].guid, [.Num(a.quest.to_f64()), .Text(q.title.clone())])
     w.players[i].givers_stale = true
-    if w.by_guid.lookup(a.npc) is .Some(k) { w.hear(k, QUEST_PAID, w.players[i].guid, a.quest, 0, 0, data) }
+    if w.soul(a.npc) is .Some(k) { w.hear(k, QUEST_PAID, w.players[i].guid, a.quest, 0, 0, data) }
     let s = w.seeker(i, data)
     let l = w.players[i].c.quests.clone()
     if next_quest(q, g, l, s, data.quests) is .Some(n) && data.quests.all.get_view(n) is .Some(nq) { let x = show_quest(nq, a.npc, l, s, data.quests, data.items); w.say_window(i, a.npc, x, data) }
-}
-
-/// Changes a player's standing with a faction, and says so.
-pub fn World.earn(mut w: World, i: u64, faction: u32, points: i32, data: content.Content) {
-    let .Some(n) = data.reputations.find_index { r => r.faction == faction } else { return }
-    let r = data.reputations[n]
-    let base = born_with(w.players[i].c, r)
-    let was = w.players[i].c.earned(faction)
-    let now = std.num.clamp(base.to_i64() + was.to_i64() + points.to_i64(), LEAST_STANDING.to_i64(), MOST_STANDING.to_i64()).to_i32() - base
-    if now == was { return }
-    w.players[i].c.standing.retain { e => e.faction != faction }
-    w.players[i].c.standing.push(Earned { faction: faction, points: now })
-    let sid = w.players[i].sid
-    if was == 0 { let p = wire.Packet.new(SMSG_SET_FACTION_VISIBLE); p.u32(r.list); w.send(sid, p) }
-    let p = wire.Packet.new(SMSG_SET_FACTION_STANDING)
-    p.f32(0.0); p.u8(1); p.u32(1); p.u32(r.list); p.u32(unsigned(now))
-    w.send(sid, p)
 }
 
 /// Takes money, if there is that much.
@@ -356,10 +330,11 @@ priv fn World.buy(mut w: World, i: u64, a: BuyAsk, data: content.Content) {
         .Ok(b) => b
         .Err(e) => { w.send(sid, buy_failed(a.vendor, a.item, match e { .Because(why) => why, .CostsMore => BUY_NO_MONEY })); return }
     }
-    if b.cost.honor != 0 || b.cost.arena != 0 || b.cost.rating != 0 { w.send(sid, buy_failed(a.vendor, a.item, BUY_NO_MONEY)); return }
+    if w.players[i].short_of(b.cost) is .Some(why) { w.refuse(i, why, 0, 0, 0); return }
     let .Some(it) = data.items.lookup(b.item) else { return }
     if !w.players[i].c.has_room(it, b.count, data) { w.refuse(i, FULL, 0, 0, 0); return }
     if !w.pay(i, b.money) { return }
+    if b.cost.honor != 0 || b.cost.arena != 0 { w.players[i].spend_honor(b.cost) }
     for c in b.cost.items { if c.0 != 0 { let _ = w.players[i].c.take(c.0, c.1) } }
     let line = a.line.to_u64() - 1
     let left: u32 = 0xFFFF_FFFF
@@ -369,7 +344,9 @@ priv fn World.buy(mut w: World, i: u64, a: BuyAsk, data: content.Content) {
         left = w.left_of(a.vendor, line, l[line].stock)
     }
     w.send(sid, bought(a.vendor, a.line, left, b.count))
+    let had = w.next_item
     let _ = w.give_item(i, b.item, b.count, .Bought, data)
+    if list is .Some(l) { w.note_cost(i, had, b.money / std.num.max(a.count, 1), l[line].cost, data) }
 }
 
 priv fn World.sell(mut w: World, i: u64, vendor: u64, item: u64, count: u32, data: content.Content) {
@@ -487,7 +464,7 @@ priv fn World.pick_line(mut w: World, i: u64, a: GossipPick, data: content.Conte
     let s = w.seeker(i, data)
     let from = w.players[i].menu
     let r = pick(g, w.players[i].menu, a.choice, w.players[i].c.quests, s, data.quests, data.npcs, data.items)
-    if r.kind == 0 && r.packets.is_empty() { if w.by_guid.lookup(a.npc) is .Some(k) { w.hear(k, LINE_PICKED, w.players[i].guid, from, a.choice, 0, data) }; return }
+    if r.kind == 0 && r.packets.is_empty() { if w.soul(a.npc) is .Some(k) { w.hear(k, LINE_PICKED, w.players[i].guid, from, a.choice, 0, data) }; return }
     if r.cost > 0 && !w.pay(i, r.cost) { return }
     if r.accepts != 0 { let _ = w.accept(i, r.accepts, data) }
     w.players[i].menu = r.menu
@@ -495,7 +472,7 @@ priv fn World.pick_line(mut w: World, i: u64, a: GossipPick, data: content.Conte
     let kind = r.kind
     let stock = r.stock
     for p in move r.packets { w.send(sid, p) }
-    if w.by_guid.lookup(a.npc) is .Some(k) { w.hear(k, LINE_PICKED, w.players[i].guid, from, a.choice, 0, data) }
+    if w.soul(a.npc) is .Some(k) { w.hear(k, LINE_PICKED, w.players[i].guid, from, a.choice, 0, data) }
     let name = match kind {
         PICK_VENDOR => { w.show_wares(i, a.npc, stock, data); return }
         PICK_TRAINER => { w.show_lessons(i, a.npc, data); return }
@@ -547,7 +524,7 @@ pub fn World.handle_talk(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
         CMSG_QUESTGIVER_ACCEPT_QUEST => {
             let a = read_quest_ask(op, mut r)?
             // One that was taken by being read is accepted once more, which is fine.
-            if w.players[i].c.quests.find(a.quest).is_some() || w.can_offer(i, a.npc, a.quest, data) && w.accept(i, a.quest, data) { w.send(sid, gossip_complete()); if w.by_guid.lookup(a.npc) is .Some(k) { w.hear(k, QUEST_TAKEN, w.players[i].guid, a.quest, 0, 0, data) } }
+            if w.players[i].c.quests.find(a.quest).is_some() || w.can_offer(i, a.npc, a.quest, data) && w.accept(i, a.quest, data) { w.send(sid, gossip_complete()); if w.soul(a.npc) is .Some(k) { w.hear(k, QUEST_TAKEN, w.players[i].guid, a.quest, 0, 0, data) } }
         }
         CMSG_QUESTGIVER_COMPLETE_QUEST | CMSG_QUESTGIVER_REQUEST_REWARD => {
             let a = read_quest_ask(op, mut r)?

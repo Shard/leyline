@@ -17,6 +17,7 @@ priv const NO_CALLS: u32 = 0x200_0000
 priv const DEAF_TO_CALLS: u32 = 0x400_0000
 priv const NOT_BY_CREATURES: u32 = 0x200
 pub const PASSIVE: u32 = 0
+pub const DEFENSIVE: u32 = 1
 pub const AGGRESSIVE: u32 = 2
 priv const CRITTER: u32 = 8
 priv const WATCH_MS: u64 = 1200
@@ -30,11 +31,15 @@ pub fn World.side_of(w: World, u: Who) -> u32 { match u { .One(i) => w.players[i
 pub fn World.sees(w: World, a: Who, b: Who) -> bool { let x = w.place_of(a); w.ground.sees(x.0, eyes(x.1), eyes(w.place_of(b).1)) }
 
 pub fn World.hates(w: World, a: Who, b: Who, data: content.Content) -> bool {
+    if a is .Beast(_) && b is .One(i) { return w.regard(i, w.side_of(a), data) <= HOSTILE }
+    if a is .One(i) && b is .Beast(_) { return w.thinks_of(i, w.side_of(b), data) <= HOSTILE }
     let .Some(x) = data.factions.lookup(w.side_of(a)) else { return false }
     let .Some(y) = data.factions.lookup(w.side_of(b)) else { return false }
     x.hates(y)
 }
 pub fn World.is_friend(w: World, a: Who, b: Who, data: content.Content) -> bool {
+    if a is .Beast(_) && b is .One(i) { return w.regard(i, w.side_of(a), data) >= FRIENDLY }
+    if a is .One(i) && b is .Beast(_) { return w.thinks_of(i, w.side_of(b), data) >= FRIENDLY }
     let .Some(x) = data.factions.lookup(w.side_of(a)) else { return false }
     let .Some(y) = data.factions.lookup(w.side_of(b)) else { return false }
     x.likes(y) || y.likes(x)
@@ -48,12 +53,15 @@ pub fn World.at_odds(w: World, k: u64, n: u64, data: content.Content) -> bool {
 
 /// Makes a creature an enemy of someone, and starts the fight if it wasn't in one.
 pub fn World.provoke(mut w: World, k: u64, foe: Who, threat: f32, data: content.Content) {
+    // Nothing fights the spirit of a thing, nor it anyone.
+    if w.creatures[k].is_spirit() || foe is .Beast(n) && w.creatures[n].is_spirit() { return }
     if w.creatures[k].mode == .Dead || w.creatures[k].mode == .Gone || w.creatures[k].mode == .Home || foe == Who.Beast(k) { return }
     let them = w.guid_of(foe)
     if w.creatures[k].foes.find_index({ f => f.guid == them }) is .Some(n) { w.creatures[k].foes[n].threat += threat } else { w.creatures[k].foes.push(Foe { guid: them, threat: threat }) }
     if foe is .One(i) { w.set_fighting(i, true) }
     if w.creatures[k].mode == .Fight { return }
-    let _ = w.follow(k)
+    // Where it was strolling to is no longer where it goes, and whoever sees it has to be told.
+    w.halt(k)
     if !w.creatures[k].mind.begun { w.begin_mind(k, data) }
     // Time passed at rest counts as such.
     w.settle(k, data)
@@ -62,7 +70,6 @@ pub fn World.provoke(mut w: World, k: u64, foe: Who, threat: f32, data: content.
     let home = w.creatures[k].home
     w.creatures[k].mode = .Fight
     w.creatures[k].left = if s.movement == 2 && w.creatures[k].mind.walk.is_none() { w.creatures[k].at() } else { engine.Vec3 { x: home.x, y: home.y, z: home.z } }
-    w.creatures[k].path = .None
     w.creatures[k].hurt_ms = w.now_ms
     w.creatures[k].lost_ms = 0
     w.creatures[k].call_ms = w.now_ms + CALL_MS
@@ -82,18 +89,20 @@ pub fn World.provoke(mut w: World, k: u64, foe: Who, threat: f32, data: content.
     w.show_state(k, data)
     w.creatures[k].mind.wake_ms = w.now_ms
     w.hear(k, AGGRO, them, 0, 0, 0, data)
+    w.rally(k, them, data)
 }
 
 /// Harm to a creature, whoever dealt it; none still makes an enemy. `threat` is how much it is resented.
 pub fn World.hurt_by(mut w: World, k: u64, by: Who, damage: u32, threat: f32, data: content.Content) {
     if w.creatures[k].mode == .Dead || w.creatures[k].mode == .Gone || w.creatures[k].mode == .Home { return }
+    if w.creatures[k].is_spirit() { return }
     w.provoke(k, by, threat, data)
     w.creatures[k].hurt_ms = w.now_ms
     if damage == 0 { return }
     let them = w.guid_of(by)
     w.hear(k, HARMED, them, damage, 0, 0, data)
     // Its script may have ended it, or the fight.
-    if w.creatures[k].health == 0 || w.creatures[k].mode != .Fight { return }
+    if w.creatures[k].health == 0 || w.creatures[k].mode != .Fight && !(by is .Beast(n) && w.creatures[n].is_spirit()) { return }
     if by is .One(i) {
         w.scuff(i, data)
         if w.creatures[k].owner == 0 { w.creatures[k].owner = w.players[i].guid; w.creatures[k].sharers = [w.players[n].guid for n in w.party(i)]; w.show_marks(k, data) }
@@ -104,6 +113,7 @@ pub fn World.hurt_by(mut w: World, k: u64, by: Who, damage: u32, threat: f32, da
 
 /// Takes health off a creature, and its life when none is left.
 pub fn World.lose_health(mut w: World, k: u64, damage: u32, by: u64, data: content.Content) {
+    if w.creatures[k].is_spirit() { return }
     let had = w.creatures[k].health
     let left = had - std.num.min(damage, had)
     // Some can't be brought below a point.
@@ -146,6 +156,57 @@ pub fn World.blow(mut w: World, k: u64, v: Who, data: content.Content) {
     if b.outcome is .Miss | .Dodge | .Parry { return }
     w.thorns(v, .Beast(k), data)
     w.answer(v, .Beast(k), 0x8 | if b.damage > 0 { 0x10_0000 } else { 0 }, b.outcome == .Crit, .None, data)
+}
+
+/// How much room a player takes up.
+priv const GIRTH: f32 = 0.389
+
+/// Steps out of a player it fights when it stands inside them, or else aside when others who fight
+/// them stand where it does.
+pub fn World.make_room(mut w: World, k: u64, foe: u64, me: engine.Vec3, it: engine.Vec3, data: content.Content) {
+    let mine = w.creatures[k].radius * w.creatures[k].size
+    let far = std.f32.hypot(me.x - it.x, me.y - it.y)
+    if w.now_ms >= w.creatures[k].room_ms {
+        w.creatures[k].room_ms = w.now_ms + 2000 + w.rng.next() % 4000
+        if far <= mine + GIRTH {
+            let a = if far > 0.0 { facing(it.x, it.y, me.x, me.y) } else { (w.rng.next() % 6283).to_f32() / 1000.0 }
+            w.step_to(k, foe, me, it, a, melee_of(w.creatures[k].reach * w.creatures[k].size, 1.5) / 2.0, true, data)
+            return
+        }
+    }
+    if w.now_ms < w.creatures[k].ring_ms || far <= 0.0 { return }
+    w.creatures[k].ring_ms = w.now_ms + 3000 + w.rng.next() % 3000
+    // The one they fight back at stays where it is.
+    if w.player(foe) is .Some(i) && w.players[i].attacking == w.creatures[k].guid { return }
+    let next: Option<(u64, f32)> = .None
+    let others = 0u64
+    for n32 in w.active {
+        let n = n32.to_u64()
+        let c = w.creatures[n]
+        if n == k || c.mode != .Fight || c.target != foe || c.path.is_some() || c.home.map != w.creatures[k].home.map { continue }
+        if ground.apart(c.at(), it) >= melee_of(c.reach * c.size, 1.5) { continue }
+        others += 1
+        let d = std.f32.hypot(c.x - me.x, c.y - me.y)
+        if next is .Some(x) { if d < x.1 { next = .Some((n, d)) } } else { next = .Some((n, d)) }
+    }
+    let .Some(x) = next else { return }
+    let c = w.creatures[x.0]
+    let need = std.f32.atan((mine + c.radius * c.size) / far)
+    let least = if data.halls.contains(ground.land(w.creatures[k].home.map)) { need - need * std.f32.tanh(others.to_f32() / 5.0) } else { need }
+    if std.f32.atan(x.1 / far) > least { return }
+    let turn = 0.1 + (w.rng.next() % 200).to_f32() / 1000.0 + need
+    w.step_to(k, foe, me, it, facing(it.x, it.y, c.x, c.y) + if w.rng.next() % 2 == 0 { turn } else { 0.0 - turn }, far, false, data)
+}
+
+/// Walks to a point near its foe, looking at them all the while.
+priv fn World.step_to(mut w: World, k: u64, foe: u64, me: engine.Vec3, it: engine.Vec3, angle: f32, far: f32, back: bool, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let x = it.x + far * std.f32.cos(angle)
+    let y = it.y + far * std.f32.sin(angle)
+    let to = engine.Vec3 { x: x, y: y, z: w.ground.floor(map, engine.Vec3 { x: x, y: y, z: it.z + 1.0 }) ?? it.z }
+    if std.f32.abs(to.z - it.z) > 3.0 || !w.ground.sees(map, eyes(it), eyes(to)) { return }
+    let pace = w.pace(k, false, data)
+    let _ = w.go(k, [me, to], pace, foe, back)
 }
 
 /// Whether a creature may be drawn into someone else's fight.
