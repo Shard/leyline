@@ -1,0 +1,366 @@
+/// Charters, which others sign so that a guild can be founded, and the tabard a guild wears.
+///
+/// Ported from AzerothCore's `PetitionsHandler.cpp`, `PetitionMgr.cpp`, `GuildHandler.cpp`, `Guild.cpp`
+/// and `NPCHandler.cpp` (GPL-2.0-or-later). One charter counts as gone once its owner no longer has
+/// the paper. A charter that was declined is told to its owner, which AzerothCore means to do and
+/// doesn't. Not ported: trial accounts, and reserved names. Charters for arena teams are shown, but
+/// not sold until `World.team_from_paper` founds a team.
+namespace game
+
+priv const CMSG_PAPER_LIST: u16 = 0x1BB
+priv const SMSG_PAPER_LIST: u16 = 0x1BC
+priv const CMSG_PAPER_BUY: u16 = 0x1BD
+priv const CMSG_PAPER_SHOW: u16 = 0x1BE
+priv const SMSG_PAPER_SHOW: u16 = 0x1BF
+priv const CMSG_PAPER_SIGN: u16 = 0x1C0
+priv const SMSG_PAPER_SIGNED: u16 = 0x1C1
+priv const MSG_PAPER_DECLINE: u16 = 0x1C2
+priv const CMSG_PAPER_OFFER: u16 = 0x1C3
+priv const CMSG_PAPER_TURN_IN: u16 = 0x1C4
+priv const SMSG_PAPER_TURNED_IN: u16 = 0x1C5
+priv const CMSG_PAPER_QUERY: u16 = 0x1C6
+priv const SMSG_PAPER_QUERY: u16 = 0x1C7
+priv const MSG_PAPER_RENAME: u16 = 0x2C1
+priv const MSG_TABARD_SAVE: u16 = 0x1F1
+priv const MSG_TABARD_OPEN: u16 = 0x1F2
+priv const SMSG_PAPER_TEAM_RESULT: u16 = 0x349
+
+priv const NPC_PAPERS: u32 = 0x4_0000
+priv const NPC_TABARDS: u32 = 0x8_0000
+priv const PAPER_LOOK: u32 = 16161
+/// A guild's kind of charter; for a team the kind is how many play in it.
+priv const GUILD_PAPER: u32 = 9
+/// The kind, the item, and what it costs.
+priv const PAPERS: [(u32, u32, u32); 4] = [(9, 5863, 1000), (2, 23560, 800_000), (3, 23561, 1_200_000), (5, 23562, 2_000_000)]
+priv const EMBLEM_COSTS: u32 = 100_000
+priv const TEAM_LEVEL: u32 = 80
+
+priv const SIGNED_NOW: u32 = 0
+priv const SIGNED_BEFORE: u32 = 1
+priv const FOUNDED: u32 = 0
+priv const HAS_ONE: u32 = 2
+priv const MORE_NAMES: u32 = 4
+
+priv const EMBLEM_SAVED: u32 = 0
+priv const EMBLEM_NO_GUILD: u32 = 2
+priv const EMBLEM_NOT_LEADER: u32 = 3
+priv const EMBLEM_NO_MONEY: u32 = 4
+priv const EMBLEM_NO_VENDOR: u32 = 5
+
+/// What an arena team's window says.
+priv const PAPER_TEAM_MISHAP: u32 = 1
+priv const PAPER_TEAM_HAS_ONE: u32 = 2
+priv const PAPER_TEAM_THEY_HAVE: u32 = 3
+priv const PAPER_TEAM_BAD_NAME: u32 = 6
+priv const PAPER_TEAM_TAKEN: u32 = 7
+priv const PAPER_TEAM_OTHER_SIDE: u32 = 0xC
+priv const PAPER_TEAM_TOO_LOW: u32 = 0x15
+
+/// Who signed, and from which account: each may sign once.
+@derive(std.Json)
+pub struct Signer { pub id: u32, pub account: str }
+
+/// A charter that is going round. `item` is the paper, which its owner carries.
+@derive(std.Json)
+pub struct Charter {
+    pub id: u32
+    pub item: u32
+    pub owner: u32
+    pub kind: u32
+    pub name: str
+    pub signers: Vec<Signer> = []
+}
+
+/// What guilds have besides themselves: charters on their way, and banks.
+pub struct Guildhall {
+    pub charters: Vec<Charter> = []
+    pub next_charter: u32 = 0
+    /// How many must sign for a guild.
+    pub signatures: u32 = 9
+    pub vaults: Vec<Vault> = []
+    /// Members whose client has the bank's window filled, and is told what changes in it.
+    pub onlookers: Vec<u32> = []
+    /// The day the bank's limits are counted for, and when it is looked at again.
+    pub day: u64 = 0
+    pub day_ms: u64 = 0
+}
+
+pub fn World.restore_charters(mut w: World, move all: Vec<Charter>) {
+    for c in move all { w.guildhall.next_charter = std.num.max(w.guildhall.next_charter, c.id); w.guildhall.charters.push(c) }
+    // One whose paper was thrown away goes now.
+    let good = [c.id for c in w.guildhall.charters if w.paper_there(c)]
+    w.guildhall.charters.retain { c => good.contains(c.id) }
+}
+
+// ---- Where arena teams come in: these three are all that a charter needs of them.
+
+/// Whether teams can be founded here at all. Until then no charter for one is sold.
+priv const PAPER_TEAMS: bool = false
+/// Why a team can't be called so, or zero.
+priv fn World.team_name_barred(_w: World, name: str) -> u32 { if is_charter_name(name) { 0 } else { PAPER_TEAM_BAD_NAME } }
+/// Whether a character is in a team of that size, in the world or not.
+priv fn World.in_team_of(_w: World, _id: u32, _size: u32) -> bool { false }
+/// Founds a team of `size` for the player `i`, who leads it, with those who signed; `banner` is as the
+/// client chose it: ground, sign and its color, border and its color. False when it can't be.
+priv fn World.team_from_paper(mut _w: World, _i: u64, _size: u32, _name: str, _banner: [u32; 5], _signers: Vec<u32>, _data: content.Content) -> bool { false }
+
+// ---- Papers
+
+/// Whether the owner still has the paper.
+priv fn World.paper_there(w: World, c: Charter) -> bool {
+    if w.player(c.owner.to_u64()) is .Some(k) { return w.players[k].c.items.any { h => h.id == c.item } }
+    if w.characters.get_view(c.owner) is .Some(x) { x.items.any { h => h.id == c.item } } else { false }
+}
+/// The charter on a paper, by the thing's id.
+priv fn World.paper(w: World, guid: u64) -> Option<u64> {
+    let .Some(n) = w.guildhall.charters.find_index({ c => ITEM_ID | c.item.to_u64() == guid }) else { return .None }
+    if w.paper_there(w.guildhall.charters[n]) { .Some(n) } else { .None }
+}
+/// Someone is in a guild now: neither their names under other charters for one count, nor their own charter.
+pub fn World.drop_papers(mut w: World, id: u32) {
+    w.guildhall.charters.retain { c => c.kind != GUILD_PAPER || c.owner != id }
+    for c in mut w.guildhall.charters { if c.kind == GUILD_PAPER { c.signers.retain { s => s.id != id } } }
+}
+/// A character is deleted.
+pub fn World.forget_signer(mut w: World, id: u32) {
+    w.guildhall.charters.retain { c => c.owner != id }
+    for c in mut w.guildhall.charters { c.signers.retain { s => s.id != id } }
+}
+
+priv fn World.paper_team_result(mut w: World, i: u64, what: u32, team: str, name: str, why: u32) {
+    let p = wire.Packet.new(SMSG_PAPER_TEAM_RESULT)
+    p.u32(what); p.text(team); p.text(name); p.u32(why)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// What someone who deals in charters has: the one for guilds, or those for teams.
+pub fn World.show_papers(mut w: World, i: u64, npc: u64, data: content.Content) {
+    let .Some(g) = w.giver(i, npc, NPC_PAPERS, data) else { return }
+    let guilds = g.flags & NPC_TABARDS != 0
+    let p = wire.Packet.new(SMSG_PAPER_LIST)
+    p.u64(npc); p.u8(if guilds { 1 } else { 3 })
+    let n = 0u32
+    for x in PAPERS {
+        if x.0 == GUILD_PAPER != guilds { continue }
+        n += 1
+        p.u32(n); p.u32(x.1); p.u32(PAPER_LOOK); p.u32(x.2); p.u32(if guilds { 0 } else { x.0 }); p.u32(if guilds { w.guildhall.signatures } else { x.0 })
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.buy_paper(mut w: World, i: u64, npc: u64, name: str, index: u32, data: content.Content) {
+    let .Some(g) = w.giver(i, npc, NPC_PAPERS, data) else { return }
+    let me = w.players[i].c.id
+    let guilds = g.flags & NPC_TABARDS != 0
+    let mine = w.players[i].c.name.clone()
+    if guilds && w.players[i].fields[P_GUILD] != 0 || !guilds && (index < 1 || index > 3) { return }
+    let x = PAPERS[if guilds { 0 } else { index.to_u64() }]
+    if guilds {
+        let why = w.guild_name_barred(name)
+        if why != 0 { w.guild_result(i, DID_CREATE, name, why); return }
+    } else {
+        if !PAPER_TEAMS { w.paper_team_result(i, 0, name, "", PAPER_TEAM_MISHAP); w.tell(w.players[i].sid, "Arena teams aren't founded here yet."); return }
+        let why = if w.players[i].c.level < TEAM_LEVEL { PAPER_TEAM_TOO_LOW } else if w.in_team_of(me, x.0) { PAPER_TEAM_HAS_ONE } else { w.team_name_barred(name) }
+        if why != 0 { w.paper_team_result(i, 0, name, mine, why); return }
+    }
+    let sid = w.players[i].sid
+    if w.players[i].c.money < x.2 { w.send(sid, buy_failed(npc, x.1, BUY_NO_MONEY)); return }
+    let had = w.next_item
+    if !w.give_item(i, x.1, 1, .Bought, data) { return }
+    let _ = w.pay(i, x.2)
+    let .Some(n) = w.players[i].c.items.find_index({ h => h.entry == x.1 && h.id > had }) else { return }
+    // Another one of the kind that the same player had is only paper now.
+    w.guildhall.charters.retain { c => c.owner != me || c.kind != x.0 }
+    w.guildhall.next_charter += 1
+    let item = w.players[i].c.items[n].id
+    w.guildhall.charters.push(Charter { id: w.guildhall.next_charter, item: item, owner: me, kind: x.0, name: name.clone() })
+    // The client reads the charter's number where an enchantment would be.
+    w.players[i].c.items[n].works = [Work { at: WORK_LASTING, id: w.guildhall.next_charter }]
+    w.unsaved = true
+    w.show_things(i, data)
+}
+
+/// The names under a charter, for its owner to see or for someone to add theirs.
+priv fn World.paper_shown(w: World, n: u64) -> wire.Packet {
+    let c = w.guildhall.charters[n]
+    let p = wire.Packet.new(SMSG_PAPER_SHOW)
+    p.u64(ITEM_ID | c.item.to_u64()); p.u64(c.owner.to_u64()); p.u32(c.id); p.u8(c.signers.len().to_u8())
+    for s in c.signers { p.u64(s.id.to_u64()); p.u32(0) }
+    p
+}
+priv fn World.paper_answer(w: World, n: u64) -> wire.Packet {
+    let c = w.guildhall.charters[n]
+    let need = if c.kind == GUILD_PAPER { w.guildhall.signatures } else { c.kind - 1 }
+    let p = wire.Packet.new(SMSG_PAPER_QUERY)
+    p.u32(c.id); p.u64(c.owner.to_u64()); p.text(c.name); p.text("")
+    p.u32(need); p.u32(need); p.u32(if c.kind == GUILD_PAPER { 0 } else { c.kind })
+    // Limits a charter could have and doesn't: a time, a guild, classes, races, sexes, levels. Then ten
+    // empty choices, as AzerothCore sends. It says there are none of them; WrathPlus reads as many as it
+    // is told and refuses a message with more in it, so here the number is the true one.
+    p.zeros(16); p.u16(0); p.zeros(8); p.u32(10); p.zeros(10); p.u32(0)
+    p.u32(if c.kind == GUILD_PAPER { 0 } else { 1 })
+    p
+}
+
+/// Whether the player `k` could sign now. Says why not, to `i`.
+priv fn World.may_sign(mut w: World, i: u64, k: u64, n: u64, data: content.Content) -> bool {
+    let c = w.guildhall.charters[n].clone()
+    let name = w.players[k].c.name.clone()
+    let side = if w.sheet(c.owner) is .Some(o) && data.races.lookup(o.race) is .Some(r) { r.team } else { 0u32 }
+    let same = side == team_of(w.players[k], data)
+    if c.kind == GUILD_PAPER {
+        if !same { w.guild_result(i, DID_CREATE, "", NOT_ALLIED); return false }
+        let why = if w.players[k].fields[P_GUILD] != 0 { THEY_ARE_IN } else if w.players[k].summons != 0 { THEY_ARE_INVITED } else { 0u32 }
+        if why != 0 { w.guild_result(i, DID_INVITE, name, why) }
+        return why == 0
+    }
+    let why = if !same { PAPER_TEAM_OTHER_SIDE } else if w.players[k].c.level < TEAM_LEVEL { PAPER_TEAM_TOO_LOW } else if w.in_team_of(w.players[k].c.id, c.kind) { PAPER_TEAM_THEY_HAVE } else { 0u32 }
+    if why != 0 { w.paper_team_result(i, if why == PAPER_TEAM_TOO_LOW { 0 } else { 1 }, "", name, why) }
+    why == 0
+}
+
+priv fn World.sign_paper(mut w: World, i: u64, guid: u64, data: content.Content) {
+    let .Some(n) = w.paper(guid) else { return }
+    let me = w.players[i].c.id
+    if w.guildhall.charters[n].owner == me || !w.may_sign(i, i, n, data) { return }
+    let account = w.players[i].c.account.clone()
+    let twice = w.guildhall.charters[n].signers.any { s => s.account == account }
+    if !twice {
+        if w.guildhall.charters[n].signers.len().to_u32() >= w.guildhall.charters[n].kind { return }
+        w.guildhall.charters[n].signers.push(Signer { id: me, account: account })
+        w.unsaved = true
+    }
+    let p = wire.Packet.new(SMSG_PAPER_SIGNED)
+    p.u64(guid); p.u64(w.players[i].guid); p.u32(if twice { SIGNED_BEFORE } else { SIGNED_NOW })
+    let to: Vec<u64> = [w.players[i].sid]
+    if w.player(w.guildhall.charters[n].owner.to_u64()) is .Some(k) { to.push(w.players[k].sid) }
+    for s in to { w.send(s, p.clone()) }
+}
+
+priv fn World.offer_paper(mut w: World, i: u64, guid: u64, whom: u64, data: content.Content) {
+    let .Some(n) = w.paper(guid) else { return }
+    let .Some(k) = w.player(whom) else { return }
+    if k == i || w.guildhall.charters[n].owner != w.players[i].c.id || w.players[k].c.shuns(w.players[i].guid) { return }
+    if !w.may_sign(i, k, n, data) { return }
+    let p = w.paper_shown(n)
+    let sid = w.players[k].sid
+    w.send(sid, p)
+}
+
+priv fn World.rename_paper(mut w: World, i: u64, guid: u64, name: str) {
+    let .Some(n) = w.paper(guid) else { return }
+    if w.guildhall.charters[n].owner != w.players[i].c.id { return }
+    if w.guildhall.charters[n].kind == GUILD_PAPER {
+        let why = w.guild_name_barred(name)
+        if why != 0 { w.guild_result(i, DID_CREATE, name, why); return }
+    } else {
+        let why = w.team_name_barred(name)
+        if why != 0 { w.paper_team_result(i, 0, name, "", why); return }
+    }
+    w.guildhall.charters[n].name = name.clone()
+    w.unsaved = true
+    let p = wire.Packet.new(MSG_PAPER_RENAME)
+    p.u64(guid); p.text(name)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn turned_in(why: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_PAPER_TURNED_IN); p.u32(why); p }
+
+/// Hands in a charter. Those who signed are in from the start, whether they are about or not.
+priv fn World.turn_in_paper(mut w: World, i: u64, guid: u64, banner: [u32; 5], data: content.Content) {
+    let .Some(n) = w.paper(guid) else { return }
+    let c = w.guildhall.charters[n].clone()
+    let me = w.players[i].c.id
+    if c.owner != me { return }
+    let sid = w.players[i].sid
+    if c.kind == GUILD_PAPER {
+        if w.players[i].fields[P_GUILD] != 0 { w.send(sid, turned_in(HAS_ONE)); return }
+        let why = w.guild_name_barred(c.name)
+        if why != 0 { w.guild_result(i, DID_CREATE, c.name, why); return }
+    } else {
+        let why = if w.in_team_of(me, c.kind) { PAPER_TEAM_HAS_ONE } else { w.team_name_barred(c.name) }
+        if why != 0 { w.paper_team_result(i, 0, c.name, "", why); return }
+    }
+    let need = if c.kind == GUILD_PAPER { w.guildhall.signatures } else { c.kind - 1 }
+    if c.signers.len().to_u32() < need { w.send(sid, turned_in(MORE_NAMES)); return }
+    let who = [s.id for s in c.signers]
+    if c.kind == GUILD_PAPER {
+        if !w.found_guild(i, c.name) { return }
+        if w.guild_of(me) is .Some(g) { for id in who { w.take_in(g, id) } }
+    } else if !w.team_from_paper(i, c.kind, c.name, banner, who, data) { return }
+    w.guildhall.charters.retain { x => x.id != c.id }
+    w.players[i].c.items.retain { h => h.id != c.item }
+    w.unsaved = true
+    w.show_things(i, data)
+    w.send(sid, turned_in(FOUNDED))
+}
+
+// ---- The tabard
+
+pub fn World.show_tabards(mut w: World, i: u64, npc: u64, data: content.Content) {
+    if w.giver(i, npc, NPC_TABARDS, data).is_none() { return }
+    let p = wire.Packet.new(MSG_TABARD_OPEN)
+    p.u64(npc)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.save_emblem(mut w: World, i: u64, npc: u64, emblem: Vec<u32>, data: content.Content) {
+    let n = w.my_guild(i)
+    let why = if w.giver(i, npc, NPC_TABARDS, data).is_none() { EMBLEM_NO_VENDOR } else if n is .Some(g) { if w.guilds[g].leader() != w.players[i].c.id { EMBLEM_NOT_LEADER } else if !w.pay(i, EMBLEM_COSTS) { EMBLEM_NO_MONEY } else { EMBLEM_SAVED } } else { EMBLEM_NO_GUILD }
+    let p = wire.Packet.new(MSG_TABARD_SAVE)
+    p.u32(why)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    if why != EMBLEM_SAVED { return }
+    let .Some(g) = n else { return }
+    w.guilds[g].emblem = emblem.clone()
+    w.unsaved = true
+    // A client asks about a guild once and keeps the answer, so all who may have it get the new one.
+    let card = w.guilds[g].card()
+    let to = [q.sid for q in w.players]
+    for s in to { w.send(s, card.clone()) }
+}
+
+/// Messages about charters and tabards. False when it is about something else.
+pub fn World.handle_papers(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let sid = w.players[i].sid
+    match op {
+        CMSG_PAPER_LIST => w.show_papers(i, r.u64()?, data)
+        CMSG_PAPER_BUY => {
+            let npc = r.u64()?
+            let _ = r.u32()?; let _ = r.u64()?
+            let name = r.text()?
+            // Everything a charter could ask of its signers, which the client leaves empty.
+            let _ = r.text()?
+            let _ = r.bytes(42)?
+            for _k in 0..10 { let _ = r.text()? }
+            w.buy_paper(i, npc, name, r.u32()?, data)
+        }
+        CMSG_PAPER_SHOW => { let g = r.u64()?; if w.paper(g) is .Some(n) && !(w.guildhall.charters[n].kind == GUILD_PAPER && w.players[i].fields[P_GUILD] != 0) { w.send(sid, w.paper_shown(n)) } }
+        CMSG_PAPER_QUERY => { let _ = r.u32()?; if w.paper(r.u64()?) is .Some(n) { w.send(sid, w.paper_answer(n)) } }
+        CMSG_PAPER_SIGN => w.sign_paper(i, r.u64()?, data)
+        MSG_PAPER_DECLINE => if w.paper(r.u64()?) is .Some(n) && w.player(w.guildhall.charters[n].owner.to_u64()) is .Some(k) && k != i {
+            let p = wire.Packet.new(MSG_PAPER_DECLINE)
+            p.u64(w.players[i].guid)
+            let to = w.players[k].sid
+            w.send(to, p)
+        }
+        CMSG_PAPER_OFFER => { let _ = r.u32()?; let g = r.u64()?; w.offer_paper(i, g, r.u64()?, data) }
+        CMSG_PAPER_TURN_IN => {
+            let g = r.u64()?
+            // Only a team's has a banner with it.
+            let banner = [0u32; 5]
+            if r.left() >= 20 { for k in 0..5u64 { banner[k] = r.u32()? } }
+            w.turn_in_paper(i, g, banner, data)
+        }
+        MSG_PAPER_RENAME => { let g = r.u64()?; w.rename_paper(i, g, r.text()?) }
+        MSG_TABARD_OPEN => w.show_tabards(i, r.u64()?, data)
+        MSG_TABARD_SAVE => { let npc = r.u64()?; let v = [r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?]; w.save_emblem(i, npc, [x & 255 for x in v], data) }
+        _ => return false
+    }
+    true
+}

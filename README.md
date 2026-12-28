@@ -2,7 +2,7 @@
 
 A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory. It aims to stand in for AzerothCore one proven piece at a time: for evals and training, for WrathPlus and mods, and later for servers that link together.
 
-You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
+You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds with a charter and share a bank, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
 
 ## Playing
 
@@ -22,7 +22,7 @@ tools/play                     # in another terminal: opens the game
 tools/play agent claude 17990  # an account without a window, for an agent to play through that port
 ```
 
-The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, and `LEYLINE_SEASONS=0` turns holidays off. The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
+The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
 ## Mods
 
@@ -47,7 +47,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 
 ## What it can't do yet
 
-Talents and most class spells above level 20, pets and totems, mounts, achievements, honor, battlegrounds and arenas, vehicles, the dungeon finder, guild banks and charters, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
+Talents and most class spells above level 20, pets and totems, mounts, achievements, honor, battlegrounds and arenas, vehicles, the dungeon finder, charters for arena teams, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
 
 ## Working on it
 
