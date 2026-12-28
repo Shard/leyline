@@ -1,0 +1,454 @@
+/// Small things a client asks for: a roll of the dice, a look at someone else's gear, gifts wrapped,
+/// what was just bought given back, a summons answered, a way back to life of one's own, and word
+/// that an order to move otherwise was heard.
+///
+/// Ported from AzerothCore's `MiscHandler.cpp`, `MovementHandler.cpp`, `ItemHandler.cpp`,
+/// `SpellHandler.cpp`, `QuestHandler.cpp`, `TicketHandler.cpp` and `Player.cpp` (GPL-2.0-or-later).
+/// Not ported: tickets and reports, which nobody here would read, sight from afar, declined names
+/// and voices.
+namespace game
+
+priv const CMSG_MOUNTSPECIAL_ANIM: u16 = 0x171
+priv const SMSG_MOUNTSPECIAL_ANIM: u16 = 0x172
+priv const MSG_RANDOM_ROLL: u16 = 0x1FB
+priv const CMSG_INSPECT: u16 = 0x114
+priv const SMSG_INSPECT_TALENT: u16 = 0x3F4
+priv const CMSG_GMTICKET_CREATE: u16 = 0x205
+priv const SMSG_GMTICKET_CREATE: u16 = 0x206
+priv const CMSG_GMTICKET_UPDATETEXT: u16 = 0x207
+priv const SMSG_GMTICKET_UPDATETEXT: u16 = 0x208
+priv const CMSG_GMTICKET_DELETETICKET: u16 = 0x217
+priv const SMSG_GMTICKET_DELETETICKET: u16 = 0x218
+priv const CMSG_GMTICKET_SYSTEMSTATUS: u16 = 0x21A
+priv const SMSG_GMTICKET_SYSTEMSTATUS: u16 = 0x21B
+priv const CMSG_COMPLAIN: u16 = 0x3C7
+priv const SMSG_COMPLAIN_RESULT: u16 = 0x3C8
+priv const CMSG_QUERY_QUESTS_COMPLETED: u16 = 0x500
+priv const SMSG_QUESTS_COMPLETED: u16 = 0x501
+priv const CMSG_QUEST_CONFIRM_ACCEPT: u16 = 0x19B
+priv const SMSG_QUEST_CONFIRM_ACCEPT: u16 = 0x19C
+priv const SMSG_ITEM_NAME_QUERY_RESPONSE: u16 = 0x2C5
+priv const CMSG_WRAP_ITEM: u16 = 0x1D3
+priv const CMSG_ITEM_REFUND_INFO: u16 = 0x4B3
+priv const SMSG_ITEM_REFUND_INFO: u16 = 0x4B2
+priv const CMSG_ITEM_REFUND: u16 = 0x4B4
+priv const SMSG_ITEM_REFUND_RESULT: u16 = 0x4B5
+priv const CMSG_AUTOEQUIP_ITEM_SLOT: u16 = 0x10F
+priv const CMSG_SELF_RES: u16 = 0x2B3
+priv const CMSG_CORPSE_MAP_POSITION: u16 = 0x4B6
+priv const SMSG_CORPSE_MAP_POSITION: u16 = 0x4B7
+priv const SMSG_SUMMON_REQUEST: u16 = 0x2AB
+priv const CMSG_SUMMON_RESPONSE: u16 = 0x2AC
+priv const CMSG_MOVE_KNOCK_BACK_ACK: u16 = 0x0F0
+priv const MSG_MOVE_KNOCK_BACK: u16 = 0x0F1
+priv const CMSG_MOVE_HOVER_ACK: u16 = 0x0F6
+priv const CMSG_MOVE_FEATHER_FALL_ACK: u16 = 0x2CF
+priv const CMSG_MOVE_WATER_WALK_ACK: u16 = 0x2D0
+priv const CMSG_MOVE_SET_CAN_FLY_ACK: u16 = 0x345
+priv const CMSG_MOVE_TIME_SKIPPED: u16 = 0x2CE
+priv const MSG_MOVE_TIME_SKIPPED: u16 = 0x319
+
+priv const SELF_RES_FIELD: u64 = 1199
+priv const I_GIVER: u64 = 12
+priv const I_BOUGHT_AT: u64 = 62
+/// How near one must be to look someone over.
+priv const LOOK_REACH: f32 = 28.0
+/// Highest roll of the dice.
+priv const DICE: u32 = 1_000_000
+/// An item's own flags: it wraps others; it can be given back for what it cost.
+priv const WRAPS: u32 = 0x200
+priv const GOES_BACK: u32 = 0x1000
+/// How long that may be, in seconds played, and how long a summons stands.
+priv const GOES_BACK_S: u32 = 7200
+priv const SUMMONS_MS: u64 = 120_000
+/// A quest that is offered to the whole party when one of it accepts.
+priv const FOR_THE_PARTY: u32 = 0x2
+
+priv const WALKS_WATER: u32 = 0x1000_0000
+priv const FEATHERS: u32 = 0x2000_0000
+priv const HOVERS_UP: u32 = 0x4000_0000
+
+/// What was paid in more than money for something, by whom, and after how many seconds played.
+@derive(Copy, std.Json)
+pub struct Paid { pub by: u32, pub at_s: u32, pub money: u32, pub cost: u32 }
+
+pub fn World.handle_odds(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if w.handle_habits(i, op, mut r, data)? || w.handle_acks(i, op, mut r)? { return true }
+    let sid = w.players[i].sid
+    let guid = w.players[i].guid
+    match op {
+        MSG_RANDOM_ROLL => {
+            let least = r.u32()?
+            let most = r.u32()?
+            if least > most || most > DICE { return true }
+            let p = wire.Packet.new(MSG_RANDOM_ROLL)
+            p.u32(least); p.u32(most); p.u32(least + (w.rng.next() % (most - least + 1).to_u64()).to_u32()); p.u64(guid)
+            if !w.to_party(i, p, true) { w.send(sid, p) }
+        }
+        // The client only ever asks for none and a wave.
+        CMSG_EMOTE => {
+            let e = r.u32()?
+            if e != 0 && e != 3 || !w.players[i].is_alive() { return true }
+            let p = wire.Packet.new(SMSG_EMOTE)
+            p.u32(e); p.u64(guid)
+            w.around(guid, p, true)
+        }
+        CMSG_MOUNTSPECIAL_ANIM => { let p = wire.Packet.new(SMSG_MOUNTSPECIAL_ANIM); p.u64(guid); w.around(guid, p, false) }
+        CMSG_INSPECT => w.inspect(i, r.u64()?, data)
+        CMSG_GMTICKET_SYSTEMSTATUS => { let p = wire.Packet.new(SMSG_GMTICKET_SYSTEMSTATUS); p.u32(0); w.send(sid, p) }
+        CMSG_GMTICKET_CREATE => { let p = wire.Packet.new(SMSG_GMTICKET_CREATE); p.u32(3); w.send(sid, p); w.tell(sid, "There are no game masters here to read a ticket.") }
+        CMSG_GMTICKET_UPDATETEXT => { let p = wire.Packet.new(SMSG_GMTICKET_UPDATETEXT); p.u32(5); w.send(sid, p) }
+        CMSG_GMTICKET_DELETETICKET => { let p = wire.Packet.new(SMSG_GMTICKET_DELETETICKET); p.u32(9); w.send(sid, p) }
+        CMSG_COMPLAIN => { let p = wire.Packet.new(SMSG_COMPLAIN_RESULT); p.u8(0); w.send(sid, p) }
+        CMSG_QUERY_QUESTS_COMPLETED => {
+            let done = w.players[i].c.quests.done
+            let p = wire.Packet.new(SMSG_QUESTS_COMPLETED)
+            p.u32(done.len().to_u32())
+            for q in done { p.u32(q) }
+            w.send(sid, p)
+        }
+        CMSG_QUEST_CONFIRM_ACCEPT => w.join_quest(i, r.u32()?, data)
+        CMSG_ITEM_NAME_QUERY => {
+            let id = r.u32()?
+            let .Some(it) = data.items.lookup(id) else { return true }
+            let p = wire.Packet.new(SMSG_ITEM_NAME_QUERY_RESPONSE)
+            p.u32(id); let row = data.item_row(it); p.text(row.text(col(row, "name"))); p.u32(it.slot.to_u32())
+            w.send(sid, p)
+        }
+        CMSG_WRAP_ITEM => { let a = r.u8()?; let gift = place(a, r.u8()?); let b = r.u8()?; w.wrap(i, gift, place(b, r.u8()?), data) }
+        CMSG_ITEM_REFUND_INFO => w.tell_refund(i, r.u64()?, data)
+        CMSG_ITEM_REFUND => w.give_back(i, r.u64()?, data)
+        CMSG_AUTOEQUIP_ITEM_SLOT => {
+            let item = r.u64()?
+            let to = r.u8()?.to_u32()
+            if to < 19 && w.players[i].c.find_held(item) is .Some(n) { let from = w.players[i].c.items[n].slot; w.swap(i, from, to, data) }
+        }
+        CMSG_SELF_RES => {
+            let spell = w.players[i].fields[SELF_RES_FIELD]
+            if spell == 0 { return true }
+            let _ = w.begin_cast(.One(i), Cast.of(spell, 0, Targets.none()), data)
+            w.players[i].forget_return()
+        }
+        CMSG_CORPSE_MAP_POSITION => { let p = wire.Packet.new(SMSG_CORPSE_MAP_POSITION); p.zeros(16); w.send(sid, p) }
+        CMSG_SUMMON_RESPONSE => { let by = r.u64()?; w.answer_summons(i, by, r.u8()? != 0, data) }
+        // Nothing to do about these: films, the way flights are drawn, watching from afar, reports,
+        // the warden, voices, and names declined.
+        0x0FB | 0x04A | 0x389 | 0x27A | 0x32A | 0x4F0 | 0x502 | 0x1CA | 0x2E7 | 0x3AF | 0x3D3 | 0x3D6 | 0x419 => ()
+        _ => return false
+    }
+    true
+}
+
+// ---- Orders heard
+
+/// What moving flags a client may have now, by what is on it.
+priv fn Player.may_move(p: Player) -> u32 {
+    let a = p.magic.auras
+    let m: u32 = if a.has(104) || p.c.ghost { WALKS_WATER } else { 0 }
+    if a.has(105) { m |= FEATHERS }
+    if a.has(106) { m |= HOVERS_UP }
+    if p.wings > 0.0 { m |= CAN_FLY | FLYING }
+    m
+}
+
+/// A client says it has done as told. Others hear of it when it changes how one moves.
+priv fn World.handle_acks(mut w: World, i: u64, op: u16, mut r: wire.Reader) -> bool fails { wire.Short } {
+    let what: (u32, u16) = match op {
+        CMSG_MOVE_HOVER_ACK => (HOVERS_UP, 0x0F7u16)
+        CMSG_MOVE_FEATHER_FALL_ACK => (FEATHERS, 0x2B0u16)
+        CMSG_MOVE_WATER_WALK_ACK => (WALKS_WATER, 0x2B1u16)
+        CMSG_MOVE_SET_CAN_FLY_ACK => (CAN_FLY | FLYING, 0x3ADu16)
+        CMSG_MOVE_KNOCK_BACK_ACK => (0u32, MSG_MOVE_KNOCK_BACK)
+        CMSG_MOVE_TIME_SKIPPED => (0u32, MSG_MOVE_TIME_SKIPPED)
+        // Speeds: back, swimming, walking, swimming back, turning, flying, flying back and pitching;
+        // then weight, height, and who moves what.
+        0x0E5 | 0x0E7 | 0x2DB | 0x2DD | 0x2DF | 0x382 | 0x384 | 0x45D | 0x4CF | 0x4D1 | 0x517 | 0x26A | 0x2D1 | 0x340 => return true
+        _ => return false
+    }
+    let guid = r.packed()?
+    if guid != w.players[i].guid { return true }
+    let p = wire.Packet.new(what.1)
+    p.packed(guid)
+    let number = r.u32()?
+    if op == CMSG_MOVE_TIME_SKIPPED {
+        p.u32(number)
+        w.players[i].move_.time = w.players[i].move_.time.wrapping_add(number)
+        w.around(guid, p, false)
+        return true
+    }
+    let may = w.players[i].may_move()
+    let m = Movement.read_with(mut r, may)?
+    if !m.is_sane() || w.players[i].away { return true }
+    if op == CMSG_MOVE_KNOCK_BACK_ACK {
+        if m.flags & ON_TRANSPORT == 0 { m.time = (w.now_ms & 0xFFFF_FFFF).to_u32(); w.players[i].move_ = m }
+        m.write(mut p.body)
+        // The angle comes the other way round here.
+        p.f32(m.jump[1]); p.f32(m.jump[2]); p.f32(m.jump[3]); p.f32(m.jump[0])
+    } else {
+        let on = r.u32()? != 0
+        w.players[i].grants = w.players[i].grants & ~what.0 | if on { what.0 & may } else { 0 }
+        m.flags = m.flags & ~what.0 | w.players[i].grants & what.0 & ~FLYING
+        m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+        m.write(mut p.body)
+    }
+    w.around(guid, p, false)
+    true
+}
+
+/// Lets a player fly, or no longer, as what is on it says; and how fast.
+pub fn World.show_wings(mut w: World, i: u64) {
+    let a = w.players[i].magic.auras
+    let faster = if a.has(78) { a.most(207) + a.total(209) } else { a.total(208) }
+    let now: f32 = if a.has(201) || a.has(207) { std.num.max(1.0 + faster.to_f32() / 100.0, 0.1) } else { 0.0 }
+    let was = w.players[i].wings
+    if std.f32.abs(now - was) < 0.001 { return }
+    w.players[i].wings = now
+    if (now > 0.0) != (was > 0.0) { w.order(i, if now > 0.0 { 0x343 } else { 0x344 }) }
+    let speed = SPEEDS[5] * if now > 0.0 { now } else { 1.0 }
+    let guid = w.players[i].guid
+    let p = wire.Packet.new(0x381)
+    p.packed(guid); p.u32(w.players[i].orders); p.f32(speed)
+    w.players[i].orders += 1
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    let q = wire.Packet.new(0x37E)
+    q.packed(guid)
+    w.players[i].move_.write(mut q.body)
+    q.f32(speed)
+    w.around(guid, q, false)
+}
+
+// ---- Looking someone over
+
+pub fn World.may_inspect(w: World, i: u64, guid: u64, data: content.Content) -> Option<u64> {
+    let .Some(k) = w.player(guid) else { return .None }
+    if w.players[k].c.map != w.players[i].c.map || ground.apart(w.players[k].at(), w.players[i].at()) > LOOK_REACH { return .None }
+    .Some(k)
+}
+
+priv fn World.inspect(mut w: World, i: u64, guid: u64, data: content.Content) {
+    let .Some(k) = w.may_inspect(i, guid, data) else { return }
+    let p = wire.Packet.new(SMSG_INSPECT_TALENT)
+    p.packed(guid)
+    // Points left, one set of talents, that one in use; no talents in it, and six places for glyphs.
+    p.u32(w.players[k].fields[P_CHARACTER_POINTS1]); p.u8(1); p.u8(0); p.u8(0); p.u8(6); p.zeros(12)
+    let c = w.players[k].c
+    let worn: u32 = 0
+    for h in c.items { if h.slot < 19 { worn |= 1u32 << h.slot } }
+    p.u32(worn)
+    for slot in 0..19u32 {
+        let .Some(n) = c.item_at(slot) else { continue }
+        let h = c.items[n].clone()
+        let f: Vec<u32> = Vec.filled(I_END, 0)
+        h.show_works(mut f, data)
+        let mask: u16 = 0
+        for x in 0..12u64 { if f[I_WORKS + x * 3] != 0 { mask |= 1u16 << x.to_u16() } }
+        p.u32(h.entry); p.u16(mask)
+        for x in 0..12u64 { if f[I_WORKS + x * 3] != 0 { p.u16((f[I_WORKS + x * 3] & 0xFFFF).to_u16()) } }
+        p.u16((unsigned(h.random) & 0xFFFF).to_u16()); p.packed(h.maker.to_u64()); p.u32(h.seed)
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- Quests taken together
+
+/// Asks everyone in the party near by whether they come along, for quests that say so.
+pub fn World.offer_quest(mut w: World, i: u64, quest: u32, data: content.Content) {
+    let .Some(q) = data.quests.all.get_view(quest) else { return }
+    if q.flags & FOR_THE_PARTY == 0 { return }
+    let me = w.players[i].guid
+    let at = w.players[i].at()
+    let map = w.players[i].c.map
+    for k in w.sharers(i, map, at) {
+        if k == i { continue }
+        let s = w.seeker(k, data)
+        if refusal(q, w.players[k].c.quests, s, data.quests).is_some() { continue }
+        w.players[k].shared = (me, quest)
+        let sid = w.players[k].sid
+        w.send(sid, wire.Packet.new(SMSG_GOSSIP_COMPLETE))
+        let p = wire.Packet.new(SMSG_QUEST_CONFIRM_ACCEPT)
+        p.u32(quest); p.text(q.title); p.u64(me)
+        w.send(sid, p)
+    }
+}
+
+priv fn World.join_quest(mut w: World, i: u64, quest: u32, data: content.Content) {
+    let .Some(q) = data.quests.all.get_view(quest) else { return }
+    let by = w.players[i].shared
+    if q.flags & FOR_THE_PARTY == 0 || by.1 != quest { return }
+    let .Some(k) = w.player(by.0) else { return }
+    let at = w.players[k].at()
+    let map = w.players[k].c.map
+    if !w.sharers(k, map, at).contains(i) { return }
+    // Nothing to sell comes out of it.
+    if q.start_item != 0 && data.items.lookup(q.start_item) is .Some(it) && it.sell > 0 { return }
+    w.players[i].shared = (0, 0)
+    let _ = w.accept(i, quest, data)
+}
+
+// ---- Gifts
+
+priv fn wrapped_as(paper: u32) -> u32 { match paper { 5042 => 5043, 5048 => 5044, 17303 => 17302, 17304 => 17305, 17307 => 17308, 21830 => 21831, _ => paper } }
+
+priv fn World.wrap(mut w: World, i: u64, gift: u32, at: u32, data: content.Content) {
+    let .Some(g) = w.players[i].c.item_at(gift) else { w.refuse(i, 23, 0, 0, 0); return }
+    let .Some(n) = w.players[i].c.item_at(at) else { w.refuse(i, 23, 0, 0, 0); return }
+    let paper = w.players[i].c.items[g].entry
+    let h = w.players[i].c.items[n].clone()
+    let .Some(p) = data.items.lookup(paper) else { return }
+    let .Some(it) = data.items.lookup(h.entry) else { return }
+    let as_ = wrapped_as(paper)
+    let why: u8 = if p.flags & WRAPS == 0 || w.players[i].c.items[g].wraps != 0 || !data.items.contains(as_) { 23 }
+        else if g == n || h.wraps != 0 { 45 }
+        else if is_worn(at) { 44 }
+        else if it.bag > 0 || is_bag_slot(at) { 48 }
+        else if h.bound { 46 }
+        else if it.stack > 1 { 43 }
+        else if it.unique > 0 || data.item_u32(it, "duration") > 0 { 47 }
+        else if !w.players[i].c.is_free(n) || is_banked(at) || is_banked(gift) { 23 }
+        else { 0 }
+    if why != 0 { w.refuse(i, why, ITEM_ID | h.id.to_u64(), 0, 0); return }
+    w.players[i].c.items[n].wraps = h.entry
+    w.players[i].c.items[n].entry = as_
+    w.players[i].c.items[n].giver = w.players[i].c.id
+    w.players[i].c.items[n].paid = .None
+    w.players[i].c.items[g].count -= 1
+    w.players[i].c.items.retain { x => x.count > 0 }
+    w.show_things(i, data)
+}
+
+/// Takes the paper off a gift. False when it isn't one.
+pub fn World.unwrap(mut w: World, i: u64, n: u64, data: content.Content) -> bool {
+    let inside = w.players[i].c.items[n].wraps
+    if inside == 0 { return false }
+    w.players[i].c.items[n].entry = inside
+    w.players[i].c.items[n].wraps = 0
+    w.players[i].c.items[n].giver = 0
+    w.show_things(i, data)
+    true
+}
+
+/// Fills in the fields of an item that say it is a gift, or can be given back.
+pub fn Held.show_odds(h: Held, mut f: Vec<u32>, me: u32, played_s: u32) {
+    if h.wraps != 0 { f[I_FLAGS] = 0x8; f[I_GIVER] = h.giver }
+    if h.may_return(me, played_s) && h.paid is .Some(x) { f[I_FLAGS] |= GOES_BACK; f[I_BOUGHT_AT] = x.at_s }
+}
+
+// ---- Given back
+
+pub fn Player.played_s(p: Player, now_ms: u64) -> u32 { p.c.played_s + ((now_ms - p.entered_ms) / 1000).to_u32() }
+priv fn Held.may_return(h: Held, me: u32, played_s: u32) -> bool { if h.paid is .Some(x) { x.by == me && played_s - std.num.min(x.at_s, played_s) <= GOES_BACK_S } else { false } }
+
+/// Notes what new things cost, when they can be given back. `had` is the last item there was before.
+pub fn World.note_cost(mut w: World, i: u64, had: u32, money: u32, cost: u32, data: content.Content) {
+    if cost == 0 { return }
+    let by = w.players[i].c.id
+    let at_s = w.players[i].played_s(w.now_ms)
+    let some = false
+    for h in mut w.players[i].c.items {
+        if h.id <= had { continue }
+        if data.items.lookup(h.entry) is .Some(it) && it.flags & GOES_BACK != 0 && it.stack <= 1 { h.paid = .Some(Paid { by: by, at_s: at_s, money: money, cost: cost }); some = true }
+    }
+    if some { w.show_things(i, data) }
+}
+
+/// Everything after the item in both answers: money, honor, arena points and five kinds of item.
+priv fn say_cost(mut p: wire.Packet, x: Paid, c: content.Cost) {
+    p.u32(x.money); p.u32(c.honor); p.u32(c.arena)
+    for n in c.items { p.u32(n.0); p.u32(n.1) }
+}
+
+priv fn World.tell_refund(mut w: World, i: u64, item: u64, data: content.Content) {
+    let .Some(n) = w.players[i].c.find_held(item) else { return }
+    let played = w.players[i].played_s(w.now_ms)
+    let h = w.players[i].c.items[n].clone()
+    let .Some(x) = h.paid else { return }
+    if !h.may_return(w.players[i].c.id, played) { w.players[i].c.items[n].paid = .None; w.show_things(i, data); return }
+    let .Some(c) = data.npcs.costs.lookup(x.cost) else { return }
+    let p = wire.Packet.new(SMSG_ITEM_REFUND_INFO)
+    p.u64(item)
+    say_cost(mut p, x, c)
+    p.u32(0); p.u32(x.at_s)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.give_back(mut w: World, i: u64, item: u64, data: content.Content) {
+    let .Some(n) = w.players[i].c.find_held(item) else { return }
+    let h = w.players[i].c.items[n].clone()
+    let .Some(x) = h.paid else { return }
+    let .Some(c) = data.npcs.costs.lookup(x.cost) else { return }
+    let sid = w.players[i].sid
+    let ok = h.may_return(w.players[i].c.id, w.players[i].played_s(w.now_ms)) && w.players[i].c.is_free(n)
+    // It has to fit once the thing itself is gone.
+    let after = w.players[i].c.clone()
+    let _ = try after.items.remove(n)
+    let next = w.next_item
+    for t in c.items { if ok && t.0 != 0 && t.1 != 0 { ok = if data.items.lookup(t.0) is .Some(it) { after.store(it, t.1, data, mut next) } else { false } } }
+    let p = wire.Packet.new(SMSG_ITEM_REFUND_RESULT)
+    p.u64(item)
+    if !ok { p.u32(10); w.send(sid, p); return }
+    p.u32(0)
+    say_cost(mut p, x, c)
+    w.send(sid, p)
+    w.next_item = next
+    w.players[i].c = move after
+    w.give_money(i, x.money)
+    w.show_things(i, data)
+}
+
+// ---- Summons
+
+/// Someone would have a player come to them; it is asked first.
+pub fn World.summon_to(mut w: World, by: u64, i: u64, to: content.Place, zone: u32) {
+    w.players[i].summons = .Some((by, to, w.now_ms + SUMMONS_MS))
+    let p = wire.Packet.new(SMSG_SUMMON_REQUEST)
+    p.u64(by); p.u32(zone); p.u32(SUMMONS_MS.to_u32())
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.answer_summons(mut w: World, i: u64, by: u64, yes: bool, data: content.Content) {
+    if !w.players[i].is_alive() || w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 { return }
+    let .Some(s) = w.players[i].summons else { return }
+    w.players[i].summons = .None
+    if yes && s.0 == by && w.now_ms <= s.2 { w.move_to(i, s.1, data) }
+}
+
+// ---- One's own way back
+
+priv fn Magic.is_ready(m: Magic, spell: u32, now_ms: u64, data: content.Content) -> bool { if data.spells.get(spell) is .Some(sp) { m.waits.left(sp, now_ms) == 0 } else { false } }
+
+/// What a dead player could come back by: a soulstone, a trinket's luck, or a shaman's own craft.
+pub fn World.look_for_return(mut w: World, i: u64, data: content.Content) {
+    let spell: u32 = 0
+    for x in w.players[i].magic.auras.list {
+        let s: u32 = match x.spell { 20707 => 3026, 20762 => 20758, 20763 => 20759, 20764 => 20760, 20765 => 20761, 27239 => 27240, 47883 => 47882, _ => 0 }
+        if s != 0 { spell = s }
+    }
+    if spell == 0 && w.players[i].magic.auras.has_spell(23701) && w.rng.next() % 10 == 0 { spell = 23700 }
+    let p = w.players[i].c
+    if spell == 0 && p.spells.contains(20608) && w.players[i].magic.is_ready(21169, w.now_ms, data) && (w.players[i].magic.auras.has_spell(58059) || p.count(17030) > 0) { spell = 21169 }
+    w.players[i].set(SELF_RES_FIELD, if data.spells.get(spell).is_some() { spell } else { 0 })
+}
+pub fn Player.forget_return(mut p: Player) { p.set(SELF_RES_FIELD, 0) }
+
+/// The nearest thing of a kind, when one is that near.
+pub fn World.near_thing(w: World, i: u64, kind: u32, reach: f32, data: content.Content) -> Option<content.Thing> {
+    let m = w.players[i].move_
+    let best = reach
+    let v: Option<content.Thing> = .None
+    let cx = (content.cell_index(m.x - reach), content.cell_index(m.x + reach))
+    let cy = (content.cell_index(m.y - reach), content.cell_index(m.y + reach))
+    for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
+        let .Some(list) = data.things.cells.get_view(content.cell_of(ground.land(w.players[i].c.map), a, b)) else { continue }
+        for n in list {
+            let t = housed(data.things.all[n.to_u64()], w.players[i].c.map)
+            let .Some(k) = data.things.kinds.get_view(t.kind) else { continue }
+            let d = flat(m.x, m.y, t.place.x, t.place.y)
+            if k.kind == kind && d <= best && std.f32.abs(m.z - t.place.z) <= reach { best = d; v = .Some(t) }
+        }
+    } }
+    v
+}
