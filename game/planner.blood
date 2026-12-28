@@ -1,0 +1,530 @@
+/// The calendar: events that players and guilds plan, who is asked to them, and the holidays to come.
+///
+/// Ported from AzerothCore's `CalendarHandler.cpp` and `CalendarMgr.cpp` (GPL-2.0-or-later). AzerothCore
+/// lets everyone change or remove any event and answer for anyone; here that is for its maker and those
+/// they trust with it, and only those it concerns may read it. Not ported: complaints, and the raids one
+/// is saved to, which `saved.blood` keeps but the calendar doesn't show.
+namespace game
+
+priv const CMSG_CALENDAR_GET_CALENDAR: u16 = 0x429
+priv const CMSG_CALENDAR_GET_EVENT: u16 = 0x42A
+priv const CMSG_CALENDAR_GUILD_FILTER: u16 = 0x42B
+priv const CMSG_CALENDAR_ARENA_TEAM: u16 = 0x42C
+priv const CMSG_CALENDAR_ADD_EVENT: u16 = 0x42D
+priv const CMSG_CALENDAR_UPDATE_EVENT: u16 = 0x42E
+priv const CMSG_CALENDAR_REMOVE_EVENT: u16 = 0x42F
+priv const CMSG_CALENDAR_COPY_EVENT: u16 = 0x430
+priv const CMSG_CALENDAR_EVENT_INVITE: u16 = 0x431
+priv const CMSG_CALENDAR_EVENT_RSVP: u16 = 0x432
+priv const CMSG_CALENDAR_EVENT_REMOVE_INVITE: u16 = 0x433
+priv const CMSG_CALENDAR_EVENT_STATUS: u16 = 0x434
+priv const CMSG_CALENDAR_EVENT_MODERATOR_STATUS: u16 = 0x435
+priv const CMSG_CALENDAR_COMPLAIN: u16 = 0x446
+priv const CMSG_CALENDAR_GET_NUM_PENDING: u16 = 0x447
+priv const CMSG_CALENDAR_EVENT_SIGNUP: u16 = 0x4BA
+priv const CMSG_SET_SAVED_INSTANCE_EXTEND: u16 = 0x292
+priv const SMSG_CALENDAR_SEND_CALENDAR: u16 = 0x436
+priv const SMSG_CALENDAR_SEND_EVENT: u16 = 0x437
+priv const SMSG_CALENDAR_FILTER_GUILD: u16 = 0x438
+priv const SMSG_CALENDAR_ARENA_TEAM: u16 = 0x439
+priv const SMSG_CALENDAR_EVENT_INVITE: u16 = 0x43A
+priv const SMSG_CALENDAR_EVENT_INVITE_REMOVED: u16 = 0x43B
+priv const SMSG_CALENDAR_EVENT_STATUS: u16 = 0x43C
+priv const SMSG_CALENDAR_COMMAND_RESULT: u16 = 0x43D
+priv const SMSG_CALENDAR_EVENT_INVITE_ALERT: u16 = 0x440
+priv const SMSG_CALENDAR_EVENT_INVITE_REMOVED_ALERT: u16 = 0x441
+priv const SMSG_CALENDAR_EVENT_REMOVED_ALERT: u16 = 0x443
+priv const SMSG_CALENDAR_EVENT_UPDATED_ALERT: u16 = 0x444
+priv const SMSG_CALENDAR_EVENT_MODERATOR_STATUS_ALERT: u16 = 0x445
+priv const SMSG_CALENDAR_SEND_NUM_PENDING: u16 = 0x448
+priv const SMSG_CALENDAR_CLEAR_PENDING_ACTION: u16 = 0x4BB
+
+/// What an event is.
+priv const ANSWERS_LOCKED: u32 = 0x10
+priv const ANNOUNCED_TO_GUILD: u32 = 0x40
+priv const FOR_GUILD: u32 = 0x400
+
+/// How someone answered, and what they are to an event.
+priv const ASKED: u8 = 0
+priv const COMES: u8 = 1
+priv const SURE: u8 = 3
+priv const SIGNED_UP: u8 = 6
+priv const NOT_SIGNED_UP: u8 = 7
+priv const PERHAPS: u8 = 8
+priv const TAKEN_OFF: u8 = 9
+priv const TRUSTED: u8 = 1
+priv const MAKER: u8 = 2
+
+/// Why not.
+priv const GUILD_HAS_TOO_MANY: u32 = 1
+priv const HAS_TOO_MANY: u32 = 2
+priv const MAY_NOT: u32 = 5
+priv const NO_SUCH_EVENT: u32 = 6
+priv const NOT_NOW_EITHER: u32 = 8
+priv const IN_NO_GUILD: u32 = 9
+priv const ALREADY_ASKED: u32 = 10
+priv const NOBODY_LIKE_THAT: u32 = 11
+priv const WRONG_ALLIANCE: u32 = 12
+priv const SHUNS_YOU: u32 = 13
+priv const TOO_MANY_ASKED: u32 = 14
+priv const IS_OVER: u32 = 20
+priv const ANSWERS_ARE_LOCKED: u32 = 21
+priv const MAKER_STAYS: u32 = 22
+priv const NOT_ASKED: u32 = 29
+priv const GUILD_IS_ASKED: u32 = 38
+
+priv const MOST_PLANS: u64 = 30
+priv const MOST_GUILD_PLANS: u64 = 100
+priv const MOST_ASKED: u64 = 100
+priv const BETWEEN_PLANS_MS: u64 = 5000
+priv const DAY_LONG: u64 = 86_400
+priv const PLAN_KEPT_S: u64 = 30 * 86_400
+priv const FROM_CALENDAR: u32 = 5
+/// How an event is sent: as asked for, as new, or as a copy.
+priv const AS_ASKED: u8 = 0
+priv const AS_NEW: u8 = 1
+priv const AS_COPY: u8 = 2
+
+/// `at_s` is when they answered, or zero.
+@derive(Copy, std.Json)
+pub struct Asked { pub id: u64, pub who: u32, pub by: u32, pub status: u8 = 0, pub rank: u8 = 0, pub at_s: u64 = 0 }
+
+@derive(std.Json)
+pub struct Gathering {
+    pub id: u64
+    pub by: u32
+    pub guild: u32 = 0
+    pub title: str
+    pub text: str = ""
+    pub kind: u8 = 0
+    pub dungeon: u32 = 0xFFFF_FFFF
+    pub at_s: u64
+    pub flags: u32 = 0
+    pub asked: Vec<Asked> = []
+}
+
+priv fn Gathering.is_guilds(p: Gathering) -> bool { p.flags & FOR_GUILD != 0 }
+priv fn Gathering.is_told_only(p: Gathering) -> bool { p.flags & ANNOUNCED_TO_GUILD != 0 }
+priv fn Gathering.of(p: Gathering, who: u32) -> Option<u64> { p.asked.find_index { a => a.who == who } }
+/// Whether someone may change it.
+priv fn Gathering.trusts(p: Gathering, who: u32) -> bool { p.by == who || p.asked.any { a => a.who == who && a.rank >= TRUSTED } }
+priv fn is_pending(status: u8) -> bool { status == ASKED || status == PERHAPS || status == NOT_SIGNED_UP }
+
+/// The client's packed date as seconds; none for a day there isn't.
+pub fn unpacked_time(v: u32) -> Option<u64> {
+    let month = (v >> 20 & 15).to_i64() + 1
+    let day = (v >> 14 & 63).to_i64() + 1
+    let hour = (v >> 6 & 31).to_u64()
+    let minute = (v & 63).to_u64()
+    if month > 12 || day > 31 || hour > 23 || minute > 59 { return .None }
+    .Some(content.day_of(2000 + (v >> 24 & 31).to_i64(), month, day).to_u64() * 86400 + hour * 3600 + minute * 60)
+}
+
+/// The clock on the players' walls, and back.
+priv fn World.wall(w: World, at_s: u64) -> u32 { packed_time(std.num.max(std.num.min(at_s, 0xFFFF_FFFF).to_i64() + w.zone_s, 946_684_800).to_u64()) }
+priv fn World.from_wall(w: World, v: u32) -> Option<u64> { if unpacked_time(v) is .Some(s) { .Some(std.num.max(s.to_i64() - w.zone_s, 0).to_u64()) } else { .None } }
+
+priv fn World.plan_at(w: World, id: u64) -> Option<u64> { w.plans.find_index { p => p.id == id } }
+priv fn World.guild_id(w: World, who: u32) -> u32 { if w.guild_of(who) is .Some(n) { w.guilds[n].id } else { 0 } }
+/// Whether an event is any business of someone's.
+priv fn World.concerns(w: World, p: Gathering, who: u32) -> bool { p.by == who || p.of(who).is_some() || p.guild != 0 && p.guild == w.guild_id(who) }
+priv fn World.level_at(w: World, who: u32) -> u8 { let l = if w.player(who.to_u64()) is .Some(i) { w.players[i].c.level } else if w.characters.get_view(who) is .Some(c) { c.level } else { 0 }; std.num.min(l, 255).to_u8() }
+
+priv fn World.calendar_says(mut w: World, sid: u64, why: u32, name: str = "") {
+    let p = wire.Packet.new(SMSG_CALENDAR_COMMAND_RESULT)
+    p.u32(0); p.u8(0); p.text(name); p.u32(why)
+    w.send(sid, p)
+}
+priv fn World.to_guild_id(mut w: World, guild: u32, p: wire.Packet) { if guild != 0 { for s in [q.sid for q in w.players if q.fields[P_GUILD] == guild] { w.send(s, p.clone()) } } }
+/// To everyone an event is about.
+priv fn World.to_concerned(mut w: World, n: u64, p: wire.Packet) {
+    let guild = w.plans[n].guild
+    let guilds = w.plans[n].is_guilds()
+    w.to_guild_id(guild, p)
+    for a in w.plans[n].asked.clone() { if w.player(a.who.to_u64()) is .Some(i) && !(guilds && w.players[i].fields[P_GUILD] == guild) { let sid = w.players[i].sid; w.send(sid, p.clone()) } }
+}
+
+// ---- What clients are shown
+
+priv fn World.send_calendar(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].c.id
+    let now = w.clock_s()
+    let mine = [p.clone() for p in w.plans if w.concerns(p, me)]
+    let p = wire.Packet.new(SMSG_CALENDAR_SEND_CALENDAR)
+    p.u32(mine.count({ x => x.of(me).is_some() }).to_u32())
+    for x in mine { if x.of(me) is .Some(k) { let a = x.asked[k]; p.u64(x.id); p.u64(a.id); p.u8(a.status); p.u8(a.rank); p.u8(if x.is_guilds() { 1 } else { 0 }); p.packed(x.by.to_u64()) } }
+    p.u32(mine.len().to_u32())
+    for x in mine { p.u64(x.id); p.text(x.title); p.u32(x.kind.to_u32()); p.u32(w.wall(x.at_s)); p.u32(x.flags); p.u32(x.dungeon); p.packed(x.by.to_u64()) }
+    p.u32(std.num.min(now, 0xFFFF_FFFF).to_u32()); p.u32(w.wall(now))
+    // No raids one is saved to, and no days they open again.
+    p.u32(0); p.u32(1_135_814_400 + 4 * 3600); p.u32(0)
+    let year = 2000 + (w.wall(now) >> 24 & 31).to_i64()
+    p.u32(data.odds.holidays.len().to_u32())
+    for h in data.odds.holidays {
+        for v in [h.id, h.where_, h.looping, h.priority, h.filter] { p.u32(v) }
+        let days: Vec<i64> = []
+        // The client's dates end with 2030.
+        for y in year - 1..std.num.min(year + 3, 2031) { for d in content.holiday_days(h.id, y) { days.push(d) } }
+        for k in 0..26u64 { p.u32(if k < days.len() && days[k] > 0 { packed_time(days[k].to_u64() * 86400) } else { 0 }) }
+        for v in h.hours { p.u32(v) }
+        for v in h.marks { p.u32(v) }
+        p.text(h.picture)
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.send_plan(mut w: World, i: u64, n: u64, how: u8) {
+    let x = w.plans[n].clone()
+    let p = wire.Packet.new(SMSG_CALENDAR_SEND_EVENT)
+    p.u8(how); p.packed(x.by.to_u64()); p.u64(x.id); p.text(x.title); p.text(x.text); p.u8(x.kind); p.u8(0); p.u32(MOST_ASKED.to_u32())
+    p.u32(x.dungeon); p.u32(x.flags); p.u32(w.wall(x.at_s)); p.u32(w.wall(x.at_s)); p.u32(x.guild)
+    p.u32(x.asked.len().to_u32())
+    for a in x.asked {
+        p.packed(a.who.to_u64()); p.u8(w.level_at(a.who)); p.u8(a.status); p.u8(a.rank)
+        p.u8(if x.is_guilds() && w.guild_id(a.who) == x.guild { 1 } else { 0 })
+        p.u64(a.id); p.u32(w.wall(a.at_s)); p.text("")
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// That someone was asked; `id` is zero while the event is still being written.
+priv fn World.asked_packet(w: World, id: u64, a: Asked) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_CALENDAR_EVENT_INVITE)
+    p.packed(a.who.to_u64()); p.u64(id); p.u64(a.id); p.u8(w.level_at(a.who)); p.u8(a.status); p.u8(if a.at_s != 0 { 1 } else { 0 })
+    if a.at_s != 0 { p.u32(w.wall(a.at_s)) }
+    p.u8(if a.by != a.who { 1 } else { 0 })
+    p
+}
+priv fn World.alert_asked(mut w: World, n: u64, a: Asked) {
+    let x = w.plans[n].clone()
+    let p = wire.Packet.new(SMSG_CALENDAR_EVENT_INVITE_ALERT)
+    p.u64(x.id); p.text(x.title); p.u32(w.wall(x.at_s)); p.u32(x.flags); p.u32(x.kind.to_u32()); p.u32(x.dungeon); p.u64(a.id); p.u8(a.status); p.u8(a.rank); p.packed(x.by.to_u64()); p.packed(a.by.to_u64())
+    if x.is_guilds() || x.is_told_only() { w.to_guild_id(x.guild, p) } else if w.player(a.who.to_u64()) is .Some(i) { let sid = w.players[i].sid; w.send(sid, p) }
+}
+priv fn World.tell_answer(mut w: World, n: u64, a: Asked) {
+    let p = wire.Packet.new(SMSG_CALENDAR_EVENT_STATUS)
+    let x = w.plans[n]
+    p.packed(a.who.to_u64()); p.u64(x.id); p.u32(w.wall(x.at_s)); p.u32(x.flags); p.u8(a.status); p.u8(a.rank); p.u32(w.wall(a.at_s))
+    w.to_concerned(n, p)
+}
+priv fn World.nothing_pending(mut w: World, who: u32) { if w.player(who.to_u64()) is .Some(i) { let sid = w.players[i].sid; w.send(sid, wire.Packet.new(SMSG_CALENDAR_CLEAR_PENDING_ACTION)) } }
+
+// ---- Making and changing
+
+priv fn World.next_asked_id(mut w: World) -> u64 { w.next_asked += 1; w.next_asked }
+
+/// Asks someone to an event that is there.
+priv fn World.ask_to(mut w: World, n: u64, who: u32, by: u32, status: u8, at_s: u64) {
+    let a = Asked { id: w.next_asked_id(), who: who, by: by, status: status, at_s: at_s }
+    w.plans[n].asked.push(a)
+    w.unsaved = true
+    if w.plans[n].by != who { let p = w.asked_packet(w.plans[n].id, a); w.to_concerned(n, p) }
+    if !w.plans[n].is_guilds() { w.alert_asked(n, a) }
+}
+
+/// Why someone can't make another event now, if they can't.
+priv fn World.too_many(w: World, i: u64, flags: u32) -> Option<u32> {
+    let me = w.players[i].c.id
+    let guild = w.players[i].fields[P_GUILD]
+    if flags & (FOR_GUILD | ANNOUNCED_TO_GUILD) != 0 {
+        if guild == 0 { return .Some(IN_NO_GUILD) }
+        if w.plans.count({ p => p.guild == guild }) >= MOST_GUILD_PLANS { return .Some(GUILD_HAS_TOO_MANY) }
+    } else if w.plans.count({ p => p.by == me && p.guild == 0 }) >= MOST_PLANS { return .Some(HAS_TOO_MANY) }
+    if w.now_ms < w.players[i].planned_ms { return .Some(NOT_NOW_EITHER) }
+    .None
+}
+
+priv struct Words { title: str, text: str, kind: u8, dungeon: u32, at_s: u64, flags: u32 }
+/// What a client writes of an event; none when it makes no sense.
+priv fn World.read_plan(w: World, mut r: wire.Reader) -> Option<Words> fails { wire.Short } {
+    let title = r.text()?
+    let text = r.text()?
+    let kind = r.u8()?
+    let _ = r.u8()?
+    let _ = r.u32()?
+    let dungeon = r.u32()?
+    let at = w.from_wall(r.u32()?)
+    let _ = r.u32()?
+    let flags = r.u32()?
+    if title.len() > 31 || text.len() > 255 || kind > 4 { return .None }
+    if at is .Some(t) { .Some(Words { title: title, text: text, kind: kind, dungeon: dungeon, at_s: t, flags: flags }) } else { .None }
+}
+
+priv fn World.add_plan(mut w: World, i: u64, mut r: wire.Reader, data: content.Content) fails { wire.Short } {
+    let sid = w.players[i].sid
+    let me = w.players[i].c.id
+    let .Some(x) = w.read_plan(mut r)? else { return }
+    if x.at_s + DAY_LONG < w.clock_s() { w.calendar_says(sid, IS_OVER); return }
+    if w.too_many(i, x.flags) is .Some(why) { w.calendar_says(sid, why); return }
+    let guilds = x.flags & (FOR_GUILD | ANNOUNCED_TO_GUILD) != 0
+    let plan = Gathering { id: 0, by: me, guild: if guilds { w.players[i].fields[P_GUILD] } else { 0 }, title: x.title.clone(), text: x.text.clone(), kind: x.kind, dungeon: x.dungeon, at_s: x.at_s, flags: x.flags }
+    let side = team_of(w.players[i], data)
+    if x.flags & ANNOUNCED_TO_GUILD == 0 {
+        let many = r.u32()?
+        for _ in 0..std.num.min(many, MOST_ASKED.to_u32()) {
+            let who = r.packed()?
+            let status = r.u8()?
+            let rank = r.u8()?
+            if who == 0 || who > 0xFFFF_FFFF || plan.of(who.to_u32()).is_some() { continue }
+            let id = who.to_u32()
+            // Others are only asked; how they answer is up to them.
+            if id != me { if !w.may_ask(id, me, side, data) { continue }; status = ASKED; rank = std.num.min(rank, TRUSTED) } else { status = std.num.min(status, PERHAPS); rank = MAKER }
+            plan.asked.push(Asked { id: w.next_asked_id(), who: id, by: me, status: status, rank: rank })
+        }
+    }
+    // The client names only the others, but shows nobody an event they aren't on.
+    if x.flags & ANNOUNCED_TO_GUILD == 0 && plan.of(me).is_none() { plan.asked.push(Asked { id: w.next_asked_id(), who: me, by: me, status: SURE, rank: MAKER }) }
+    w.players[i].planned_ms = w.now_ms + BETWEEN_PLANS_MS
+    w.put_plan(i, move plan, AS_NEW)
+}
+priv fn World.may_ask(w: World, who: u32, by: u32, side: u32, data: content.Content) -> bool {
+    let .Some(c) = w.character(who) else { return false }
+    side_of(c.race, data) == side && !c.shuns(by.to_u64())
+}
+/// A character, in the world or not.
+priv fn World.character(w: World, id: u32) -> Option<Character> { if w.player(id.to_u64()) is .Some(i) { .Some(w.players[i].c.clone()) } else { w.characters.get_cloned(id) } }
+priv fn side_of(race: u32, data: content.Content) -> u32 { if data.races.lookup(race) is .Some(r) { r.team } else { 0 } }
+
+priv fn World.put_plan(mut w: World, i: u64, move plan: Gathering, how: u8) {
+    w.next_plan += 1
+    plan.id = w.next_plan
+    let n = w.plans.len()
+    w.plans.push(move plan)
+    w.unsaved = true
+    let all = w.plans[n].asked.clone()
+    if w.plans[n].is_told_only() { let me = w.plans[n].by; w.alert_asked(n, Asked { id: 0, who: 0, by: me, status: NOT_SIGNED_UP }) }
+    for a in all { if !w.plans[n].is_guilds() || a.who == w.plans[n].by { w.alert_asked(n, a) } }
+    w.send_plan(i, n, how)
+}
+
+/// Takes an event away. Whoever was asked gets a letter, when a player did it.
+priv fn World.drop_plan(mut w: World, n: u64, by: u32) {
+    let p = wire.Packet.new(SMSG_CALENDAR_EVENT_REMOVED_ALERT)
+    p.u8(1); p.u64(w.plans[n].id); p.u32(w.wall(w.plans[n].at_s))
+    w.to_concerned(n, p)
+    let x = w.plans[n].clone()
+    if by != 0 { for a in x.asked { if a.who != by {
+        let l = Letter.from(FROM_CALENDAR, (x.id & 0xFFFF_FFFF).to_u32(), "$by:${x.title}")
+        l.body = "${w.wall(x.at_s)}"
+        l.marks = LETTER_IS_COPY
+        w.post(a.who, move l, 0)
+    } } }
+    let _ = try w.plans.remove(n)
+    w.unsaved = true
+}
+/// Letters nobody can answer or make a copy of.
+priv const LETTER_IS_COPY: u32 = 4
+
+priv fn World.drop_asked(mut w: World, n: u64, k: u64) {
+    let a = w.plans[n].asked[k]
+    let id = w.plans[n].id
+    let flags = w.plans[n].flags
+    if !w.plans[n].is_guilds() && w.player(a.who.to_u64()) is .Some(i) {
+        let p = wire.Packet.new(SMSG_CALENDAR_EVENT_INVITE_REMOVED_ALERT)
+        p.u64(id); p.u32(w.wall(w.plans[n].at_s)); p.u32(flags); p.u8(TAKEN_OFF)
+        let sid = w.players[i].sid
+        w.send(sid, p)
+    }
+    let p = wire.Packet.new(SMSG_CALENDAR_EVENT_INVITE_REMOVED)
+    p.packed(a.who.to_u64()); p.u64(id); p.u32(flags); p.u8(1)
+    w.to_concerned(n, p)
+    w.plans[n].asked.retain { x => x.id != a.id }
+    w.unsaved = true
+}
+
+/// A character is gone, or left the guild `guild`: what they planned for it goes, and they are asked no more.
+pub fn World.forget_planner(mut w: World, who: u32, guild: Option<u32>) {
+    let n = w.plans.len()
+    while n > 0 {
+        n -= 1
+        if guild is .Some(g) && (g == 0 || w.plans[n].guild != g) { continue }
+        if w.plans[n].by == who { w.drop_plan(n, if guild.is_some() { who } else { 0 }) } else if w.plans[n].of(who) is .Some(k) { w.drop_asked(n, k) }
+    }
+}
+/// A guild is no more, nor is what it planned.
+pub fn World.forget_guild_plans(mut w: World, guild: u32) { w.plans.retain { p => p.guild != guild }; w.unsaved = true }
+
+pub fn World.restore_plans(mut w: World, move all: Vec<Gathering>) {
+    all.sort_by_key { p => p.id }
+    for p in all {
+        w.next_plan = std.num.max(w.next_plan, p.id)
+        for a in p.asked { w.next_asked = std.num.max(w.next_asked, a.id) }
+        if p.at_s + PLAN_KEPT_S > w.clock_s() { w.plans.push(p.clone()) }
+    }
+}
+
+priv fn World.ask_by_name(mut w: World, i: u64, event: u64, name: str, early: bool, guilds: bool, asked: u64, data: content.Content) {
+    let sid = w.players[i].sid
+    let me = w.players[i].c.id
+    let .Some(who) = w.id_named(name) else { w.calendar_says(sid, NOBODY_LIKE_THAT); return }
+    let .Some(c) = w.character(who) else { return }
+    if side_of(c.race, data) != team_of(w.players[i], data) { w.calendar_says(sid, WRONG_ALLIANCE); return }
+    if c.shuns(me.to_u64()) { w.calendar_says(sid, SHUNS_YOU, name); return }
+    let theirs = w.guild_id(who)
+    if early {
+        if guilds && theirs != 0 && theirs == w.players[i].fields[P_GUILD] { w.calendar_says(sid, GUILD_IS_ASKED); return }
+        let p = w.asked_packet(0, Asked { id: asked, who: who, by: me })
+        w.send(sid, p)
+        return
+    }
+    let .Some(n) = w.plan_at(event) else { w.calendar_says(sid, NO_SUCH_EVENT); return }
+    if !w.plans[n].trusts(me) { w.calendar_says(sid, MAY_NOT); return }
+    if w.plans[n].is_guilds() && w.plans[n].guild == theirs { w.calendar_says(sid, GUILD_IS_ASKED); return }
+    if w.plans[n].of(who).is_some() { w.calendar_says(sid, ALREADY_ASKED, name); return }
+    if w.plans[n].asked.len() >= MOST_ASKED { w.calendar_says(sid, TOO_MANY_ASKED); return }
+    w.ask_to(n, who, me, ASKED, 0)
+}
+priv fn World.id_named(w: World, name: str) -> Option<u32> {
+    let .Some(n) = proper(name) else { return .None }
+    if w.players.find_index({ q => q.c.name == n }) is .Some(k) { return .Some(w.players[k].c.id) }
+    let found: u32 = 0
+    for c in w.characters.values_view() { if c.name == n { found = c.id } }
+    if found != 0 { .Some(found) } else { .None }
+}
+
+/// Messages about the calendar. False when it is about something else.
+pub fn World.handle_planner(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let me = w.players[i].c.id
+    let sid = w.players[i].sid
+    match op {
+        CMSG_CALENDAR_GET_CALENDAR => w.send_calendar(i, data)
+        CMSG_CALENDAR_GET_NUM_PENDING => {
+            let n: u32 = 0
+            for p in w.plans { if p.of(me) is .Some(k) { if is_pending(p.asked[k].status) { n += 1 } } }
+            let p = wire.Packet.new(SMSG_CALENDAR_SEND_NUM_PENDING)
+            p.u32(n)
+            w.send(sid, p)
+        }
+        CMSG_CALENDAR_GET_EVENT => {
+            let id = r.u64()?
+            if w.plan_at(id) is .Some(n) && w.concerns(w.plans[n], me) { w.send_plan(i, n, AS_ASKED) } else { w.calendar_says(sid, NO_SUCH_EVENT) }
+        }
+        CMSG_CALENDAR_GUILD_FILTER => {
+            let low = r.u32()?
+            let high = r.u32()?
+            let rank = r.u32()?
+            let .Some(g) = w.guild_of(me) else { return true }
+            let ids = [m.id for m in w.guilds[g].mates if m.id != me && m.rank <= rank]
+            let fit = [x for x in ids if w.level_at(x).to_u32() >= low && w.level_at(x).to_u32() <= high]
+            if fit.len() > MOST_ASKED { w.calendar_says(sid, TOO_MANY_ASKED); return true }
+            w.send_some(sid, SMSG_CALENDAR_FILTER_GUILD, fit)
+        }
+        CMSG_CALENDAR_ARENA_TEAM => {
+            let .Some(t) = w.team_by(r.u32()?) else { return true }
+            let ids = [m.guid.to_u32() for m in w.war.teams[t].members]
+            if ids.contains(me) { w.send_some(sid, SMSG_CALENDAR_ARENA_TEAM, [x for x in ids if x != me]) }
+        }
+        CMSG_CALENDAR_ADD_EVENT => w.add_plan(i, mut r, data)?
+        CMSG_CALENDAR_UPDATE_EVENT => {
+            let id = r.u64()?
+            let _ = r.u64()?
+            let .Some(x) = w.read_plan(mut r)? else { return true }
+            if x.at_s + DAY_LONG < w.clock_s() { return true }
+            let .Some(n) = w.plan_at(id) else { w.calendar_says(sid, NO_SUCH_EVENT); return true }
+            if !w.plans[n].trusts(me) { w.calendar_says(sid, MAY_NOT); return true }
+            let old = w.plans[n].at_s
+            // Whose it is stays.
+            let whose = FOR_GUILD | ANNOUNCED_TO_GUILD
+            w.plans[n].flags = x.flags & ~whose | w.plans[n].flags & whose
+            w.plans[n].kind = x.kind
+            w.plans[n].at_s = x.at_s
+            w.plans[n].dungeon = x.dungeon
+            w.plans[n].title = x.title.clone()
+            w.plans[n].text = x.text.clone()
+            w.unsaved = true
+            let p = wire.Packet.new(SMSG_CALENDAR_EVENT_UPDATED_ALERT)
+            p.u8(1); p.u64(id); p.u32(w.wall(old)); p.u32(w.plans[n].flags); p.u32(w.wall(x.at_s)); p.u8(x.kind); p.u32(x.dungeon); p.text(x.title); p.text(x.text); p.u8(0); p.u32(MOST_ASKED.to_u32()); p.u32(0)
+            w.to_concerned(n, p)
+        }
+        CMSG_CALENDAR_REMOVE_EVENT => {
+            let id = r.u64()?
+            let .Some(n) = w.plan_at(id) else { w.calendar_says(sid, NO_SUCH_EVENT); return true }
+            if w.plans[n].trusts(me) { w.drop_plan(n, me) } else { w.calendar_says(sid, MAY_NOT) }
+        }
+        CMSG_CALENDAR_COPY_EVENT => {
+            let id = r.u64()?
+            let _ = r.u64()?
+            let .Some(at) = w.from_wall(r.u32()?) else { return true }
+            if at + DAY_LONG < w.clock_s() { w.calendar_says(sid, IS_OVER); return true }
+            let .Some(n) = w.plan_at(id) else { w.calendar_says(sid, NO_SUCH_EVENT); return true }
+            let x = w.plans[n].clone()
+            if !(if x.guild != 0 { x.guild == w.players[i].fields[P_GUILD] } else { x.by == me }) { w.calendar_says(sid, NO_SUCH_EVENT); return true }
+            if w.too_many(i, x.flags) is .Some(why) { w.calendar_says(sid, why); return true }
+            w.players[i].planned_ms = w.now_ms + BETWEEN_PLANS_MS
+            x.at_s = at
+            for a in mut x.asked { a.id = w.next_asked_id() }
+            w.put_plan(i, move x, AS_COPY)
+        }
+        CMSG_CALENDAR_EVENT_INVITE => {
+            let id = r.u64()?
+            let asked = r.u64()?
+            let name = r.text()?
+            let early = r.u8()? != 0
+            let guilds = r.u8()? != 0
+            w.ask_by_name(i, id, name, early, guilds, asked, data)
+        }
+        CMSG_CALENDAR_EVENT_SIGNUP => {
+            let id = r.u64()?
+            let perhaps = r.u8()? != 0
+            let .Some(n) = w.plan_at(id) else { w.calendar_says(sid, NO_SUCH_EVENT); return true }
+            let x = w.plans[n]
+            if !x.is_guilds() || x.guild != w.players[i].fields[P_GUILD] { w.calendar_says(sid, IN_NO_GUILD); return true }
+            if x.of(me).is_some() || x.asked.len() >= MOST_ASKED { w.calendar_says(sid, NOT_NOW_EITHER); return true }
+            let now = w.clock_s()
+            w.ask_to(n, me, me, if perhaps { PERHAPS } else { SIGNED_UP }, now)
+            w.nothing_pending(me)
+        }
+        CMSG_CALENDAR_EVENT_RSVP | CMSG_CALENDAR_EVENT_STATUS | CMSG_CALENDAR_EVENT_MODERATOR_STATUS => {
+            if op != CMSG_CALENDAR_EVENT_RSVP { let _ = r.packed()? }
+            let id = r.u64()?
+            let asked = r.u64()?
+            let to = if op == CMSG_CALENDAR_EVENT_RSVP { r.u32()? } else { let _ = r.u64()?; r.u8()?.to_u32() }
+            let .Some(n) = w.plan_at(id) else { w.calendar_says(sid, NO_SUCH_EVENT); return true }
+            let .Some(k) = w.plans[n].asked.find_index { a => a.id == asked } else { w.calendar_says(sid, NOT_ASKED); return true }
+            let a = w.plans[n].asked[k]
+            if op == CMSG_CALENDAR_EVENT_RSVP {
+                if a.who != me { w.calendar_says(sid, NOT_ASKED); return true }
+                if to != TAKEN_OFF.to_u32() && w.plans[n].flags & ANSWERS_LOCKED != 0 { w.calendar_says(sid, ANSWERS_ARE_LOCKED); return true }
+            } else if !w.plans[n].trusts(me) { w.calendar_says(sid, MAY_NOT); return true }
+            w.unsaved = true
+            if op == CMSG_CALENDAR_EVENT_MODERATOR_STATUS {
+                if a.rank == MAKER || to > TRUSTED.to_u32() { w.calendar_says(sid, MAY_NOT); return true }
+                w.plans[n].asked[k].rank = to.to_u8()
+                let p = wire.Packet.new(SMSG_CALENDAR_EVENT_MODERATOR_STATUS_ALERT)
+                p.packed(a.who.to_u64()); p.u64(id); p.u8(to.to_u8()); p.u8(1)
+                w.to_concerned(n, p)
+                return true
+            }
+            if to > TAKEN_OFF.to_u32() { return true }
+            w.plans[n].asked[k].status = to.to_u8()
+            w.plans[n].asked[k].at_s = w.clock_s()
+            let new = w.plans[n].asked[k]
+            w.tell_answer(n, new)
+            w.nothing_pending(a.who)
+        }
+        CMSG_CALENDAR_EVENT_REMOVE_INVITE => {
+            let _ = r.packed()?
+            let asked = r.u64()?
+            let _ = r.u64()?
+            let id = r.u64()?
+            let .Some(n) = w.plan_at(id) else { w.calendar_says(sid, NOT_ASKED); return true }
+            let .Some(k) = w.plans[n].asked.find_index { a => a.id == asked } else { w.calendar_says(sid, NOT_ASKED); return true }
+            let who = w.plans[n].asked[k].who
+            if who == w.plans[n].by { w.calendar_says(sid, MAKER_STAYS); return true }
+            if who == me || w.plans[n].trusts(me) { w.drop_asked(n, k) } else { w.calendar_says(sid, MAY_NOT) }
+        }
+        CMSG_CALENDAR_COMPLAIN | CMSG_SET_SAVED_INSTANCE_EXTEND => ()
+        _ => return false
+    }
+    true
+}
+
+/// Some characters for the client to ask, as it wrote no names.
+priv fn World.send_some(mut w: World, sid: u64, op: u16, ids: Vec<u32>) {
+    let p = wire.Packet.new(op)
+    p.u32(ids.len().to_u32())
+    for x in ids { p.packed(x.to_u64()); p.u8(0) }
+    w.send(sid, p)
+}
