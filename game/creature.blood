@@ -73,6 +73,10 @@ pub struct Creature {
     /// It moves only while a player was near this recently.
     pub near_ms: u64
     pub active: bool
+    /// Someone had a hand in its pockets.
+    pub picked: bool
+    /// Whom it belongs to, if anyone.
+    pub master: u64
 }
 
 priv fn ceil(v: f32) -> u32 { let f = std.f32.floor(v); if f < v { f.to_u32() + 1 } else { f.to_u32() } }
@@ -108,7 +112,7 @@ pub fn Creature.new(i: u32, data: content.Content, mut rng: engine.Rng, now_ms: 
         weapons: if s.equipment == 255 { [0u32; 3] } else { data.equipment.lookup(k.entry << 8 | set) ?? [0u32; 3] }
         target: 0, cell: content.cell(s.place.map, s.place.x, s.place.y), mode: .Rest, path: .None, foes: [], owner: 0, sharers: [], turn: 0, loot: Loot { money: 0, lots: [] }
         next_ms: now_ms + 1000 + rng.next() % 5000, swing_ms: 0, regen_ms: 0, hurt_ms: 0, call_ms: 0, gone_ms: 0, back_ms: 0, born_ms: now_ms
-        left: engine.Vec3 { x: s.place.x, y: s.place.y, z: s.place.z }, step: 0, strolls: 0, near_ms: 0, active: false
+        left: engine.Vec3 { x: s.place.x, y: s.place.y, z: s.place.z }, step: 0, strolls: 0, near_ms: 0, active: false, picked: false, master: 0
     })
 }
 
@@ -120,7 +124,7 @@ pub const IN_COMBAT: u32 = 0x8_0000
 
 pub fn Creature.unit_flags(c: Creature, k: content.Kind, s: content.Spawn) -> u32 {
     let f = if s.unit_flags != 0 { s.unit_flags } else { k.unit_flags }
-    (if c.mode == .Fight { f | IN_COMBAT } else { f & ~IN_COMBAT }) | c.magic.flags
+    (if c.mode == .Fight { f | IN_COMBAT } else { f & ~IN_COMBAT }) | c.magic.flags | if c.magic.auras.has(content.AURA_MOD_DISARM) { DISARMED } else { 0 }
 }
 pub fn Creature.npc_flags(_c: Creature, k: content.Kind, s: content.Spawn) -> u32 { if s.npc_flags != 0 { s.npc_flags } else { k.npc_flags } }
 
@@ -133,9 +137,11 @@ pub fn Creature.has_for(c: Creature, guid: u64) -> bool {
 
 /// Whose kill it is, and whether there is something to take, as one viewer sees it.
 pub fn Creature.marks(c: Creature, k: content.Kind, viewer: u64) -> u32 {
-    if c.owner == 0 { return k.dynamic_flags }
-    if !c.is_open_to(viewer) { return k.dynamic_flags | 0x4 }
-    k.dynamic_flags | 0x8 | if c.mode == .Dead && c.has_for(viewer) { 1 } else { 0 }
+    // A hunter's mark shows to its hunter from afar.
+    let seen = k.dynamic_flags | if c.magic.auras.has(content.AURA_MOD_STALKED) && c.magic.auras.list.any({ x => x.caster == viewer && x.parts[0].kind == content.AURA_MOD_STALKED }) { 2 } else { 0 }
+    if c.owner == 0 { return seen }
+    if !c.is_open_to(viewer) { return seen | 0x4 }
+    seen | 0x8 | if c.mode == .Dead && c.has_for(viewer) { 1 } else { 0 }
 }
 
 pub fn Creature.fighter(c: Creature, k: content.Kind) -> Fighter {
@@ -146,10 +152,12 @@ pub fn Creature.fighter(c: Creature, k: content.Kind) -> Fighter {
     let times = a.times_in(content.AURA_MOD_DAMAGE_PERCENT_DONE, 1)
     let armor = std.num.max(a.resistance(1, c.armor.to_f32(), 0.0), 0).to_u32()
     let helpless = c.magic.flags != 0
+    // Without its weapon only its strength is left.
+    let own = if c.weapons[0] != 0 && a.has(content.AURA_MOD_DISARM) { let edge = (c.max - c.min) * 2.0; (std.num.max(c.min - edge, 0.0) + 1.0, std.num.max(c.min - edge, 0.0) + 2.0) } else { (c.min, c.max) }
     Fighter {
         is_player: false, level: c.level, skill: c.level * 5, defense: c.level * 5, armor: armor, crit: 5.0, dodge: if helpless { 0.0 } else { 5.0 }
         parry: if k.flags_extra & 0x4 != 0 || k.kind != HUMANOID || helpless { 0.0 } else { 5.0 }
-        block: if k.flags_extra & 0x10 != 0 || helpless { 0.0 } else { 5.0 }, blocks: c.level / 2, min: std.num.max((c.min + more) * times, 0.0), max: std.num.max((c.max + more) * times, 0.0), swing_ms: ms
+        block: if k.flags_extra & 0x10 != 0 || helpless { 0.0 } else { 5.0 }, blocks: c.level / 2, min: std.num.max((own.0 + more) * times, 0.0), max: std.num.max((own.1 + more) * times, 0.0), swing_ms: ms, clumsy: 0.0
     }
 }
 
@@ -173,7 +181,7 @@ pub fn Creature.fields(c: Creature, data: content.Content) -> Vec<u32> {
     f[U_DISPLAYID] = c.shown; f[U_NATIVEDISPLAYID] = c.display; f[U_MOUNTDISPLAYID] = if s.mount != 0 { s.mount } else { k.mount }
     f[U_BYTES_1] = if s.bytes1 != 0 { s.bytes1 } else { k.bytes1 }
     f[U_BYTES_2] = if s.bytes2 != 0xFFFF_FFFF { s.bytes2 } else { k.bytes2 }
-    f[U_DYNAMIC_FLAGS] = k.dynamic_flags
+    f[U_DYNAMIC_FLAGS] = k.dynamic_flags; f[U_AURASTATE] = c.magic.states
     f[U_MOD_CAST_SPEED] = (1.0f32).to_bits(); f[U_HOVERHEIGHT] = (1.0f32).to_bits()
     f[U_NPC_FLAGS] = c.npc_flags(k, s)
     f[U_NPC_EMOTESTATE] = if s.emote != 0 { s.emote } else { k.emote }

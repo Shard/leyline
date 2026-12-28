@@ -42,6 +42,7 @@ pub fn World.show(mut w: World, k: u64, changed: [(u64, u32)]) {
     let u = Updates.new()
     u.values(w.creatures[k].guid, changed)
     w.around(w.creatures[k].guid, u.packet(), false)
+    for x in changed { if x.0 == U_HEALTH { w.show_states(.Beast(k)); break } }
 }
 
 /// Each viewer sees their own marks on a creature: theirs to loot, or someone else's kill.
@@ -232,9 +233,9 @@ pub fn World.notices(mut w: World, k: u64, i: u64, data: content.Content) -> boo
     let b = w.players[i].at()
     if std.f32.abs(a.z - b.z) > 3.0 + c.reach * c.size { return false }
     let gap = std.num.max(w.players[i].c.level.to_i64() - c.level.to_i64(), -25).to_f32()
-    let sight = std.num.clamp(kind.detection - gap, 5.0, 45.0)
+    let sight = std.num.clamp(kind.detection - gap + w.wariness(k, i), 5.0, 45.0)
     let d = ground.apart(a, b)
-    if d > sight + c.reach * c.size { return false }
+    if d > sight + c.reach * c.size || !w.makes_out(k, i) { return false }
     let .Some(mine) = data.factions.lookup(kind.faction) else { return false }
     let .Some(theirs) = data.factions.lookup(w.players[i].fields[U_FACTIONTEMPLATE]) else { return false }
     if !mine.hates(theirs) { return false }
@@ -364,9 +365,11 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
     // It stays with its target unless another is well ahead.
     let best = Foe { guid: 0, threat: -1.0 }
     let held: f32 = -1.0
-    for f in w.creatures[k].foes { if f.threat > best.threat { best = f }; if f.guid == w.creatures[k].target { held = f.threat } }
+    for f in w.creatures[k].foes { let t = w.threat_now(f); if t > best.threat { best = Foe { guid: f.guid, threat: t } }; if f.guid == w.creatures[k].target { held = t } }
     if best.guid == 0 { w.give_up(k, data); return }
     let target = if held >= 0.0 && best.threat <= held * 1.1 { w.creatures[k].target } else { best.guid }
+    let taunt = w.creatures[k].taunted_by()
+    if taunt != 0 && w.creatures[k].foes.any({ f => f.guid == taunt }) { target = taunt }
     if target != w.creatures[k].target { w.creatures[k].target = target; w.creatures[k].next_ms = 0; w.show_state(k, data) }
     let .Some(i) = w.player(target) else { return }
     let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
@@ -410,6 +413,7 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
     let level = w.creatures[k].level
     w.players[i].practise(data, false, level, mut w.rng)
     if blow.damage > 0 { w.shaken(.One(i), blow.damage, 0, true, data); w.hurt_player(i, blow.damage) }
+    w.reacts(.One(i), .Beast(k), match blow.outcome { .Dodge => 1, .Parry => 2, .Block => 3, _ => 0 }, data)
     if blow.outcome is .Miss | .Dodge | .Parry { return }
     w.thorns(.One(i), .Beast(k), data)
     w.answer(.One(i), .Beast(k), 0x8 | if blow.damage > 0 { 0x10_0000 } else { 0 }, blow.outcome == .Crit, .None, data)
@@ -451,9 +455,11 @@ pub fn World.stop_attack(mut w: World, i: u64, guid: u64) {
     w.around(me, p, true)
 }
 
-pub fn World.strike(mut w: World, i: u64, data: content.Content) {
+/// One weapon's turn: the one in the right hand, or with `off` the one in the left.
+pub fn World.strike(mut w: World, i: u64, off: bool, data: content.Content) {
     let guid = w.players[i].attacking
-    if guid == 0 || w.players[i].magic.cast.is_some() || w.players[i].magic.flags != 0 || w.now_ms < w.players[i].swing_ms { return }
+    let ready = if off { w.players[i].off_ms } else { w.players[i].swing_ms }
+    if guid == 0 || w.players[i].magic.cast.is_some() || w.players[i].magic.flags != 0 || w.now_ms < ready { return }
     let .Some(k) = w.by_guid.lookup(guid) else { w.players[i].attacking = 0; return }
     if !w.may_attack(i, k, data) { w.stop_attack(i, guid); return }
     let _ = w.follow(k)
@@ -462,6 +468,7 @@ pub fn World.strike(mut w: World, i: u64, data: content.Content) {
     let sid = w.players[i].sid
     let far = ground.apart(w.players[i].at(), c.at()) >= melee(c.reach * c.size) + 1.0
     if far || !is_ahead(m.x, m.y, m.o, c.x, c.y, 1.0471976) {
+        if off { w.players[i].off_ms = w.now_ms + 100; return }
         w.players[i].swing_ms = w.now_ms + 100
         if w.now_ms >= w.players[i].told_ms {
             w.players[i].told_ms = w.now_ms + 2000
@@ -470,8 +477,9 @@ pub fn World.strike(mut w: World, i: u64, data: content.Content) {
         return
     }
     let .Some(kind) = data.kinds.get_view(c.kind) else { return }
-    let f = w.players[i].fighter(data)
-    w.players[i].swing_ms = w.now_ms + f.swing_ms.to_u64()
+    let f = if off { w.players[i].second(data) } else { w.players[i].fighter(data) }
+    // Two weapons never land as one.
+    if off { w.players[i].off_ms = w.now_ms + f.swing_ms.to_u64(); if w.players[i].swing_ms < w.now_ms + 200 { w.players[i].swing_ms = w.now_ms + 200 } } else { w.players[i].swing_ms = w.now_ms + f.swing_ms.to_u64(); if w.players[i].stats.off_ms > 0 && w.players[i].off_ms < w.now_ms + 200 { w.players[i].off_ms = w.now_ms + 200 } }
     w.players[i].told_ms = 0
     let me = w.players[i].guid
     if c.mode == .Home {
@@ -483,7 +491,7 @@ pub fn World.strike(mut w: World, i: u64, data: content.Content) {
     }
     w.wear(.One(i), BY_STRIKING, 0, data)
     // An ability that waited for this swing takes its place.
-    if w.players[i].magic.next is .Some(n) {
+    if !off && w.players[i].magic.next is .Some(n) {
         let cast = n.clone()
         w.players[i].magic.next = .None
         if cast.targets.thing == guid { w.finish_cast(.One(i), move cast, data); return }
@@ -494,8 +502,9 @@ pub fn World.strike(mut w: World, i: u64, data: content.Content) {
     let health = c.health
     let kept = 0u32
     if blow.damage > 0 { let s = w.soak(.Beast(k), w.lessened(.Beast(k), blow.damage), 1, data); blow.damage = s.left; kept = s.absorbed }
-    let p = swing_packet(me, guid, blow, health, kept)
+    let p = swing_packet_of(me, guid, blow, health, kept, off)
     w.around(me, p, true)
+    w.reacts(.Beast(k), .One(i), match blow.outcome { .Dodge => 1, .Parry => 2, .Block => 3, _ => 0 }, data)
     w.players[i].practise(data, true, level, mut w.rng)
     if w.players[i].stats.power == 1 && blow.damage > 0 {
         let more = rage(w.players[i].c.level, blow.damage, true, f.swing_ms, blow.outcome == .Crit)
@@ -505,7 +514,8 @@ pub fn World.strike(mut w: World, i: u64, data: content.Content) {
     w.hurt_creature(k, i, blow.damage, data)
     if blow.outcome is .Miss | .Dodge | .Parry { return }
     w.thorns(.Beast(k), .One(i), data)
-    if w.lives(.Beast(k)) { w.answer(.One(i), .Beast(k), 0x40_0004, blow.outcome == .Crit, .None, data) }
+    if w.lives(.Beast(k)) && blow.damage > 0 { w.weapon_bites(i, k, off, data) }
+    if w.lives(.Beast(k)) { w.answer(.One(i), .Beast(k), if off { 0x80_0004 } else { 0x40_0004 }, blow.outcome == .Crit, .None, data) }
     if w.lives(.Beast(k)) { w.answer(.Beast(k), .One(i), 0x8 | if blow.damage > 0 { 0x10_0000 } else { 0 }, blow.outcome == .Crit, .None, data) }
 }
 
@@ -545,11 +555,12 @@ pub fn World.hurt_creature_as(mut w: World, k: u64, i: u64, damage: u32, threat:
     w.rouse(k, i, threat, data)
     w.creatures[k].hurt_ms = w.now_ms
     if damage == 0 { return }
+    let had = w.creatures[k].health
     if w.creatures[k].owner == 0 { w.creatures[k].owner = w.players[i].guid; w.creatures[k].sharers = [w.players[n].guid for n in w.party(i)]; w.show_marks(k, data) }
-    let left = w.creatures[k].health - std.num.min(damage, w.creatures[k].health)
+    let left = had - std.num.min(damage, had)
     w.creatures[k].health = left
     w.show(k, [(U_HEALTH, left)])
-    if left == 0 { w.fell(k, data) }
+    if left == 0 && had > 0 { w.kit_death(k, data); w.kit_kill(i, k, data); w.fell(k, data) }
 }
 
 /// A creature dies: its corpse, its loot, and what its killer earns.
@@ -853,10 +864,14 @@ pub fn World.live_player(mut w: World, i: u64, data: content.Content) {
         let now = w.now_ms
         w.players[i].rest(data, now)
         w.fail_quests(i, false, data)
+        w.tend_imbued(i, data)
     }
+    if w.players[i].magic.combo_ms != 0 && w.now_ms >= w.players[i].magic.combo_ms { w.set_combo(i, 0, 0) }
+    w.show_states(.One(i))
     if w.now_ms >= w.players[i].around_ms { w.players[i].around_ms = w.now_ms + 1000; w.look_around(i, 1000, data) }
     if w.players[i].fell { w.players[i].fell = false; w.fail_quests(i, true, data); w.players[i].magic.cast = .None; w.players[i].magic.next = .None; w.stop_shooting(i); w.die_auras(.One(i), data) }
-    w.strike(i, data)
+    w.strike(i, false, data)
+    if w.players[i].stats.off_ms > 0 { w.strike(i, true, data) }
     if w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 {
         let me = w.players[i].guid
         let hunted = false
