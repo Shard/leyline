@@ -1,0 +1,145 @@
+/// Objects that stand in the world, and using them.
+///
+/// Ported from AzerothCore's `GameObject.cpp`, `QueryHandler.cpp` and `SpellHandler.cpp`
+/// (GPL-2.0-or-later). Not ported: locks and keys, traps, transports, fishing, scripts, and
+/// buttons that set off something else.
+namespace game
+
+pub const THING_ID: u64 = 0xF110_0000_0000_0000
+priv const TYPE_THING: u8 = 5
+priv const DOOR: u32 = 0
+priv const BUTTON: u32 = 1
+priv const CHEST: u32 = 3
+priv const CHAIR: u32 = 7
+priv const LOCKED: u32 = 0x2
+priv const NOT_SELECTABLE: u32 = 0x10
+/// What a thing stands on: its place, its low id and its rotation.
+priv const STANDS: u16 = 0x350
+
+/// A thing that isn't as its spawn says: open, or used up for a while.
+pub struct Used { pub until_ms: u64, pub open: bool, pub gone: bool, pub loot: Loot, pub by: u64 }
+
+pub fn thing_guid(t: content.Thing) -> u64 { THING_ID | t.kind.to_u64() << 24 | (t.id & 0xFF_FFFF).to_u64() }
+
+pub fn thing_answer(entry: u32, all: content.Things) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_GAMEOBJECT_QUERY_RESPONSE)
+    let .Some(k) = all.kinds.get_view(entry) else { p.u32(entry | 0x8000_0000); return p }
+    p.u32(entry); p.u32(k.kind); p.u32(k.display); p.text(k.name); p.zeros(3)
+    p.text(k.icon); p.text(k.caption); p.text(k.note)
+    for d in k.data { p.u32(d) }
+    p.f32(k.size); p.zeros(24)
+    p
+}
+
+priv fn thing_bytes(t: content.Thing, k: content.ThingKind, open: bool) -> u32 {
+    // Ready is 1 and open is 0; an object that starts open closes when used.
+    let state = if open { 1 - std.num.min(t.state.to_u32(), 1) } else { t.state.to_u32() }
+    state | k.kind << 8 | (if k.kind == 33 { 255 } else { t.progress.to_u32() }) << 24
+}
+
+/// The create block of a thing.
+priv fn Updates.create_thing(mut u: Updates, t: content.Thing, k: content.ThingKind, open: bool) {
+    let f: Vec<u32> = Vec.filled(G_END, 0)
+    let guid = thing_guid(t)
+    f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32(); f[O_GUID + 1] = (guid >> 32).to_u32()
+    f[O_TYPE] = 0x21; f[O_ENTRY] = t.kind; f[O_SCALE_X] = k.size.to_bits()
+    f[G_DISPLAYID] = k.display; f[G_FLAGS] = k.flags; f[G_FACTION] = k.faction
+    f[G_PARENTROTATION + 3] = (1.0f32).to_bits()
+    // Its flags of the moment, none yet, and no way along a path.
+    f[G_DYNAMIC] = 0xFFFF_0000
+    f[G_BYTES_1] = thing_bytes(t, k, open)
+    let m = std.bytes.Bytes.new()
+    m.push_byte(0)
+    for v in [t.place.x, t.place.y, t.place.z, t.place.x, t.place.y, t.place.z, t.place.o, 0.0] { m.push_u32_le(v.to_bits()) }
+    m.push_u32_le(t.id & 0xFF_FFFF)
+    m.push_u64_le(t.turn)
+    u.create_still(guid, TYPE_THING, STANDS, m, f)
+}
+
+/// The things in view of a place, for `World.look`: adds what is new to `u`.
+pub fn World.look_at_things(w: World, data: content.Content, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates) {
+    let cx = (content.cell_index(x - SIGHT), content.cell_index(x + SIGHT))
+    let cy = (content.cell_index(y - SIGHT), content.cell_index(y + SIGHT))
+    for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
+        let .Some(list) = data.things.cells.get_view(content.cell_of(map, a, b)) else { continue }
+        for n in list {
+            let t = data.things.all[n.to_u64()]
+            if !near(x, y, t.place.x, t.place.y, SIGHT) { continue }
+            let guid = thing_guid(t)
+            let open = false
+            if w.used.get_view(guid) is .Some(s) { if s.gone { continue }; open = s.open }
+            let _ = now.insert(guid)
+            if seen.contains(guid) { continue }
+            if data.things.kinds.get_view(t.kind) is .Some(k) { u.create_thing(t, k, open) }
+        }
+    } }
+}
+
+/// The thing a client names, when it is near the player and may be used.
+priv fn World.thing_near(w: World, i: u64, guid: u64, data: content.Content) -> Option<content.Thing> {
+    if guid >> 48 != THING_ID >> 48 || !w.players[i].seen.contains(guid) { return .None }
+    let m = w.players[i].move_
+    let cx = (content.cell_index(m.x - 20.0), content.cell_index(m.x + 20.0))
+    let cy = (content.cell_index(m.y - 20.0), content.cell_index(m.y + 20.0))
+    for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
+        let .Some(list) = data.things.cells.get_view(content.cell_of(w.players[i].c.map, a, b)) else { continue }
+        for n in list { let t = data.things.all[n.to_u64()]; if thing_guid(t) == guid && near(m.x, m.y, t.place.x, t.place.y, 10.0) { return .Some(t) } }
+    } }
+    .None
+}
+
+pub fn World.use_thing(mut w: World, i: u64, guid: u64, data: content.Content) {
+    if !w.players[i].is_alive() { return }
+    let .Some(t) = w.thing_near(i, guid, data) else { return }
+    let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
+    if k.flags & (LOCKED | NOT_SELECTABLE) != 0 { return }
+    match k.kind {
+        DOOR | BUTTON => {
+            if k.data[1] != 0 { return }
+            let open = if w.used.get_view(guid) is .Some(s) { s.open } else { false }
+            // How long it stays, in thousandths of its data.
+            let stays = k.data[2]
+            let ms = if stays == 0 { 3_600_000u64 } else if stays > 0x1_0000 { (stays / 0x1_0000).to_u64() * 1000 } else { stays.to_u64() }
+            if open { let _ = w.used.remove(guid) } else { w.used.insert(guid, Used { until_ms: w.now_ms + ms, open: true, gone: false, loot: Loot { money: 0, lots: [] }, by: 0 }) }
+            w.show_thing(t, k, !open)
+        }
+        CHAIR => {
+            w.teleport(i, t.place)
+            let bytes = w.players[i].fields[U_BYTES_1]
+            let state = 4 + std.num.min(k.data[1], 2)
+            w.players[i].set(U_BYTES_1, bytes & 0xFFFF_FF00 | state)
+            let p = wire.Packet.new(SMSG_STANDSTATE_UPDATE)
+            p.u8(state.to_u8())
+            let sid = w.players[i].sid
+            w.send(sid, p)
+        }
+        _ => ()
+    }
+}
+
+priv fn World.show_thing(mut w: World, t: content.Thing, k: content.ThingKind, open: bool) {
+    let guid = thing_guid(t)
+    let u = Updates.new()
+    u.values(guid, [(G_FLAGS, k.flags | if open { 1 } else { 0 }), (G_BYTES_1, thing_bytes(t, k, open))])
+    w.around(guid, u.packet(), false)
+}
+
+/// Closes what was opened, and brings back what was used up, when its time comes.
+pub fn World.tend_things(mut w: World, data: content.Content) {
+    if w.used.is_empty() || w.now_ms < w.tend_ms { return }
+    w.tend_ms = w.now_ms + 500
+    let over: Vec<u64> = []
+    for g in w.used.keys_view() { if w.used.get_view(g) is .Some(s) && s.until_ms <= w.now_ms { over.push(g) } }
+    over.sort()
+    for g in over {
+        let was = if w.used.get_view(g) is .Some(s) { s.open } else { false }
+        let _ = w.used.remove(g)
+        if !was { continue }
+        // Only a thing in someone's view needs saying.
+        let entry = (g >> 24 & 0xFF_FFFF).to_u32()
+        let id = (g & 0xFF_FFFF).to_u32()
+        let .Some(k) = data.things.kinds.get_view(entry) else { continue }
+        let t = content.Thing { id: id, kind: entry, place: content.Place { map: 0, x: 0.0, y: 0.0, z: 0.0, o: 0.0 }, turn: 0, respawn_s: 0, progress: 100, state: 1 }
+        w.show_thing(t, k, false)
+    }
+}

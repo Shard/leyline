@@ -1,0 +1,335 @@
+/// What a character carries and wears, and moving it about.
+///
+/// Ported from AzerothCore's `PlayerStorage.cpp`, `ItemHandler.cpp`, `Item.cpp` and `Bag.cpp`
+/// (GPL-2.0-or-later). Not ported: the bank, keys, quivers and other special bags, binding,
+/// durability, enchantments, and requirements of skill rank, spell, reputation or season.
+namespace game
+
+/// Reasons the client knows for refusing.
+priv const LEVEL_TOO_LOW: u8 = 1
+priv const WRONG_SLOT: u8 = 3
+priv const NO_SKILL: u8 = 8
+priv const NEVER: u8 = 10
+priv const TWO_HANDED: u8 = 13
+priv const NO_DUAL_WIELD: u8 = 14
+priv const CANT_SWAP: u8 = 21
+priv const NOT_FOUND: u8 = 23
+priv const TOO_MANY: u8 = 26
+priv const BAG_NOT_EMPTY: u8 = 31
+priv const DEAD: u8 = 38
+priv const FULL: u8 = 50
+priv const IN_FIGHT: u8 = 60
+
+pub enum Source { Looted, Bought, Made }
+
+priv const BAGS: u32 = 19
+priv const BAGS_END: u32 = 23
+priv const MAIN_HAND: u32 = 15
+priv const OFF_HAND: u32 = 16
+priv const BAG_SLOTS: u64 = 64
+priv const BAG_FIRST: u64 = 66
+priv const BAG_FIELDS: u64 = 138
+priv const SET_PROFICIENCY: u16 = 0x127
+
+/// Where the client's bag and slot numbers point; 255 is the character itself.
+pub fn place(bag: u8, slot: u8) -> u32 { if bag == 255 { slot.to_u32() } else { bag.to_u32() << 8 | slot.to_u32() } }
+
+priv fn is_worn(at: u32) -> bool { at < BAGS }
+priv fn is_bag_slot(at: u32) -> bool { at >= BAGS && at < BAGS_END }
+
+/// How many places the bag in `slot` has.
+priv fn Character.bag_size(c: Character, slot: u32, data: content.Content) -> u32 {
+    if c.item_at(slot) is .Some(i) && data.items.lookup(c.items[i].entry) is .Some(it) { std.num.min(it.bag, 36) } else { 0 }
+}
+
+/// Every place for things not worn: the backpack, then the bags.
+priv fn Character.places(c: Character, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for s in FIRST_PACK..PACK_END { v.push(s) }
+    for b in BAGS..BAGS_END { for s in 0..c.bag_size(b, data) { v.push(b << 8 | s) } }
+    v
+}
+
+pub fn Character.free_place(c: Character, data: content.Content) -> Option<u32> {
+    for s in c.places(data) { if c.item_at(s).is_none() { return .Some(s) } }
+    .None
+}
+
+pub fn Character.count(c: Character, entry: u32) -> u32 {
+    let n: u32 = 0
+    for h in c.items { if h.entry == entry { n += h.count } }
+    n
+}
+
+/// Whether there is room for `count` more of an item.
+pub fn Character.has_room(c: Character, it: content.Item, count: u32, data: content.Content) -> bool {
+    if it.unique > 0 && c.count(it.entry) + count > it.unique { return false }
+    let stack = std.num.max(it.stack, 1)
+    let left = count.to_u64()
+    for h in c.items { if h.entry == it.entry && !is_worn(h.slot) && h.count < stack { left -= std.num.min(left, (stack - h.count).to_u64()) } }
+    for s in c.places(data) { if left == 0 { break }; if c.item_at(s).is_none() { left -= std.num.min(left, stack.to_u64()) } }
+    left == 0
+}
+
+/// Puts items in the bags, topping up stacks first. All or nothing; true when they fit.
+pub fn Character.store(mut c: Character, it: content.Item, count: u32, data: content.Content, mut next_item: u32) -> bool {
+    if !c.has_room(it, count, data) { return false }
+    let stack = std.num.max(it.stack, 1)
+    let left = count
+    for h in mut c.items {
+        if h.entry == it.entry && !is_worn(h.slot) && h.count < stack && left > 0 { let n = std.num.min(left, stack - h.count); h.count += n; left -= n }
+    }
+    while left > 0 {
+        let .Some(s) = c.free_place(data) else { return true }
+        let n = std.num.min(left, stack)
+        next_item += 1
+        c.items.push(Held { id: next_item, entry: it.entry, count: n, slot: s })
+        left -= n
+    }
+    true
+}
+
+/// Takes `count` of an item away, wherever it is. False, and nothing taken, when there are fewer.
+pub fn Character.take(mut c: Character, entry: u32, count: u32) -> bool {
+    if c.count(entry) < count { return false }
+    let left = count
+    for h in mut c.items { if h.entry == entry && left > 0 { let n = std.num.min(left, h.count); h.count -= n; left -= n } }
+    c.items.retain { h => h.count > 0 }
+    true
+}
+
+/// One thing a new character has: worn if it can be, or else in the backpack.
+pub fn Character.start_with(mut c: Character, it: content.Item, count: u32, data: content.Content, mut next_item: u32) {
+    let w = wear(it.slot)
+    let slot = if w.0 != NOWHERE && c.item_at(w.0).is_none() { w.0 } else if w.1 != NOWHERE && c.item_at(w.1).is_none() { w.1 } else { NOWHERE }
+    if slot == NOWHERE { let _ = c.store(it, count, data, mut next_item); return }
+    next_item += 1
+    c.items.push(Held { id: next_item, entry: it.entry, count: count, slot: slot })
+}
+
+/// The skill an item asks for, or zero.
+priv fn skill_of(it: content.Item) -> u32 {
+    if it.class == 2 { return weapon_skill(it.subclass) }
+    if it.class != 4 { return 0 }
+    match it.subclass { 1 => 415, 2 => 414, 3 => 413, 4 => 293, 6 => 433, _ => 0 }
+}
+
+/// The client's masks of the weapons and armor this character has learned to use.
+pub fn Player.proficiencies(p: Player) -> Vec<wire.Packet> {
+    let weapons: u32 = 0
+    for s in 0..21u8 { let k = weapon_skill(s); if k != 162 && p.skill(k) > 0 { weapons |= 1u32 << s.to_u32() } }
+    let armor: u32 = 1
+    for a in [(1u32, 415u32), (2, 414), (3, 413), (4, 293), (6, 433)] { if p.skill(a.1) > 0 { armor |= 1u32 << a.0 } }
+    // Fishing poles and odd weapons need no skill of their own.
+    let v: Vec<wire.Packet> = []
+    for m in [(2u8, weapons | 0x10_4000), (4, armor)] { let o = wire.Packet.new(SET_PROFICIENCY); o.u8(m.0); o.u32(m.1); v.push(o) }
+    v
+}
+
+/// Why an item can't be worn in a slot, or zero.
+priv fn Player.refuses(p: Player, it: content.Item, slot: u32, data: content.Content) -> u8 {
+    if !p.is_alive() { return DEAD }
+    if slot < MAIN_HAND && p.fields[U_FLAGS] & IN_COMBAT != 0 { return IN_FIGHT }
+    if is_bag_slot(slot) { return if it.slot == 18 { 0 } else { WRONG_SLOT } }
+    let w = wear(it.slot)
+    let off = it.slot == 13 && slot == OFF_HAND
+    if w.0 != slot && w.1 != slot && !off { return WRONG_SLOT }
+    if it.classes & 1u32 << (p.c.class - 1) == 0 || it.races & 1u32 << (p.c.race - 1) == 0 { return NEVER }
+    if p.c.level < it.level { return LEVEL_TOO_LOW }
+    let k = skill_of(it)
+    if k != 0 && k != 162 && p.skill(k) == 0 { return NO_SKILL }
+    if off && p.skill(118) == 0 { return NO_DUAL_WIELD }
+    if slot == OFF_HAND && p.c.item_at(MAIN_HAND) is .Some(i) && data.items.lookup(p.c.items[i].entry) is .Some(m) && m.slot == 17 { return TWO_HANDED }
+    0
+}
+
+/// The objects of what a character carries, as its own client should see them.
+priv fn Player.objects(p: Player, data: content.Content) -> Vec<(u64, Vec<u32>)> {
+    let v: Vec<(u64, Vec<u32>)> = []
+    let me = p.guid
+    for h in p.c.items {
+        let .Some(it) = data.items.lookup(h.entry) else { continue }
+        let bag = is_bag_slot(h.slot) || it.bag > 0
+        let f: Vec<u32> = Vec.filled(if bag { BAG_FIELDS } else { I_END }, 0)
+        let inside = me
+        if h.slot > 255 && p.c.item_at(h.slot >> 8) is .Some(b) { inside = ITEM_ID | p.c.items[b].id.to_u64() }
+        f[O_GUID] = h.id; f[O_GUID + 1] = 0x4000_0000
+        f[O_TYPE] = if bag { 7 } else { 3 }
+        f[O_ENTRY] = h.entry
+        f[O_SCALE_X] = (1.0f32).to_bits()
+        f[I_OWNER] = (me & 0xFFFF_FFFF).to_u32()
+        f[I_CONTAINED] = (inside & 0xFFFF_FFFF).to_u32(); f[I_CONTAINED + 1] = (inside >> 32).to_u32()
+        f[I_STACK_COUNT] = h.count
+        f[I_DURABILITY] = it.durability; f[I_MAXDURABILITY] = it.durability
+        if bag {
+            f[BAG_SLOTS] = std.num.min(it.bag, 36)
+            if is_bag_slot(h.slot) {
+                for x in p.c.items { if x.slot >> 8 == h.slot { let n = (x.slot & 255).to_u64(); if n < 36 { f[BAG_FIRST + n * 2] = x.id; f[BAG_FIRST + n * 2 + 1] = 0x4000_0000 } } }
+            }
+        }
+        v.push((ITEM_ID | h.id.to_u64(), f))
+    }
+    v
+}
+
+/// Tells the client whatever is new or different about what it carries. Returns what is gone.
+pub fn Player.show_objects(mut p: Player, data: content.Content, mut u: Updates) -> Vec<u64> {
+    let now: Set<u64> = Set.new()
+    for (id, f) in move p.objects(data) {
+        let _ = now.insert(id)
+        if p.told_items.get_view(id) is .Some(old) {
+            let changed: Vec<(u64, u32)> = []
+            for i in 0..std.num.min(f.len(), old.len()) { if f[i] != old[i] { changed.push((i, f[i])) } }
+            u.values(id, changed)
+        } else { u.create_item(id, f) }
+        p.told_items.insert(id, f)
+    }
+    let gone: Vec<u64> = []
+    for id in p.told_items.keys() { if !now.contains(id) { gone.push(id) } }
+    gone.sort()
+    for id in gone { let _ = p.told_items.remove(id) }
+    gone
+}
+
+/// After anything about a player's things changed: their objects, slots and numbers.
+pub fn World.show_things(mut w: World, i: u64, data: content.Content) {
+    let u = Updates.new()
+    let gone = w.players[i].show_objects(data, mut u)
+    let sid = w.players[i].sid
+    if !u.is_empty() { w.send(sid, u.packet()) }
+    w.players[i].show_items()
+    w.players[i].show_level(data)
+    if w.players[i].fields[U_HEALTH] > w.players[i].stats.health { w.players[i].set(U_HEALTH, w.players[i].stats.health) }
+    if w.players[i].power() > w.players[i].stats.max_power() { w.players[i].set_power(w.players[i].stats.max_power()) }
+    for id in gone { let p = wire.Packet.new(SMSG_DESTROY_OBJECT); p.u64(id); p.u8(0); w.send(sid, p) }
+}
+
+/// Says why something about items didn't happen.
+priv fn World.refuse(mut w: World, i: u64, why: u8, a: u64, b: u64, level: u32) {
+    let p = wire.Packet.new(SMSG_INVENTORY_CHANGE_FAILURE)
+    p.u8(why); p.u64(a); p.u64(b); p.u8(0)
+    if why == LEVEL_TOO_LOW { p.u32(level) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Gives a player items and says so. False when they don't fit.
+pub fn World.give_item(mut w: World, i: u64, entry: u32, count: u32, from: Source, data: content.Content) -> bool {
+    let .Some(it) = data.items.lookup(entry) else { return false }
+    if !w.players[i].c.store(it, count, data, mut w.next_item) { w.refuse(i, FULL, 0, 0, 0); return false }
+    w.show_things(i, data)
+    // Where it went: a new stack's place, or -1 when it topped up others.
+    let new = w.players[i].c.items.find_index { h => h.id == w.next_item && h.entry == entry && h.count == count }
+    let at = if new is .Some(n) { w.players[i].c.items[n].slot } else { 0xFFFF_FFFF }
+    let p = wire.Packet.new(SMSG_ITEM_PUSH_RESULT)
+    p.u64(w.players[i].guid); p.u32(if from is .Looted { 0 } else { 1 }); p.u32(if from is .Made { 1 } else { 0 }); p.u32(1)
+    p.u8(if at > 255 && at != 0xFFFF_FFFF { (at >> 8).to_u8() } else { 255 }); p.u32(if at == 0xFFFF_FFFF { at } else { at & 255 })
+    p.u32(entry); p.u32(0); p.u32(0); p.u32(count); p.u32(w.players[i].c.count(entry))
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    true
+}
+
+// ---- Moving things about
+
+pub fn World.swap(mut w: World, i: u64, from: u32, to: u32, data: content.Content) {
+    if from == to { return }
+    let .Some(a) = w.players[i].c.item_at(from) else { w.refuse(i, NOT_FOUND, 0, 0, 0); return }
+    let x = w.players[i].c.items[a].clone()
+    let xid = ITEM_ID | x.id.to_u64()
+    let .Some(it) = data.items.lookup(x.entry) else { return }
+    let valid = to < PACK_END || to > 255 && is_bag_slot(to >> 8) && (to & 255) < w.players[i].c.bag_size(to >> 8, data)
+    if !valid { w.refuse(i, WRONG_SLOT, xid, 0, 0); return }
+    let b = w.players[i].c.item_at(to)
+    let worn = is_worn(to) || is_bag_slot(to)
+    if b is .Some(n) && !worn {
+        // Onto a stack of the same: as much as fits.
+        let y = w.players[i].c.items[n].clone()
+        if y.entry == x.entry && y.count < it.stack {
+            let more = std.num.min(it.stack - y.count, x.count)
+            w.players[i].c.items[n].count += more
+            w.players[i].c.items[a].count -= more
+            w.players[i].c.items.retain { h => h.count > 0 }
+            w.show_things(i, data)
+            return
+        }
+    }
+    let why: u8 = 0
+    let full = false
+    for h in w.players[i].c.items { if is_bag_slot(from) && h.slot >> 8 == from { full = true } }
+    if worn { why = w.players[i].refuses(it, to, data) } else if is_worn(from) && from < MAIN_HAND && w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 { why = IN_FIGHT }
+    if full && !is_bag_slot(to) || to > 255 && to >> 8 == from { why = BAG_NOT_EMPTY }
+    if why == 0 && b is .Some(n) {
+        let y = w.players[i].c.items[n].clone()
+        if is_worn(from) || is_bag_slot(from) {
+            if data.items.lookup(y.entry) is .Some(other) { if w.players[i].refuses(other, from, data) != 0 { why = CANT_SWAP } }
+        }
+        for h in w.players[i].c.items { if is_bag_slot(to) && h.slot >> 8 == to && !is_bag_slot(from) { why = BAG_NOT_EMPTY } }
+    }
+    if why != 0 { w.refuse(i, why, xid, 0, it.level); return }
+    // A weapon for both hands empties the other.
+    if to == MAIN_HAND && it.slot == 17 && w.players[i].c.item_at(OFF_HAND) is .Some(n) {
+        let spot = if b.is_none() { Option.Some(from) } else { w.players[i].c.free_place(data) }
+        let .Some(s) = spot else { w.refuse(i, FULL, xid, 0, 0); return }
+        w.players[i].c.items[n].slot = s
+    }
+    w.players[i].c.items[a].slot = to
+    if b is .Some(n) { w.players[i].c.items[n].slot = from }
+    if is_bag_slot(from) && is_bag_slot(to) {
+        // What is inside goes along.
+        for h in mut w.players[i].c.items { if h.slot >> 8 == from { h.slot = to << 8 | h.slot & 255 } else if h.slot >> 8 == to { h.slot = from << 8 | h.slot & 255 } }
+    }
+    w.show_things(i, data)
+}
+
+/// Wears something where it belongs, an empty place first.
+pub fn World.put_on(mut w: World, i: u64, from: u32, data: content.Content) {
+    let .Some(a) = w.players[i].c.item_at(from) else { w.refuse(i, NOT_FOUND, 0, 0, 0); return }
+    let .Some(it) = data.items.lookup(w.players[i].c.items[a].entry) else { return }
+    let to = wear(it.slot).0
+    if it.slot == 18 { for s in BAGS..BAGS_END { if w.players[i].c.item_at(s).is_none() { to = s; break } } } else {
+        let other = wear(it.slot).1
+        if it.slot == 13 && w.players[i].skill(118) > 0 { other = OFF_HAND }
+        if other != NOWHERE && w.players[i].c.item_at(to).is_some() && w.players[i].c.item_at(other).is_none() { to = other }
+    }
+    if to == NOWHERE { w.refuse(i, WRONG_SLOT, ITEM_ID | w.players[i].c.items[a].id.to_u64(), 0, 0); return }
+    w.swap(i, from, to, data)
+}
+
+/// Moves something to any free place of one bag; 255 is the backpack.
+pub fn World.put_away(mut w: World, i: u64, from: u32, bag: u8, data: content.Content) {
+    for s in w.players[i].c.places(data) {
+        let here = if bag == 255 { s < 256 } else { s >> 8 == bag.to_u32() }
+        if here && w.players[i].c.item_at(s).is_none() { w.swap(i, from, s, data); return }
+    }
+    w.refuse(i, FULL, 0, 0, 0)
+}
+
+pub fn World.split(mut w: World, i: u64, from: u32, to: u32, count: u32, data: content.Content) {
+    let .Some(a) = w.players[i].c.item_at(from) else { w.refuse(i, NOT_FOUND, 0, 0, 0); return }
+    let x = w.players[i].c.items[a].clone()
+    if count == 0 || from == to { return }
+    if count >= x.count { w.refuse(i, TOO_MANY, ITEM_ID | x.id.to_u64(), 0, 0); return }
+    if !w.players[i].c.places(data).contains(to) { w.refuse(i, WRONG_SLOT, ITEM_ID | x.id.to_u64(), 0, 0); return }
+    if w.players[i].c.item_at(to) is .Some(b) {
+        let .Some(it) = data.items.lookup(x.entry) else { return }
+        let y = w.players[i].c.items[b].clone()
+        if y.entry != x.entry || y.count + count > it.stack { w.refuse(i, CANT_SWAP, ITEM_ID | x.id.to_u64(), 0, 0); return }
+        w.players[i].c.items[b].count += count
+    } else {
+        w.next_item += 1
+        w.players[i].c.items.push(Held { id: w.next_item, entry: x.entry, count: count, slot: to })
+    }
+    w.players[i].c.items[a].count -= count
+    w.show_things(i, data)
+}
+
+/// Throws something away; a count of zero is all of it.
+pub fn World.destroy(mut w: World, i: u64, at: u32, count: u32, data: content.Content) {
+    let .Some(a) = w.players[i].c.item_at(at) else { w.refuse(i, NOT_FOUND, 0, 0, 0); return }
+    for h in w.players[i].c.items { if is_bag_slot(at) && h.slot >> 8 == at { w.refuse(i, BAG_NOT_EMPTY, 0, 0, 0); return } }
+    let n = w.players[i].c.items[a].count
+    w.players[i].c.items[a].count = if count == 0 || count >= n { 0 } else { n - count }
+    w.players[i].c.items.retain { h => h.count > 0 }
+    w.show_things(i, data)
+}

@@ -1,0 +1,95 @@
+/// Objects that stand in the world: doors, chairs, chests, mailboxes, campfires.
+///
+/// Meanings of the tables follow AzerothCore's `GameObject.cpp`, `GameObjectData.h` and
+/// `ObjectMgr.cpp` (GPL-2.0-or-later).
+namespace content
+
+/// A kind of object; what `data` means depends on its type.
+pub struct ThingKind {
+    pub entry: u32
+    pub kind: u32
+    pub display: u32
+    pub name: str
+    pub icon: str
+    pub caption: str
+    pub note: str
+    pub size: f32
+    pub data: [u32; 24]
+    pub faction: u32
+    pub flags: u32
+    pub money: (u32, u32)
+}
+
+@derive(Copy)
+pub struct Thing {
+    pub id: u32
+    pub kind: u32
+    pub place: Place
+    /// The client's packed form of the rotation.
+    pub turn: u64
+    pub respawn_s: u32
+    pub progress: u8
+    pub state: u8
+}
+
+pub struct Things {
+    pub kinds: Map<u32, ThingKind>
+    pub all: Vec<Thing>
+    pub cells: Map<u64, Vec<u32>>
+    pub drops: Map<u32, Vec<Drop>>
+}
+
+/// A rotation as the client takes it: 22 bits of x, then 21 of y and of z.
+pub fn packed_turn(x: f32, y: f32, z: f32, w: f32) -> u64 {
+    let s = if w < 0.0 { -1i64 } else { 1 }
+    let a = (x * 2097152.0).to_i64() * s & 0x3F_FFFF
+    let b = (y * 1048576.0).to_i64() * s & 0x1F_FFFF
+    let c = (z * 1048576.0).to_i64() * s & 0x1F_FFFF
+    (c | b << 21 | a << 42).to_u64()
+}
+
+/// Objects outside events and pools, like the creatures.
+pub fn load_things(content: str) -> Things needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let d = Dir { content: content.clone(), dbc: "" }
+    let kinds: Map<u32, ThingKind> = Map.new()
+    let r = d.rows("gameobject_template")?
+    let c = (r.col("entry")?, r.col("type")?, r.col("displayId")?, r.col("name")?, r.col("IconName")?, r.col("castBarCaption")?, r.col("unk1")?, r.col("size")?, r.col("Data0")?)
+    while r.next() {
+        let v: [u32; 24] = [0u32; 24]
+        for i in 0..24u64 { v[i] = (r.i64(c.8 + i) & 0xFFFF_FFFF).to_u32() }
+        kinds.insert(r.u32(c.0), ThingKind {
+            entry: r.u32(c.0), kind: r.u32(c.1), display: r.u32(c.2), name: r.text(c.3), icon: r.text(c.4), caption: r.text(c.5), note: r.text(c.6), size: r.f32(c.7)
+            data: v, faction: 0, flags: 0, money: (0, 0)
+        })
+    }
+    let a = d.rows("gameobject_template_addon")?
+    let ac = (a.col("entry")?, a.col("faction")?, a.col("flags")?, a.col("mingold")?, a.col("maxgold")?)
+    while a.next() {
+        if kinds.index_of_opt(a.u32(ac.0)) is .Some(i) {
+            let one = (a.u32(ac.1), a.u32(ac.2), a.u32(ac.3), a.u32(ac.4))
+            kinds.with_value_mut(i) { k => k.faction = one.0; k.flags = one.1; k.money = (one.2, one.3) }
+        }
+    }
+    let skip: Set<u32> = Set.new()
+    let e = d.rows("game_event_gameobject")?
+    let ec = (e.col("eventEntry")?, e.col("guid")?)
+    while e.next() { if e.i64(ec.0) > 0 { let _ = skip.insert(e.u32(ec.1)) } }
+    let g = d.rows("gameobject")?
+    let gc: Vec<u64> = []
+    for n in ["guid", "id", "map", "position_x", "position_y", "position_z", "orientation", "rotation0", "rotation1", "rotation2", "rotation3", "spawntimesecs", "animprogress", "state", "spawnMask", "phaseMask"] { gc.push(g.col(n)?) }
+    let all: Vec<Thing> = []
+    let cells: Map<u64, Vec<u32>> = Map.new()
+    while g.next() {
+        if skip.contains(g.u32(gc[0])) || g.u32(gc[14]) & 1 == 0 || g.u32(gc[15]) & 1 == 0 || !kinds.contains(g.u32(gc[1])) { continue }
+        let p = Place { map: g.u32(gc[2]), x: g.f32(gc[3]), y: g.f32(gc[4]), z: g.f32(gc[5]), o: g.f32(gc[6]) }
+        let q = (g.f32(gc[7]), g.f32(gc[8]), g.f32(gc[9]), g.f32(gc[10]))
+        // Without a rotation of its own, it stands upright and faces where it should.
+        if std.f32.abs(q.0 * q.0 + q.1 * q.1 + q.2 * q.2 + q.3 * q.3 - 1.0) > 0.01 { q = (0.0, 0.0, std.f32.sin(p.o / 2.0), std.f32.cos(p.o / 2.0)) }
+        cells.push_entry(cell(p.map, p.x, p.y), all.len().to_u32())
+        all.push(Thing {
+            id: g.u32(gc[0]), kind: g.u32(gc[1]), place: p, turn: packed_turn(q.0, q.1, q.2, q.3), respawn_s: std.num.max(g.i64(gc[11]), 0).to_u32()
+            progress: (g.u32(gc[12]) & 255).to_u8(), state: (g.u32(gc[13]) & 3).to_u8()
+        })
+    }
+    Things { kinds: move kinds, all: move all, cells: move cells, drops: drops(d, "gameobject_loot_template")? }
+}

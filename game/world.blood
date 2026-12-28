@@ -47,6 +47,9 @@ pub struct World {
     pub active: Vec<u32>
     pub next_path: u32
     pub ground: ground.Ground
+    /// Things opened or used up, by id.
+    pub used: Map<u64, Used>
+    pub tend_ms: u64
     pub out: Vec<Out>
     /// Messages this world doesn't answer yet, by number, and how often each came.
     pub unanswered: Map<u16, u64>
@@ -59,7 +62,7 @@ pub struct World {
 pub fn World.new(seed: u64, epoch_s: u64, motd: str) -> World {
     World {
         now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), rng: engine.Rng.new(seed), sessions: [], players: [], creatures: [], by_guid: Map.new(), grid: Map.new()
-        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
+        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
     }
 }
 
@@ -142,7 +145,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
         CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
         CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
         CMSG_ITEM_QUERY_SINGLE => w.send(sid, item_answer(r.u32()?, data))
-        CMSG_GAMEOBJECT_QUERY => { let p = wire.Packet.new(SMSG_GAMEOBJECT_QUERY_RESPONSE); p.u32(r.u32()? | 0x8000_0000); w.send(sid, p) }
+        CMSG_GAMEOBJECT_QUERY => w.send(sid, thing_answer(r.u32()?, data.things))
         CMSG_TIME_SYNC_RESP => {
             let count = r.u32()?
             let theirs = r.u32()?
@@ -170,6 +173,14 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
             let v = r.u32()?
             if b < 144 { w.players[i].c.buttons[b] = v }
         }
+        CMSG_SWAP_INV_ITEM => { let to = r.u8()?; let from = r.u8()?; w.swap(i, place(255, from), place(255, to), data) }
+        CMSG_SWAP_ITEM => { let b = r.u8()?; let to = place(b, r.u8()?); let a = r.u8()?; w.swap(i, place(a, r.u8()?), to, data) }
+        CMSG_AUTOEQUIP_ITEM => { let b = r.u8()?; w.put_on(i, place(b, r.u8()?), data) }
+        CMSG_AUTOSTORE_BAG_ITEM => { let b = r.u8()?; let from = place(b, r.u8()?); w.put_away(i, from, r.u8()?, data) }
+        CMSG_SPLIT_ITEM => { let a = r.u8()?; let from = place(a, r.u8()?); let b = r.u8()?; let to = place(b, r.u8()?); w.split(i, from, to, r.u32()?, data) }
+        CMSG_DESTROYITEM => { let b = r.u8()?; let at = place(b, r.u8()?); w.destroy(i, at, r.u8()?.to_u32(), data) }
+        CMSG_GAMEOBJ_USE => w.use_thing(i, r.u64()?, data)
+        CMSG_GAMEOBJ_REPORT_USE => ()
         CMSG_ATTACKSWING => w.attack(i, r.u64()?, data)
         CMSG_ATTACKSTOP => { let t = w.players[i].attacking; if t != 0 { w.stop_attack(i, t) } }
         CMSG_LOOT => w.open_loot(i, r.u64()?, data)
@@ -442,8 +453,9 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
         if id != 0 { let p = wire.Packet.new(SMSG_TRIGGER_CINEMATIC); p.u32(id); w.send(sid, p) }
     }
 
+    for p in move q.proficiencies() { w.send(sid, p) }
     let u = Updates.new()
-    for h in q.c.items { if data.items.lookup(h.entry) is .Some(it) { u.create_item(ITEM_ID | h.id.to_u64(), item_fields(guid, h, it)) } }
+    q.show_objects(data, mut u)
     u.create_unit(guid, TYPE_PLAYER, true, q.move_.block(SPEEDS), q.fields)
     let _ = q.take_changed()
     w.send(sid, u.packet())
@@ -491,7 +503,7 @@ pub fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader) fails { wi
     w.around(guid, p, false)
 }
 
-priv fn near(ax: f32, ay: f32, bx: f32, by: f32, d: f32) -> bool { let x = ax - bx; let y = ay - by; x * x + y * y <= d * d }
+pub fn near(ax: f32, ay: f32, bx: f32, by: f32, d: f32) -> bool { let x = ax - bx; let y = ay - by; x * x + y * y <= d * d }
 
 /// Makes the spawns of a cell live. They stay live from then on.
 pub fn World.wake(mut w: World, data: content.Content, cell: u64) {
@@ -539,6 +551,7 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) needs { nav.Ways 
     for q in w.players {
         if q.guid != me && q.c.map == map && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, SIGHT) { let _ = now.insert(q.guid); if !w.players[i].seen.contains(q.guid) { new.push(q.guid) } }
     }
+    w.look_at_things(data, map, x, y, w.players[i].seen, mut now, mut u)
     let lost: Vec<u64> = []
     for g in w.players[i].seen.items_view() { if !now.contains(g) { lost.push(g) } }
     u.gone(lost)
@@ -673,6 +686,7 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
         w.live_player(i, data)
     }
     w.live(data)
+    w.tend_things(data)
     for sid in leaving {
         w.leave(sid)
         w.send(sid, wire.Packet.new(SMSG_LOGOUT_COMPLETE))
