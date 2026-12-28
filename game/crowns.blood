@@ -35,6 +35,12 @@ pub fn World.crown_command(mut w: World, i: u64, word: Vec<str>, n: u32, data: c
         }
         // Nothing waits any more, and there is power for anything.
         ".cool" => { w.refresh(i, { _ => true }, data); w.players[i].magic.waits = Cooldowns.new(); let most = w.players[i].stats.max_power(); w.players[i].set_power(most) }
+        // Down to so many hundredths of their health: whoever is chosen, or oneself.
+        ".wound" => {
+            let v = w.who(w.players[i].fields[U_TARGET].to_u64() | w.players[i].fields[U_TARGET + 1].to_u64() << 32) ?? Who.One(i)
+            let to = std.num.max((w.health_of(v).1.to_u64() * std.num.min(n, 100).to_u64() / 100).to_u32(), 1)
+            match v { .One(k) => w.players[k].set(U_HEALTH, to), .Beast(k) => { w.creatures[k].health = to; w.show(k, [(U_HEALTH, to)]) } }
+        }
         // Weapons and defense as well practised as they can be.
         ".max" => {
             let top = w.players[i].c.level * 5
@@ -63,57 +69,157 @@ pub fn World.school_of(w: World, u: Who, sp: content.Spell, data: content.Conten
 
 // ---- Where the classes' own files are asked
 
+/// How many a spell reaches at most, where that is for whoever needs it most: they come first in
+/// `some` then. Zero for as many as there are.
+pub fn World.crown_picks(mut w: World, u: Who, at: Who, sp: content.Spell, mut some: Vec<Who>) -> u32 {
+    let most = match sp.first { 34861 | 48438 => 5u32, 64844 | 64904 => 3, 57669 | 61782 => 10, _ => 0 }
+    // What sears everyone round a foe spares the foe.
+    if sp.first == 49821 { if w.channels_at(u, 48045) is .Some(g) && w.who(g) is .Some(t) { some.retain { x => x != t } } else if w.channels_at(u, 53023) is .Some(g) && w.who(g) is .Some(t) { some.retain { x => x != t } } }
+    // Two of them, whoever it may be; and a star's blast spares whom the star itself struck.
+    if sp.family == content.FAMILY_DRUID && sp.effects[0].kind == content.EFFECT_DUMMY && sp.family_flags[2] & 0x100 != 0 {
+        for k in 0..some.len() { let n = k + w.rng.next() % (some.len() - k); let x = some[k]; some[k] = some[n]; some[n] = x }
+        return 2
+    }
+    if sp.first == 50294 { some.retain { x => x != at } }
+    if most == 0 { return 0 }
+    let mana = sp.first == 64904 || most == 10
+    if mana { some.retain { x => x is .One(i) && w.players[i].stats.mana > 0 } }
+    some.retain { x => w.lives(x) }
+    let order: Vec<(u64, u64)> = []
+    for k in 0..some.len() {
+        let h = w.health_of(some[k])
+        if mana && some[k] is .One(i) { h = (w.players[i].power_of(POWER_MANA), w.players[i].stats.mana) }
+        order.push((h.0.to_u64() * 10000 / std.num.max(h.1, 1).to_u64(), k))
+    }
+    order.sort()
+    let sorted: Vec<Who> = [some[o.1] for o in order]
+    some.clear()
+    for x in sorted { some.push(x) }
+    most
+}
 /// A dummy or scripted effect landed, or a dummy ticked. False when no class knows it.
 pub fn World.crown_lands(mut w: World, u: Who, v: Who, sp: content.Spell, n: u64, data: content.Content) -> bool {
-    w.warrior_lands(u, v, sp, n, data) || w.rogue_lands(u, v, sp, n, data) || w.shaman_lands(u, v, sp, n, data)
+    w.warrior_lands(u, v, sp, n, data) || w.rogue_lands(u, v, sp, n, data) || w.mage_lands(u, v, sp, n, data) || w.priest_lands(u, v, sp, n, data) || w.paladin_lands(u, v, sp, n, data) || w.warlock_lands(u, v, sp, n, data) || w.druid_lands(u, v, sp, n, data) || w.shaman_lands(u, v, sp, n, data)
 }
 /// Whether an aura answers in a way of its own.
-pub fn crown_answers(x: Aura) -> bool { warrior_answers(x) || rogue_answers(x) }
+pub fn crown_answers(x: Aura) -> bool { warrior_answers(x) || rogue_answers(x) || mage_answers(x) || priest_answers(x) || paladin_answers(x) || warlock_answers(x) || druid_answers(x) }
 /// Whether it lets something pass that its numbers would answer, before any dice or charges.
-pub fn World.crown_declines(w: World, v: Who, other: Option<Who>, x: Aura, e: Event, by: Option<content.Spell>, _data: content.Content) -> bool {
+pub fn World.crown_declines(mut w: World, v: Who, other: Option<Who>, x: Aura, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
     let o = other ?? v
-    w.warrior_declines(v, o, x, e, by) || w.rogue_declines(v, o, x, e, by)
+    w.warrior_declines(v, o, x, e, by) || w.rogue_declines(v, o, x, e, by) || w.mage_declines(v, o, x, e, by, data) || w.priest_declines(v, o, x, e, by, data) || w.paladin_declines(v, o, x, e, by) || w.warlock_declines(v, o, x, e, by) || w.druid_declines(v, o, x, e, by)
 }
 /// It answers. False when what its numbers say is to happen after all.
 pub fn World.crown_answer(mut w: World, v: Who, other: Who, x: Aura, sp: content.Spell, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
     if warrior_answers(x) { return w.warrior_answer(v, other, x, sp, e, by, data) }
     if rogue_answers(x) { return w.rogue_answer(v, other, x, sp, e, by, data) }
+    if mage_answers(x) { return w.mage_answer(v, other, x, sp, e, by, data) }
+    if priest_answers(x) { return w.priest_answer(v, other, x, sp, e, by, data) }
+    if paladin_answers(x) { return w.paladin_answer(v, other, x, sp, e, by, data) }
+    if warlock_answers(x) { return w.warlock_answer(v, other, x, sp, e, by, data) }
+    if druid_answers(x) { return w.druid_answer(v, other, x, sp, e, by, data) }
     false
 }
 /// An aura was put on, or came off.
 pub fn World.crown_on(mut w: World, v: Who, by: Who, sp: content.Spell, plan: AuraPlan, data: content.Content) {
     w.warrior_on(v, by, sp, plan, data)
     w.rogue_on(v, sp, data)
+    w.mage_on(v, sp, data)
+    w.paladin_on(v, by, sp, data)
+    w.warlock_on(v, by, sp, data)
+    w.druid_on(v, sp, data)
+    if v is .One(i) && data.spells.gives_pets(sp.id) { w.tend_pet_auras(i, data) }
 }
 pub fn World.crown_off(mut w: World, v: Who, x: Aura, data: content.Content) {
     w.warrior_off(v, x, data)
     w.rogue_off(v, x, data)
+    w.mage_off(v, x, data)
+    w.priest_off(v, x, data)
+    w.paladin_off(v, x, data)
+    w.warlock_off(v, x, data)
+    w.druid_off(v, x, data)
+    if v is .One(i) && data.spells.gives_pets(x.spell) { w.tend_pet_auras(i, data) }
+}
+/// A creature died with these on it: some do their part then, and nobody goes on channeling at it.
+pub fn World.crown_dies(mut w: World, k: u64, had: Vec<Aura>, data: content.Content) {
+    let guid = w.creatures[k].guid
+    for x in had { w.crown_off(.Beast(k), x, data) }
+    let busy: Vec<Who> = [.One(i) for i in 0..w.players.len()]
+    for n in w.kept { busy.push(.Beast(n.to_u64())) }
+    for u in busy {
+        let c = match u { .One(i) => w.players[i].magic.cast, .Beast(n) => w.creatures[n].magic.cast }
+        if c is .Some(x) && x.channel && x.targets.thing == guid {
+            w.break_cast(u, 0, data)
+        }
+    }
 }
 /// Someone's magic took it off: `by` who did.
-pub fn World.crown_dispelled(mut w: World, _v: Who, _by: Option<Who>, _x: Aura, _data: content.Content) { let _ = w.now_ms }
+pub fn World.crown_dispelled(mut w: World, v: Who, by: Option<Who>, x: Aura, data: content.Content) {
+    w.mage_dispelled(v, x, data)
+    w.priest_dispelled(v, x, data)
+    w.warlock_dispelled(by, x, data)
+    w.druid_dispelled(v, x, data)
+}
 /// A cast went off.
 pub fn World.crown_cast(mut w: World, u: Who, v: Option<Who>, sp: content.Spell, c: Cast, data: content.Content) {
     // Behind whoever it was aimed at.
     for e in sp.effects { if e.kind == content.EFFECT_TELEPORT_UNITS && e.target_b == BEHIND_THEM && u is .One(i) && w.who(c.targets.thing) is .Some(t) && t != u { w.step_behind(i, t) } }
     w.warrior_cast(u, v, sp, data)
     w.rogue_cast(u, sp, data)
+    w.druid_cast(u, sp, data)
 }
-/// A spell reached `v`; `item` is what cast it.
-pub fn World.crown_struck(mut w: World, u: Who, v: Who, sp: content.Spell, item: u64, _harmed: bool, _crit: bool, data: content.Content) {
+/// A spell reached `v`; `item` is what cast it, `amount` what it did in all.
+pub fn World.crown_struck(mut w: World, u: Who, v: Who, sp: content.Spell, item: u64, amount: u32, _crit: bool, data: content.Content) {
     w.rogue_struck(u, v, sp, item, data)
+    w.mage_struck(u, v, sp, data)
+    w.priest_struck(u, v, sp, amount, data)
+    w.paladin_struck(u, v, sp, amount, data)
+    w.warlock_struck(u, v, sp, amount, data)
+    w.druid_struck(u, v, sp, data)
 }
 /// What is left of a blow once shields took theirs: some auras stand between their bearer and death.
 pub fn World.crown_saves(mut w: World, v: Who, a: Absorbed, school: u32, data: content.Content) -> Absorbed {
+    if a.absorbed + a.mana > 0 { w.mage_absorbed(v, a.absorbed, data) }
     if a.left == 0 { return a }
     let r = a
     for x in w.auras_of(v).list {
         if !saves_life(x.first) || r.left == 0 { continue }
-        let much = std.num.min(w.rogue_saves(v, x, r.left, data), r.left)
+        let much = std.num.min(w.rogue_saves(v, x, r.left, data) + w.priest_saves(v, x, r.left, data) + w.paladin_saves(v, x, r.left, data) + w.druid_saves(v, x, r.left, data), r.left)
         r.absorbed += much
         r.left -= much
     }
     let _ = school
     r
+}
+/// Part of a blow may fall on whoever took it upon themselves. `by` is who struck.
+pub fn World.crown_shares(mut w: World, v: Who, by: Option<Who>, a: Absorbed, school: u32, data: content.Content) -> Absorbed {
+    let r = a
+    if r.left == 0 || !w.auras_of(v).has(SPLIT_DAMAGE) { return r }
+    for x in w.auras_of(v).list { for p in x.parts {
+        if p.kind != SPLIT_DAMAGE || p.misc.to_u32() & school == 0 || p.amount <= 0 || r.left == 0 { continue }
+        let .Some(u) = w.who(x.caster) else { continue }
+        if u == v || !w.lives(u) { continue }
+        let .Some(sp) = data.spells.get(x.spell) else { continue }
+        let n = std.num.min(part_of(r.left, p.amount).to_u32(), r.left)
+        r.left -= n
+        r.absorbed += n
+        let _ = w.deal(by, if by is .Some(b) { w.guid_of(b) } else { 0 }, u, Harm { damage: n, resisted: 0, blocked: 0, crit: false, school: school }, sp, .None, data)
+        w.bore(v, u, x, sp, n, data)
+    } }
+    r
+}
+const SPLIT_DAMAGE: u32 = 81
+/// What was taken on ends once it was enough.
+priv fn World.bore(mut w: World, v: Who, u: Who, x: Aura, sp: content.Spell, n: u32, data: content.Content) {
+    if sp.first != 6940 && sp.first != 64205 { return }
+    w.borne.retain { b => b.3 > w.now_ms }
+    let sum = n
+    for b in w.borne { if b.0 == x.caster && b.1 == x.spell { sum += b.2 } }
+    w.borne.push((x.caster, x.spell, n, std.num.max(x.ends_ms, w.now_ms + 1)))
+    let h = w.health_of(u)
+    let most = if sp.first == 6940 { h.1 } else { part_of(h.1, sp.effects[2].least()).to_u32() * (if u is .One(i) { std.num.max(w.party(i).len(), 1) } else { 1 }).to_u32() }
+    if sum < most && (sp.first == 6940 || h.0.to_u64() * 100 >= h.1.to_u64() * std.num.max(sp.effects[1].least(), 0).to_u64()) { return }
+    w.borne.retain { b => b.0 != x.caster || b.1 != x.spell }
+    w.take_aura(if sp.first == 6940 { v } else { u }, x.spell, x.caster, data)
 }
 pub const BEHIND_THEM: u32 = 65
 
@@ -178,6 +284,14 @@ pub fn World.step_behind(mut w: World, i: u64, v: Who) {
 pub fn World.renew(mut w: World, v: Who, spell: u32, caster: u64, ms: i32) {
     let a = w.lift_auras(v)
     let now = a.relight(spell, caster, ms, w.now_ms)
+    w.put_auras(v, a)
+    let guid = w.guid_of(v)
+    if now is .Some(x) { if x.slot != NO_SLOT { w.around(guid, aura_update(guid, x, w.now_ms), true) } }
+}
+/// Gives an aura this many uses, and tells of it.
+pub fn World.recharge(mut w: World, v: Who, spell: u32, caster: u64, uses: u32) {
+    let a = w.lift_auras(v)
+    let now = a.recharge(spell, caster, uses)
     w.put_auras(v, a)
     let guid = w.guid_of(v)
     if now is .Some(x) { if x.slot != NO_SLOT { w.around(guid, aura_update(guid, x, w.now_ms), true) } }

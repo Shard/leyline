@@ -1,0 +1,165 @@
+/// What priests' spells and talents do that no table says.
+///
+/// Ported from AzerothCore's `spell_priest.cpp`, `AuraEffect::HandleRaidProcFromChargeWithValueAuraProc`
+/// and what `Aura::HandleAuraSpecificMods` does for priests (GPL-2.0-or-later); `lab crowns` counts
+/// which scripts are here and which aren't. What Power Word: Shield is worth is in `class_rules.blood`.
+namespace game
+
+pub fn World.priest_lands(mut w: World, u: Who, v: Who, sp: content.Spell, _n: u64, data: content.Content) -> bool {
+    let to = w.guid_of(v)
+    match sp.first {
+        // Friends are healed by it, anyone else is hurt.
+        47540 => { let kind = if w.feelings(u, v, data).0 { 47758u32 } else { 47757 }; let _ = w.set_off(u, data.spells.at_rank(kind, std.num.max(sp.rank, 1).to_u32()), to, .None, data) }
+        // Shadow Word: Pain starts over.
+        47948 => {
+            let me = w.guid_of(u)
+            for x in w.auras_of(v).list { if x.family == content.FAMILY_PRIEST && x.caster == me && x.parts.any({ p => p.kind == content.AURA_PERIODIC_DAMAGE }) && data.spells.get(x.spell) is .Some(s) && s.family_flags[0] & 0x8000 != 0 { w.renew(v, x.spell, me, x.max_ms) } }
+        }
+        41637 => ()
+        _ => return false
+    }
+    true
+}
+
+pub fn priest_answers(x: Aura) -> bool { match x.first { 47509 | 15286 | 34914 | 41635 | 64127 | 47569 | 27811 | 28305 => true, _ => false } }
+
+pub fn World.priest_declines(mut w: World, _v: Who, _other: Who, x: Aura, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
+    let f = if by is .Some(b) && b.family == content.FAMILY_PRIEST { b.family_flags } else { [0u32; 3] }
+    match x.first {
+        // Not from what sears everyone round.
+        15286 => by.is_none() || f[1] & 0x8_0000 != 0 || e.amount == 0
+        34914 => f[0] & 0x2000 == 0
+        15337 => !(by is .Some(b) && (b.first == 32379 || b.first == 8092 || b.id == 58381 && w.rng.next() % 2 == 0))
+        64127 => f[0] & 1 == 0 && !(by is .Some(b) && b.id == 552)
+        _ => { let _ = data; false }
+    }
+}
+
+pub fn World.priest_answer(mut w: World, v: Who, other: Who, x: Aura, sp: content.Spell, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
+    let me = w.guid_of(v)
+    let them = w.guid_of(other)
+    match x.first {
+        // A critical heal leaves a shield, on top of the one that is there.
+        47509 => if w.lives(other) {
+            let n = part_of(e.amount, x.parts[0].amount)
+            for y in w.auras_of(other).list { if y.spell == AEGIS { n += y.parts[0].amount } }
+            let _ = w.set_off(v, AEGIS, them, .Some(std.num.min(n, w.actor(other, data).level.to_i32() * 125)), data)
+        }
+        // Damage heals the one who does it, and a fifth of that those at their side.
+        15286 => {
+            let own = part_of(e.amount, x.parts[0].amount)
+            if own <= 0 { return true }
+            let _ = w.set_off(v, 15290, me, .Some(std.num.max(own / 5, 1)), data)
+            if data.spells.get(15290) is .Some(s) { w.mend(.Some(v), me, v, (own - own / 5).to_u32(), false, s, .None, data) }
+        }
+        // A blast to the mind of whoever is touched gives friends their mana back.
+        34914 => if x.caster == them { let _ = w.set_off(other, 57669, them, .None, data) }
+        41635 => w.mending(v, x, data)
+        64127 => {
+            if by is .Some(b) && b.id == 552 { if v == other && (w.rng.next() % 100).to_i32() < x.parts[1].amount { let _ = w.set_off(v, 64136, me, .None, data) } } else { return false }
+        }
+        47569 => if (w.rng.next() % 100).to_i32() < x.parts[0].amount { w.take_auras(v, { y => !y.passive && y.mechanics & (1 << 7 | 1 << 11) != 0 }, data) }
+        27811 => { let s = data.spells.at_rank(27813, std.num.max(sp.rank, 1).to_u32()); if data.spells.get(s) is .Some(t) { let _ = w.set_off(v, s, me, .Some(part_of(e.amount, x.parts[0].amount) / std.num.max(t.duration_ms[0].to_u32() / std.num.max(t.effects[0].period_ms, 1), 1).to_i32()), data) } }
+        // A shadowy friend brings its owner mana.
+        28305 => if w.master_of(v) != v { let _ = w.set_off(v, 34650, w.guid_of(w.master_of(v)), .None, data) }
+        _ => return false
+    }
+    true
+}
+priv const AEGIS: u32 = 47753
+
+/// A prayer heals whoever was hurt, and goes on to another.
+priv fn World.mending(mut w: World, v: Who, x: Aura, data: content.Content) {
+    let u = w.who(x.caster) ?? v
+    let from = w.guid_of(u)
+    let left = x.charges.to_u32()
+    let worth = x.parts[0].amount
+    w.take_aura(v, x.spell, x.caster, data)
+    if data.spells.get(33110) is .Some(s) {
+        let me = w.actor(u, data)
+        let ca = w.auras_of(u)
+        let own = w.actor(v, data)
+        let a = w.auras_of(v)
+        let n = healing_taken(data.spells, s, healing_done(data.spells, s, 0, std.num.max(worth, 0).to_u32(), me, ca, .Blow), me, a, .Blow, 1)
+        let crit = is_crit(crit_chance(data.spells, s, me, ca, own, a), mut w.rng)
+        w.mend(.Some(u), from, v, if crit { crit_healing(s, n, ca, own) } else { n }, crit, s, .None, data)
+    }
+    // Each has it once less; hurting used up one already.
+    if left == 0 { return }
+    let at = w.place_of(v)
+    let next: Vec<Who> = []
+    for t in w.nearby(at.0, at.1, 20.0) { if t != v && w.lives(t) && w.together(u, t) { next.push(t) } }
+    if next.is_empty() { return }
+    let t = next[w.rng.next() % next.len()]
+    let _ = w.set_off(u, x.spell, w.guid_of(t), .Some(worth), data)
+    w.recharge(t, x.spell, from, left)
+}
+
+pub fn World.priest_off(mut w: World, v: Who, x: Aura, data: content.Content) {
+    if x.first != 17 || x.parts[0].amount > 0 { return }
+    // A shield that was used up gives its priest mana, every twelve seconds, and perhaps its bearer too.
+    let .Some(u) = w.who(x.caster) else { return }
+    for y in w.auras_of(u).list {
+        if y.first != 47535 { continue }
+        if w.waits_for(x.caster, 47535) { return }
+        w.rests.push((x.caster, 47535, w.now_ms + 12_000))
+        let most = match u { .One(i) => w.players[i].stats.mana, .Beast(k) => w.creatures[k].max_mana }
+        let share = y.parts[0].amount.to_f32() + match y.spell { 47535 => -0.5f32, 47537 => 0.5, _ => 0.0 }
+        let _ = w.set_off(u, 47755, x.caster, .Some((most.to_f32() * share / 100.0).to_i32()), data)
+        if (w.rng.next() % 100).to_i32() >= y.parts[1].amount { return }
+        let to = w.guid_of(v)
+        if v is .One(i) { match w.players[i].stats.power {
+            POWER_MANA => { let _ = w.set_off(u, 63654, to, .Some(part_of(w.players[i].stats.mana, 2)), data) }
+            POWER_RAGE => { let _ = w.set_off(u, 63653, to, .None, data) }
+            POWER_ENERGY => { let _ = w.set_off(u, 63655, to, .None, data) }
+            _ => { let _ = w.set_off(u, 63652, to, .None, data) }
+        } }
+        return
+    }
+}
+pub fn World.priest_dispelled(mut w: World, v: Who, x: Aura, data: content.Content) {
+    let .Some(u) = w.who(x.caster) else { return }
+    if x.first == 34914 { let _ = w.set_off(u, 64085, w.guid_of(v), .Some(x.parts[1].amount * 8), data) }
+    if x.first != 34914 && x.first != 589 { return }
+    // Those near to the shadow get some of its price back.
+    for y in w.auras_of(u).list { if y.family == content.FAMILY_PRIEST && y.parts[1].kind == content.AURA_DUMMY && data.spells.get(y.spell) is .Some(s) && s.icon == 178 && u is .One(i) { let _ = w.set_off(u, 64103, x.caster, .Some(part_of(w.players[i].stats.base.mana, y.parts[1].amount)), data) } }
+}
+
+pub fn World.priest_struck(mut w: World, u: Who, v: Who, sp: content.Spell, amount: u32, data: content.Content) {
+    if sp.family != content.FAMILY_PRIEST { return }
+    let me = w.guid_of(u)
+    let to = w.guid_of(v)
+    match sp.first {
+        // Death comes back on whoever speaks its name.
+        32379 => if amount > 0 { let n = amount.to_i32(); for y in w.auras_of(u).list { if y.first == 47580 { n += part_of(amount, y.parts[1].amount) } }; let _ = w.set_off(u, 32409, me, .Some(n), data) }
+        8129 => w.take_auras(v, { x => x.mechanics & (1 << 5 | 1 << 17) != 0 }, data)
+        // With the talents for it, part of all that is to come is there at once.
+        139 | 2944 => for x in w.auras_of(v).list {
+            if x.spell != sp.id || x.caster != me || x.parts[0].period_ms == 0 { continue }
+            let all = x.parts[0].amount * (x.max_ms.to_u32() / x.parts[0].period_ms).to_i32()
+            for y in w.auras_of(u).list {
+                let .Some(s) = data.spells.get(y.spell) else { continue }
+                if s.family != content.FAMILY_PRIEST || y.parts[1].kind != content.AURA_DUMMY { continue }
+                let n = all * y.parts[1].amount / 100
+                if s.icon == 3021 && sp.first == 139 { let _ = w.set_off(u, 63544, to, .Some(n), data) }
+                if s.icon == 3790 && sp.first == 2944 { let _ = w.set_off(u, 63675, to, .Some(n), data); let _ = w.set_off(u, 75999, me, .Some(n * 15 / 100), data) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// With the talent for it, part of what a priest's own shield keeps off comes back on whoever struck.
+pub fn World.priest_reflects(mut w: World, v: Who, by: Who, much: i32, data: content.Content) {
+    if v == by || !w.lives(by) { return }
+    for x in w.auras_of(v).list { if x.first == 33201 { let n = part_of(much.to_u32(), x.parts[0].amount); let g = w.guid_of(by); if n > 0 { let _ = w.set_off(v, 33619, g, .Some(n), data) } } }
+}
+
+/// How much of a blow a guardian spirit takes: all of the last one, which heals instead.
+pub fn World.priest_saves(mut w: World, v: Who, x: Aura, left: u32, data: content.Content) -> u32 {
+    if x.first != 47788 || left < w.health_of(v).0 { return 0 }
+    let .Some(sp) = data.spells.get(x.spell) else { return 0 }
+    w.take_aura(v, x.spell, 0, data)
+    let _ = w.set_off(v, 48153, w.guid_of(v), .Some(part_of(w.health_of(v).1, sp.effects[1].least())), data)
+    left
+}

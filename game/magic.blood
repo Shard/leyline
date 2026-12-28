@@ -233,6 +233,8 @@ priv fn Player.lacks(p: Player, sp: content.Spell) -> Option<u32> {
 pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Content) -> bool {
     let .Some(sp) = data.spells.get(c.spell) else { return false }
     w.aim(u, sp, mut c, data)
+    // What finds its own targets and spares its caster wasn't aimed at them.
+    if c.triggered && sp.has(content.ATTR1_EXCLUDE_CASTER) && sp.target_mask & AT_ANY == 0 && c.targets.thing == w.guid_of(u) { c.targets.thing = 0; c.targets.mask &= ~AT_ANY }
     let v = w.pointed(c.targets)
     let me = w.actor(u, data)
     let ca = w.auras_of(u)
@@ -326,7 +328,7 @@ priv fn World.end_channel(mut w: World, u: Who, c: Cast, sp: content.Spell, data
     }
 }
 /// Whom a unit channels a spell at, when that is someone else.
-priv fn World.channels_at(w: World, u: Who, spell: u32) -> Option<u64> {
+pub fn World.channels_at(w: World, u: Who, spell: u32) -> Option<u64> {
     let c = match u { .One(i) => w.players[i].magic.cast, .Beast(k) => w.creatures[k].magic.cast }
     if c is .Some(x) && x.channel && x.spell == spell && x.targets.thing != 0 && x.targets.thing != w.guid_of(u) { .Some(x.targets.thing) } else { .None }
 }
@@ -379,6 +381,8 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     if head is .Some(m) { if !some.contains(m) { some.push(m) } }
     if sp.is_area() && spot.is_some() && !some.contains(u) { some.push(u) }
     if sp.is_area() && v.is_some() && !some.contains(other) { some.push(other) }
+    let most = w.crown_picks(u, other, sp, mut some)
+    let taken = 0u32
     let hits: Vec<u64> = []
     let misses: Vec<(u64, Reach)> = []
     let struck: Vec<(u64, u32, u32, bool)> = []
@@ -394,7 +398,8 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
         let seen = Seen { hostile: f.0, friendly: f.1, party: t == u || w.beside(u, t), raid: t == u || w.together(u, t), aimed: v.is_some() && t == other, pet: side is .Some(k) && t == Who.Beast(k) || head == Option.Some(t) }
         let effects = landing(sp, me, ca, a, seen, aim, spot) & ~laid
         if effects == 0 || t != u && sp.is_area() && !sp.has(content.ATTR2_IGNORE_LINE_OF_SIGHT) && !w.ground.reaches(here.0, eyes(spot ?? here.1), eyes(a.at)) { continue }
-        if sp.max_targets > 0 && harmed >= sp.max_targets && t != u { continue }
+        if sp.max_targets > 0 && harmed >= sp.max_targets && t != u || most > 0 && taken >= most { continue }
+        taken += 1
         if t != u { harmed += 1 }
         let r = if c.triggered && !f.0 { Reach.Hit } else if t is .Beast(k) && w.creatures[k].mode == .Home { Reach.Evade } else { reaches(sp, me, ca, a, w.auras_of(t), f.0, mut w.rng) }
         match r {
@@ -482,7 +487,7 @@ priv fn World.chain(mut w: World, u: Who, sp: content.Spell, mut hits: Vec<u64>,
 }
 
 /// In the same party, which in a raid is one of its eight.
-priv fn World.beside(w: World, a: Who, b: Who) -> bool { if w.master_of(a) is .One(i) && w.master_of(b) is .One(k) && w.in_raid(w.players[i].guid) { i == k || w.same_party(w.players[i].guid, w.players[k].guid) } else { w.together(a, b) } }
+pub fn World.beside(w: World, a: Who, b: Who) -> bool { if w.master_of(a) is .One(i) && w.master_of(b) is .One(k) && w.in_raid(w.players[i].guid) { i == k || w.same_party(w.players[i].guid, w.players[k].guid) } else { w.together(a, b) } }
 
 pub fn World.together(w: World, a: Who, b: Who) -> bool {
     let x = w.master_of(a)
@@ -524,7 +529,7 @@ priv fn World.land(mut w: World, f: Flight, data: content.Content) {
     for d in list { w.carry_out(d, f.caster, f.target, sp, f, .None, data) }
     w.follow_links(sp.id, 1, u ?? v, v, data)
     if u is .Some(x) { if harmed && x is .One(i) && x != v && sp.defense == 2 && !sp.has(NO_WEAPON_PROCS) { w.weapon_bites(i, v, false, data) }; w.answer_spell(x, v, sp, hostile, hit, if types == 0 { 4 } else { types }, amount, f.triggered, data); if !f.triggered || sp.is_auto_repeat() { w.adds_to_hit(x, v, sp, data) } }
-    if u is .Some(x) { w.crown_struck(x, v, sp, f.item, harmed, hit == 2, data) }
+    if u is .Some(x) { w.crown_struck(x, v, sp, f.item, amount, hit & 2 != 0, data) }
     if v is .One(i) { w.players[i].tell_spell(content.GOAL_SPELL_ON_ME, sp.id, f.caster, data); w.players[i].tell_spell(content.GOAL_SPELL_ON_ME_2, sp.id, f.caster, data) }
     if u is .Some(.One(i)) { w.players[i].tell_spell(content.GOAL_CAST_ON, sp.id, f.target, data) }
     if v is .Beast(k) { w.hear(k, SPELL_HIT, f.caster, 0, 0, sp.id, data) }
@@ -625,14 +630,18 @@ pub fn World.set_combo(mut w: World, i: u64, on: u64, n: u32) {
 // ---- Harm and healing
 
 /// Runs damage through a unit's shields. What wears off or was used up goes.
-pub fn World.soak(mut w: World, v: Who, damage: u32, school: u32, data: content.Content) -> Absorbed {
+pub fn World.soak(mut w: World, v: Who, by: Option<Who>, damage: u32, school: u32, data: content.Content) -> Absorbed {
     let mana = match v { .One(i) => w.players[i].power_of(POWER_MANA), .Beast(k) => w.creatures[k].mana }
     let a = w.lift_auras(v)
+    let had = a.shield_left(17)
     let r = a.absorb(damage, school, mana)
+    let used = had - a.shield_left(17)
     w.put_auras(v, a)
     if r.0.mana > 0 { let _ = w.drain(v, POWER_MANA, r.0.mana) }
     w.lost_auras(v, r.1, data)
-    w.crown_saves(v, r.0, school, data)
+    if used > 0 && by is .Some(b) { w.priest_reflects(v, b, used, data) }
+    let saved = w.crown_saves(v, r.0, school, data)
+    w.crown_shares(v, by, saved, school, data)
 }
 
 priv const CHANNEL_DELAYS: u32 = 0x4000
@@ -680,7 +689,7 @@ priv fn World.set_back(mut w: World, v: Who, ends: u64, hits: u32) {
 pub fn World.deal(mut w: World, u: Option<Who>, from: u64, v: Who, h: Harm, sp: content.Spell, tick: Option<(Aura, u64)>, data: content.Content) -> u32 {
     if !w.lives(v) { return 0 }
     let to = w.guid_of(v)
-    let r = w.soak(v, h.damage, sp.school, data)
+    let r = w.soak(v, if sp.id == 33619 { .None } else { u }, h.damage, sp.school, data)
     let health = match v { .One(i) => w.players[i].fields[U_HEALTH], .Beast(k) => w.creatures[k].health }
     let x = h
     x.damage = r.left
@@ -700,6 +709,7 @@ pub fn World.deal(mut w: World, u: Option<Who>, from: u64, v: Who, h: Harm, sp: 
             } else if u is .Some(x) && x != v { w.hurt_by(k, x, r.left, r.left.to_f32(), data) } else { w.wound(k, r.left, data) }
         }
     }
+    if tick.is_some() && u is .Some(x) { w.answer_tick(x, v, sp, if r.left == 0 { 0x400 } else if h.crit { 2 } else { 1 }, 1, r.left, data) }
     harm
 }
 /// The enmity a blow makes, after what the spell and the caster's stance do to it.
@@ -719,6 +729,7 @@ pub fn World.mend(mut w: World, u: Option<Who>, from: u64, v: Who, amount: u32, 
     w.around(to, if tick is .Some(t) { tick_heal_log(to, t.0, t.1, amount, amount - got, 0, crit) } else { heal_log(to, from, sp.id, amount, amount - got, 0, crit) }, true)
     match v { .One(i) => w.players[i].heal(got), .Beast(k) => { w.creatures[k].health = had + got; w.show(k, [(U_HEALTH, had + got)]); w.hear(k, HEALED, from, got, 0, 0, data) } }
     if w.war.matches.len() > 0 { w.count_help(from, got) }
+    if tick.is_some() && u is .Some(x) { w.answer_tick(x, v, sp, if crit { 2 } else { 1 }, 2, amount, data) }
     // Those who fight the healed resent the healer.
     if got == 0 || !(u is .Some(.One(_))) { return }
     if u is .Some(.One(i)) { w.players[i].did(content.GOAL_HEALING, got, 0, to) }
@@ -964,7 +975,7 @@ pub fn World.thorns(mut w: World, v: Who, by: Who, data: content.Content) {
     for x in w.auras_of(v).list { for k in 0..3u64 {
         if x.parts[k].kind != content.AURA_DAMAGE_SHIELD || !w.lives(by) { continue }
         let .Some(sp) = data.spells.get(x.spell) else { continue }
-        let r = w.soak(by, std.num.max(x.parts[k].amount, 0).to_u32(), sp.school, data)
+        let r = w.soak(by, .None, std.num.max(x.parts[k].amount, 0).to_u32(), sp.school, data)
         let them = w.guid_of(by)
         let health = match by { .One(i) => w.players[i].fields[U_HEALTH], .Beast(n) => w.creatures[n].health }
         let p = wire.Packet.new(SMSG_SPELLDAMAGESHIELD)
@@ -1090,7 +1101,10 @@ pub fn World.apply_own(mut w: World, i: u64, spell: u32, data: content.Content) 
     let plan = aura_plan(data.spells, sp, effects, me, ca, me, ca, false, 0, mut w.rng)
     let a = w.lift_auras(u)
     let _ = a.apply(data.spells, sp, plan, w.now_ms)
+    let now: Option<Aura> = if a.find(spell, me.guid) is .Some(n) { .Some(a.list[n]) } else { .None }
     w.put_auras(u, a)
+    // The few of these that a client has to know of, or it wouldn't let its player cast.
+    if now is .Some(x) { if x.slot != NO_SLOT { w.around(me.guid, aura_update(me.guid, x, w.now_ms), true) } }
 }
 
 /// Takes a player's own passive spell off again.
