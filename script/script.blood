@@ -1,0 +1,227 @@
+/// Server mods in Lua 5.1, reloadable while the server runs. Knows nothing of the game: the host names
+/// the functions mods may call, fires events, and carries out the commands that come back.
+namespace script
+
+/// Not shareable: a runtime belongs to one thread at a time.
+pub extern service Lua {
+    fn new(commands: [u8], queries: [u8], steps: u64, memory: u64) -> u64 = "ley_script_new"
+    fn close(rt: u64) = "ley_script_close"
+    fn load(rt: u64, name: [u8], files: [u8], state: [u8]) -> u32 = "ley_script_load"
+    fn unload(rt: u64, name: [u8]) -> u32 = "ley_script_unload"
+    fn save(rt: u64, name: [u8]) -> u32 = "ley_script_save"
+    fn fire(rt: u64, event: [u8], args: [u8]) -> u32 = "ley_script_fire"
+    fn answer(rt: u64, value: [u8]) -> u32 = "ley_script_answer"
+    fn read(rt: u64, which: u32, mut to: [u8]) -> u64 = "ley_script_read"
+    fn memory(rt: u64) -> u64 = "ley_script_memory"
+}
+
+/// What passes between the host and Lua. A Lua number holds whole numbers up to 2^53 only, so give a
+/// 64-bit GUID as text. Tables come back sorted by key; text that isn't UTF-8 comes back repaired.
+@derive(Eq)
+pub enum Value {
+    Nil
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Table(Vec<(Value, Value)>)
+}
+
+/// For each event handler, and for each file of a mod while it loads.
+@derive(Copy)
+pub struct Limits {
+    /// About one per Lua instruction; library functions count by the work they do.
+    pub steps: u64 = 1_000_000
+    /// Bytes each mod may hold.
+    pub memory: u64 = 16_777_216
+}
+
+/// Something a mod asked the host to do.
+@derive(Eq)
+pub struct Command { pub mod_name: str, pub name: str, pub args: Vec<Value> }
+
+/// What one handler returned. Handlers that return nothing, or only nil, leave none.
+@derive(Eq)
+pub struct Reply { pub mod_name: str, pub values: Vec<Value> }
+
+/// `message` starts with the file and line; `trace` has a line for each call that led there.
+@derive(Eq)
+pub struct Failure { pub mod_name: str, pub message: str, pub trace: str }
+
+/// All of it in the order it happened: mods as loaded, their handlers as registered.
+pub struct Fired { pub replies: Vec<Reply>, pub commands: Vec<Command>, pub failures: Vec<Failure> }
+
+@derive(Eq)
+pub enum BadMod {
+    Taken
+    Unknown
+    Failed(Failure)
+}
+
+pub struct Mods { priv raw: u64, priv names: Vec<str>, priv out: Vec<u8>, priv args: Vec<u8> }
+
+/// `commands` are functions that queue a `Command` and give Lua nothing back; `queries` are functions
+/// answered on the spot, from the `ask` given to `fire`. "world.say" becomes `say` in the table `world`.
+/// Mods have no clock and no dice unless a query provides them, as "os.time" and "math.random".
+pub fn Mods.new(commands: [str], queries: [str], limits: Limits) -> Mods needs { Lua } {
+    let raw = Lua.new(name_list(commands), name_list(queries), limits.steps, limits.memory)
+    Mods { raw, names: [], out: Vec.zeroed_u8(4096), args: [] }
+}
+
+pub fn Mods.close(move m: Mods) needs { Lua } { Lua.close(m.raw) }
+
+/// Runs a new mod's files, each a name and its text, in order. `state` is what `save` gave, or "".
+pub fn Mods.load(mut m: Mods, name: str, files: [(str, str)], state: str) needs { Lua } fails { BadMod } {
+    if m.has(name) { fail .Taken }
+    m.run(name, files, state)?
+    m.names.push(name.clone())
+}
+
+/// Puts new code in the place of a running mod. Its `state` goes over as `save` and `load` would take
+/// it, so a mod that reloads well also survives a restart. When this fails the old code runs on.
+pub fn Mods.reload(mut m: Mods, name: str, files: [(str, str)]) needs { Lua } fails { BadMod } {
+    if !m.has(name) { fail .Unknown }
+    m.run(name, files, "")?
+}
+
+pub fn Mods.unload(mut m: Mods, name: str) needs { Lua } fails { BadMod } {
+    if Lua.unload(m.raw, name) == 0 { fail .Unknown }
+    m.names.retain { n => n != name }
+}
+
+/// The names of the loaded mods, in load order.
+pub fn Mods.names(m: Mods) -> view Vec<str> { m.names }
+
+pub fn Mods.has(m: Mods, name: str) -> bool { m.names.any { n => n == name } }
+
+/// The mod's `state` as text, all ASCII.
+pub fn Mods.save(mut m: Mods, name: str) -> str needs { Lua } fails { BadMod } {
+    let code = Lua.save(m.raw, name)
+    if code == 2 { fail .Unknown }
+    let text = std.text.from_utf8_lossy(m.read(0))
+    if code == 0 { fail .Failed(Failure { mod_name: name.clone(), message: move text, trace: "" }) }
+    text
+}
+
+/// Runs every handler of `event`. `ask` answers queries as they come up and can only read the world:
+/// commands wait in the result until the handlers are done.
+pub fn Mods.fire(mut m: Mods, event: str, args: [Value], ask: (str, [Value]) -> Value) -> Fired needs { Lua } {
+    m.args.clear()
+    m.args.push_u32_le(args.len().to_u32())
+    for a in args { write(mut m.args, a) }
+    let more = Lua.fire(m.raw, event, m.args)
+    while more == 1 {
+        let (name, given) = question(m.read(1))
+        let answer = ask(name, given)
+        m.args.clear()
+        write(mut m.args, answer)
+        more = Lua.answer(m.raw, m.args)
+    }
+    results(m.read(0))
+}
+
+/// Bytes the runtime holds, garbage not yet collected included.
+pub fn Mods.memory(m: Mods) -> u64 needs { Lua } { Lua.memory(m.raw) }
+
+/// The value under a text key of a table.
+pub fn Value.field(v: Value, key: str) -> Option<Value> {
+    if v is .Table(entries) {
+        for e in entries { if e.0 is .Str(k) && k == key { return .Some(e.1.clone()) } }
+    }
+    .None
+}
+
+priv fn Mods.run(mut m: Mods, name: str, files: [(str, str)], state: str) needs { Lua } fails { BadMod } {
+    let packed: Vec<u8> = []
+    packed.push_u32_le(files.len().to_u32())
+    for f in files { write_text(mut packed, f.0); write_text(mut packed, f.1) }
+    if Lua.load(m.raw, name, packed, state) == 1 { return }
+    let fired = results(m.read(0))
+    fail .Failed(fired.failures[0].clone())
+}
+
+/// What C holds for us: the results (0) or the open question (1).
+priv fn Mods.read(mut m: Mods, which: u32) -> [u8] needs { Lua } {
+    let n = Lua.read(m.raw, which, mut m.out)
+    if n > m.out.len() { m.out.resize_u8(n, 0); Lua.read(m.raw, which, mut m.out) }
+    m.out[0..n]
+}
+
+priv fn name_list(names: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(names.len().to_u32())
+    for n in names { write_text(mut out, n) }
+    out
+}
+
+// The encoding of values, matched by write_value and read_value in native/script.c.
+
+priv fn write_text(mut out: Vec<u8>, s: str) { out.push_u32_le(s.len().to_u32()); out.push_str(s) }
+
+priv fn write(mut out: Vec<u8>, v: Value) {
+    match v {
+        .Nil => out.push_byte(0),
+        .Bool(b) => out.push_byte(if b { 2 } else { 1 }),
+        .Num(x) => { out.push_byte(3); out.push_u64_le(x.to_bits()) },
+        .Str(s) => { out.push_byte(4); write_text(mut out, s) },
+        .Table(entries) => {
+            out.push_byte(5)
+            out.push_u32_le(entries.len().to_u32())
+            for e in entries { write(mut out, e.0); write(mut out, e.1) }
+        },
+    }
+}
+
+priv fn take_u32(from: [u8], mut at: u64) -> u32 { at += 4; std.bytes.load_u32_le(from, at - 4) }
+
+priv fn take_text(from: [u8], mut at: u64) -> str {
+    let n = take_u32(from, mut at).to_u64()
+    at += n
+    std.text.from_utf8_lossy(from[at - n..at])
+}
+
+priv fn take(from: [u8], mut at: u64) -> Value {
+    at += 1
+    match from[at - 1] {
+        0 => .Nil,
+        1 => .Bool(false),
+        2 => .Bool(true),
+        3 => { at += 8; .Num(std.f64.from_bits(std.bytes.load_u64_le(from, at - 8))) },
+        4 => .Str(take_text(from, mut at)),
+        _ => {
+            let entries: Vec<(Value, Value)> = []
+            for _i in 0..take_u32(from, mut at) {
+                let key = take(from, mut at)
+                let value = take(from, mut at)
+                entries.push((move key, move value))
+            }
+            .Table(move entries)
+        },
+    }
+}
+
+priv fn take_all(from: [u8], mut at: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for _i in 0..take_u32(from, mut at) { out.push(take(from, mut at)) }
+    out
+}
+
+priv fn question(from: [u8]) -> (str, Vec<Value>) {
+    let at: u64 = 0
+    let name = take_text(from, mut at)
+    let args = take_all(from, mut at)
+    (move name, move args)
+}
+
+priv fn results(from: [u8]) -> Fired {
+    let out = Fired { replies: [], commands: [], failures: [] }
+    let at: u64 = 0
+    while at < from.len() {
+        at += 1
+        let kind = from[at - 1]
+        let mod_name = take_text(from, mut at)
+        if kind == 'C' { out.commands.push(Command { mod_name: move mod_name, name: take_text(from, mut at), args: take_all(from, mut at) }) }
+        else if kind == 'R' { out.replies.push(Reply { mod_name: move mod_name, values: take_all(from, mut at) }) }
+        else { out.failures.push(Failure { mod_name: move mod_name, message: take_text(from, mut at), trace: take_text(from, mut at) }) }
+    }
+    out
+}

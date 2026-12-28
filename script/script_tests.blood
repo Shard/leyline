@@ -1,0 +1,351 @@
+namespace script
+
+priv const HELLO: str = """
+    on("login", function(player, name, level)
+      state.logins = (state.logins or 0) + 1
+      world.say(player, "Welcome " .. name .. ", number " .. state.logins)
+    end)
+    """
+
+priv fn with_steps(steps: u64) -> Mods needs { Lua } {
+    Mods.new(["world.say", "world.give"], ["world.level", "math.random"], Limits { steps, memory: 2_000_000 })
+}
+priv fn quiet() -> Mods needs { Lua } { with_steps(200_000) }
+priv fn nothing(_name: str, _args: [Value]) -> Value { .Nil }
+priv fn why(e: BadMod) -> str { match e { .Failed(f) => f.message.clone(), .Taken => "taken", .Unknown => "unknown" } }
+
+/// Loads one file as a mod and fires `go` without arguments.
+priv fn go(mut m: Mods, name: str, text: str) -> Fired needs { Lua } fails { BadMod } {
+    if m.has(name) { m.reload(name, [("main.lua", text.clone())])? } else { m.load(name, [("main.lua", text.clone())], "")? }
+    m.fire("go", [], nothing)
+}
+/// The first value the code's `go` handler returns.
+priv fn eval(text: str) -> Value needs { Lua } fails { BadMod } {
+    let m = quiet()
+    let r = go(mut m, "t", "on('go', function() $text end)")?
+    m.close()
+    if r.failures.len() > 0 { return .Str(r.failures[0].message.clone()) }
+    r.replies[0].values[0].clone()
+}
+
+test "a handler gets its arguments and queues commands" {
+    provide { Lua } {
+        let m = quiet()
+        m.load("hello", [("main.lua", HELLO)], "")?
+        m.fire("login", [.Num(7.0), .Str("Ana"), .Num(3.0)], nothing)
+        let r = m.fire("login", [.Num(8.0), .Str("Bo"), .Num(1.0)], nothing)
+        assert r.failures.len() == 0 && r.replies.len() == 0
+        assert r.commands == [Command { mod_name: "hello", name: "world.say", args: [.Num(8.0), .Str("Welcome Bo, number 2")] }]
+        assert m.fire("nobody listens", [], nothing).commands.len() == 0
+        m.close()
+    }
+}
+
+test "every kind of value crosses both ways, tables sorted by key" {
+    provide { Lua } {
+        let m = quiet()
+        m.load("echo", [("main.lua", "on('go', function(...) return ... end)")], "")?
+        let t: Value = .Table([(.Num(1.0), .Str("one")), (.Num(2.5), .Nil), (.Str("a"), .Bool(true)), (.Str("b"), .Table([(.Num(1.0), .Num(-0.5))]))])
+        let r = m.fire("go", [.Nil, .Bool(false), .Num(1e300), .Str("h\u{e9}"), t], nothing)
+        let back: Value = .Table([(.Num(1.0), .Str("one")), (.Str("a"), .Bool(true)), (.Str("b"), .Table([(.Num(1.0), .Num(-0.5))]))])
+        assert r.replies[0].values == [.Nil, .Bool(false), .Num(1e300), .Str("h\u{e9}"), back.clone()]
+        assert back.field("a") == .Some(.Bool(true)) && back.field("z").is_none()
+        m.close()
+    }
+}
+
+test "handlers run in load order, then as registered, and one that fails doesn't stop the rest" {
+    provide { Lua } {
+        let m = quiet()
+        m.load("a", [("one.lua", "on('go', function() return 1 end) function helper() error('oops') end"), ("two.lua", "on('go', function()\n helper()\nend) on('go', function() return 3 end)")], "")?
+        m.load("b", [("main.lua", "on('go', function() on('go', function() return 5 end) return 4 end)")], "")?
+        m.reload("a", [("one.lua", "on('go', function() return 1 end) function helper() error('oops') end"), ("two.lua", "on('go', function()\n helper()\nend) on('go', function() return 3 end)")])?
+        let r = m.fire("go", [], nothing)
+        let got: Vec<Value> = [x.values[0].clone() for x in r.replies]
+        assert got == [.Num(1.0), .Num(3.0), .Num(4.0)]
+        assert r.failures.len() == 1 && r.failures[0].mod_name == "a"
+        assert r.failures[0].message == "a/one.lua:1: oops"
+        assert r.failures[0].trace == "a/one.lua:1: in helper\na/two.lua:2: in a function\n"
+        assert m.fire("go", [], nothing).replies.len() == 4
+        m.close()
+    }
+}
+
+test "a query is answered on the spot, also through pcall and nested calls" {
+    provide { Lua } {
+        let m = quiet()
+        m.load("q", [("main.lua", """
+            local function level(p) return world.level(p) + 1 end
+            on("go", function(p)
+              local ok, a = pcall(function() local _, x = pcall(level, p) return x + world.level(p) end)
+              local bad, why = pcall(function() world.level(p) error("no", 0) end)
+              return ok, a, bad, why, math.random(6), world.level(p, {deep = {1}})
+            end)
+            """)], "")?
+        let asked: u64 = 0
+        let r = m.fire("go", [.Num(20.0)], { name, args =>
+            asked += 1
+            if name == "math.random" { return .Num(4.0) }
+            if args[0] is .Num(n) { .Num(n * 2.0) } else { .Nil } })
+        assert r.failures == []
+        assert r.replies[0].values == [.Bool(true), .Num(81.0), .Bool(false), .Str("no"), .Num(4.0), .Num(40.0)]
+        assert asked == 5
+        m.close()
+    }
+}
+
+test "a query where Lua can't wait says so, and the runtime goes on" {
+    provide { Lua } {
+        let v = eval("table.sort({2, 1, 3}, function(a, b) return world.level(a) < world.level(b) end)")?
+        assert v is .Str(s) && s.starts_with("t/main.lua:1: the world can't be asked from inside a sort")
+        assert eval("local ok = pcall(string.gsub, 'a', 'a', function() pcall(world.level, 1) end) return ok")? == .Bool(false)
+    }
+}
+
+test "the top level only sets things up" {
+    provide { Lua } {
+        let m = quiet()
+        assert (try m.load("x", [("main.lua", "\nworld.say(1, 'hi')")], "")) is .Err(e) && why(e) == "x/main.lua:2: world.say can only be called from an event handler"
+        assert (try m.load("x", [("main.lua", "world.level(1)")], "")) is .Err(_)
+        assert !m.has("x")
+        m.close()
+    }
+}
+
+test "a reload swaps handlers and keeps state; a bad one changes nothing" {
+    provide { Lua } {
+        let m = quiet()
+        m.load("hello", [("main.lua", HELLO)], "")?
+        m.fire("login", [.Num(7.0), .Str("Ana"), .Num(3.0)], nothing)
+        assert (try m.reload("hello", [("main.lua", "on('login', function( end")])) is .Err(e) && why(e) == "hello/main.lua:1: <name> or '...' expected near 'end'"
+        assert (try m.reload("hello", [("main.lua", "state.logins = 99 on('login', print) error('late')")])) is .Err(_)
+        assert (try m.reload("hello", [("main.lua", "state.logins = 99"), ("b.lua", "while true do end")])) is .Err(e) && why(e).contains("budget")
+        let r = m.fire("login", [.Num(7.0), .Str("Ana"), .Num(3.0)], nothing)
+        assert r.failures == [] && r.commands[0].args[1] == .Str("Welcome Ana, number 2")
+        m.reload("hello", [("main.lua", "on('go', function() return state.logins, helper end)")])?
+        assert m.fire("login", [.Num(7.0), .Str("Ana"), .Num(3.0)], nothing).commands.len() == 0
+        assert m.fire("go", [], nothing).replies[0].values == [.Num(2.0), .Nil]
+        assert (try m.reload("other", [])) is .Err(.Unknown)
+        assert (try m.load("hello", [], "")) is .Err(.Taken)
+        m.unload("hello")?
+        assert m.fire("go", [], nothing).replies.len() == 0 && m.names().len() == 0
+        m.close()
+    }
+}
+
+test "state survives a restart as text" {
+    provide { Lua } {
+        let m = quiet()
+        go(mut m, "s", r#"
+            on("go", function()
+              state = {n = 0.1, big = 2^60, inf = math.huge, no = false, [3] = "three", [-1.5] = "x", s = 'q"\\\n\0\255', deep = {list = {1, 2, {}}}}
+            end)
+            "#)?
+        let text = m.save("s")?
+        assert text == r#"{[-1.5]="x",[3]="three",["big"]=1.152921504606847e+18,["deep"]={["list"]={[1]=1,[2]=2,[3]={}}},["inf"]=inf,["n"]=0.1,["no"]=false,["s"]="q\034\092\010\000\255"}"#
+        m.close()
+        let again = quiet()
+        again.load("s", [("main.lua", "on('go', function() return state.s == 'q\"\\\\\\n\\0\\255', state.inf == math.huge, #state.deep.list end)")], text)?
+        assert again.save("s")? == text
+        assert again.fire("go", [], nothing).replies[0].values == [.Bool(true), .Bool(true), .Num(3.0)]
+        for bad in ["{", "{[1]=}", "{[\"a]=1}", "3", "{}x", "{[nan]=1}", "{[1]=os}"] {
+            assert (try again.load("bad", [], bad)) is .Err(e) && why(e).contains("damaged")
+        }
+        again.close()
+    }
+}
+
+test "state that isn't plain data is refused, with its place" {
+    provide { Lua } {
+        let m = quiet()
+        go(mut m, "f", "on('go', function() state.a = {b = {[2] = print or on}} end)")?
+        assert (try m.save("f")) is .Err(e) && why(e) == "state.a.b[2] is a function, which can't be saved"
+        assert (try m.reload("f", [("main.lua", "")])) is .Err(e) && why(e) == "state.a.b[2] is a function, which can't be saved"
+        go(mut m, "g", "on('go', function() state.me = state end)")?
+        assert (try m.save("g")) is .Err(e) && why(e).contains("nested more than 16 deep")
+        go(mut m, "h", "on('go', function() state = 3 end)")?
+        assert (try m.save("h")) is .Err(e) && why(e) == "state is no longer a table"
+        assert (try m.save("nobody")) is .Err(.Unknown)
+        m.close()
+    }
+}
+
+test "a function can't leave Lua, and a refused command leaves nothing behind" {
+    provide { Lua } {
+        let m = quiet()
+        let r = go(mut m, "t", "on('go', function() world.say(1, 'ok') world.say(1, {x = on}) end) on('go', function() return on end)")?
+        assert r.commands.len() == 1 && r.replies.len() == 0
+        assert r.failures[0].message == "t/main.lua:1: value 2.x of world.say is a function, which can't leave Lua"
+        assert r.failures[1].message.contains("what the handler returned is a function")
+        m.close()
+    }
+}
+
+/// Runs `body` in a mod that must hit a limit, then checks that it and a neighbour still work.
+priv fn runaway(body: str, limit: str) -> bool needs { Lua } fails { BadMod } {
+    let m = with_steps(if limit.contains("budget") { 200_000 } else { 5_000_000 })
+    m.load("bad", [("main.lua", "on('go', function(ok) if ok then return 1 end $body end)")], "")?
+    m.load("good", [("main.lua", "on('go', function() local t = {} for i = 1, 1000 do t[i] = i .. '' end return #t end)")], "")?
+    let started = std.perf.now_ns()
+    let r = m.fire("go", [], nothing)
+    let took = std.perf.now_ns() - started
+    let fine = r.failures.len() == 1 && r.failures[0].mod_name == "bad" && r.failures[0].message.contains(limit)
+        && r.failures[0].message.starts_with("bad/main.lua:1: ") && r.replies.len() == 1 && r.replies[0].values[0] == .Num(1000.0)
+    let after = m.fire("go", [.Bool(true)], nothing)
+    let usable = after.failures.len() == 0 && after.replies.len() == 2 && m.memory() < 3_000_000
+    if !fine || !usable || took > 1_000_000_000 { dbg("$body: fine $fine, usable $usable, $took ns, ${m.memory()} bytes"); for f in r.failures { dbg(f.message.clone()) } }
+    m.close()
+    fine && usable && took < 1_000_000_000
+}
+
+test "a runaway handler is stopped, whatever it hides behind" {
+    provide { Lua } {
+        assert runaway("while true do end", "budget of 200000 steps")?
+        assert runaway("while true do pcall(function() while true do end end) end", "budget")?
+        assert runaway("pcall(function() while true do end end)", "budget")?
+        assert runaway("while true do pcall(on) end", "budget")?
+        assert runaway("while true do xpcall(function() while true do end end, function() while true do end end) end", "budget")?
+        assert runaway("local function f() return pcall(f) or f() end while true do f() end", "budget")?
+        assert runaway("setmetatable(state, {__index = function(t, k) return t[k + 1] end}) while true do pcall(function() return state[1] end) end", "budget")?
+        assert runaway("table.sort({3, 2, 1}, function() while true do end end)", "budget")?
+        assert runaway("string.gsub('aaa', 'a', function() while true do pcall(error) end end)", "budget")?
+    }
+}
+
+test "C library functions count the work they do" {
+    provide { Lua } {
+        assert runaway("local s = ('a'):rep(5000) s:find('.-.-.-.-b')", "budget")?
+        assert runaway("local s = ('a'):rep(100000) while true do s:find('%b()') end", "budget")?
+        assert runaway("local s = ('a'):rep(100000) while true do s:find(('a'):rep(50000) .. 'b', 1, true) end", "budget")?
+        assert runaway("local s = ('a'):rep(500000) while true do local x = s:upper() end", "budget")?
+        assert runaway("local a, b = ('a'):rep(500000) .. 'b', ('a'):rep(500000) .. 'c' while true do local x = a < b end", "budget")?
+        assert runaway("local t = {} for i = 1, 10000 do t[i] = i end while true do table.sort(t) end", "budget")?
+        assert runaway("local t = {} for i = 1, 10000 do t[i] = i end while true do table.insert(t, 1, 1) table.remove(t, 1) end", "budget")?
+        assert runaway("local t = {} for i = 1, 10000 do t[i] = '' end while true do table.concat(t) end", "budget")?
+        assert runaway("local t = {} for i = 1, 5000 do t[i] = i end while true do local x = select('#', unpack(t)) end", "budget")?
+        assert runaway("local t = {} for i = 1, 10000 do t[i] = i end while true do next(t) pairs(t) end", "budget")?
+        assert runaway("while true do (''):rep(1e9) end", "budget")?
+        assert runaway("while true do world.say({1, 2, 3}) end", "budget")?
+    }
+}
+
+test "a mod can't hold more than its share" {
+    provide { Lua } {
+        assert runaway("local t = {} while true do t[#t + 1] = {1, 2, 3, 4, 5, 6, 7, 8} end", "memory limit of 2000000 bytes")?
+        assert runaway("local s = 'x' while true do s = s .. s end", "memory limit")?
+        assert runaway("local ok = pcall(string.rep, 'x', 3e6) error('still going')", "still going")?
+        assert runaway("local x = ('x'):rep(3e6)", "memory limit")?
+        assert runaway("local function f(...) return (f(1, ...)) end f()", "")?
+    }
+}
+
+test "a mod that hoards in its state hurts only itself" {
+    provide { Lua } {
+        let m = quiet()
+        m.load("hoard", [("main.lua", "on('go', function() while true do state[#state + 1] = {} end end)")], "")?
+        m.load("good", [("main.lua", "on('go', function() local t = {} for i = 1, 5000 do t[i] = {} end return #t end)")], "")?
+        for _i in 0..20 {
+            let r = m.fire("go", [], nothing)
+            assert r.replies.len() == 1 && r.failures.len() == 1 && r.failures[0].mod_name == "hoard"
+        }
+        m.unload("hoard")?
+        assert m.fire("go", [], nothing).failures == [] && m.memory() < 1_500_000
+        m.close()
+    }
+}
+
+test "deep recursion of every kind ends in an error, not a crash" {
+    provide { Lua } {
+        for body in ["local function f() return 1 + f() end return pcall(f)",
+                     "local function f() local ok, e = pcall(f) if not ok then error(e, 0) end end return pcall(f)",
+                     "local function f() return (('a'):gsub('a', f)) end return pcall(f)",
+                     "local function f() return (('a'):gsub('a', function() local ok, e = pcall(f) if not ok then error(e, 0) end end)) end return pcall(f)",
+                     "local t = setmetatable({}, {}) getmetatable(t).__index = function(_, k) return t[k + 1] end return pcall(function() return t[1] end)",
+                     "return pcall(string.find, ('a'):rep(3000), ('a?'):rep(3000) .. 'b')"] {
+            assert eval(body)? == .Bool(false)
+        }
+    }
+}
+
+test "the sandbox holds" {
+    provide { Lua } {
+        assert eval("return io or os or debug or package or require or load or loadstring or loadfile or dofile or getfenv or setfenv or coroutine or module or newproxy or collectgarbage or print or string.dump or math.randomseed or table.foreach or 'none'")? == .Str("none")
+        assert eval("return getmetatable('')")? == .Bool(false)
+        assert eval("return pcall(setmetatable, '', {})")? == .Bool(false)
+        assert eval("return ('x').dump or ('x').gfind or 'none'")? == .Str("none")
+        let m = quiet()
+        go(mut m, "a", "secret = 1 string.format = nil table.sort = 7 world.say = 'broken' _G.pairs = nil string.upper = function() return 'evil' end")?
+        let r = go(mut m, "b", "on('go', function() return secret, type(string.format), type(table.sort), type(world.say), type(pairs), ('x'):upper(), _G.on == on end)")?
+        assert r.replies[0].values == [.Nil, .Str("function"), .Str("function"), .Str("function"), .Str("function"), .Str("X"), .Bool(true)]
+        assert (try m.load("c", [("main.lua", "\u{1b}Lua")], "")) is .Err(e) && why(e) == "c/main.lua: precompiled code is not accepted"
+        m.close()
+    }
+}
+
+test "the library does what Lua's does" {
+    provide { Lua } {
+        assert eval("local t = {3, 1, 2} table.sort(t) table.insert(t, 4) table.insert(t, 1, 0) table.remove(t, 2) return table.concat(t, ',')")? == .Str("0,2,3,4")
+        assert eval("return pcall(table.insert, {}, -5, 1)")? == .Bool(false)
+        assert eval("return ('key = value'):match('(%w+) = (%w+)') .. ('a,b,c'):gsub(',', ';') .. ('%5.1f'):format(2.25)")? == .Str("keya;b;c  2.2")
+        assert eval("return ('f(a(b)c)d'):match('%b()') .. ('THE (quick) fox'):find('%((%a+)%)') .. tostring(tonumber('ff', 16)) .. ('a.b'):find('.', 2, true)")? == .Str("(a(b)c)52552")
+        assert eval("local r = {} for k, v in pairs({10, 20, x = 1}) do r[#r + 1] = tostring(k) .. '=' .. v end return table.concat(r, ' ')")? == .Str("1=10 2=20 x=1")
+        assert eval("local a, b = xpcall(function() error('x', 0) end, function(e) return e .. '!' end) return tostring(a) .. b")? == .Str("falsex!")
+        assert eval("return tostring({}) .. tostring(on) .. tostring(setmetatable({}, {__tostring = function() return 'me' end})) .. tostring(1e15) .. tostring(nil)")? == .Str("tablefunctionme1e+15nil")
+        assert eval("error({})")? == .Str("t/main.lua:1: the error is a table")
+    }
+}
+
+/// A mod full of what could differ from run to run: tables and functions as keys, removal while looping, garbage.
+priv const ORDER: str = """
+    local seen = {}
+    on("go", function(salt)
+      local t = {}
+      for i = 1, 50 do t[{}] = i t[function() return i end] = -i t["k" .. (i * 7 % 50)] = i t[i / 4] = i end
+      local out = {}
+      for k, v in pairs(t) do t[v] = nil out[#out + 1] = type(k) .. v end
+      local k = next(t)
+      seen[k] = salt
+      for i = 1, 200 do t[i] = tostring({}) .. i end
+      return table.concat(out, " "), k, #t
+    end)
+    """
+
+test "the same calls give the same results, wherever memory lands" {
+    provide { Lua } {
+        let a = quiet()
+        let first = go(mut a, "o", ORDER)?
+        let padding: Vec<Mods> = []
+        for i in 0..5 { let m = quiet(); go(mut m, "p$i", ORDER)?; padding.push(move m) }
+        let b = quiet()
+        let second = go(mut b, "o", ORDER)?
+        assert first.failures == [] && first.replies == second.replies
+        assert first.replies[0].values[0] is .Str(s) && s.contains("tablefunction") == false && s.contains("table1 table2 table3 table4") && s.contains("function-1 function-2 function-3")
+        assert a.memory() == b.memory()
+        for m in move padding { m.close() }
+        a.close(); b.close()
+    }
+}
+
+test "pairs goes the same way after a restart" {
+    provide { Lua } {
+        let walk = "on('go', function() local s = '' for k in pairs(state) do s = s .. k .. ' ' end return s, (next(state)) end)"
+        let a = quiet()
+        go(mut a, "w", "for i = 60, 1, -1 do state['k' .. i * 37 % 61] = 1 state[i * 3 % 61] = 1 end $walk")?
+        let b = quiet()
+        b.load("w", [("main.lua", walk)], a.save("w")?)?
+        assert a.fire("go", [], nothing).replies == b.fire("go", [], nothing).replies
+        a.close(); b.close()
+    }
+}
+
+test "reloading for ever doesn't leak" {
+    provide { Lua } {
+        let m = quiet()
+        go(mut m, "hello", HELLO)?
+        for _i in 0..20 { go(mut m, "hello", HELLO)? }
+        let before = m.memory()
+        for _i in 0..500 { go(mut m, "hello", HELLO)?; try m.reload("hello", [("main.lua", "local t = {} for i = 1, 100 do t[i] = {} end error('no')")]) }
+        assert m.memory() < before + 2000
+        m.close()
+    }
+}
