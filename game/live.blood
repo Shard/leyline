@@ -75,7 +75,7 @@ pub fn World.put(mut w: World, k: u64, at: engine.Vec3, o: f32) {
 }
 
 /// Sends a creature along a way, or leaves it standing when there is none.
-pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32) -> bool {
+pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32, eyes_on: u64 = 0, back: bool = false) -> bool {
     if points.len() < 2 || w.creatures[k].magic.auras.has(content.AURA_MOD_ROOT) { return false }
     // The client is told each way in one piece, and a piece has a longest length.
     let far: f32 = 0.0
@@ -84,6 +84,8 @@ pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32)
     points.truncate(n)
     w.next_path += 1
     let p = Path.new(move points, speed * w.creatures[k].magic.speed, w.now_ms, w.next_path)
+    p.eyes_on = eyes_on
+    p.back = back
     let guid = w.creatures[k].guid
     w.around(guid, p.packet(guid), false)
     w.creatures[k].path = .Some(p)
@@ -307,12 +309,11 @@ priv fn World.reel(mut w: World, k: u64, data: content.Content) needs { nav.Ways
 pub fn World.give_up(mut w: World, k: u64, data: content.Content) needs { nav.Ways } {
     // Some never leave their post.
     if w.creatures[k].mind.stays { w.stand_down(k, data); w.hear(k, EVADED, 0, 0, 0, 0, data); return }
-    let _ = w.follow(k)
+    w.halt(k)
     w.settle(k, data)
     let guid = w.creatures[k].guid
     let was = w.creatures[k].target
     w.creatures[k].mode = .Home
-    w.creatures[k].path = .None
     w.creatures[k].foes.clear()
     w.creatures[k].target = 0
     w.creatures[k].owner = 0
@@ -413,8 +414,10 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
     }
     w.creatures[k].lost_ms = 0
     // Close enough; stop once well within reach, so that it doesn't run through them.
-    if off > reach || d < std.num.min(reach - 1.0, 3.0) { w.halt(k) }
-    w.creatures[k].o = facing(me.x, me.y, it.x, it.y)
+    let steps = if w.creatures[k].path is .Some(p) { p.eyes_on != 0 } else { false }
+    if !steps && (off > reach || d < std.num.min(reach - 1.0, 3.0)) { w.halt(k) }
+    if !steps { w.creatures[k].o = facing(me.x, me.y, it.x, it.y) }
+    if v is .One(_) && !steps && !w.creatures[k].mind.rooted { w.make_room(k, target, me, it, data) }
     if d < reach && w.creatures[k].mind.swings && w.now_ms >= w.creatures[k].swing_ms { w.blow(k, v, data) }
 }
 
@@ -425,6 +428,7 @@ pub fn World.attack(mut w: World, i: u64, guid: u64, data: content.Content) {
     let me = w.players[i].guid
     let ok = false
     if w.by_guid.lookup(guid) is .Some(k) && w.players[i].is_alive() { ok = w.may_attack(i, k, data) }
+    if w.player(guid) is .Some(k) && w.players[i].is_alive() { ok = w.foes(i, k, data) }
     if !ok { w.stop_attack(i, guid); return }
     if w.players[i].attacking == guid { return }
     w.players[i].attacking = guid
@@ -456,6 +460,7 @@ pub fn World.stop_attack(mut w: World, i: u64, guid: u64) {
 pub fn World.strike(mut w: World, i: u64, data: content.Content) {
     let guid = w.players[i].attacking
     if guid == 0 || w.players[i].magic.cast.is_some() || w.players[i].magic.flags != 0 || w.now_ms < w.players[i].swing_ms { return }
+    if w.player(guid) is .Some(k) { w.strike_player(i, k, data); return }
     let .Some(k) = w.by_guid.lookup(guid) else { w.players[i].attacking = 0; return }
     if !w.may_attack(i, k, data) { w.stop_attack(i, guid); return }
     let _ = w.follow(k)
@@ -555,8 +560,8 @@ pub fn World.fell(mut w: World, k: u64, data: content.Content) {
     w.shed(k, data)
     // Corpses of the rare and the elite last longer.
     let lasts: u64 = match kind.rank { 0 => 60000, 3 => 3_600_000, _ => 300_000 }
+    w.halt(k)
     w.creatures[k].mode = .Dead
-    w.creatures[k].path = .None
     w.creatures[k].target = 0
     w.creatures[k].gone_ms = w.now_ms + lasts
     w.creatures[k].back_ms = w.now_ms + lasts + std.num.max(s.respawn_s, 1).to_u64() * 1000
@@ -627,6 +632,7 @@ pub fn World.give_xp_at(mut w: World, i: u64, xp: u32, from: u64, rate: f32, dat
         if l >= 80 || l >= data.xp.len() || w.players[i].c.xp < data.xp[l] { break }
         w.players[i].c.xp -= data.xp[l]
         let o = w.players[i].level_up(data)
+        w.unsaved = true
         w.send(sid, o)
         w.report("level", w.players[i].guid, [.Num(w.players[i].c.level.to_f64())])
         w.players[i].givers_stale = true
@@ -870,9 +876,10 @@ pub fn World.live_player(mut w: World, i: u64, data: content.Content) {
     if w.now_ms >= w.players[i].around_ms { w.players[i].around_ms = w.now_ms + 1000; w.look_around(i, 1000, data); w.tell_mail(i) }
     if w.players[i].fell { w.players[i].fell = false; w.worn_by_death(i, data); w.fail_quests(i, true, data); w.players[i].magic.cast = .None; w.players[i].magic.next = .None; w.stop_shooting(i); w.die_auras(.One(i), data) }
     w.strike(i, data)
+    let fought = w.mind_flag(i)
     if w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 {
         let me = w.players[i].guid
-        let hunted = false
+        let hunted = fought
         for k in w.active { let c = w.creatures[k.to_u64()]; if c.mode == .Fight && c.foes.any({ f => f.guid == me }) { hunted = true } }
         if !hunted { w.set_fighting(i, false) }
     }
