@@ -1,0 +1,159 @@
+/// Which of the spawns that share a pool are there.
+///
+/// Ported from AzerothCore's `PoolMgr.cpp` (GPL-2.0-or-later). A map's pools are filled when
+/// someone first looks at it. When a member would come back, its pool chooses again.
+namespace game
+
+/// What the pools of one map chose: members that are there, and how many each pool has.
+pub struct Lots { up: Set<u64>, many: Map<u64, u32> }
+
+/// What changed: members now there, and members no longer there.
+priv struct Turn { came: Vec<u64>, left: Vec<u64> }
+
+/// A time that never comes.
+pub const NEVER_MS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const NOBODY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn Lots.has(l: Lots, key: u64) -> bool { l.up.contains(key) }
+priv fn Lots.count(l: Lots, pool: u64) -> u32 { l.many.lookup(pool) ?? 0 }
+
+/// Fills a pool up to its limit, those it holds included.
+priv fn Lots.fill(mut l: Lots, pool: u64, all: content.Pools, mut rng: engine.Rng, mut t: Turn) {
+    for kind in [content.POOL_POOL, content.POOL_THING, content.POOL_SPAWN] { l.choose(pool, kind, NOBODY, all, mut rng, mut t) }
+}
+
+/// Chooses members of one kind. `from` is one whose time to come back it is: it still counts as
+/// there, and may be chosen again. True when it was.
+priv fn Lots.choose(mut l: Lots, pool: u64, kind: u64, from: u64, all: content.Pools, mut rng: engine.Rng, mut t: Turn) -> bool {
+    let p = all.all[pool]
+    let count = p.limit.to_i64() - l.count(pool).to_i64() + (if from != NOBODY { 1 } else { 0 })
+    let again = false
+    if count > 0 {
+        let picked: Vec<u64> = []
+        let roll = (rng.next() % 1_000_000).to_f32() / 10_000.0
+        for m in p.chanced[kind] {
+            roll -= m.chance
+            if roll < 0.0 && (m.key == from || !l.has(m.key)) { picked.push(m.key); break }
+        }
+        if picked.is_empty() {
+            let free: Vec<u64> = [m.key for m in p.equal[kind] if m.key == from || !l.has(m.key)]
+            // Each is kept with the chance that leaves the right number.
+            let keep = count.to_u64()
+            let left = free.len()
+            for key in free {
+                if keep == 0 { break }
+                if rng.next() % left < keep { picked.push(key); keep -= 1 }
+                left -= 1
+            }
+        }
+        for key in picked {
+            if key == from {
+                again = true
+                // The same pool again chooses anew among its own.
+                if kind == content.POOL_POOL { l.empty(key & 0xFFFF_FFFF, all, mut t); l.fill(key & 0xFFFF_FFFF, all, mut rng, mut t) }
+                continue
+            }
+            let _ = l.up.insert(key)
+            l.many.insert(pool, l.count(pool) + 1)
+            if kind == content.POOL_POOL { l.many.insert(key & 0xFFFF_FFFF, 0); l.fill(key & 0xFFFF_FFFF, all, mut rng, mut t) } else { t.came.push(key) }
+        }
+    }
+    if from != NOBODY && !again { l.drop(pool, from, all, mut t) }
+    again
+}
+
+priv fn Lots.drop(mut l: Lots, pool: u64, key: u64, all: content.Pools, mut t: Turn) {
+    if !l.up.remove(key) { return }
+    if key >> 32 == content.POOL_POOL { l.empty(key & 0xFFFF_FFFF, all, mut t) } else { t.left.push(key) }
+    let n = l.count(pool)
+    l.many.insert(pool, if n > 0 { n - 1 } else { 0 })
+}
+
+/// Takes everything out of a pool.
+priv fn Lots.empty(mut l: Lots, pool: u64, all: content.Pools, mut t: Turn) {
+    for kind in 0..3u64 {
+        for m in all.all[pool].chanced[kind] { l.drop(pool, m.key, all, mut t) }
+        for m in all.all[pool].equal[kind] { l.drop(pool, m.key, all, mut t) }
+    }
+}
+
+/// Whether a spawn or thing is there, as far as pools and the calendar have a say.
+pub fn World.is_chosen(w: World, map: u32, key: u64, data: content.Content) -> bool {
+    if !w.in_season(key, data) { return false }
+    if !data.pools.of.contains(key) { return true }
+    if w.lots.get_view(map) is .Some(l) { l.has(key) } else { false }
+}
+
+/// Fills the pools of a map nobody has looked at yet.
+pub fn World.open_pools(mut w: World, map: u32, data: content.Content) {
+    if w.lots.contains(map) { return }
+    let l = Lots { up: Set.new(), many: Map.new() }
+    let t = Turn { came: [], left: [] }
+    if data.pools.roots.get_view(map) is .Some(list) { for p in list { l.fill(p.to_u64(), data.pools, mut w.rng, mut t) } }
+    w.lots.insert(map, move l)
+    for p in data.seasons.pools { if data.pools.all[p.1].map == .Some(map) && (p.0 > 0) == w.seasons.contains(p.0.abs().to_u32()) { w.season_pool(p.1, true, data) } }
+}
+
+/// Fills or empties a pool that comes with an event, where someone has been.
+pub fn World.season_pool(mut w: World, pool: u64, on: bool, data: content.Content) {
+    let .Some(map) = data.pools.all[pool].map else { return }
+    let .Some(i) = w.lots.index_of_opt(map) else { return }
+    let t = Turn { came: [], left: [] }
+    let l = Lots { up: Set.new(), many: Map.new() }
+    w.lots.with_value_mut(i) { v => std.mem.swap(mut v, mut l) }
+    if on { l.fill(pool, data.pools, mut w.rng, mut t) } else { l.empty(pool, data.pools, mut t) }
+    w.lots.insert(map, move l)
+    for k in t.left { w.withdraw(map, k, data) }
+    for k in t.came { w.bring(map, k, data) }
+}
+
+/// It is time for a member to come back: its pool chooses again. True when it is the one.
+pub fn World.redraw(mut w: World, map: u32, key: u64, data: content.Content) -> bool {
+    let .Some(pool) = data.pools.of.lookup(key) else { return true }
+    let .Some(i) = w.lots.index_of_opt(map) else { return true }
+    let t = Turn { came: [], left: [] }
+    let l = Lots { up: Set.new(), many: Map.new() }
+    w.lots.with_value_mut(i) { v => std.mem.swap(mut v, mut l) }
+    if data.pools.of.lookup(content.member_key(content.POOL_POOL, pool)) is .Some(mother) {
+        let _ = l.choose(mother, content.POOL_POOL, content.member_key(content.POOL_POOL, pool), data.pools, mut w.rng, mut t)
+    } else {
+        let _ = l.choose(pool, key >> 32, key, data.pools, mut w.rng, mut t)
+    }
+    let same = l.has(key)
+    w.lots.insert(map, move l)
+    for k in t.left { if !t.came.contains(k) && k != key { w.withdraw(map, k, data) } }
+    for k in t.came { if k != key { w.bring(map, k, data) } }
+    same
+}
+
+/// A spawn or thing appears where someone may already be looking.
+pub fn World.bring(mut w: World, map: u32, key: u64, data: content.Content) {
+    let at = key & 0xFFFF_FFFF
+    if key >> 32 == content.POOL_THING { w.look_again(data.things.all[at].place.x, data.things.all[at].place.y, map); return }
+    let s = data.spawns[at]
+    if !w.woken.contains(content.cell_of(map, content.cell_index(s.place.x), content.cell_index(s.place.y))) { return }
+    if w.creatures.find_index({ c => c.spawn.to_u64() == at && c.home.map == map }) is .Some(k) {
+        w.respawn(k, data)
+        if !w.active.contains(k.to_u32()) { w.active.push(k.to_u32()) }
+    } else { w.wake_spawn(at.to_u32(), data) }
+    w.look_again(s.place.x, s.place.y, map)
+}
+
+/// A spawn or thing goes away, whatever it was doing.
+pub fn World.withdraw(mut w: World, map: u32, key: u64, data: content.Content) {
+    let at = key & 0xFFFF_FFFF
+    if key >> 32 == content.POOL_THING {
+        let t = data.things.all[at]
+        let _ = w.used.remove(thing_guid(t))
+        w.look_again(t.place.x, t.place.y, map)
+        return
+    }
+    let .Some(k) = w.creatures.find_index({ c => c.spawn.to_u64() == at && c.home.map == map }) else { return }
+    w.creatures[k].mode = .Gone
+    w.creatures[k].back_ms = NEVER_MS
+    w.look_again(w.creatures[k].x, w.creatures[k].y, map)
+}
+
+priv fn World.look_again(mut w: World, x: f32, y: f32, map: u32) {
+    for p in mut w.players { if p.c.map == map && near(p.move_.x, p.move_.y, x, y, SIGHT + 20.0) { p.look_at_ms = 0 } }
+}
