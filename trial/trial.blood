@@ -1,0 +1,276 @@
+/// Plays a scenario without a network, says what it cost, and what came of it as one number.
+///
+///   trial CONTENT DATA SCENARIO [SECONDS]
+///
+/// A scenario is a file in `trial/scenarios`: who is there, what is done to them beforehand (the
+/// owner's chat commands), and what they fight with. The players send what clients would send, and
+/// nothing they do depends on real time, so the same build always gives the same `digest`: a hash of
+/// every message to everyone. A change that only makes the server faster leaves it as it was.
+///
+/// It is played three times from the same moment. The first loads the ground; the other two have to
+/// agree, which shows that going back to a moment brings back all of it, and the faster is the result.
+namespace trial
+
+@derive(std.Json)
+pub struct Troop {
+    pub count: u64 = 1
+    pub race: u8 = 1
+    pub class: u8 = 1
+    pub level: u32 = 1
+    pub commands: Vec<str> = []
+    /// Spells in the order they are tried, each in turn.
+    pub harm: Vec<u32> = []
+    pub mend: Vec<u32> = []
+    /// How near they go to what they fight.
+    pub reach: f32 = 3.0
+}
+
+@derive(std.Json)
+pub struct Scenario {
+    pub name: str
+    pub seconds: u64 = 600
+    pub settle: u64 = 10
+    /// All in one raid (or party, up to five), who fight what the first of them fights.
+    pub together: bool = false
+    /// The hurt are healed and the dead get up where they fell every few seconds, so that a fight
+    /// costs what it costs for as long as it is asked to go on.
+    pub deathless: bool = false
+    pub troops: Vec<Troop>
+}
+
+priv struct Fighter {
+    sid: u64, prey: u64, prey_at: u64, at: engine.Vec3, way: Vec<engine.Vec3>, swinging: bool, give_up_ms: u64
+    harm: Vec<u32>, mend: Vec<u32>, reach: f32, turn: u64, cast_ms: u64, shunned: Vec<u64>
+}
+
+priv const RUN: f32 = 0.7
+priv const NEAR: f32 = 90.0
+
+priv fn letters(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Aa")
+    let v = n
+    for _i in 0..5 { b.push_byte('a' + (v % 26).to_u8()); v /= 26 }
+    b.into_str_lossy()
+}
+priv fn put_packed(mut b: std.bytes.Bytes, g: u64) {
+    let ids: Vec<u8> = []
+    let mask: u8 = 0
+    for i in 0..8u64 { let v = (g >> (i * 8) & 255).to_u8(); if v != 0 { mask |= 1u8 << i.to_u8(); ids.push(v) } }
+    b.push_byte(mask)
+    for v in ids { b.push_byte(v) }
+}
+priv fn guid_body(g: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(g); b.into_vec() }
+
+priv fn walk(mut w: game.World, c: content.Content, f: Fighter, guid: u64, o: f32, going: bool) {
+    let p = std.bytes.Bytes.new()
+    put_packed(mut p, guid)
+    p.push_u32_le(if going { 1 } else { 0 }); p.push_u16_le(0); p.push_u32_le((w.now_ms & 0xFFFF_FFFF).to_u32())
+    for v in [f.at.x, f.at.y, f.at.z, o] { p.push_u32_le(v.to_bits()) }
+    p.push_u32_le(0)
+    w.receive(c, f.sid, if going { game.MSG_MOVE_HEARTBEAT.to_u32() } else { 0xB7 }, p.into_vec())
+}
+priv fn cast(mut w: game.World, c: content.Content, sid: u64, spell: u32, at: u64) {
+    let p = std.bytes.Bytes.new()
+    p.push_byte(1); p.push_u32_le(spell); p.push_byte(0); p.push_u32_le(2)
+    put_packed(mut p, at)
+    w.receive(c, sid, 0x12E, p.into_vec())
+}
+
+/// The nearest creature somebody may fight and hasn't given up on.
+priv fn pick(w: game.World, f: Fighter, i: u64, c: content.Content) -> Option<(u64, u64)> {
+    let best = NEAR
+    let v: Option<(u64, u64)> = .None
+    for g in w.players[i].seen.items_view() {
+        let .Some(k) = w.by_guid.lookup(g) else { continue }
+        if !w.may_attack(i, k, c) || w.creatures[k].level > w.players[i].c.level + 5 || w.creatures[k].mode == .Dead || w.creatures[k].mode == .Gone || f.shunned.contains(g) { continue }
+        let d = ground.apart(w.creatures[k].at(), w.players[i].at())
+        // Of two as near as each other always the same one, however the set is ordered.
+        if d < best || d == best && v is .Some(o) && g < o.0 { best = d; v = .Some((g, k)) }
+    }
+    v
+}
+
+/// One fighter's turn, ten times a second. `lead` is what the first of a group fights.
+priv fn act(mut f: Fighter, mut w: game.World, c: content.Content, lead: Option<(u64, u64)>, first: bool) needs { nav.Ways } {
+    let .Some(i) = w.player_of(f.sid) else { return }
+    let guid = w.players[i].guid
+    if !w.players[i].is_alive() { w.players[i].c.ghost = true; w.revive(i, 1.0); f.prey = 0; return }
+    if w.now_ms >= f.cast_ms && f.mend.len() > 0 {
+        let worst = 0.9f32
+        let who: u64 = 0
+        for p in w.players {
+            if p.c.map != w.players[i].c.map || !p.is_alive() { continue }
+            let h = p.fields[game.U_HEALTH].to_f32() / std.num.max(p.stats.health, 1).to_f32()
+            if h < worst { worst = h; who = p.guid }
+        }
+        if who != 0 { cast(mut w, c, f.sid, f.mend[f.turn % f.mend.len()], who); f.turn += 1; f.cast_ms = w.now_ms + 1600 }
+    }
+    if f.prey == 0 {
+        let m = w.players[i].move_
+        f.at = engine.Vec3 { x: m.x, y: m.y, z: m.z }
+        f.swinging = false
+        f.way = []
+        let v = if first { pick(w, f, i, c) } else { lead }
+        if v is .Some(x) { f.prey = x.0; f.prey_at = x.1; f.give_up_ms = w.now_ms + 60000; w.receive(c, f.sid, 0x13D, guid_body(x.0)) }
+        return
+    }
+    let k = f.prey_at
+    let p = w.creatures[k].at()
+    if w.creatures[k].guid != f.prey || w.creatures[k].mode == .Gone { f.prey = 0; return }
+    if w.creatures[k].mode == .Dead {
+        if first {
+            w.receive(c, f.sid, game.CMSG_LOOT.to_u32(), guid_body(f.prey))
+            w.receive(c, f.sid, game.CMSG_LOOT_MONEY.to_u32(), [])
+            for s in 0..4u8 { w.receive(c, f.sid, game.CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [s]) }
+            w.receive(c, f.sid, game.CMSG_LOOT_RELEASE.to_u32(), guid_body(f.prey))
+        }
+        f.prey = 0
+        return
+    }
+    if w.now_ms > f.give_up_ms && first && w.creatures[k].mode == .Rest { f.shunned.push(f.prey); f.prey = 0; return }
+    let d = ground.apart(f.at, p)
+    let o = game.facing(f.at.x, f.at.y, p.x, p.y)
+    if d > f.reach {
+        if f.way.is_empty() { f.way = w.ground.route(w.players[i].c.map, f.at, p); if f.way.is_empty() { f.way = [p] } }
+        let to = f.way[0]
+        let left = ground.apart(f.at, to)
+        if left <= RUN { f.at = to; let _ = f.way.remove(0) ?? to } else {
+            let s = RUN / left
+            f.at = engine.Vec3 { x: f.at.x + (to.x - f.at.x) * s, y: f.at.y + (to.y - f.at.y) * s, z: f.at.z + (to.z - f.at.z) * s }
+        }
+        walk(mut w, c, f, guid, o, true)
+        f.swinging = false
+        return
+    }
+    if !f.swinging {
+        f.way = []
+        walk(mut w, c, f, guid, o, false)
+        w.receive(c, f.sid, game.CMSG_ATTACKSWING.to_u32(), guid_body(f.prey))
+        f.swinging = true
+    }
+    if w.now_ms >= f.cast_ms && f.harm.len() > 0 {
+        walk(mut w, c, f, guid, o, false)
+        cast(mut w, c, f.sid, f.harm[f.turn % f.harm.len()], f.prey)
+        f.turn += 1
+        f.cast_ms = w.now_ms + 1600
+    }
+}
+
+/// What the world said, as one number: FNV-1a over when, to whom and what.
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 { let x = h; for i in 0..8u64 { x = (x ^ (v >> (i * 8) & 255)) * 1099511628211 }; x }
+@overflow(wrap)
+priv fn heard(h: u64, w: game.World) -> u64 {
+    let x = h
+    for o in w.out {
+        x = mix(x, w.now_ms); x = mix(x, o.packet.op.to_u64()); x = mix(x, o.sid)
+        for t in o.to { x = mix(x, t) }
+        for b in o.packet.body.view_of() { x = (x ^ b.to_u64()) * 1099511628211 }
+    }
+    x
+}
+
+priv struct Tally { digest: u64, step_ns: u64, play_ns: u64, worst_ns: u64, packets: u64, bytes: u64, late: u64 }
+
+priv fn play(mut w: game.World, mut team: Vec<Fighter>, c: content.Content, data: str, s: Scenario, seconds: u64) -> Tally needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let t = Tally { digest: 14695981039346656037, step_ns: 0, play_ns: 0, worst_ns: 0, packets: 0, bytes: 0, late: 0 }
+    for n in 0..seconds * 20 {
+        let a = std.perf.now_ns()
+        let to = w.now_ms + 50
+        w.step(c, to)
+        let b = std.perf.now_ns()
+        t.step_ns += b - a
+        t.worst_ns = std.num.max(t.worst_ns, b - a)
+        if !w.ground.wanted.is_empty() || !w.ground.sight.wanted.is_empty() { t.late += 1; loader.load(mut w.ground, data) }
+        if n % 2 == 0 {
+            let a = std.perf.now_ns()
+            if s.deathless && n % 60 == 0 { for f in team { say(mut w, c, f.sid, ".heal") } }
+            for k in 0..team.len() {
+                let lead: Option<(u64, u64)> = if s.together && team[0].prey != 0 { .Some((team[0].prey, team[0].prey_at)) } else { .None }
+                act(mut team[k], mut w, c, lead, k == 0 || !s.together)
+            }
+            t.play_ns += std.perf.now_ns() - a
+        }
+        for o in w.out { t.packets += o.count(); t.bytes += o.packet.body.len() * o.count() }
+        t.digest = heard(t.digest, w)
+        w.out.clear()
+    }
+    t
+}
+
+priv fn say(mut w: game.World, c: content.Content, sid: u64, text: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0); b.push_u32_le(0); b.push_str(text); b.push_byte(0)
+    w.receive(c, sid, game.CMSG_MESSAGECHAT.to_u32(), b.into_vec())
+}
+priv fn wait(mut w: game.World, c: content.Content, data: str, ms: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for _n in 0..ms / 50 { let to = w.now_ms + 50; w.step(c, to); loader.load(mut w.ground, data); w.out.clear() }
+}
+
+/// Brings everybody in, and into one group when they play together.
+priv fn muster(mut w: game.World, c: content.Content, data: str, s: Scenario) -> Vec<Fighter> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let team: Vec<Fighter> = []
+    for t in s.troops {
+        for _n in 0..t.count {
+            let sid = team.len() + 1
+            w.connect(sid, "$sid")
+            let b = std.bytes.Bytes.new()
+            b.push_str(letters(sid)); b.push_byte(0); b.push_byte(t.race); b.push_byte(t.class)
+            for _i in 0..7 { b.push_byte(0) }
+            w.receive(c, sid, game.CMSG_CHAR_CREATE.to_u32(), b.into_vec())
+            let guid = w.next_character.to_u64()
+            w.receive(c, sid, game.CMSG_PLAYER_LOGIN.to_u32(), guid_body(guid))
+            if t.level > 1 { say(mut w, c, sid, ".levelup ${t.level - 1}"); say(mut w, c, sid, ".learnall") }
+            team.push(Fighter { sid: sid, prey: 0, prey_at: 0, at: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, way: [], swinging: false, give_up_ms: 0, harm: t.harm.clone(), mend: t.mend.clone(), reach: t.reach, turn: 0, cast_ms: 0, shunned: [] })
+        }
+    }
+    wait(mut w, c, data, 1000)
+    if s.together {
+        for k in 1..team.len() {
+            let b = std.bytes.Bytes.new()
+            b.push_str(letters(k + 1)); b.push_byte(0); b.push_u32_le(0)
+            w.receive(c, 1, 0x06E, b.into_vec())
+            w.receive(c, k + 1, 0x072, [0, 0, 0, 0])
+            if k == 4 && team.len() > 5 { w.receive(c, 1, 0x28E, []) }
+        }
+    }
+    let k = 0u64
+    for t in s.troops { for _n in 0..t.count { k += 1; for x in t.commands { say(mut w, c, k, x) } } }
+    wait(mut w, c, data, s.settle * 1000)
+    team
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, content.BadContent } {
+    let a = std.os.args()
+    if a.len() < 3 { std.sys.Stdio.eprintln("usage: trial CONTENT DATA SCENARIO [SECONDS]"); return 2 }
+    let data = a[1].clone()
+    let .Ok(text) = try std.text.from_utf8(std.sys.Fs.read(a[2])?) else { std.sys.Stdio.eprintln("trial: ${a[2]} is not text"); return 2 }
+    let read: Result<Scenario, std.json.Bad> = try std.json.decode<Scenario>(text)
+    let .Ok(s) = read else { std.sys.Stdio.eprintln("trial: ${a[2]} is not a scenario"); return 2 }
+    let seconds = if a.len() > 3 { std.num.parse_u64(a[3]) ?? s.seconds } else { s.seconds }
+    let c = content.load(a[0], "$data/dbc")?
+    let w = game.World.new(1, 1_700_000_000, "")
+    w.commands = true
+    provide { nav.Detour, nav.Ways.Mesh } {
+        let team = muster(mut w, c, data, s)
+        let a = std.perf.now_ns()
+        let m = w.moment()
+        let saved = std.perf.now_ns() - a
+        let runs: Vec<Tally> = []
+        for n in 0..3 {
+            if n > 0 { w.go_back(m) }
+            let mine = team.clone()
+            runs.push(play(mut w, mut mine, c, data, s, seconds))
+        }
+        let best = if runs[1].step_ns + runs[1].play_ns < runs[2].step_ns + runs[2].play_ns { 1u64 } else { 2 }
+        let r = runs[best]
+        let live = w.active.len()
+        let spent = r.step_ns + r.play_ns
+        std.sys.Stdio.write_out("${s.name}: ${team.len()} players, $seconds s in ${spent / 1_000_000} ms, ${seconds * 1_000_000_000 / std.num.max(spent, 1)}x; ${spent / 1000 / seconds} us a second (${r.step_ns / 1000 / seconds} steps, ${r.play_ns / 1000 / seconds} players), slowest step ${r.worst_ns / 1000} us\n")?
+        std.sys.Stdio.write_out("  ${r.packets / seconds} packets and ${r.bytes / 1024 / seconds} KiB a second; ${w.creatures.len()} creatures awake, $live near someone; a moment takes ${saved / 1000} us; ground was late ${runs[0].late}, ${runs[1].late}, ${runs[2].late} times\n")?
+        std.sys.Stdio.write_out("  digest ${r.digest}${if runs[0].digest == r.digest { "" } else { ", the first try another" }}\n")?
+        if runs[1].digest != runs[2].digest { std.sys.Stdio.eprintln("trial: ${s.name}: two tries from one moment differ"); return 1 }
+    }
+    0
+}
