@@ -1,0 +1,524 @@
+/// Achievements and statistics: how far a character has come with each, and what earning one brings.
+///
+/// Ported from AzerothCore's `AchievementMgr.cpp`, `achievement_scripts.cpp` and `KillRewarder.cpp`
+/// (GPL-2.0-or-later). Not ported: what only battlegrounds, arenas, vehicles and the dungeon finder count, the
+/// scripts of single bosses (`script_says` is where they go), birthdays, and drunkenness.
+///
+/// Whatever happens to a player is told with `did`, from anywhere, and looked at in the same step:
+/// `w.players[i].did(content.GOAL_FLIGHTS, 1, 0, 0)`. To count something new, call that where it happens.
+namespace game
+
+priv const SMSG_ACHIEVEMENT_EARNED: u16 = 0x468
+priv const SMSG_CRITERIA_UPDATE: u16 = 0x46A
+priv const CMSG_QUERY_INSPECT_ACHIEVEMENTS: u16 = 0x46B
+priv const SMSG_RESPOND_INSPECT_ACHIEVEMENTS: u16 = 0x46C
+priv const SMSG_SERVER_FIRST_ACHIEVEMENT: u16 = 0x498
+priv const SMSG_CRITERIA_DELETED: u16 = 0x49E
+
+priv const SAID_NEAR: u8 = 48
+pub const SAID_TO_GUILD: u8 = 49
+/// Kinds of `Feat` that aren't goals: a clock that starts, and progress that is lost.
+priv const STARTS: u32 = 1000
+priv const STOPS: u32 = 1100
+priv const RESETS: u32 = 1200
+/// Conditions of a goal.
+pub const WITHOUT_DYING: u32 = 1
+priv const ON_MAP: u32 = 3
+priv const NOT_BEATEN: u32 = 4
+pub const WITHOUT_SPELL: u32 = 9
+priv const ALONE: u32 = 10
+/// Others may still be the first to kill someone for this long after the first.
+priv const FIRST_WINDOW_S: u64 = 60
+/// Whose title goes by sex, not by side.
+priv const FOR_WOMEN: u32 = 1793
+priv const NOT_FOR_ZONES: u32 = 0x100
+priv const EPIC: u8 = 4
+
+@derive(Copy, std.Json)
+pub struct Mark { pub id: u32, pub count: u32, pub at_s: u32 }
+@derive(Copy, std.Json)
+pub struct Earning { pub id: u32, pub at_s: u32 }
+
+/// What a character has achieved, and how far it is with the rest; both by number.
+@derive(std.Json)
+pub struct Book { pub done: Vec<Earning> = [], pub marks: Vec<Mark> = [] }
+
+/// Something a player did that may count: a goal's kind, two numbers that go with it, and whom it was done to.
+@derive(Copy)
+pub struct Feat { pub kind: u32, pub a: u32, pub b: u32, pub whom: u64 }
+
+enum Way { Set, Add, Most }
+
+/// Where a number is in a sorted list, or where it would go.
+priv fn place_in<T>(v: Vec<T>, id: u32, key: T -> u32) -> (u64, bool) {
+    let low: u64 = 0
+    let high = v.len()
+    while low < high { let mid = (low + high) / 2; if key(v[mid]) < id { low = mid + 1 } else { high = mid } }
+    (low, low < v.len() && key(v[low]) == id)
+}
+pub fn Book.has(b: Book, id: u32) -> bool { place_in(b.done, id, { x => x.id }).1 }
+pub fn Book.mark(b: Book, id: u32) -> Option<Mark> { let p = place_in(b.marks, id, { x => x.id }); if p.1 { .Some(b.marks[p.0]) } else { .None } }
+priv fn Book.put(mut b: Book, m: Mark) { let p = place_in(b.marks, m.id, { x => x.id }); if p.1 { b.marks[p.0] = m } else { b.marks.insert(p.0, m) catch { std.NotFound { .. } => b.marks.push(m) } } }
+
+pub fn Player.did(mut p: Player, kind: u32, a: u32, b: u32, whom: u64) { p.feats.push(Feat { kind: kind, a: a, b: b, whom: whom }) }
+/// Starts the clocks of goals that must be reached within a time of this, or stops them.
+pub fn Player.start_clock(mut p: Player, kind: u32, what: u32) { p.did(STARTS + kind, what, 0, 0) }
+pub fn Player.stop_clock(mut p: Player, kind: u32, what: u32) { p.did(STOPS + kind, what, 0, 0) }
+/// Takes away the progress of goals that must be reached without this.
+pub fn Player.broke(mut p: Player, condition: u32, value: u32) { p.did(RESETS + condition, value, 0, 0) }
+
+/// Something came out of a corpse, a chest, a catch or a craft; `kind` is that of its `Loot`.
+pub fn Player.looted(mut p: Player, l: Lot, kind: u8) {
+    p.did(content.GOAL_LOOT, l.item, l.count, 0); p.did(content.GOAL_LOOT_KIND, kind.to_u32(), l.count, 0); p.did(content.GOAL_EPIC_LOOT, l.item, l.count, 0)
+}
+/// A spell cast or felt. Most mean nothing to anyone, so those stop here.
+pub fn Player.tell_spell(mut p: Player, kind: u32, spell: u32, whom: u64, data: content.Content) {
+    if data.deeds.about.contains(content.about(kind, spell)) { p.did(kind, spell, 0, whom) }
+    let clock = match kind { content.GOAL_CAST_ON => content.CLOCK_CAST, content.GOAL_SPELL_ON_ME => content.CLOCK_SPELL_ON_ME, _ => 0 }
+    if clock != 0 && data.deeds.clocks.contains(content.about(clock, spell)) { p.start_clock(clock, spell) }
+}
+
+/// Looks at what a player did since the last time.
+pub fn World.mind_feats(mut w: World, i: u64, data: content.Content) {
+    let all = std.mem.take(mut w.players[i].feats)
+    for f in all {
+        if f.kind < STARTS { w.advance(i, f, data) }
+        else if f.kind < STOPS { w.start_goals(i, content.about(f.kind - STARTS, f.a), data) }
+        else if f.kind < RESETS { w.stop_goals(i, content.about(f.kind - STOPS, f.a), data) }
+        else if data.deeds.while_.get_view(content.about(f.kind - RESETS, f.a)) is .Some(list) {
+            for n in list { let g = data.deeds.goals[n.to_u64()]; if !w.players[i].c.deeds.has(g.deed) && !w.reached(i, g, g.deed, data) { w.forget_mark(i, g.id) } }
+        }
+    }
+}
+
+// ---- Progress
+
+/// Whether a goal is reached, for the achievement `of`.
+priv fn World.reached(w: World, i: u64, g: content.Goal, of: u32, data: content.Content) -> bool {
+    let .Some(d) = data.deeds.all.get_view(of) else { return false }
+    if d.flags & content.DEED_COUNTER != 0 || d.flags & (content.DEED_FIRST | content.DEED_FIRST_KILL) != 0 && w.is_taken(d) { return false }
+    let b = w.players[i].c.deeds
+    // What was earned stays reached, though its count began anew.
+    if b.has(of) && (if data.deeds.likes.get_view(of) is .Some(l) { l.all { x => b.has(x) } } else { true }) { return true }
+    let .Some(m) = b.mark(g.id) else { return false }
+    let .Some(n) = g.needs() else { return false }
+    m.count >= n
+}
+
+/// Whether someone was the first on the realm already.
+priv fn World.is_taken(w: World, d: content.Deed) -> bool {
+    let .Some(at) = w.firsts.lookup(d.id) else { return false }
+    d.flags & content.DEED_FIRST_KILL == 0 || w.clock_s() > at + FIRST_WINDOW_S
+}
+
+/// Who was first at what, from what characters have.
+pub fn World.recall_firsts(mut w: World, data: content.Content) {
+    let found: Vec<Earning> = []
+    for c in w.characters.values_view() { for x in c.deeds.done { if data.deeds.all.get_view(x.id) is .Some(d) && d.flags & (content.DEED_FIRST | content.DEED_FIRST_KILL) != 0 { found.push(x) } } }
+    for x in found { let at = x.at_s.to_u64(); if (w.firsts.lookup(x.id) ?? at) >= at { w.firsts.insert(x.id, at) } }
+}
+
+priv fn World.is_done(w: World, i: u64, d: content.Deed, data: content.Content) -> bool {
+    if d.flags & content.DEED_COUNTER != 0 { return false }
+    let .Some(list) = data.deeds.parts.get_view(if d.like != 0 { d.like } else { d.id }) else { return false }
+    if d.flags & content.DEED_SUM != 0 {
+        let sum: u64 = 0
+        for n in list { let g = data.deeds.goals[n.to_u64()]; if w.players[i].c.deeds.mark(g.id) is .Some(m) { sum += m.count.to_u64(); if sum >= g.count.to_u64() { return true } } }
+        return false
+    }
+    let have: u32 = 0
+    for n in list { if w.reached(i, data.deeds.goals[n.to_u64()], d.id, data) { have += 1; if d.enough > 0 && have >= d.enough { return true } } else if d.enough == 0 { return false } }
+    d.enough == 0
+}
+
+/// Whether a goal can come nearer now.
+priv fn World.may_advance(w: World, i: u64, g: content.Goal, d: content.Deed, data: content.Content) -> bool {
+    let p = w.players[i]
+    let map = ground.land(p.c.map)
+    if d.map >= 0 && d.map.to_u32() != map || d.side >= 0 && (d.side == 1) != (team_of(p, data) == 7) { return false }
+    for k in 0..2u64 { match g.more[k * 2] { ON_MAP => if g.more[k * 2 + 1] != map { return false }, ALONE => if w.group_of(p.guid).is_some() { return false }, _ => () } }
+    !w.reached(i, g, g.deed, data)
+}
+
+/// One thing a player did, for every goal it may count for.
+priv fn World.advance(mut w: World, i: u64, f: Feat, data: content.Content) {
+    let key = if f.kind == content.GOAL_EPIC_WORN { f.b } else { f.a }
+    let list = if content.is_about(f.kind) && key != 0 { data.deeds.about.get_view(content.about(f.kind, key)) } else { data.deeds.of_kind.get_view(f.kind) }
+    let .Some(all) = list else { return }
+    let sums = Sums {}
+    for n in all {
+        let g = data.deeds.goals[n.to_u64()]
+        let .Some(d) = data.deeds.all.get_view(g.deed) else { continue }
+        if !w.may_advance(i, g, d, data) { continue }
+        let .Some(x) = w.weigh(i, g, d, f, mut sums, data) else { continue }
+        w.set_mark(i, g, x.0, x.1, d, data)
+        if w.reached(i, g, g.deed, data) || d.flags & content.DEED_SUM != 0 { if !w.players[i].c.deeds.has(d.id) && w.is_done(i, d, data) { w.earn_deed(i, d, data) } }
+        if data.deeds.likes.get_view(d.id) is .Some(l) { for o in l { if data.deeds.all.get_view(o) is .Some(x) && !w.players[i].c.deeds.has(o) && w.is_done(i, x, data) { w.earn_deed(i, x, data) } } }
+    }
+}
+
+/// What is dear to count, and counted once for all goals that ask.
+priv struct Sums { zones: Option<Map<u32, u32>> = .None, spells: Option<Set<u32>> = .None }
+
+/// How far something takes a goal: a number, and whether it is added or set. None when it is nothing to it.
+priv fn World.weigh(w: World, i: u64, g: content.Goal, d: content.Deed, f: Feat, mut sums: Sums, data: content.Content) -> Option<(u32, Way)> {
+    let p = w.players[i]
+    let one: (u32, Way) = (1, Way.Set)
+    let more: (u32, Way) = (1, Way.Add)
+    // Whether the extra rules hold: `must` when there have to be some.
+    let must = w.holds(i, g, d, f, data) == .Some(true)
+    let may = w.holds(i, g, d, f, data) != .Some(false)
+    match g.kind {
+        // Told of with a one, or a sum.
+        content.GOAL_TALENT_RESETS | content.GOAL_DUEL_LOST | content.GOAL_AUCTIONS | content.GOAL_AUCTIONS_WON | content.GOAL_NEEDS | content.GOAL_GREEDS | content.GOAL_DISENCHANTS | content.GOAL_GIVEN_UP | content.GOAL_FLIGHTS | content.GOAL_SUMMONED => if f.a != 0 { .Some(more) } else { .None }
+        content.GOAL_DEATH => if f.a != 0 && ![1057u32, 1107, 1108].any({ x => x == d.id }) { .Some(more) } else { .None }
+        content.GOAL_SALES | content.GOAL_TALENT_GOLD | content.GOAL_QUEST_GOLD | content.GOAL_TRAVEL_GOLD | content.GOAL_BARBER_GOLD | content.GOAL_MAIL_GOLD | content.GOAL_LOOT_GOLD | content.GOAL_AUCTION_GOLD | content.GOAL_HARM_TAKEN | content.GOAL_HEALED => if f.a != 0 { .Some((f.a, .Add)) } else { .None }
+        content.GOAL_DAMAGE | content.GOAL_HEALING => if f.a != 0 && (g.more[0] != ON_MAP || w.player(f.whom).is_some()) { .Some((f.a, .Add)) } else { .None }
+        content.GOAL_BEST_BID | content.GOAL_BEST_SALE | content.GOAL_BEST_HIT | content.GOAL_WORST_HIT | content.GOAL_BEST_HEAL | content.GOAL_BEST_HEALED => if f.a != 0 { .Some((f.a, .Most)) } else { .None }
+        content.GOAL_RICHEST => .Some((p.c.money, .Most))
+        content.GOAL_KILL => if f.a == g.what && f.a != 0 && must { .Some((f.b, .Add)) } else { .None }
+        content.GOAL_KILL_KIND => if f.b != 0 && must { .Some((f.b, .Add)) } else { .None }
+        content.GOAL_LEVEL => if may { .Some((p.c.level, .Set)) } else { .None }
+        content.GOAL_SKILL | content.GOAL_SKILL_TIER => {
+            let .Some(n) = p.c.skills.find_index { k => k.id == g.what } else { return .None }
+            .Some((if g.kind == content.GOAL_SKILL { p.c.skills[n].value } else { p.c.skills[n].max }, .Set))
+        }
+        content.GOAL_DEED => if p.c.deeds.has(g.what) { .Some(one) } else { .None }
+        content.GOAL_QUESTS => .Some((p.c.quests.done.len().to_u32(), .Set))
+        content.GOAL_DAILIES => if f.a != 0 && (d.category != CHILDRENS_WEEK || must) { .Some(more) } else { .None }
+        content.GOAL_DAILY_DAYS => {
+            // The day it was last done, against today and yesterday.
+            let today = (w.clock_s() / DAY_S).to_i64()
+            let last = if p.c.deeds.mark(g.id) is .Some(m) { m.at_s.to_i64() / DAY_S.to_i64() } else { -9 }
+            if f.a == 0 { return if last >= 0 && last < today - 1 { .Some((0, .Set)) } else { .None } }
+            if last == today { .None } else if last == today - 1 { .Some(more) } else { .Some(one) }
+        }
+        content.GOAL_ZONE_QUESTS => {
+            if sums.zones.is_none() { sums.zones = .Some(quests_by_zone(p.c.quests.done, data)) }
+            .Some((if sums.zones is .Some(z) { z.lookup(g.what) ?? 0 } else { 0 }, .Set))
+        }
+        content.GOAL_DEATH_ON_MAP => if f.a != 0 && g.what == ground.land(p.c.map) { .Some(more) } else { .None }
+        content.GOAL_DEATH_IN_HALL => {
+            let .Some(h) = data.halls.get_view(ground.land(p.c.map)) else { return .None }
+            let r = w.rigor_of(p.c.map)
+            let ok = match d.id { 321 => true, 916 | 917 => h.raid, 918 => !h.raid && r == 0, 2219 => !h.raid && r != 0, _ => false }
+            let .Some(m) = h.rigor(r) else { return .None }
+            if ok && m.most == g.what { .Some(more) } else { .None }
+        }
+        content.GOAL_KILLED_BY | content.GOAL_USE_THING | content.GOAL_FISH_IN | content.GOAL_HONOR_KILL_AT | content.GOAL_HONOR_CLASS | content.GOAL_HONOR_RACE => if f.a != 0 && f.a == g.what { .Some(more) } else { .None }
+        // One of these is about the other side's only.
+        content.GOAL_KILLED_BY_PLAYER => if f.a != 0 && (d.id != 318 || f.b != team_of(p, data)) { .Some(more) } else { .None }
+        content.GOAL_FALL => if f.a != 0 && must { .Some((f.a, .Set)) } else { .None }
+        content.GOAL_MISHAP => if f.a != 0 && f.b == g.what { .Some(more) } else { .None }
+        content.GOAL_QUEST => if (if f.a != 0 { f.a == g.what } else { p.c.quests.done.contains(g.what) }) && may { .Some(one) } else { .None }
+        content.GOAL_SPELL_ON_ME | content.GOAL_SPELL_ON_ME_2 | content.GOAL_CAST | content.GOAL_CAST_ON => if f.a != 0 && f.a == g.what && must { .Some(more) } else { .None }
+        content.GOAL_SPELL => if p.c.spells.contains(g.what) { .Some(one) } else { .None }
+        content.GOAL_OWN | content.GOAL_LOOT => if f.a != 0 && f.a == g.what { .Some((f.b, .Add)) } else { .None }
+        content.GOAL_LOOT_KIND => if f.a != 0 && f.b != 0 && f.a == g.what && (g.count != 1 || must) { .Some((f.b, .Add)) } else { .None }
+        content.GOAL_USE => if f.a != 0 && f.a == g.what && may { .Some(more) } else { .None }
+        content.GOAL_EXPLORE => {
+            let .Some(s) = data.deeds.spots.lookup(g.what) else { return .None }
+            for x in s { if x != 0 && data.places.areas.lookup(x) is .Some(a) && a.bit < 4096 && p.fields[P_EXPLORED_ZONES_1 + (a.bit / 32).to_u64()] >> (a.bit % 32) & 1 != 0 { return .Some(one) } }
+            .None
+        }
+        content.GOAL_BANK => .Some((p.c.bank_bags, .Set))
+        content.GOAL_STANDING => {
+            let .Some(n) = data.reputations.find_index { r => r.faction == g.what } else { return .None }
+            let v = p.c.stands(data.reputations[n])
+            if v > 0 { .Some((v.to_u32(), .Set)) } else { .None }
+        }
+        content.GOAL_EXALTED => .Some((p.count_ranks(7, data), .Set))
+        content.GOAL_REVERED => .Some((p.count_ranks(6, data), .Set))
+        content.GOAL_HONORED => .Some((p.count_ranks(5, data), .Set))
+        content.GOAL_FACTIONS => .Some((p.count_ranks(0, data), .Set))
+        content.GOAL_BARBER => if f.a != 0 { .Some(one) } else { .None }
+        content.GOAL_EPIC_WORN => if f.a != 0 && f.b == g.what && must { .Some(one) } else { .None }
+        content.GOAL_NEED_ROLL | content.GOAL_GREED_ROLL => if f.a != 0 && f.b == g.what && must { .Some(more) } else { .None }
+        content.GOAL_EMOTE => if f.a != 0 && f.a == g.what && (g.count == 0 || must) { .Some(more) } else { .None }
+        content.GOAL_WEAR => if f.a != 0 && f.a == g.what { .Some(one) } else { .None }
+        content.GOAL_LINE_SPELLS | content.GOAL_LINE => {
+            if sums.spells.is_none() { let s: Set<u32> = []; for x in p.c.spells { let _ = s.insert(x) }; sums.spells = .Some(s) }
+            let have: Set<u32> = []
+            if data.trades.of_skill.get_view(g.what) is .Some(l) && sums.spells is .Some(s) { for a in l { if s.contains(a.spell) { let _ = have.insert(a.spell) } } }
+            .Some((have.len().to_u32(), .Set))
+        }
+        content.GOAL_DUEL_WON => if f.a != 0 && (g.count == 0 || must) { .Some(more) } else { .None }
+        content.GOAL_EPIC_LOOT | content.GOAL_EPIC_GOT => {
+            let ok = if data.items.lookup(f.a) is .Some(it) { it.quality >= EPIC } else { false }
+            if ok && must { .Some(more) } else { .None }
+        }
+        content.GOAL_HONOR_KILLS => .Some((p.c.honor.lifetime, .Set))
+        content.GOAL_POINTS => {
+            if f.a != 0 { return .Some((f.a, .Add)) }
+            let sum: u32 = 0
+            for x in p.c.deeds.done { if data.deeds.all.get_view(x.id) is .Some(o) { sum += o.points } }
+            .Some((sum, .Set))
+        }
+        content.GOAL_HONOR_KILL | content.GOAL_SPECIAL_KILL | content.GOAL_KILLING_BLOW | content.GOAL_LOGIN => if f.a != 0 && must { .Some(more) } else { .None }
+        _ => .None
+    }
+}
+priv const CHILDRENS_WEEK: u32 = 163
+
+priv fn quests_by_zone(done: Vec<u32>, data: content.Content) -> Map<u32, u32> {
+    let m: Map<u32, u32> = []
+    for id in done { if data.quests.all.get_view(id) is .Some(q) && q.sort >= 0 && q.special & NOT_FOR_ZONES == 0 { let z = q.sort.to_u32(); let n = m.lookup(z) ?? 0; m.insert(z, n + 1) } }
+    m
+}
+
+/// How many of the factions a player has seen think this well of them.
+priv fn Player.count_ranks(p: Player, least: u32, data: content.Content) -> u32 {
+    let n: u32 = 0
+    for r in data.reputations { if if least == 0 { p.c.marks_of(r) & SEEN != 0 } else { standing_rank(p.c.stands(r)) >= least } { n += 1 } }
+    n
+}
+
+/// Whether all the extra rules of a goal hold, or none when it has no such rules at all.
+pub fn World.holds(w: World, i: u64, g: content.Goal, d: content.Deed, f: Feat, data: content.Content) -> Option<bool> {
+    let .Some(list) = data.deeds.rules.get_view(g.id) else { return .None }
+    let p = w.players[i]
+    let whom = w.who(f.whom)
+    let value = match g.kind { content.GOAL_NEED_ROLL | content.GOAL_GREED_ROLL => if data.items.lookup(f.a) is .Some(it) { it.item_level } else { 0 }, _ => f.a }
+    for r in list {
+        let ok = match r.kind {
+            0 => true
+            1 => if whom is .Some(.Beast(k)) { w.creatures[k].entry() == r.a } else { false }
+            2 => if whom is .Some(.One(k)) { (r.a == 0 || w.players[k].c.class == r.a) && (r.b == 0 || w.players[k].c.race == r.b) } else { false }
+            3 => if whom is .Some(.One(k)) { let h = w.health_of(.One(k)); h.0.to_u64() * 100 <= h.1.to_u64() * r.a.to_u64() } else { false }
+            4 => if whom is .Some(.One(k)) { !w.players[k].is_alive() && !w.players[k].c.ghost && (team_of(w.players[k], data) == team_of(p, data)) == (r.a != 0) } else { false }
+            5 => p.magic.auras.has_spell(r.a)
+            6 => p.c.zone == r.a || w.ground.area(p.c.map, p.move_.x, p.move_.y) == r.a
+            7 => if whom is .Some(x) { w.auras_of(x).has_spell(r.a) } else { false }
+            8 => match r.b { 0 => value == r.a, 1 => value > r.a, 2 => value < r.a, 3 => value >= r.a, 4 => value <= r.a, _ => false }
+            9 => if whom is .Some(x) { w.level_of(x) >= r.a } else { false }
+            10 => if whom is .Some(.One(k)) { w.players[k].c.gender == r.a } else { false }
+            11 => w.script_says(i, data.deeds.scripts[r.script.to_u64()], whom, data)
+            12 => {
+                let now = w.rigor_of(p.c.map)
+                let raid = if data.halls.get_view(ground.land(p.c.map)) is .Some(h) { h.raid } else { false }
+                if raid && now & 1 != r.a & 1 { false } else if d.stat { now == r.a } else { now >= r.a }
+            }
+            13 => w.players.count({ q => q.c.map == p.c.map }) <= r.a.to_u64()
+            14 => if whom is .Some(.One(k)) { (if team_of(w.players[k], data) == 7 { 469u32 } else { 67 }) == r.a } else { false }
+            16 => data.seasons.all.any { s => s.called == r.a && w.is_season(s.id) }
+            19 => if data.items.lookup(value) is .Some(it) { it.item_level >= r.a && it.quality.to_u32() >= r.b } else { false }
+            20 => ground.land(p.c.map) == r.a
+            21 => (r.a == 0 || p.c.class == r.a) && (r.b == 0 || p.c.race == r.b)
+            23 => p.c.is_titled(r.a, data)
+            24 => if data.items.lookup(value) is .Some(it) { it.quality.to_u32() == r.a } else { false }
+            // Battlegrounds, what a dungeon's own script says, birthdays and drink.
+            _ => false
+        }
+        if !ok { return .Some(false) }
+    }
+    .Some(true)
+}
+
+/// What rules with a script of their own say. Those of bosses belong here as well, once there is something to ask.
+pub fn World.script_says(w: World, i: u64, name: str, whom: Option<Who>, data: content.Content) -> bool {
+    let a = w.players[i].magic.auras
+    match name {
+        "achievement_killed_exp_or_honor_target" => {
+            let .Some(x) = whom else { return false }
+            if w.level_of(x) <= gray(w.players[i].c.level) { return false }
+            if x is .Beast(k) { if data.kinds.get_view(w.creatures[k].kind) is .Some(kind) { kind.kind != 8 && kind.flags_extra & 0x40 == 0 } else { false } } else { true }
+        }
+        "achievement_flirt_with_disaster_perf_check" => a.has_spell(70235) || a.has_spell(70234) || a.has_spell(70233)
+        "achievement_fa_la_la_la_ogrila" => a.has_spell(44824) || a.has_spell(62061)
+        "achievement_sickly_gazelle" => if whom is .Some(.One(k)) { w.players[k].fields[U_MOUNTDISPLAYID] != 0 } else { false }
+        _ => false
+    }
+}
+
+priv fn World.set_mark(mut w: World, i: u64, g: content.Goal, n: u32, way: Way, d: content.Deed, data: content.Content) {
+    let clock = w.players[i].clocks.find_index { c => c.0 == g.id }
+    if g.limit_s != 0 && clock.is_none() { return }
+    let count = n
+    if w.players[i].c.deeds.mark(g.id) is .Some(m) {
+        count = match way { .Set => n, .Add => m.count.saturating_add(n), .Most => std.num.max(m.count, n) }
+        // The days of a daily start over with a one.
+        if count == m.count && g.limit_s == 0 && g.kind != content.GOAL_DAILY_DAYS { return }
+    } else if n == 0 && g.limit_s == 0 { return }
+    let m = Mark { id: g.id, count: count, at_s: w.clock_s().to_u32() }
+    w.players[i].c.deeds.put(m)
+    let gone: u32 = 0
+    if clock is .Some(c) {
+        gone = g.limit_s - std.num.min((w.players[i].clocks[c].1 - std.num.min(w.now_ms, w.players[i].clocks[c].1)) / 1000, g.limit_s.to_u64()).to_u32()
+        if w.reached(i, g, g.deed, data) { w.players[i].clocks.retain { x => x.0 != g.id } }
+    }
+    if w.hushed { return }
+    let p = wire.Packet.new(SMSG_CRITERIA_UPDATE)
+    p.u32(g.id); p.packed(count.to_u64()); p.packed(w.players[i].guid); p.u32(0); p.u32(w.shown_time(m.at_s)); p.u32(gone)
+    p.u32(if is_average(d, data) { w.players[i].played_s(w.now_ms) } else { gone })
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.shown_time(w: World, at_s: u32) -> u32 { packed_time(std.num.max(at_s.to_i64() + w.zone_s, 0).to_u64()) }
+
+priv fn is_average(d: content.Deed, data: content.Content) -> bool {
+    if d.flags & content.DEED_AVERAGE != 0 { return true }
+    let .Some(l) = data.deeds.likes.get_view(d.id) else { return false }
+    l.any { x => if data.deeds.all.get_view(x) is .Some(o) { o.flags & content.DEED_AVERAGE != 0 } else { false } }
+}
+
+priv fn World.forget_mark(mut w: World, i: u64, id: u32) {
+    let at = place_in(w.players[i].c.deeds.marks, id, { x => x.id })
+    if !at.1 { return }
+    w.players[i].c.deeds.marks.retain { m => m.id != id }
+    let p = wire.Packet.new(SMSG_CRITERIA_DELETED)
+    p.u32(id)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- Clocks
+
+priv fn World.start_goals(mut w: World, i: u64, key: u64, data: content.Content) {
+    let .Some(list) = data.deeds.clocks.get_view(key) else { return }
+    for n in list {
+        let g = data.deeds.goals[n.to_u64()]
+        let .Some(d) = data.deeds.all.get_view(g.deed) else { continue }
+        if w.players[i].clocks.any({ c => c.0 == g.id }) || w.reached(i, g, g.deed, data) { continue }
+        w.players[i].clocks.push((g.id, w.now_ms + g.limit_s.to_u64() * 1000))
+        w.set_mark(i, g, 0, .Set, d, data)
+    }
+}
+priv fn World.stop_goals(mut w: World, i: u64, key: u64, data: content.Content) {
+    let .Some(list) = data.deeds.clocks.get_view(key) else { return }
+    for n in list {
+        let id = data.deeds.goals[n.to_u64()].id
+        if !w.players[i].clocks.any({ c => c.0 == id }) { continue }
+        w.players[i].clocks.retain { c => c.0 != id }
+        w.forget_mark(i, id)
+    }
+}
+/// Once a second: goals whose time is up, and a purse fuller than ever.
+pub fn World.mind_deeds(mut w: World, i: u64) {
+    if !w.players[i].clocks.is_empty() {
+        let now = w.now_ms
+        let late = [c.0 for c in w.players[i].clocks if c.1 <= now]
+        if !late.is_empty() { w.players[i].clocks.retain { c => c.1 > now }; for id in late { w.forget_mark(i, id) } }
+    }
+    if w.players[i].c.money > w.players[i].richest { w.players[i].richest = w.players[i].c.money; w.players[i].did(content.GOAL_RICHEST, 0, 0, 0) }
+}
+
+// ---- Earning
+
+priv fn World.earn_deed(mut w: World, i: u64, d: content.Deed, data: content.Content) {
+    if d.flags & content.DEED_COUNTER != 0 || w.players[i].c.deeds.has(d.id) { return }
+    w.tell_deed(i, d, data)
+    let now = w.clock_s()
+    let at = place_in(w.players[i].c.deeds.done, d.id, { x => x.id }).0
+    let e = Earning { id: d.id, at_s: now.to_u32() }
+    w.players[i].c.deeds.done.insert(at, e) catch { std.NotFound { .. } => w.players[i].c.deeds.done.push(e) }
+    w.unsaved = true
+    // The counts start over once everything that goes by them is earned.
+    let whose = if d.like != 0 { d.like } else { d.id }
+    let b = w.players[i].c.deeds
+    if if data.deeds.likes.get_view(whose) is .Some(l) { l.all({ x => b.has(x) }) } else { true } {
+        if data.deeds.parts.get_view(whose) is .Some(list) { for n in list { let id = data.deeds.goals[n.to_u64()].id; if w.players[i].c.deeds.mark(id) is .Some(m) { w.players[i].c.deeds.put(Mark { count: 0, ..m }) } } }
+    }
+    if d.flags & (content.DEED_FIRST | content.DEED_FIRST_KILL) != 0 && !w.firsts.contains(d.id) { w.firsts.insert(d.id, now) }
+    w.report("achievement", w.players[i].guid, [.Num(d.id.to_f64()), .Text(d.name.clone()), .Num(d.points.to_f64())])
+    w.players[i].did(content.GOAL_DEED, d.id, 0, 0)
+    if d.points != 0 { w.players[i].did(content.GOAL_POINTS, d.points, 0, 0) }
+    let .Some(z) = data.deeds.prizes.get_view(d.id) else { return }
+    let first = if d.id == FOR_WOMEN { w.players[i].c.gender == 0 } else { team_of(w.players[i], data) == 7 }
+    let title = if first { z.titles.0 } else { z.titles.1 }
+    if title != 0 { w.give_title(i, title, data) }
+    if z.from == 0 { return }
+    if z.letter != 0 && z.item == 0 { w.write_known(i, FROM_CREATURE, z.from, z.letter, 0, data); return }
+    let l = Letter.from(FROM_CREATURE, z.from, z.subject)
+    l.template = z.letter; l.body = z.body.clone()
+    if !z.body.is_empty() || z.letter != 0 { l.marks = HAS_BODY }
+    if z.item != 0 && data.items.lookup(z.item).is_some() { w.next_item += 1; l.items.push(Held { id: w.next_item, entry: z.item, count: 1, slot: NOWHERE }) }
+    let to = w.players[i].c.id
+    w.post(to, move l, 0)
+}
+
+/// Everyone near hears of it, their guild does, and of a first the whole realm.
+priv fn World.tell_deed(mut w: World, i: u64, d: content.Deed, data: content.Content) {
+    if w.hushed || d.flags & content.DEED_HIDDEN != 0 { return }
+    let me = w.players[i].guid
+    let map = w.players[i].c.map
+    let at = w.players[i].at()
+    if d.flags & (content.DEED_FIRST | content.DEED_FIRST_KILL) != 0 {
+        let side = team_of(w.players[i], data)
+        for own in [true, false] {
+            let p = wire.Packet.new(SMSG_SERVER_FIRST_ACHIEVEMENT)
+            // Their own side can click on the name.
+            p.text(w.players[i].c.name); p.u64(me); p.u32(d.id); p.u32(if own { 1 } else { 0 })
+            let to = [q.sid for q in w.players if (team_of(q, data) == side) == own]
+            for s in to { w.send(s, p.clone()) }
+        }
+    } else {
+        let p = w.deed_line(i, SAID_NEAR, d.id, data)
+        for s in [q.sid for q in w.players if !q.away && q.c.map == map && ground.apart(q.at(), at) <= SAY] { w.send(s, p.clone()) }
+    }
+    let p = wire.Packet.new(SMSG_ACHIEVEMENT_EARNED)
+    p.packed(me); p.u32(d.id); p.u32(w.shown_time(w.clock_s().to_u32())); p.u32(0)
+    for s in [q.sid for q in w.players if !q.away && q.c.map == map && ground.apart(q.at(), at) <= SAY] { w.send(s, p.clone()) }
+}
+
+/// The line about an achievement, for those near or, with `SAID_TO_GUILD`, for a guild.
+pub fn World.deed_line(w: World, i: u64, kind: u8, id: u32, data: content.Content) -> wire.Packet {
+    let me = w.players[i].guid
+    let p = chat_packet(kind, 0, me, me, data.deeds.cry)
+    p.u32(id)
+    p
+}
+
+// ---- The whole of it
+
+/// Catches up with what a character did before anyone counted, and shows its client everything.
+pub fn World.wake_deeds(mut w: World, i: u64, data: content.Content) {
+    if !w.knows_firsts { w.knows_firsts = true; w.recall_firsts(data) }
+    w.players[i].richest = w.players[i].c.money
+    // What was to be done in time wasn't.
+    let now = w.clock_s().to_u32()
+    w.players[i].c.deeds.marks.retain { m => if data.deeds.at.lookup(m.id) is .Some(n) { let g = data.deeds.goals[n.to_u64()]; g.limit_s == 0 || m.at_s + g.limit_s >= now } else { false } }
+    w.hushed = true
+    for k in [content.GOAL_LEVEL, content.GOAL_SKILL, content.GOAL_DEED, content.GOAL_QUESTS, content.GOAL_DAILY_DAYS, content.GOAL_ZONE_QUESTS, content.GOAL_QUEST, content.GOAL_SPELL, content.GOAL_SKILL_TIER, content.GOAL_EXPLORE, content.GOAL_BANK, content.GOAL_STANDING, content.GOAL_EXALTED, content.GOAL_LINE_SPELLS, content.GOAL_RICHEST, content.GOAL_REVERED, content.GOAL_HONORED, content.GOAL_FACTIONS, content.GOAL_LINE, content.GOAL_HONOR_KILLS, content.GOAL_POINTS] { w.players[i].did(k, 0, 0, 0) }
+    w.mind_feats(i, data)
+    // Earning one can earn the next.
+    for _n in 0..4u64 { if !w.players[i].feats.is_empty() { w.mind_feats(i, data) } }
+    w.hushed = false
+    // Titles that came with what was earned before.
+    let mine = [x.id for x in w.players[i].c.deeds.done if data.deeds.prizes.contains(x.id)]
+    for id in mine { if data.deeds.prizes.get_view(id) is .Some(z) { let t = if (if id == FOR_WOMEN { w.players[i].c.gender == 0 } else { team_of(w.players[i], data) == 7 }) { z.titles.0 } else { z.titles.1 }; if t != 0 { w.give_title(i, t, data) } } }
+    let p = wire.Packet.new(SMSG_ALL_ACHIEVEMENT_DATA)
+    w.say_book(i, mut p, data)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    w.players[i].did(content.GOAL_LOGIN, 1, 0, 0)
+}
+
+priv fn World.say_book(w: World, i: u64, mut p: wire.Packet, data: content.Content) {
+    let me = w.players[i].guid
+    let now = w.clock_s().to_u32()
+    for x in w.players[i].c.deeds.done { if data.deeds.all.get_view(x.id) is .Some(d) && d.flags & content.DEED_HIDDEN == 0 { p.u32(x.id); p.u32(w.shown_time(x.at_s)) } }
+    p.u32(0xFFFF_FFFF)
+    let played = w.players[i].played_s(w.now_ms)
+    for m in w.players[i].c.deeds.marks {
+        let .Some(n) = data.deeds.at.lookup(m.id) else { continue }
+        let gone = now - std.num.min(m.at_s, now)
+        let average = if data.deeds.all.get_view(data.deeds.goals[n.to_u64()].deed) is .Some(d) { is_average(d, data) } else { false }
+        p.u32(m.id); p.packed(m.count.to_u64()); p.packed(me); p.u32(0); p.u32(w.shown_time(m.at_s)); p.u32(gone); p.u32(if average { played } else { gone })
+    }
+    p.u32(0xFFFF_FFFF)
+}
+
+/// Messages about achievements. False when it is about something else.
+pub fn World.handle_deeds(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op != CMSG_QUERY_INSPECT_ACHIEVEMENTS { return false }
+    let g = r.packed()?
+    if w.may_inspect(i, g, data) is .Some(k) {
+        let p = wire.Packet.new(SMSG_RESPOND_INSPECT_ACHIEVEMENTS)
+        p.packed(g)
+        w.say_book(k, mut p, data)
+        let sid = w.players[i].sid
+        w.send(sid, p)
+    }
+    true
+}
