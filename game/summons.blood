@@ -88,6 +88,8 @@ priv const SMSG_PET_MODE: u16 = 0x17A
 priv const SMSG_PET_CAST_FAILED: u16 = 0x138
 priv const SMSG_PET_NAME: u16 = 0x053
 priv const SMSG_TAME_FAILURE: u16 = 0x173
+pub const TAME_NO_PET: u8 = 7
+pub const TAME_DEAD: u8 = 10
 priv const SMSG_TOTEM_CREATED: u16 = 0x413
 priv const SMSG_FEEDBACK: u16 = 0x2C6
 priv const CMSG_PET_NAME_QUERY: u16 = 0x052
@@ -113,13 +115,29 @@ priv const U_CREATED_BY_SPELL: u64 = 81
 // ---- Coming and going
 
 /// Calls a creature that is a player's, for `ms` or until it is dismissed.
-priv fn World.recruit(mut w: World, kind: u32, at: content.Place, i: u64, sort: u8, spell: u32, ms: i32, data: content.Content) -> Option<u64> {
+pub fn World.recruit(mut w: World, kind: u32, at: content.Place, i: u64, sort: u8, spell: u32, ms: i32, data: content.Content) -> Option<u64> {
     let me = w.players[i].guid
     let faction = w.players[i].fields[U_FACTIONTEMPLATE]
     let .Some(k) = w.summon_as(kind, at, me, if ms > 0 { TIMED } else { TILL_DISMISSED }, std.num.max(ms, 0).to_u64(), sort, data) else { return .None }
     w.creatures[k].faction = faction
     w.creatures[k].keep.spell = spell
+    if w.is_flagged(i) { w.creatures[k].bytes2 |= 0x100 }
     .Some(k)
+}
+
+/// What is a player's can be attacked by the other side whenever the player can.
+pub fn World.share_flag(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    let on = w.is_flagged(i)
+    for k32 in w.kept.clone() {
+        let k = k32.to_u64()
+        if w.creatures[k].master() != me { continue }
+        let b = w.creatures[k].bytes2 & ~0x100u32 | if on { 0x100 } else { 0 }
+        if b == w.creatures[k].bytes2 { continue }
+        w.creatures[k].bytes2 = b
+        let f = b | w.creatures[k].name_bits()
+        w.show(k, [(U_BYTES_2, f)])
+    }
 }
 
 /// Takes one that is a player's out of the world, at once and without a corpse.
@@ -371,9 +389,12 @@ pub fn World.put_pet_by(mut w: World, i: u64, leaving: bool) {
     if leaving { w.traps.retain { t => t.owner != me } }
 }
 
+/// A rider's companion steps aside, until they are on their feet again.
+pub fn World.pet_steps_aside(mut w: World, i: u64) { w.note_pet(i); if w.pet(i) is .Some(k) { w.send_off(k) } }
+
 /// One's companion comes along into the world.
 pub fn World.pet_returns(mut w: World, i: u64, data: content.Content) {
-    if w.pet(i).is_some() || w.players[i].ride.is_some() { return }
+    if w.pet(i).is_some() || w.players[i].ride.is_some() || w.players[i].magic.auras.has(content.AURA_MOUNTED) { return }
     if w.players[i].c.pets.find_index({ p => p.out && p.health > 0 }) is .Some(n) { let _ = w.call_pet(i, n, data) }
 }
 
@@ -533,11 +554,13 @@ pub fn Creature.keep_fields(c: Creature, mut f: Vec<u32>) {
     f[U_PETNUMBER] = c.keep.number; f[U_PET_NAMED_AT] = 1
     f[U_PET_XP] = c.keep.xp; f[U_PET_NEXT_XP] = c.keep.next_xp
     if c.keep.tamed {
-        // It may be given a name once, and be left.
-        f[U_BYTES_2] |= (if c.keep.named { 2u32 } else { 3 }) << 16
+        f[U_BYTES_2] |= c.name_bits()
         f[U_POWER1 + HAPPINESS] = c.keep.mood; f[U_MAXPOWER1 + HAPPINESS] = MOOD_STEP * 3 + 51000
     }
 }
+
+/// A beast may be given a name once, and be left.
+priv fn Creature.name_bits(c: Creature) -> u32 { if !c.keep.tamed { 0 } else if c.keep.named { 2u32 << 16 } else { 3u32 << 16 } }
 
 // ---- What they do
 
@@ -614,20 +637,34 @@ priv fn World.recover(mut w: World, k: u64, i: u64, data: content.Content) {
 }
 
 /// Whom a companion should fight, by its orders, or zero.
-priv fn World.prey_of(mut w: World, k: u64, i: u64, data: content.Content) -> u64 {
+pub fn World.prey_of(mut w: World, k: u64, i: u64, data: content.Content) -> u64 {
     let p = w.creatures[k].keep.prey
-    if p != 0 { if w.by_guid.lookup(p) is .Some(v) && w.lives(.Beast(v)) && w.creatures[v].mode != .Home && w.feelings(.One(i), .Beast(v), data).0 && ground.apart(w.creatures[v].at(), w.players[i].at()) < LOST { return p } }
+    if p != 0 && w.may_hunt(i, p, data) { return p }
     if w.creatures[k].keep.react == 0 { return 0 }
     let me = w.players[i].guid
     let mine = w.creatures[k].guid
     let t = w.players[i].attacking
-    if t != 0 && w.by_guid.lookup(t) is .Some(v) && w.lives(.Beast(v)) && w.creatures[v].mode == .Fight { return t }
+    if t != 0 && w.may_hunt(i, t, data) { if w.by_guid.lookup(t) is .Some(v) { if w.creatures[v].mode == .Fight || w.creatures[v].master() != 0 { return t } } else { return t } }
     for a in w.active { let c = w.creatures[a.to_u64()]; if c.mode == .Fight && c.master() == 0 && (c.target == me || c.target == mine || w.creatures[k].keep.sort == GUARD && c.foes.any({ f => f.guid == me })) && w.lives(.Beast(a.to_u64())) { return c.guid } }
+    // Players and what is theirs, once they turn on it or its owner.
+    for q in w.players { if (q.attacking == me || q.attacking == mine) && w.may_hunt(i, q.guid, data) { return q.guid } }
+    for a in w.kept { let c = w.creatures[a.to_u64()]; if c.keep.sort != TOTEM && (c.keep.prey == me || c.keep.prey == mine) && c.mode == .Fight && w.may_hunt(i, c.guid, data) { return c.guid } }
     if w.creatures[k].keep.react < 2 { return 0 }
     let at = w.creatures[k].at()
     let map = w.creatures[k].home.map
-    for v in w.nearby(map, at, 20.0) { if v is .Beast(b) && w.lives(v) && data.kinds.get_view(w.creatures[b].kind) is .Some(kind) && w.is_enemy(i, kind.faction, data) && w.feelings(.One(i), v, data).0 { return w.creatures[b].guid } }
+    for v in w.nearby(map, at, 20.0) {
+        if !w.lives(v) || !w.feelings(.One(i), v, data).0 { continue }
+        if v is .One(_) { return w.guid_of(v) }
+        if v is .Beast(b) && (w.creatures[b].master() != 0 || data.kinds.get_view(w.creatures[b].kind) is .Some(kind) && w.is_enemy(i, kind.faction, data)) { return w.creatures[b].guid }
+    }
     0
+}
+/// Whether a player's companion can go after someone: alive, an enemy, and not too far from its owner.
+pub fn World.may_hunt(w: World, i: u64, prey: u64, data: content.Content) -> bool {
+    let .Some(v) = w.who(prey) else { return false }
+    if v is .Beast(b) && w.creatures[b].mode == .Home { return false }
+    let at = w.place_of(v)
+    w.lives(v) && at.0 == w.players[i].c.map && w.feelings(.One(i), v, data).0 && ground.apart(at.1, w.players[i].at()) < LOST
 }
 
 /// A companion's turn: it fights, or stays by its owner.
@@ -637,7 +674,7 @@ priv fn World.heel(mut w: World, k: u64, i: u64, data: content.Content) needs { 
     w.do_wish(k, i, data)
     if w.creatures[k].magic.cast.is_some() { return }
     let prey = w.prey_of(k, i, data)
-    if prey != 0 && w.by_guid.lookup(prey) is .Some(v) {
+    if prey != 0 && w.who(prey) is .Some(v) {
         w.creatures[k].keep.prey = prey
         if w.creatures[k].target != prey {
             w.creatures[k].target = prey
@@ -649,7 +686,7 @@ priv fn World.heel(mut w: World, k: u64, i: u64, data: content.Content) needs { 
             w.around(guid, p, false)
             w.show_state(k, data)
         }
-        if w.casts_eagerly(k, .Beast(v), data) { return }
+        if w.casts_eagerly(k, v, data) { return }
         w.clash(k, v, data)
         return
     }
@@ -688,7 +725,7 @@ priv fn World.do_wish(mut w: World, k: u64, i: u64, data: content.Content) {
     let guid = w.creatures[k].guid
     let to = if s.1 != 0 { s.1 } else { guid }
     // Too far yet: it goes there first, as its prey.
-    if w.who(to) is .Some(v) && v is .Beast(_) && to != guid && sp.range.most[0] > 0.0 && ground.apart(w.place_of(v).1, w.creatures[k].at()) > sp.range.most[0] + 3.0 { w.creatures[k].keep.prey = to; return }
+    if w.who(to) is .Some(v) && to != guid && !sp.is_positive() && sp.range.most[0] > 0.0 && ground.apart(w.place_of(v).1, w.creatures[k].at()) > sp.range.most[0] + 3.0 { w.creatures[k].keep.prey = to; return }
     w.halt(k)
     w.creatures[k].keep.wish = (0, 0, 0)
     if w.who(to) is .Some(v) && to != guid { let at = w.place_of(v).1; let c = w.creatures[k].at(); w.creatures[k].o = facing(c.x, c.y, at.x, at.y) }
@@ -723,14 +760,14 @@ priv fn World.stands_off(w: World, k: u64, data: content.Content) -> f32 {
 }
 
 /// A companion comes near its prey and strikes.
-priv fn World.clash(mut w: World, k: u64, v: u64, data: content.Content) needs { nav.Ways } {
+priv fn World.clash(mut w: World, k: u64, v: Who, data: content.Content) needs { nav.Ways } {
     if w.creatures[k].magic.flags != 0 { w.reel(k, data); return }
-    let _ = w.follow(v)
+    if v is .Beast(b) { let _ = w.follow(b) }
     let me = w.creatures[k].at()
-    let it = w.creatures[v].at()
+    let it = w.place_of(v).1
     let map = w.creatures[k].home.map
     if w.creatures[k].magic.cast.is_some() { w.creatures[k].o = facing(me.x, me.y, it.x, it.y); return }
-    let reach = melee_of(w.reach_of(.Beast(k)), w.reach_of(.Beast(v)))
+    let reach = melee_of(w.reach_of(.Beast(k)), w.reach_of(v))
     let d = ground.apart(me, it)
     let off = w.stands_off(k, data)
     if off > 0.0 && d < off && w.ground.sees(map, eyes(me), eyes(it)) { w.halt(k); w.creatures[k].o = facing(me.x, me.y, it.x, it.y); return }
@@ -746,7 +783,7 @@ priv fn World.clash(mut w: World, k: u64, v: u64, data: content.Content) needs {
     }
     if d < std.num.min(reach - 1.0, 3.0) { w.halt(k) }
     w.creatures[k].o = facing(me.x, me.y, it.x, it.y)
-    if w.now_ms >= w.creatures[k].swing_ms { w.blow(k, .Beast(v), data) }
+    if w.now_ms >= w.creatures[k].swing_ms { w.blow(k, v, data) }
 }
 
 /// One that belonged to someone died.
@@ -778,15 +815,15 @@ priv fn World.totem_turn(mut w: World, k: u64, i: u64, data: content.Content) {
     let map = w.creatures[k].home.map
     let far = std.num.max(sp.range.most[0], 5.0)
     let t = w.creatures[k].target
-    let held = if t != 0 && w.by_guid.lookup(t) is .Some(b) { w.lives(.Beast(b)) && ground.apart(w.creatures[b].at(), at) <= far } else { false }
+    let held = if t != 0 && w.who(t) is .Some(v) { let p = w.place_of(v); w.lives(v) && p.0 == map && ground.apart(p.1, at) <= far && w.feelings(.One(i), v, data).0 } else { false }
     if !held {
         let best: (f32, u64) = (far, 0)
         for v in w.nearby(map, at, far) {
-            let .Beast(b) = v else { continue }
-            let .Some(kind) = data.kinds.get_view(w.creatures[b].kind) else { continue }
-            if !w.lives(v) || !w.feelings(.One(i), v, data).0 || !(w.is_enemy(i, kind.faction, data) || w.creatures[b].mode == .Fight) || kind.kind == 8 { continue }
-            let d = ground.apart(w.creatures[b].at(), at)
-            if d < best.0 && w.ground.sees(map, eyes(at), eyes(w.creatures[b].at())) { best = (d, w.creatures[b].guid) }
+            if !w.lives(v) || !w.feelings(.One(i), v, data).0 { continue }
+            if v is .Beast(b) && w.creatures[b].master() == 0 { let .Some(kind) = data.kinds.get_view(w.creatures[b].kind) else { continue }; if !(w.is_enemy(i, kind.faction, data) || w.creatures[b].mode == .Fight) || kind.kind == 8 { continue } }
+            let to = w.place_of(v).1
+            let d = ground.apart(to, at)
+            if d < best.0 && w.ground.sees(map, eyes(at), eyes(to)) { best = (d, w.guid_of(v)) }
         }
         t = best.1
         w.creatures[k].target = t
@@ -935,7 +972,7 @@ pub fn World.handle_pets(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
             if name.len() < 2 || name.len() > 12 || !std.bytes.of_str(name).all({ b => b >= 65 && b <= 90 || b >= 97 && b <= 122 }) { let p = wire.Packet.new(0x178); p.u32(1); p.text(name); p.u8(0); w.send(sid, p); return true }
             w.creatures[k].keep.name = name.clone(); w.creatures[k].keep.named = true
             let at = (w.clock_s() & 0xFFFF_FFFF).to_u32()
-            w.show(k, [(U_PET_NAMED_AT, at), (U_BYTES_2, 1 | 2u32 << 16)])
+            let b = w.creatures[k].bytes2 | w.creatures[k].name_bits(); w.show(k, [(U_PET_NAMED_AT, at), (U_BYTES_2, b)])
         }
         CMSG_PET_STOP_ATTACK => { let _ = r.u64()?; if w.pet(i) is .Some(k) { w.creatures[k].keep.prey = 0; w.pet_stops(k, data) } }
         CMSG_PET_CANCEL_AURA => {

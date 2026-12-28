@@ -9,7 +9,7 @@
 - **The world never waits and never opens a file.** It lists what it lacks and the server fetches it between steps. Mods hear of things after they happened.
 - **No game data in git,** nor anything made from it: tiles, tables, text, captures.
 - **Blood is pre-alpha.** Its version is pinned in `workspace.blood`, `tools/Dockerfile` and `tools/dev`; change them together. Isolate a suspected compiler bug to a small program and record it here.
-- **See it in a client.** After a change to what players see, try it with `tools/try`: a server and a windowless WrathPlus in five seconds, away from anyone's own game. Tests can't tell that a window stayed shut. `LEYLINE_TRY=3` picks another set of ports, so that several can run at once. In a fight WrathPlus's own agent may strike back by itself once `Goals.on` was set, and its `Upkeep` sells, trains and shuts vendors' windows; `enter` turns both off. An account holds ten characters: when a new one "was not made", empty `out/try-N/state`.
+- **See it in a client.** After a change to what players see, try it with `tools/try`: a server and a windowless WrathPlus in five seconds, away from anyone's own game. Tests can't tell that a window stayed shut. `LEYLINE_TRY=3` picks another set of ports, so that several can run at once. In a fight WrathPlus's own agent strikes back by itself (`Combat.defend`), plays on once `Goals.on` was set, and its `Upkeep` sells, trains and shuts vendors' windows; `enter` turns all three off. An account holds ten characters: when a new one "was not made", empty `out/try-N/state`.
 - Run `tools/check` before a commit.
 
 ## Blood 0.0.25, as learnt here
