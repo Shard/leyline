@@ -1,0 +1,261 @@
+/// The bounding interval hierarchy AzerothCore keeps around everything it can hit: which leaves a
+/// ray or a point passes through, nearest first.
+///
+/// Ported from AzerothCore's `src/common/Collision/BoundingIntervalHierarchy.h` and `.cpp`
+/// (GPL-2.0-or-later), itself based on Sunflow's (MIT). Not ported: building and writing a tree.
+///
+/// A node is three words: the axis in the top two bits (3: a leaf), "clips only" in the next, and
+/// the index of its first child or leaf entry; then two planes, or the number of entries.
+namespace sight
+
+@derive(Copy)
+priv struct Bounds { lo: [f32; 3], hi: [f32; 3] }
+
+@derive(Copy)
+pub struct BadFile {}
+
+priv const INF: f32 = std.f32.from_bits(0x7f800000)
+priv const CLIP: u32 = 1 << 29
+priv const INDEX: u32 = CLIP - 1
+/// Deeper trees are refused. The game's go to 42.
+priv const DEEP: u64 = 64
+
+priv fn word(b: [u8], mut at: u64) -> u32 fails { BadFile } {
+    if at > b.len() || b.len() - at < 4 { fail BadFile {} }
+    let w = std.bytes.load_u32_le(b, at)
+    at += 4
+    w
+}
+priv fn real(b: [u8], mut at: u64) -> f32 fails { BadFile } { std.f32.from_bits(word(b, mut at)?) }
+priv fn vec3(b: [u8], mut at: u64) -> [f32; 3] fails { BadFile } {
+    let x = real(b, mut at)?
+    let y = real(b, mut at)?
+    let z = real(b, mut at)?
+    [x, y, z]
+}
+priv fn bounds(b: [u8], mut at: u64) -> Bounds fails { BadFile } {
+    let lo = vec3(b, mut at)?
+    let hi = vec3(b, mut at)?
+    Bounds { lo, hi }
+}
+priv fn expect(b: [u8], mut at: u64, mark: [u8]) fails { BadFile } {
+    let n = mark.len()
+    if at > b.len() || b.len() - at < n || b[at..at + n] != mark { fail BadFile {} }
+    at += n
+}
+/// A count of things of `size` bytes, all of which are there.
+priv fn count(b: [u8], mut at: u64, size: u64) -> u64 fails { BadFile } {
+    let n = word(b, mut at)?.to_u64()
+    if n > (b.len() - at) / size { fail BadFile {} }
+    n
+}
+
+/// Reads a tree onto the end of `nodes`. Its leaf entries go to `order`; in the nodes they are
+/// counted from `first`, so that many trees can share one list of things.
+///
+/// Afterwards every child lies behind its parent and has only that one, so a walk ends, whatever
+/// it is asked.
+priv fn read_tree(b: [u8], mut at: u64, mut nodes: Vec<u32>, mut order: Vec<u32>, first: u64) -> Bounds fails { BadFile } {
+    let box = bounds(b, mut at)?
+    let n = count(b, mut at, 4)?
+    let base = nodes.len()
+    if base + n > INDEX.to_u64() || n < 2 { fail BadFile {} }
+    nodes.reserve(n)
+    for i in 0..n { nodes.push(std.bytes.load_u32_le(b, at + i * 4)) }
+    at += n * 4
+    let things = count(b, mut at, 4)?
+    if first + things > INDEX.to_u64() { fail BadFile {} }
+    order.clear()
+    order.reserve(things)
+    for i in 0..things {
+        let o = std.bytes.load_u32_le(b, at + i * 4)
+        if o.to_u64() >= things { fail BadFile {} }
+        order.push(o)
+    }
+    at += things * 4
+    // How deep each node lies, 0 for words that aren't nodes.
+    let depth: Vec<u8> = Vec.filled(n, 0)
+    depth[0] = 1
+    let used: u64 = 0
+    for i in 0..n {
+        let d = depth[i]
+        if d == 0 { continue }
+        if i + 2 > n || d.to_u64() > DEEP { fail BadFile {} }
+        let w = nodes[base + i]
+        let child = (w & INDEX).to_u64()
+        if w >> 30 == 3 {
+            let k = nodes[base + i + 1].to_u64()
+            used += k
+            if w & CLIP != 0 || child + k > things || used > things { fail BadFile {} }
+            nodes[base + i] = 3 << 30 | (first + child).to_u32()
+            continue
+        }
+        if i + 3 > n { fail BadFile {} }
+        let left = child
+        let right = child + 3
+        if w & CLIP != 0 {
+            adopt(mut depth, i, left, d)?
+            nodes[base + i] = w & ~INDEX | (base + left).to_u32()
+            continue
+        }
+        // The builder leaves out an empty side: its plane is infinitely far off and its index
+        // means nothing. Clipping to the other side is the same walk without the stray index.
+        let no_left = nodes[base + i + 1] == (-INF).to_bits()
+        let no_right = nodes[base + i + 2] == INF.to_bits()
+        if no_left && no_right { fail BadFile {} }
+        if no_left {
+            adopt(mut depth, i, right, d)?
+            nodes[base + i] = w & (3 << 30) | CLIP | (base + right).to_u32()
+            nodes[base + i + 1] = nodes[base + i + 2]
+            nodes[base + i + 2] = INF.to_bits()
+        } else if no_right {
+            adopt(mut depth, i, left, d)?
+            nodes[base + i] = w & (3 << 30) | CLIP | (base + left).to_u32()
+            nodes[base + i + 2] = nodes[base + i + 1]
+            nodes[base + i + 1] = (-INF).to_bits()
+        } else {
+            adopt(mut depth, i, left, d + 1)?
+            adopt(mut depth, i, right, d + 1)?
+            nodes[base + i] = w & (3 << 30) | (base + left).to_u32()
+        }
+    }
+    box
+}
+
+priv fn adopt(mut depth: Vec<u8>, parent: u64, child: u64, d: u8) fails { BadFile } {
+    if child <= parent || child >= depth.len() || depth[child] != 0 { fail BadFile {} }
+    depth[child] = d
+}
+
+/// G3D's `fuzzyNe(d, 0)`: it asks in doubles whether d <= 0.0000005 * (d + 1), and this is the
+/// last float for which that holds.
+priv const STILL: f32 = std.f32.from_bits(0x350637c1)
+@inline
+priv fn moves(d: f32) -> bool { !(std.f32.abs(d) <= STILL) }
+
+/// Hands every leaf entry along the ray to `touch`, nearest boxes first, until `far`. `touch`
+/// says whether it hit and may bring `far` closer; with `any`, the first hit ends the walk.
+///
+/// The comparisons are written as in the original, because a ray along a plane makes NaNs.
+@inline(always)
+priv fn along(nodes: [u32], root: u32, box: Bounds, org: [f32; 3], dir: [f32; 3], mut far: f32, any: bool, touch: (u64, mut f32) -> bool) {
+    let near: f32 = -1.0
+    let end: f32 = -1.0
+    let inv: [f32; 3] = [1.0 / dir[0], 1.0 / dir[1], 1.0 / dir[2]]
+    for i in 0..3u64 {
+        if moves(dir[i]) {
+            let t1 = (box.lo[i] - org[i]) * inv[i]
+            let t2 = (box.hi[i] - org[i]) * inv[i]
+            if t1 > t2 { let t = t1; t1 = t2; t2 = t }
+            if t1 > near { near = t1 }
+            if t2 < end || end < 0.0 { end = t2 }
+            if end <= 0.0 || near >= far { return }
+        }
+    }
+    if near > end { return }
+    if near < 0.0 { near = 0.0 }
+    if far < end { end = far }
+    // Along which axes it goes back, and so meets a node's second plane and child first.
+    let back: [bool; 3] = [dir[0].to_bits() >> 31 != 0, dir[1].to_bits() >> 31 != 0, dir[2].to_bits() >> 31 != 0]
+    let later: [u64; 64] = [0; 64]
+    let nears: [f32; 64] = [0.0; 64]
+    let ends: [f32; 64] = [0.0; 64]
+    let top: u64 = 0
+    let node = root.to_u64()
+    loop {
+        let w = nodes[node]
+        let axis = w >> 30
+        let child = (w & INDEX).to_u64()
+        if axis < 3 {
+            // The later one first: then the other needs no check of its own.
+            let hi = std.f32.from_bits(nodes[node + 2])
+            let lo = std.f32.from_bits(nodes[node + 1])
+            let f: u64 = if back[axis] { 1 } else { 0 }
+            let tf = ((if back[axis] { hi } else { lo }) - org[axis]) * inv[axis]
+            let tb = ((if back[axis] { lo } else { hi }) - org[axis]) * inv[axis]
+            if w & CLIP == 0 {
+                if !(tf < near && tb > end) {
+                    let other = child + 3 - 3 * f
+                    if tf < near {
+                        node = other
+                        if tb >= near { near = tb }
+                        continue
+                    }
+                    node = child + 3 * f
+                    if !(tb > end) {
+                        later[top] = other
+                        nears[top] = if tb >= near { tb } else { near }
+                        ends[top] = end
+                        top += 1
+                    }
+                    if tf <= end { end = tf }
+                    continue
+                }
+            } else {
+                node = child
+                if tf >= near { near = tf }
+                if tb <= end { end = tb }
+                if !(near > end) { continue }
+            }
+        } else {
+            for k in child..child + nodes[node + 1].to_u64() {
+                if touch(k, mut far) && any { return }
+            }
+        }
+        loop {
+            if top == 0 { return }
+            top -= 1
+            near = nears[top]
+            if !(far < near) { break }
+        }
+        node = later[top]
+        end = ends[top]
+    }
+}
+
+priv fn holds(b: Bounds, p: [f32; 3]) -> bool {
+    p[0] >= b.lo[0] && p[1] >= b.lo[1] && p[2] >= b.lo[2] && p[0] <= b.hi[0] && p[1] <= b.hi[1] && p[2] <= b.hi[2]
+}
+
+/// Hands every leaf entry whose boxes hold the point to `touch`.
+@inline(always)
+priv fn around(nodes: [u32], root: u32, box: Bounds, p: [f32; 3], touch: u64 -> ()) {
+    if !holds(box, p) { return }
+    let later: [u64; 64] = [0; 64]
+    let top: u64 = 0
+    let node = root.to_u64()
+    loop {
+        let w = nodes[node]
+        let axis = w >> 30
+        let child = (w & INDEX).to_u64()
+        if axis < 3 {
+            let tr = std.f32.from_bits(nodes[node + 2])
+            let tl = std.f32.from_bits(nodes[node + 1])
+            if w & CLIP == 0 {
+                if !(tl < p[axis] && tr > p[axis]) {
+                    if tl < p[axis] { node = child + 3; continue }
+                    node = child
+                    if tr > p[axis] { continue }
+                    later[top] = child + 3
+                    top += 1
+                    continue
+                }
+            } else {
+                node = child
+                if !(tl > p[axis] || tr < p[axis]) { continue }
+            }
+        } else {
+            for k in child..child + nodes[node + 1].to_u64() { touch(k) }
+        }
+        if top == 0 { return }
+        top -= 1
+        node = later[top]
+    }
+}
+
+/// The same list without room to grow: these are read once and held for good.
+priv fn fitted<T: std.Copy>(v: Vec<T>) -> Vec<T> {
+    let o: Vec<T> = Vec.with_capacity(v.len())
+    o.append_copy(v)
+    o
+}
