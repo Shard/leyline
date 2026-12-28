@@ -1,0 +1,159 @@
+/// Fills one world with players who hunt from where their race begins, and measures what that costs.
+///
+///   crowd CONTENT DATA PLAYERS SECONDS
+///
+/// The players send the messages a client would: ten movements a second while running, then swings
+/// and loot. Everything the world tells them is built and counted, but nothing goes over a network
+/// or through a cipher.
+namespace crowd
+
+priv const RACES: [(u8, u8); 10] = [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1), (7, 1), (8, 1), (10, 2), (11, 1)]
+priv const RUN: f32 = 0.7
+
+priv struct Hunter { sid: u64, prey: u64, prey_at: u64, x: f32, y: f32, z: f32, swinging: bool, give_up_ms: u64 }
+
+priv fn pad(n: u32, width: u64) -> str { let s = "$n"; while s.len() < width { s = "0$s" }; s }
+
+priv fn load_ground(mut g: ground.Ground, data: str) needs { std.sys.Fs, nav.Detour } {
+    let wanted = std.mem.take(mut g.wanted)
+    for s in wanted {
+        let map = pad(s.map, 3)
+        let tile = "$map${pad(s.gx, 2)}${pad(s.gy, 2)}"
+        if (try std.sys.Fs.read("$data/maps/$tile.map")) is .Ok(f) { let _ = g.put_tile(s, f) }
+        if !g.has_mesh(s.map) && (try std.sys.Fs.read("$data/mmaps/$map.mmap")) is .Ok(f) { let _ = g.put_mesh(s.map, f) }
+        if (try std.sys.Fs.read("$data/mmaps/$tile.mmtile")) is .Ok(f) { let _ = g.put_mesh_tile(s.map, f) }
+    }
+}
+
+priv fn letters(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Aa")
+    let v = n
+    for _i in 0..5 { b.push_byte('a' + (v % 26).to_u8()); v /= 26 }
+    b.into_str_lossy()
+}
+
+priv fn move_to(mut w: game.World, c: content.Content, h: Hunter, guid: u64, o: f32, going: bool) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    // A packed id: which bytes follow, then those.
+    let ids: Vec<u8> = []
+    let mask: u8 = 0
+    for i in 0..4u64 { let v = (guid >> (i * 8) & 255).to_u8(); if v != 0 { mask |= 1u8 << i.to_u8(); ids.push(v) } }
+    let p = std.bytes.Bytes.new()
+    p.push_byte(mask)
+    for v in ids { p.push_byte(v) }
+    p.push_u32_le(if going { 1 } else { 0 }); p.push_u16_le(0); p.push_u32_le((w.now_ms & 0xFFFF_FFFF).to_u32())
+    for v in [h.x, h.y, h.z, o] { p.push_u32_le(v.to_bits()) }
+    p.push_u32_le(0)
+    w.receive(c, h.sid, if going { game.MSG_MOVE_HEARTBEAT.to_u32() } else { 0xB7 }, p.into_vec())
+    let _ = b
+}
+
+priv fn guid_body(g: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(g); b.into_vec() }
+
+/// One hunter's turn, ten times a second.
+priv fn hunt(mut h: Hunter, mut w: game.World, c: content.Content) {
+    let .Some(i) = w.player_of(h.sid) else { return }
+    let guid = w.players[i].guid
+    if !w.players[i].is_alive() {
+        // Up again where they fell; this measures hunting, not running back.
+        w.players[i].c.ghost = true
+        w.revive(i, 1.0)
+        h.prey = 0
+        return
+    }
+    if h.prey == 0 {
+        let m = w.players[i].move_
+        h.x = m.x; h.y = m.y; h.z = m.z
+        let best: f32 = 80.0
+        for g in w.players[i].seen.items_view() {
+            let .Some(k) = w.by_guid.lookup(g) else { continue }
+            if !w.may_attack(i, k, c) || w.creatures[k].level > w.players[i].c.level + 3 || w.creatures[k].mode != .Rest { continue }
+            let d = ground.apart(w.creatures[k].at(), w.players[i].at())
+            if d < best { best = d; h.prey = g; h.prey_at = k }
+        }
+        h.swinging = false
+        h.give_up_ms = w.now_ms + 90000
+        return
+    }
+    let k = h.prey_at
+    let p = w.creatures[k].at()
+    if w.creatures[k].mode == .Dead {
+        w.receive(c, h.sid, game.CMSG_LOOT.to_u32(), guid_body(h.prey))
+        w.receive(c, h.sid, game.CMSG_LOOT_MONEY.to_u32(), [])
+        for s in 0..4u8 { w.receive(c, h.sid, game.CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [s]) }
+        w.receive(c, h.sid, game.CMSG_LOOT_RELEASE.to_u32(), guid_body(h.prey))
+        h.prey = 0
+        return
+    }
+    if w.now_ms > h.give_up_ms || w.creatures[k].mode == .Gone { h.prey = 0; return }
+    let me = engine.Vec3 { x: h.x, y: h.y, z: h.z }
+    let d = ground.apart(me, p)
+    let o = game.facing(h.x, h.y, p.x, p.y)
+    if d > 3.0 {
+        let f = std.num.min(RUN / d, 1.0)
+        h.x += (p.x - h.x) * f; h.y += (p.y - h.y) * f
+        h.z = w.ground.height(w.players[i].c.map, h.x, h.y) ?? h.z + (p.z - h.z) * f
+        move_to(mut w, c, h, guid, o, true)
+    } else if !h.swinging {
+        move_to(mut w, c, h, guid, o, false)
+        w.receive(c, h.sid, game.CMSG_ATTACKSWING.to_u32(), guid_body(h.prey))
+        h.swinging = true
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, content.BadContent } {
+    let a = std.os.args()
+    if a.len() != 4 { std.sys.Stdio.eprintln("usage: crowd CONTENT DATA PLAYERS SECONDS"); return 2 }
+    let data = a[1].clone()
+    let many = std.num.parse_u64(a[2]) ?? 100
+    let seconds = std.num.parse_u64(a[3]) ?? 60
+    let c = content.load(a[0], "$data/dbc")?
+    let w = game.World.new(1, 1_700_000_000, "")
+    let hunters: Vec<Hunter> = []
+    for n in 0..many {
+        let sid = n + 1
+        w.connect(sid, "$n")
+        let b = std.bytes.Bytes.new()
+        b.push_str(letters(n)); b.push_byte(0)
+        let r = RACES[n % 10]
+        b.push_byte(r.0); b.push_byte(r.1)
+        for _i in 0..7 { b.push_byte(0) }
+        w.receive(c, sid, game.CMSG_CHAR_CREATE.to_u32(), b.into_vec())
+        let guid = w.next_character.to_u64()
+        w.receive(c, sid, game.CMSG_PLAYER_LOGIN.to_u32(), guid_body(guid))
+        hunters.push(Hunter { sid: sid, prey: 0, prey_at: 0, x: 0.0, y: 0.0, z: 0.0, swinging: false, give_up_ms: 0 })
+    }
+    provide { nav.Detour, nav.Ways.Mesh } {
+        // Ten seconds to settle in: the ground is loaded and creatures wake.
+        let spent: u64 = 0
+        let packets: u64 = 0
+        let bytes: u64 = 0
+        let worst: u64 = 0
+        let steps = (seconds + 10) * 20
+        for s in 0..steps {
+            let began = std.perf.now_ns()
+            let t = w.now_ms + 50
+            w.step(c, t)
+            let took = std.perf.now_ns() - began
+            load_ground(mut w.ground, data)
+            let again = std.perf.now_ns()
+            if s % 2 == 0 { for h in mut hunters { hunt(mut h, mut w, c) } }
+            took += std.perf.now_ns() - again
+            if s >= 200 {
+                spent += took
+                worst = std.num.max(worst, took)
+                for o in w.out { packets += 1; bytes += o.packet.body.len() }
+            }
+            w.out.clear()
+        }
+        let kills: u64 = 0
+        let levels: u64 = 0
+        for p in w.players { levels += p.c.level.to_u64(); kills += p.c.money.to_u64() }
+        let live = w.active.len()
+        std.sys.Stdio.write_out("$many players for $seconds s: ${spent / 1000 / seconds} us of CPU a second (${spent.to_f64() / 10_000_000.0 / seconds.to_f64()}% of a core), slowest step ${worst / 1000} us\n")?
+        std.sys.Stdio.write_out("${packets / seconds} packets and ${bytes / 1024 / seconds} KiB a second; ${w.creatures.len()} creatures awake, $live near someone; levels sum to $levels, $kills copper earned\n")?
+    }
+    0
+}
