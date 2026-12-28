@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, held
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, held, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -492,6 +492,27 @@ async function obstacles() {
   await c.logout();
 }
 
+/** What the holder of the secret sets for those who hold only a lease: accounts, how often, how many lines. */
+async function limits() {
+  const t = token("limits");
+  check("an account that isn't listed is refused", (await post("/lease", { token: t, account: "NOBODY" })).body.error === "account_not_permitted");
+  const lease = (await post("/lease", { token: t, account: "LISTED" })).body.secret;
+  const all = await Promise.all(Array.from({ length: 12 }, () => post("/action", { token: t, action: "stop" }, "POST", lease)));
+  const over = all.filter((r) => r.body.error === "rate_limited" && r.status === 429).length;
+  check("a lease that asks too often is told so", over >= 6 && over <= 8, { over, of: 12 });
+  check("the holder of the secret isn't", (await Promise.all(Array.from({ length: 12 }, () => post("/action", { token: t, action: "stop" })))).every((r) => r.status !== 429));
+  await Bun.sleep(1100);
+  check("and a second later it may again", (await post("/action", { token: t, action: "stop" }, "POST", lease)).status !== 429);
+  const { connect: dial } = await import("node:net");
+  const lines = await Promise.all(Array.from({ length: 30 }, () => new Promise<any>((f) => { const x: any = dial(38062, "127.0.0.1", () => setTimeout(() => f(x), 300)); x.on("close", () => { x.gone ??= performance.now(); }); x.on("error", () => {}); })));
+  const began = performance.now();
+  const kept = lines.filter((x) => !x.gone);
+  check("half the lines at most are strangers'", kept.length > 0 && kept.length <= 20, { kept: kept.length, of: 30 });
+  await Bun.sleep(10_300);
+  check("who have ten seconds to say who they are", kept.every((x) => x.gone), kept.map((x) => Math.round(x.gone - began)));
+  check("and the door still answers", (await health()).ok);
+}
+
 const what = process.argv[2] ?? "all";
 if (what === "down") await down();
 else if (what === "up") {
@@ -507,6 +528,10 @@ else if (what === "up") {
   const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   if (what === "all" || process.argv.includes("held")) { await up(true, { LEYLINE_SAVE: "none" }); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
+  if (what === "all" || process.argv.includes("limits")) {
+    await up(true, { LEYLINE_SAVE: "none", LEYLINE_MODULE_ACCOUNTS: "listed, Other", LEYLINE_MODULE_RATE: "5", LEYLINE_MODULE_BURST: "5", LEYLINE_MODULE_LINES: "40" });
+    try { await limits(); } catch (e) { failed++; console.log("FAIL limits", e); }
+  }
   if (process.env.KEEP !== "1") await down();
   console.log(failed === 0 ? "all passed" : `${failed} failed`);
   process.exit(failed === 0 ? 0 : 1);
