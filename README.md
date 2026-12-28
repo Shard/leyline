@@ -26,7 +26,7 @@ The first `server` takes a minute or two to prepare the world tables. Characters
 
 ## Agents
 
-A program can play too, over the protocol of WrathBench's module (HTTP for what it does, a WebSocket for what it sees), so wrath-mcp's SDK and MCP server work on Leyline as they are. `LEYLINE_MODULE_PORT` opens the door and `LEYLINE_MODULE_SECRET`, 32 characters or more, is what they must show. An agent is a player like any other: it sends the game what a client would, and hears what a client would.
+A program can play too, over the protocol of WrathBench's module (HTTP for what it does, a WebSocket for what it sees), so wrath-mcp's SDK and MCP server work on Leyline as they are. `LEYLINE_MODULE_PORT` opens the door and `LEYLINE_MODULE_SECRET`, 32 characters or more, is what they must show. `LEYLINE_MODULE_ACCOUNTS` lists the accounts that may be played, by commas (any, if it isn't set); `LEYLINE_MODULE_RATE` and `LEYLINE_MODULE_BURST` limit what one of them may do in a second, and `LEYLINE_MODULE_LINES` and `LEYLINE_MODULE_LINES_PER_LEASE` how many connections there may be. An agent is a player like any other: it sends the game what a client would, and hears what a client would.
 
 With `LEYLINE_CLOCK=held` the world stands still until `POST /advance` moves it, so a program that thinks for a minute misses nothing, and one that thinks fast plays hundreds of times faster than life. `LEYLINE_EPOCH` sets the date such a world begins at. `tools/door-try.ts` tries all of it.
 
