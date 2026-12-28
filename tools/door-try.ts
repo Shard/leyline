@@ -312,6 +312,19 @@ async function held() {
   check("and stops for an event", r.reason === "event" && r.nowMs < before.nowMs + 62_000, r);
   while (ends.length === 0 && now < before.nowMs + 60_000) await step(500);
   check("the walk took the time it takes", ends[0]?.status === "arrived" && Math.abs(ends[0].ts - before.nowMs - m.etaMs) < 200, { ms: ends[0]?.ts - before.nowMs, etaMs: m.etaMs });
+  // What is done and time asked for may reach the server in one moment, when it was busy with something else.
+  let lost = 0, purse = c.state.money?.value ?? 0;
+  for (let i = 0; i < 40; i++) {
+    const busy = step(3000);
+    await new Promise((f) => setImmediate(f));
+    const both = Promise.all([act({ action: "say", text: ".money 1", type: "say" }), post("/advance", { token: c.tag, untilMs: 0 })]);
+    await busy; await both;
+    const told = heard(c, "SMSG_UPDATE_OBJECT", (d) => d.objects.some((o: any) => o.fields?.money !== undefined), 1);
+    await step(100);
+    await Bun.sleep(20); await told;
+    if (c.state.money?.value !== ++purse) { lost++; purse = c.state.money?.value ?? 0; }
+  }
+  check("nothing told is lost when both come at once", lost === 0, { lost, of: 40 });
   await c.say(".go -9465 62 56");
   const n = await act({ action: "move_to", x: -9440, y: 60, z: 56 });
   check("and so is one after going elsewhere", n.pathLength > 20, n);
