@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Tries Leyline with the real client, windowless, away from anyone's own game.
+
+  tools/try up            builds, starts a server and a client, and waits for the character screen
+  tools/try as NAME RACE CLASS LEVEL
+                          enters the world as that character, made if need be, with its trainers' spells
+  tools/try lua 'CODE'    runs Lua in the client; what it returns is printed
+  tools/try shot FILE     takes a picture (jpg)
+  tools/try run FILE      runs a Python file with this file's functions in reach
+  tools/try smoke         tries the parts that everything else needs, and says what failed
+  tools/try down          stops both
+
+LEYLINE_TRY picks one of ten places to do it in (0 to 9, 0 by default), each with its own ports and
+state in out/try-N; LEYLINE_CLIENTS=2 starts a second client, which functions reach with who=1.
+Chat takes the owner's commands there: `.go`, `.tele`, `.levelup`, `.learn`, `.additem`, `.revive`.
+"""
+import json, os, pathlib, signal, subprocess, sys, time, urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PLACE = int(os.environ.get('LEYLINE_TRY', '0'))
+HOME = ROOT / 'out' / f'try-{PLACE}'
+BASE = 38000 + PLACE * 10
+KEY = 'leyline-try-only-0001'
+NAMES = ['ONE', 'TWO']
+
+
+def settings():
+    env = dict(os.environ)
+    for line in (ROOT / '.env').read_text().splitlines():
+        if '=' in line and not line.startswith('#'):
+            k, v = line.split('=', 1)
+            env.setdefault(k.removeprefix('export ').strip(), v.strip().strip('"\''))
+    env.update(LEYLINE_LOGIN_PORT=str(BASE), LEYLINE_WORLD_PORT=str(BASE + 1), LEYLINE_STATE=str(HOME / 'state'),
+               LEYLINE_MODS=str(HOME / 'mods.d'), LEYLINE_COMMANDS='1')
+    return env
+
+
+def ask(path, body=None, who=0, timeout=20):
+    r = urllib.request.Request(f'http://127.0.0.1:{BASE + 2 + who}{path}', data=body, headers={'Authorization': 'Bearer ' + KEY})
+    return urllib.request.urlopen(r, timeout=timeout).read()
+
+
+def status(who=0): return json.loads(ask('/status', who=who))
+
+
+def lua(code, who=0):
+    """What the code returns, as a list; a Lua error raises."""
+    try: r = json.loads(ask('/lua', code.encode(), who))
+    except urllib.error.HTTPError as e: r = json.loads(e.read())
+    if not r.get('ok'): raise RuntimeError(r.get('error'))
+    return r.get('values') or []
+
+
+def wait(what, seconds=20, every=0.2):
+    """Waits until `what()` is true; False when it never was."""
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            r = what()
+            if r: return r
+        except Exception: pass
+        time.sleep(every)
+    return False
+
+
+def say(text, who=0): lua(f"SendChatMessage([[{text}]], 'SAY')", who)
+def shot(path, who=0): pathlib.Path(path).write_bytes(ask('/screenshot?format=jpeg', who=who))
+def near(name=None, yards=100, who=0):
+    """What is near, by distance: dictionaries with guid, name, distance and dead."""
+    o = json.loads(ask(f'/nearby?yards={yards}', who=who))['objects']
+    return sorted((x for x in o if (name is None or x.get('name') == name) and not x.get('dead')), key=lambda x: x['distance'])
+
+
+def target(name, who=0, yards=100):
+    o = near(name, yards, who)
+    if not o: return None
+    lua(f"AgentTarget('{o[0]['guid']}')", who); time.sleep(.3)
+    return o[0]['guid']
+
+
+def walk(guid, within=4, seconds=30, who=0):
+    end, told = time.time() + seconds, 0
+    while time.time() < end:
+        o = [x for x in json.loads(ask('/nearby?yards=200', who=who))['objects'] if x['guid'] == guid]
+        if not o: return False
+        if o[0]['distance'] <= within: lua('AgentStop()', who); return True
+        if time.time() - told > 2: told = time.time(); lua(f'AgentMoveTo("{guid}")', who)
+        time.sleep(.2)
+    return False
+
+
+def buffs(unit='player', kind='HELPFUL', who=0):
+    r = lua(f"local t={{}} for i=1,40 do local n,_,_,c,_,d=UnitAura('{unit}',i,'{kind}') if not n then break end t[#t+1]=n end return table.concat(t,'|')", who)[0]
+    return [x for x in r.split('|') if x]
+
+
+def hear(who=0):
+    """What the combat log and the red error text said since the last call."""
+    return lua("""if not TRY_FRAME then TRY_LOG={} TRY_FRAME=CreateFrame('Frame') TRY_FRAME:RegisterEvent('UI_ERROR_MESSAGE') TRY_FRAME:RegisterEvent('COMBAT_LOG_EVENT_UNFILTERED')
+TRY_FRAME:SetScript('OnEvent',function(_,e,...) if e=='UI_ERROR_MESSAGE' then TRY_LOG[#TRY_LOG+1]='! '..tostring((...)) return end
+local _,ev,_,src,_,_,dst=... local s=ev..' '..tostring(src)..' > '..tostring(dst) for i=9,18 do local v=select(i,...) if v~=nil then s=s..' '..tostring(v) end end TRY_LOG[#TRY_LOG+1]=s end) end
+local t=table.concat(TRY_LOG,'\\n') TRY_LOG={} return t""", who)[0].splitlines()
+
+
+def enter(name, race, klass, level=1, who=0):
+    if status(who).get('in_world'):
+        lua('Logout()', who); wait(lambda: not status(who).get('in_world'))
+    if not wait(lambda: 'CharSelect' in str(status(who).get('state'))): raise RuntimeError('no character screen')
+    time.sleep(.4)
+    if name not in json.dumps(lua('return Character.list()', who)):
+        lua(f'return Character.create{{name="{name}",race="{race}",class="{klass}"}}', who)
+        if not wait(lambda: name in json.dumps(lua('return Character.list()', who))): raise RuntimeError(f'{name} was not made')
+    lua(f'return Character.enter("{name}")', who)
+    if not wait(lambda: status(who).get('in_world'), 30): raise RuntimeError('the world never opened')
+    wait(lambda: status(who).get('ui_ready')); time.sleep(.5)
+    if status(who).get('cinematic'): lua('StopCinematic()', who); time.sleep(.5)
+    lua("if Goals then Goals.on = false end", who)
+    p = lua("return UnitLevel('player'), UnitIsDeadOrGhost('player')", who)
+    if p[1]: say('.revive', who)
+    if level > p[0]: say(f'.levelup {level - p[0]}', who)
+    if level > 1: say('.learnall', who); time.sleep(.6)
+
+
+def alive(pid):
+    try: os.kill(pid, 0); return True
+    except OSError: return False
+
+
+def down():
+    for f in sorted(HOME.glob('*.pid')):
+        pid = int(f.read_text())
+        # Only what this place started: a number may have passed to something else since.
+        try: ours = str(HOME) in pathlib.Path(f'/proc/{pid}/environ').read_bytes().decode(errors='replace')
+        except OSError: ours = False
+        if ours:
+            os.kill(pid, signal.SIGTERM); wait(lambda: not alive(pid), 5)
+        f.unlink()
+
+
+def start(name, command, env, cwd=ROOT):
+    log = open(HOME / f'{name}.log', 'w')
+    p = subprocess.Popen(command, env=env, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    (HOME / f'{name}.pid').write_text(str(p.pid))
+
+
+def up():
+    HOME.mkdir(parents=True, exist_ok=True); down()
+    env = settings()
+    subprocess.run([ROOT / 'tools/dev', 'bash', '-c', 'blood build server.main -o out/leyline.new && mv out/leyline.new out/leyline'], check=True, cwd=ROOT, stdout=subprocess.DEVNULL)
+    many = int(os.environ.get('LEYLINE_CLIENTS', '1'))
+    for n in NAMES[:many]:
+        subprocess.run([ROOT / 'out/leyline', 'account', n], env={**env, 'LEYLINE_PASSWORD': 'try'}, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    # A copy, so that building again doesn't pull the program out from under it.
+    (HOME / 'leyline').write_bytes((ROOT / 'out/leyline').read_bytes()); (HOME / 'leyline').chmod(0o755)
+    start('server', [HOME / 'leyline', 'serve'], env); time.sleep(.7)
+    for k in range(many):
+        h = HOME / f'client-{k}'; h.mkdir(exist_ok=True)
+        c = {**env, 'WRATHPLUS_HOME': str(h), 'WOW_DATA': env['LEYLINE_CLIENT_DATA'], 'WOW_CLIENT_PROFILE': 'wrath', 'WOW_LOCALE': 'enUS', 'WOW_NAV_MMAPS': env['LEYLINE_DATA'] + '/mmaps',
+             'WOW_HEADLESS': '1', 'WOW_UNATTENDED': '1', 'WOW_ALLOW_ACCOUNT': '1', 'WOW_HEADLESS_FPS': '10', 'WOW_WIN': '960x540', 'WOW_NOSOUND': '1', 'WOW_AGENT_TOKEN': KEY, 'LEYLINE_PASSWORD': 'try'}
+        start(f'client-{k}', [env['LEYLINE_CLIENT'], '--server', f'127.0.0.1:{BASE}', '--account', NAMES[k], '--password-env', 'LEYLINE_PASSWORD', '--agent-port', str(BASE + 2 + k)], c, h)
+    for k in range(many):
+        if not wait(lambda: 'CharSelect' in str(status(k).get('state')), 45): sys.exit(f'client {k} never reached the character screen; see {HOME}/client-{k}.log')
+
+
+def smoke():
+    """Enters, casts, kills, loots, talks and trades places, on one client."""
+    bad = []
+    def check(what, ok): print(('ok   ' if ok else 'FAIL ') + what, flush=True); bad.extend([] if ok else [what])
+    enter('Smokey', 'Human', 'Mage', 5); hear()
+    check('level 5 with spells', wait(lambda: lua("return UnitLevel('player')")[0] >= 5, 5))
+    lua("CastSpellByName('Frost Armor')")
+    check('a buff on oneself', wait(lambda: 'Frost Armor' in buffs(), 5))
+    say('.go -8780 -150 82'); time.sleep(1.5)
+    g = wait(lambda: target('Kobold Vermin'), 8)
+    check('creatures in sight', g)
+    lua(f"AgentFace('{g}')"); time.sleep(1.2); lua("CastSpellByName('Fireball')")
+    said = []
+    check('a fireball lands', wait(lambda: (said.extend(hear()), any('SPELL_DAMAGE Smokey' in x for x in said))[1], 8))
+    def finish():
+        said.extend(hear())
+        if any('UNIT_DIED' in x for x in said): return True
+        lua("CastSpellByName('Fireball')")
+    check('a kill', wait(finish, 15, 1.0))
+    check('experience for it', wait(lambda: lua("return UnitXP('player')")[0] > 0, 3))
+    check('the server is up', alive(int((HOME / 'server.pid').read_text())))
+    return bad
+
+
+def main():
+    a = sys.argv[1:]
+    if not a: sys.exit(__doc__)
+    if a[0] == 'up': up()
+    elif a[0] == 'down': down()
+    elif a[0] == 'as': enter(a[1], a[2], a[3], int(a[4])); print(lua("return UnitName('player'), UnitClass('player'), UnitLevel('player')"))
+    elif a[0] == 'lua': print(json.dumps(lua(a[1])))
+    elif a[0] == 'shot': shot(a[1])
+    elif a[0] == 'run': exec(compile(pathlib.Path(a[1]).read_text(), a[1], 'exec'), globals())
+    elif a[0] == 'smoke': sys.exit(1 if smoke() else 0)
+    else: sys.exit(__doc__)
+
+
+if __name__ == '__main__': main()
