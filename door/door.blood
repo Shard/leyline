@@ -83,7 +83,9 @@ pub struct Door {
     /// Messages that agents are not told of, by number.
     dropped: Map<u32, u64>
     next_move: u64
-    /// Whether someone came in since `is_new` last asked.
+    /// Requests that wait, within the same moment, for the ground they are about.
+    later: Vec<(u64, bool, str, Vec<u8>)>
+    /// Whether someone came in, or came somewhere else, since `is_new` last asked.
     came: bool
 }
 
@@ -94,7 +96,7 @@ pub fn is_strong(secret: str) -> bool { secret.len() >= SECRET_LEAST }
 pub fn Door.new(secret: str, held: bool, move lore: Lore) -> Door {
     Door {
         secret: secret.clone(), shapes: shapes(), odd: odd_names(), fields: fields(), lore: move lore, leases: Map.new(), agents: [], seats: Map.new(), lines: Map.new(), next_sid: FIRST_SID
-        out: [], ending: [], evicted: [], wishes: [], held: held, build: "leyline", dropped: Map.new(), next_move: 0, came: false
+        out: [], ending: [], evicted: [], wishes: [], held: held, build: "leyline", dropped: Map.new(), next_move: 0, came: false, later: []
     }
 }
 
@@ -208,6 +210,7 @@ priv fn Door.route(mut d: Door, peer: u64, r: Request, mut w: game.World, data: 
     if !boss && holds != token { d.reply(peer, no(403, "token_mismatch"), r.stay); return }
     // Whatever the world still had to say comes before what this request makes it say.
     d.drain(mut w, data)
+    if what == "POST /action" && f.text("action") == "move_to" && d.wants_ground(token, f, mut w) { d.later.push((peer, r.stay, token.clone(), r.body.clone())); return }
     let a = match what {
         "POST /lease" => d.lease(token, f, seed)
         "DELETE /lease" => { let had = d.leases.remove(token).is_some(); let j = good(); j.field_str("token", token); j.field_bool("released", had); done(move j) }
@@ -228,6 +231,32 @@ priv fn Door.route(mut d: Door, peer: u64, r: Request, mut w: game.World, data: 
         _ => d.act(token, f, mut w, data)
     }
     d.reply(peer, a, r.stay)
+    d.drain(mut w, data)
+}
+
+/// Asks for the ground about a walk. True when some of it isn't there yet.
+priv fn Door.wants_ground(d: Door, token: str, f: Fact, mut w: game.World) -> bool {
+    let .Some(k) = d.agents.find_index({ a => a.token == token }) else { return false }
+    let .Some(i) = w.player_of(d.agents[k].sid) else { return false }
+    let from = w.players[i].at()
+    let x = f.num("x").to_f32()
+    let y = f.num("y").to_f32()
+    let dx = x - from.x
+    let dy = y - from.y
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    if !(far <= 260.0) { return false }
+    w.ground.ask(w.players[i].c.map, (x + from.x) / 2.0, (y + from.y) / 2.0, far / 2.0 + 40.0)
+    !w.ground.wanted.is_empty() || !w.ground.sight.wanted.is_empty()
+}
+
+pub fn Door.waits(d: Door) -> bool { !d.later.is_empty() }
+/// Goes on with what waited for ground, now that it has been fetched.
+pub fn Door.resume(mut d: Door, mut w: game.World, data: content.Content) needs { nav.Ways } {
+    for x in std.mem.take(mut d.later) {
+        if !d.lines.contains(x.0) { continue }
+        let a = d.act(x.2, Fact.new(x.3), mut w, data)
+        d.reply(x.0, a, x.1)
+    }
     d.drain(mut w, data)
 }
 
@@ -653,8 +682,9 @@ priv fn Door.react(mut d: Door, k: u64, op: u32, p: wire.Packet, mut w: game.Wor
                 q.packed(d.agents[k].guid); q.u32(count); q.u32((w.now_ms & 0xFFFF_FFFF).to_u32())
                 d.agents[k].seen.asks.push((0x0C7, q.body.view_of().to_vec()))
                 d.end_walk(k, "teleported", w)
+                d.came = true
             }
-            0x03E => { d.end_walk(k, "transferred", w); d.agents[k].walk.rooted = false; d.agents[k].seen.forget(); d.tell_flight(k, w); d.agents[k].seen.asks.push((0x0DC, [])) }
+            0x03E => { d.came = true; d.end_walk(k, "transferred", w); d.agents[k].walk.rooted = false; d.agents[k].seen.forget(); d.tell_flight(k, w); d.agents[k].seen.asks.push((0x0DC, [])) }
             // Its body is somewhere now, which the client's map shows.
             0x378 => if r.u32()? != 0xFFFF_FFFF { d.agents[k].seen.asks.push((0x216, [])) }
             _ => ()

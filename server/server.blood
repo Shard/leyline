@@ -85,6 +85,8 @@ priv struct Host {
     desks: Vec<store.Row> = []
     mods_at_ms: u64
     door: door.Door
+    /// Where a held clock's time went, in nanoseconds: the world, the door, the sockets.
+    spent: [u64; 3]
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
@@ -309,19 +311,23 @@ priv fn Host.event(mut h: Host, mut poll: std.sys.Poller, ev: std.sys.PollEvent)
 }
 
 /// Moves the world on to a time, with all that hangs on it.
-priv fn Host.move_on(mut h: Host, to_ms: u64) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs } {
+priv fn Host.move_on(mut h: Host, to_ms: u64) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs, std.sys.Clock } {
+    let a = std.sys.Clock.now()
     h.world.step(h.data, to_ms)
     loader.load(mut h.world.ground, h.set.data)
+    let b = std.sys.Clock.now()
     h.door.tick(mut h.world, h.data)
     h.mods.hear(mut h.world, h.data)
     h.door.drain(mut h.world, h.data)
+    h.spent[0] += b - a
+    h.spent[1] += std.sys.Clock.now() - b
 }
 
 /// Moves a held clock on as far as an agent asked, or until something happens to it.
-priv fn Host.advance(mut h: Host, mut poll: std.sys.Poller, x: door.Wish) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+priv fn Host.advance(mut h: Host, mut poll: std.sys.Poller, x: door.Wish) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let begun = h.world.epoch_s * 1000
     let goal = std.num.min(if x.until_ms > begun { x.until_ms - begun } else { 0 }, h.world.now_ms + ADVANCE_MOST)
-    while h.world.now_ms < goal && !h.door.stirred(x) { h.move_on(std.num.min(h.world.now_ms + STEP_MS, goal)); h.deliver(mut poll) }
+    while h.world.now_ms < goal && !h.door.stirred(x) { h.move_on(std.num.min(h.world.now_ms + STEP_MS, goal)); let a = std.sys.Clock.now(); h.deliver(mut poll); h.spent[2] += std.sys.Clock.now() - a }
     h.door.granted(x, h.world)
     h.deliver(mut poll)
 }
@@ -382,7 +388,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     let h = Host {
         set: set.clone(), data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
         next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0
-        door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) })
+        door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) }), spent: [0u64; 3]
     }
     h.world.commands = set.commands
     h.world.keeps_seasons = set.seasons
@@ -428,11 +434,14 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     for op in h.world.unanswered.keys_view() { odd.push((op, h.world.unanswered.lookup(op) ?? 0)) }
     odd.sort_by_key { x => x.0 }
     for x in odd { say("leyline: clients sent message ${x.0} ${x.1} times, which nothing here answers") }
+    if set.held { say("leyline: held for ${h.world.now_ms / 1000} s of game: ${h.spent[0] / 1_000_000} ms in the world, ${h.spent[1] / 1_000_000} ms at the door, ${h.spent[2] / 1_000_000} ms on sockets") }
     say("leyline: stopped"); return }
             if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, LOGIN_DOOR) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, WORLD_DOOR) } else if ev.token.raw == AGENT_DOOR { h.accept(mut poll, agent, AGENT_DOOR) } else { h.event(mut poll, ev) }
         }
         let t = h.now_ms()
         if t >= h.mods_at_ms { h.mods_at_ms = t + 1000; h.read_mods() }
+        // Walks that wait for their ground get it now, whatever the clock does.
+        if h.door.waits() { loader.load(mut h.world.ground, h.set.data); h.door.resume(mut h.world, h.data) }
         if set.held {
             // No time passes, but what was done shows, and one who just came sees the place.
             if h.door.is_new() { let same = h.world.now_ms; h.move_on(same); h.move_on(same) } else { h.world.tell_changes(); h.mods.hear(mut h.world, h.data) }
