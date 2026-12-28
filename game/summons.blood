@@ -1,0 +1,977 @@
+/// Creatures that belong to a player: demons and beasts at their side, totems, traps, and others
+/// that stand by them for a while. How a creature comes into the world and leaves it is in
+/// `summon.blood`, and how it fights in `foes.blood`; one of these has a `Keep`, and heeds its owner.
+///
+/// Ported from AzerothCore's `Pet.cpp`, `PetAI.cpp`, `Totem.cpp`, `TotemAI.cpp`, `TemporarySummon.cpp`,
+/// `CharmInfo.cpp`, `StatSystem.cpp` and `PetHandler.cpp` (GPL-2.0-or-later). Not ported: the
+/// stable, talents of beasts, exotic beasts, charmed and possessed creatures, declined names, and
+/// spells that a companion casts on its owner by itself.
+namespace game
+
+/// What sort of belonging: at someone's side under orders, a totem, or one that just helps.
+pub const PET: u8 = 1
+pub const TOTEM: u8 = 2
+pub const GUARD: u8 = 3
+
+/// A beast or demon as it is kept with its owner's character.
+@derive(std.Json)
+pub struct Companion {
+    pub number: u32
+    pub entry: u32
+    /// The spell that calls it.
+    pub spell: u32
+    pub name: str
+    pub level: u32
+    pub xp: u32 = 0
+    /// Zero for one that lies dead.
+    pub health: u32
+    pub mana: u32
+    pub mood: u32 = 166500
+    pub react: u32 = 1
+    pub bar: Vec<u32> = []
+    /// What it casts by itself.
+    pub eager: Vec<u32> = []
+    pub display: u32 = 0
+    /// It was at its owner's side when they left.
+    pub out: bool = false
+    pub named: bool = false
+}
+
+/// How a creature belongs to its master, and what it was told.
+pub struct Keep {
+    pub sort: u8
+    pub spell: u32
+    /// A totem's element, 1 to 4: fire, earth, water, air.
+    pub slot: u32
+    /// 0 leaves everyone alone, 1 defends, 2 attacks whoever is near.
+    pub react: u32
+    /// 0 stays, 1 follows.
+    pub order: u32
+    pub bar: Vec<u32>
+    pub book: Vec<u32>
+    pub eager: Vec<u32>
+    pub number: u32
+    pub name: str
+    pub named: bool
+    pub xp: u32
+    pub next_xp: u32
+    pub mood: u32
+    pub prey: u64
+    /// What it was told to cast, at whom, and until when it tries.
+    pub wish: (u32, u64, u64)
+    pub post: engine.Vec3
+    pub spell_power: i32
+    pub tamed: bool
+}
+
+pub fn Keep.none() -> Keep {
+    Keep {
+        sort: 0, spell: 0, slot: 0, react: 1, order: 1, bar: [], book: [], eager: [], number: 0, name: "", named: false, xp: 0, next_xp: 0, mood: 0, prey: 0, wish: (0, 0, 0)
+        post: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, spell_power: 0, tamed: false
+    }
+}
+
+/// A hunter's trap: a thing that springs when a foe comes near.
+pub struct Trap { pub thing: content.Thing, pub owner: u64, pub spell: u32, pub reach: f32, pub slot: u32, pub from_ms: u64, pub until_ms: u64, pub level: u32 }
+
+priv const PET_ID: u64 = 0xF140_0000_0000_0000
+priv const FOLLOWS: f32 = 2.0
+/// Further from its owner than this, a companion is put at their side.
+priv const LOST: f32 = 60.0
+priv const MOOD_STEP: u32 = 333000
+priv const HAPPINESS: u64 = 4
+priv const FOCUS_POWER: u32 = 2
+priv const FOCUS_BACK_MS: u64 = 4000
+
+priv const SMSG_PET_SPELLS: u16 = 0x179
+priv const SMSG_PET_MODE: u16 = 0x17A
+priv const SMSG_PET_CAST_FAILED: u16 = 0x138
+priv const SMSG_PET_NAME: u16 = 0x053
+priv const SMSG_TAME_FAILURE: u16 = 0x173
+priv const SMSG_TOTEM_CREATED: u16 = 0x413
+priv const SMSG_FEEDBACK: u16 = 0x2C6
+priv const CMSG_PET_NAME_QUERY: u16 = 0x052
+priv const CMSG_PET_SET_ACTION: u16 = 0x174
+priv const CMSG_PET_ACTION: u16 = 0x175
+priv const CMSG_PET_ABANDON: u16 = 0x176
+priv const CMSG_PET_RENAME: u16 = 0x177
+priv const CMSG_PET_CAST_SPELL: u16 = 0x1F0
+priv const CMSG_PET_CANCEL_AURA: u16 = 0x26B
+priv const CMSG_REQUEST_PET_INFO: u16 = 0x279
+priv const CMSG_PET_STOP_ATTACK: u16 = 0x2EA
+priv const CMSG_PET_SPELL_AUTOCAST: u16 = 0x2F3
+priv const CMSG_TOTEM_DESTROYED: u16 = 0x414
+
+priv const U_SUMMON: u64 = 8
+priv const U_CREATEDBY: u64 = 16
+priv const U_PETNUMBER: u64 = 75
+priv const U_PET_NAMED_AT: u64 = 76
+priv const U_PET_XP: u64 = 77
+priv const U_PET_NEXT_XP: u64 = 78
+priv const U_CREATED_BY_SPELL: u64 = 81
+
+// ---- Coming and going
+
+/// Calls a creature that is a player's, for `ms` or until it is dismissed.
+priv fn World.recruit(mut w: World, kind: u32, at: content.Place, i: u64, sort: u8, spell: u32, ms: i32, data: content.Content) -> Option<u64> {
+    let me = w.players[i].guid
+    let faction = w.players[i].fields[U_FACTIONTEMPLATE]
+    let .Some(k) = w.summon_as(kind, at, me, if ms > 0 { TIMED } else { TILL_DISMISSED }, std.num.max(ms, 0).to_u64(), sort, data) else { return .None }
+    w.creatures[k].faction = faction
+    w.creatures[k].keep.spell = spell
+    .Some(k)
+}
+
+/// Takes one that is a player's out of the world, at once and without a corpse.
+pub fn World.send_off(mut w: World, k: u64) {
+    if w.creatures[k].keep.sort == 0 || w.creatures[k].mode == .Gone { return }
+    let guid = w.creatures[k].guid
+    let _ = w.follow(k)
+    w.creatures[k].path = .None
+    w.creatures[k].magic = Magic.new()
+    w.creatures[k].target = 0
+    w.creatures[k].mode = .Gone
+    w.kept.retain { x => x.to_u64() != k }
+    // Its place is free once its turn has come.
+    w.stir(k)
+    for i in 0..w.players.len() { if w.players[i].attacking == guid { w.stop_attack(i, guid) }; if w.players[i].seen.contains(guid) { w.players[i].look_at_ms = 0 } }
+    let .Some(i) = w.player(w.creatures[k].stay.by) else { return }
+    if w.creatures[k].keep.sort != PET || w.players[i].fields[U_SUMMON] != (guid & 0xFFFF_FFFF).to_u32() { return }
+    w.players[i].set_id(U_SUMMON, 0)
+    let p = wire.Packet.new(SMSG_PET_SPELLS)
+    p.u64(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// The one at a player's side under orders.
+pub fn World.pet(w: World, i: u64) -> Option<u64> {
+    let me = w.players[i].guid
+    for k in w.kept { let c = w.creatures[k.to_u64()]; if c.master() == me && c.keep.sort == PET { return .Some(k.to_u64()) } }
+    .None
+}
+/// A player's totem of one element.
+pub fn World.totem(w: World, i: u64, slot: u32) -> Option<u64> {
+    let me = w.players[i].guid
+    for k in w.kept { let c = w.creatures[k.to_u64()]; if c.master() == me && c.keep.sort == TOTEM && c.keep.slot == slot { return .Some(k.to_u64()) } }
+    .None
+}
+
+/// Where something stands `far` from a player, `turn` to the left of where they look.
+priv fn World.at_side(mut w: World, i: u64, turn: f32, far: f32) -> content.Place {
+    let m = w.players[i].move_
+    let map = w.players[i].c.map
+    let to = engine.Vec3 { x: m.x + std.f32.cos(m.o + turn) * far, y: m.y + std.f32.sin(m.o + turn) * far, z: m.z }
+    let me = w.players[i].at()
+    w.ground.ask(map, to.x, to.y, 0.0)
+    let z = w.ground.floor(map, engine.Vec3 { x: to.x, y: to.y, z: to.z + 1.0 }) ?? m.z
+    if std.f32.abs(z - m.z) > 4.0 || !w.ground.sees(map, eyes(me), eyes(engine.Vec3 { x: to.x, y: to.y, z: z })) { return content.Place { map: map, x: m.x, y: m.y, z: m.z, o: m.o } }
+    content.Place { map: map, x: to.x, y: to.y, z: z, o: m.o }
+}
+
+/// What an effect that summons does, by the kind of belonging its table names.
+pub fn World.summon_for(mut w: World, u: Who, sp: content.Spell, n: u64, data: content.Content) {
+    let e = sp.effects[n]
+    let how = data.kits.summonings.lookup(e.misc_b.to_u32()) ?? content.Summoning { control: 0, sort: 0, slot: 0 }
+    let .One(i) = u else { return }
+    let ca = w.auras_of(u)
+    let ms = lasting(sp, w.actor(u, data), ca, Auras.new(), 7)
+    let count = w.worth(u, sp, n, data)
+    if how.sort == 4 && how.slot >= 1 && how.slot <= 4 {
+        let turn = match how.slot { 1 => 0.7853982f32, 2 => -0.7853982, 3 => -2.3561945, _ => 2.3561945 }
+        if w.totem(i, how.slot) is .Some(old) { w.send_off(old) }
+        let at = w.at_side(i, turn, FOLLOWS)
+        let .Some(k) = w.recruit(e.misc.to_u32(), at, i, TOTEM, sp.id, ms, data) else { return }
+        w.creatures[k].keep.slot = how.slot
+        w.creatures[k].keep.spell_power = w.players[i].stats.spell_power.to_i32()
+        w.creatures[k].level = w.players[i].c.level
+        // Its health is what the spell says, and nothing in its kind.
+        w.creatures[k].max_health = std.num.max(count, 1).to_u32()
+        w.creatures[k].health = w.creatures[k].max_health
+        if data.kits.totems.lookup(content.pair(how.slot, w.players[i].c.race)) is .Some(look) { w.creatures[k].display = look; w.creatures[k].shown = look }
+        let p = wire.Packet.new(SMSG_TOTEM_CREATED)
+        p.u8((how.slot - 1).to_u8()); p.u64(w.creatures[k].guid); p.u32(std.num.max(ms, 0).to_u32()); p.u32(sp.id)
+        let sid = w.players[i].sid
+        w.send(sid, p)
+        for s in data.kits.casts.get_cloned(w.creatures[k].kind) ?? [] {
+            // One that takes time to cast is for foes; the others it has on itself.
+            if data.spells.get(s) is .Some(x) && (x.cast_ms ?? 0) <= 0 { let _ = w.begin_cast(.Beast(k), triggered(s, w.creatures[k].guid), data) }
+        }
+        return
+    }
+    // Others help for a while, as many as the spell says.
+    for j in 0..std.num.clamp(count, 1, 5).to_u64() {
+        let at = w.at_side(i, 1.5707964 + j.to_f32(), FOLLOWS)
+        let .Some(k) = w.recruit(e.misc.to_u32(), at, i, GUARD, sp.id, ms, data) else { return }
+        w.creatures[k].level = w.players[i].c.level
+        w.creatures[k].keep.react = 1
+        w.fit(k, i, data)
+        w.creatures[k].health = w.creatures[k].max_health
+        w.creatures[k].keep.eager = [s for s in data.kits.casts.get_cloned(w.creatures[k].kind) ?? [] if s != 0]
+    }
+}
+priv fn triggered(spell: u32, at: u64) -> Cast { let c = Cast.of(spell, 0, Targets.unit(at)); c.triggered = true; c }
+
+// ---- Beasts and demons
+
+/// What a companion's kind, level and owner make of it.
+pub fn World.fit(mut w: World, k: u64, i: u64, data: content.Content) {
+    let c = w.creatures[k]
+    let tamed = c.keep.tamed
+    let level = c.level
+    let entry = c.kind
+    let s = w.players[i].stats
+    let class = w.players[i].c.class
+    let .Some(r) = data.kits.pet_levels.lookup((if tamed { 1 } else { entry }) << 8 | std.num.min(level, 255)) else { return }
+    let imp = entry == 416
+    let stamina = s.stats[2].to_f32() * if class == 3 { 0.45 } else { 0.75 }
+    let wits = if class == 9 { s.stats[3].to_f32() * 0.3 } else { 0.0 }
+    let each = match entry { 416 => (8.4f32, 4.95f32), 1860 | 17252 => (11.0f32, 11.5f32), 1863 => (9.1f32, 11.5f32), 417 => (9.5f32, 11.5f32), 510 | 37994 => (7.5f32, 4.95f32), _ => (10.0f32, 15.0f32) }
+    let a = c.magic.auras.clone()
+    let full = ((r.health.to_f32() + stamina * each.0 + (a.total(AURA_MORE_HEALTH) + a.total(AURA_MORE_HEALTH_TOO)).to_f32()) * a.times(AURA_MORE_HEALTH_PERCENT)).to_u32()
+    let ms = if class == 3 { 2000 } else { c.attack_ms }
+    let strength = r.stats[0].to_f32()
+    let own = if imp { strength - 10.0 } else { 2.0 * strength - 20.0 } + if class == 3 { s.ranged.to_f32() * 0.22 } else if class == 9 { s.spell_power.to_f32() * 0.57 } else { 0.0 }
+    let more = std.num.max(own, 0.0) / 14.0 * ms.to_f32() / 1000.0
+    let base = if tamed { ((level - level / 4).to_f32(), (level + level / 4).to_f32()) } else { (r.min.to_f32(), r.max.to_f32()) }
+    let mood = if !tamed { 1.0f32 } else if c.keep.mood >= MOOD_STEP * 2 { 1.25 } else if c.keep.mood >= MOOD_STEP { 1.0 } else { 0.75 }
+    let size = if tamed && data.kinds.get_view(entry) is .Some(kind) && data.kits.families.get_view(kind.family) is .Some(f) && f.least.0 > 0.0 {
+        if level >= f.most.1 { f.most.0 } else if level <= f.least.1 { f.least.0 } else { f.least.0 + (f.most.0 - f.least.0) / (f.most.1 - f.least.1).to_f32() * (level - f.least.1).to_f32() }
+    } else { c.size }
+    let grown = size != c.size
+    let new = full != c.max_health
+    w.creatures[k].size = size
+    w.creatures[k].attack_ms = ms
+    w.creatures[k].armor = r.armor + (s.armor.to_f32() * 0.35).to_u32()
+    w.creatures[k].min = (base.0 + more) * mood
+    w.creatures[k].max = (base.1 + more) * mood
+    w.creatures[k].max_health = std.num.max(full, 1)
+    w.creatures[k].health = std.num.min(w.creatures[k].health, w.creatures[k].max_health)
+    if tamed { w.creatures[k].uses = FOCUS_POWER; w.creatures[k].max_mana = 100 } else { w.creatures[k].max_mana = r.mana + (wits * each.1).to_u32() }
+    w.creatures[k].mana = std.num.min(w.creatures[k].mana, w.creatures[k].max_mana)
+    w.creatures[k].keep.spell_power = if class == 3 { s.ranged.to_f32() * 0.1287 } else { s.spell_power.to_f32() * 0.15 }.to_i32()
+    if new { let v = w.creatures[k]; let uses = v.uses.to_u64(); let x = [(U_HEALTH, v.health), (U_MAXHEALTH, v.max_health), (U_MAXPOWER1 + uses, v.max_mana)]; w.show(k, x) }
+    if grown { w.show(k, [(O_SCALE_X, size.to_bits())]) }
+}
+
+/// What a kind of companion knows at a level: the best of each line.
+priv fn knows_at(entry: u32, level: u32, data: content.Content) -> Vec<u32> {
+    let .Some(kind) = data.kinds.get_view(entry) else { return [] }
+    let all: Vec<u32> = []
+    if data.kits.families.get_view(kind.family) is .Some(f) { for s in f.spells { all.push(s) } }
+    if data.kits.packs.get_view(kind.pet_spells) is .Some(v) { for s in v { all.push(s) } }
+    let best: Vec<(u32, u32, u32)> = []
+    for s in all {
+        let .Some(sp) = data.spells.get(s) else { continue }
+        if sp.level > level { continue }
+        let rank = data.spells.rank(s)
+        if best.find_index({ b => b.0 == sp.first }) is .Some(n) { if best[n].2 < rank { best[n] = (sp.first, s, rank) } } else { best.push((sp.first, s, rank)) }
+    }
+    [b.1 for b in best]
+}
+priv fn casts_itself(sp: content.Spell) -> bool { !sp.is_passive() && !sp.has(32 + 24) }
+
+/// Brings a companion out, at its owner's side. False for one that is dead or of no known kind.
+pub fn World.call_pet(mut w: World, i: u64, n: u64, data: content.Content) -> bool {
+    w.put_pet_by(i, false)
+    let p = w.players[i].c.pets[n].clone()
+    if p.health == 0 { return false }
+    let at = w.at_side(i, 1.5707964, FOLLOWS)
+    let .Some(k) = w.recruit(p.entry, at, i, PET, p.spell, 0, data) else { return false }
+    // It goes by its own number from now on.
+    let old = w.creatures[k].guid
+    let guid = PET_ID | (p.number & 0xFF_FFFF).to_u64() << 24 | old & 0xFF_FFFF
+    let _ = w.by_guid.remove(old)
+    w.by_guid.insert(guid, k)
+    w.creatures[k].guid = guid
+    let tamed = w.players[i].c.class == 3
+    let mine = w.players[i].c.level
+    // A demon is as good as its master; a beast comes to within five levels.
+    w.creatures[k].level = if tamed { std.num.clamp(p.level, if mine > 5 { mine - 5 } else { 1 }, mine) } else { mine }
+    w.creatures[k].keep.tamed = tamed
+    w.creatures[k].keep.number = p.number; w.creatures[k].keep.name = p.name.clone(); w.creatures[k].keep.named = p.named
+    w.creatures[k].keep.xp = if w.creatures[k].level == p.level { p.xp } else { 0 }
+    w.creatures[k].keep.mood = p.mood; w.creatures[k].keep.react = p.react; w.creatures[k].keep.bar = p.bar.clone(); w.creatures[k].keep.eager = p.eager.clone()
+    if p.display != 0 { w.creatures[k].display = p.display; w.creatures[k].shown = p.display }
+    w.creatures[k].weapons = [0u32; 3]
+    w.creatures[k].run = 7.0 * 1.15
+    w.creatures[k].health = p.health
+    w.creatures[k].mana = p.mana
+    w.grow_pet(k, i, data)
+    w.creatures[k].health = std.num.clamp(p.health, 1, w.creatures[k].max_health)
+    w.creatures[k].mana = std.num.min(p.mana, w.creatures[k].max_mana)
+    w.players[i].set_id(U_SUMMON, guid)
+    for x in mut w.players[i].c.pets { x.out = x.number == p.number }
+    w.show_bar(i, k, data)
+    // What it is by nature it has on itself.
+    for s in w.creatures[k].keep.book.clone() { if data.spells.get(s) is .Some(sp) && sp.is_passive() { let _ = w.begin_cast(.Beast(k), triggered(s, guid), data) } }
+    true
+}
+
+/// Sets what goes by its level: its numbers, what it knows, and where that lies on its bar.
+priv fn World.grow_pet(mut w: World, k: u64, i: u64, data: content.Content) {
+    let level = w.creatures[k].level
+    let entry = w.creatures[k].kind
+    w.creatures[k].keep.next_xp = (if level.to_u64() < data.xp.len() { data.xp[level.to_u64()] } else { 0 }) / 20
+    w.fit(k, i, data)
+    let book = knows_at(entry, level, data)
+    let bar = w.creatures[k].keep.bar.clone()
+    if bar.len() != 10 { bar = [7u32 << 24 | 2, 7u32 << 24 | 1, 7u32 << 24, 0, 0, 0, 0, 6u32 << 24 | 2, 6u32 << 24 | 1, 6u32 << 24] }
+    let eager: Vec<u32> = []
+    for s in w.creatures[k].keep.eager { for b in book { if data.spells.first(s) == data.spells.first(b) { eager.push(b) } } }
+    // Better ranks take the place of the old; what is new goes where there is room.
+    for n in 3..7u64 { let s = bar[n] & 0xFF_FFFF; if s != 0 { let now = 0u32; for b in book { if data.spells.first(b) == data.spells.first(s) { now = b } }; bar[n] = now } }
+    for b in book {
+        let .Some(sp) = data.spells.get(b) else { continue }
+        if !casts_itself(sp) || bar.any({ x => x & 0xFF_FFFF == b && x >> 24 != 7 && x >> 24 != 6 }) { continue }
+        for n in 3..7u64 { if bar[n] == 0 { bar[n] = b; break } }
+    }
+    for n in 3..7u64 { let s = bar[n] & 0xFF_FFFF; bar[n] = s | (if eager.contains(s) { 0xC1u32 } else { 0x81 }) << 24 }
+    w.creatures[k].keep.book = move book
+    w.creatures[k].keep.bar = move bar
+    w.creatures[k].keep.eager = move eager
+}
+
+/// The bar with a companion's orders and spells, for its owner.
+pub fn World.show_bar(mut w: World, i: u64, k: u64, data: content.Content) {
+    let c = w.creatures[k]
+    let p = wire.Packet.new(SMSG_PET_SPELLS)
+    p.u64(c.guid)
+    p.u16(if c.keep.tamed && data.kinds.get_view(c.kind) is .Some(kind) { (kind.family & 0xFFFF).to_u16() } else { 0 })
+    p.u32(0)
+    p.u8(c.keep.react.to_u8()); p.u8(c.keep.order.to_u8()); p.u16(0)
+    for x in c.keep.bar { p.u32(x) }
+    let list = [s for s in c.keep.book if data.spells.get(s) is .Some(_)]
+    p.u8(std.num.min(list.len(), 255).to_u8())
+    for s in list { let how = if data.spells.get(s) is .Some(sp) && !casts_itself(sp) { 1u32 } else if c.keep.eager.contains(s) { 0xC1 } else { 0x81 }; p.u32(s | how << 24) }
+    p.u8(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Notes how a companion is, with its owner's character.
+pub fn World.note_pet(mut w: World, i: u64) {
+    let .Some(k) = w.pet(i) else { return }
+    let c = w.creatures[k]
+    let n = w.players[i].c.pets.find_index { p => p.number == c.keep.number }
+    let .Some(at) = n else { return }
+    let old = w.players[i].c.pets[at].clone()
+    w.players[i].c.pets[at] = Companion {
+        number: old.number, entry: old.entry, spell: old.spell, name: c.keep.name.clone(), level: c.level, xp: c.keep.xp, health: if c.mode == .Dead { 0 } else { c.health }, mana: c.mana, mood: c.keep.mood
+        react: c.keep.react, bar: c.keep.bar.clone(), eager: c.keep.eager.clone(), display: c.display, out: old.out, named: c.keep.named
+    }
+}
+/// Sends a companion away; `leaving` when it should be there again on the owner's return.
+pub fn World.put_pet_by(mut w: World, i: u64, leaving: bool) {
+    let me = w.players[i].guid
+    w.note_pet(i)
+    if !leaving { for x in mut w.players[i].c.pets { x.out = false } }
+    let mine = [k.to_u64() for k in w.kept if w.creatures[k.to_u64()].master() == me && (leaving || w.creatures[k.to_u64()].keep.sort == PET)]
+    for k in mine { w.send_off(k) }
+    if leaving { w.traps.retain { t => t.owner != me } }
+}
+
+/// One's companion comes along into the world.
+pub fn World.pet_returns(mut w: World, i: u64, data: content.Content) {
+    if w.pet(i).is_some() || w.players[i].ride.is_some() { return }
+    if w.players[i].c.pets.find_index({ p => p.out && p.health > 0 }) is .Some(n) { let _ = w.call_pet(i, n, data) }
+}
+
+/// A new companion joins those a player has. Hunters have one at a time, for want of a stable.
+priv fn World.gain(mut w: World, i: u64, entry: u32, spell: u32, level: u32, display: u32, data: content.Content) -> u64 {
+    let .Some(kind) = data.kinds.get_view(entry) else { return 0 }
+    let number = (w.players[i].c.id << 8 | w.rng.next().to_u32() & 0xFF) & 0xFF_FFFF
+    while number == 0 || w.players[i].c.pets.any({ p => p.number == number }) { number = (number + 1) & 0xFF_FFFF }
+    let name = kind.name.clone()
+    if data.kits.names.get_view(entry) is .Some(n) && w.players[i].c.class == 9 && n.0.len() > 0 && n.1.len() > 0 { let a = w.rng.next() % n.0.len(); let b = w.rng.next() % n.1.len(); name = "${n.0[a]}${n.1[b]}" }
+    // A beast is called after its family until it gets a name of its own.
+    if w.players[i].c.class == 3 { w.players[i].c.pets.clear(); if data.kits.families.get_view(kind.family) is .Some(f) && f.name != "" { name = f.name.clone() } }
+    w.players[i].c.pets.push(Companion { number: number, entry: entry, spell: spell, name: name, level: level, health: 0xFFFF_FFFF, mana: 0xFFFF_FFFF, display: display })
+    w.players[i].c.pets.len() - 1
+}
+
+/// "Summon Imp" and "Call Pet".
+pub fn World.summon_pet(mut w: World, i: u64, sp: content.Spell, n: u64, data: content.Content) {
+    let entry = sp.effects[n].misc.to_u32()
+    if entry == 0 { if w.players[i].c.pets.len() > 0 && w.pet(i).is_none() { let _ = w.call_pet(i, 0, data) }; return }
+    let at = w.players[i].c.pets.find_index({ p => p.entry == entry }) ?? w.gain(i, entry, sp.id, w.players[i].c.level, 0, data)
+    if at >= w.players[i].c.pets.len() { return }
+    // A demon always comes back whole.
+    w.note_pet(i)
+    w.players[i].c.pets[at].health = 0xFFFF_FFFF
+    w.players[i].c.pets[at].mana = 0xFFFF_FFFF
+    let _ = w.call_pet(i, at, data)
+}
+
+/// Why a beast can't be tamed, or nothing.
+pub fn World.untamable(w: World, i: u64, v: Option<Who>, data: content.Content) -> Option<u8> {
+    let .Some(.Beast(k)) = v else { return .Some(1) }
+    let c = w.creatures[k]
+    let .Some(kind) = data.kinds.get_view(c.kind) else { return .Some(1) }
+    if c.level > w.players[i].c.level { return .Some(4) }
+    if w.pet(i).is_some() || w.players[i].c.pets.any({ p => p.health > 0 }) { return .Some(3) }
+    if c.master() != 0 { return .Some(2) }
+    if kind.type_flags & 1 == 0 || kind.kind != 1 || kind.family == 0 { return .Some(5) }
+    if kind.type_flags & 0x1_0000 != 0 { return .Some(10) }
+    .None
+}
+pub fn World.tell_untamable(mut w: World, i: u64, why: u8) { let p = wire.Packet.new(SMSG_TAME_FAILURE); p.u8(why); let sid = w.players[i].sid; w.send(sid, p) }
+
+/// The beast is the hunter's now.
+pub fn World.tame(mut w: World, i: u64, v: Who, data: content.Content) {
+    if w.players[i].c.class != 3 { return }
+    if w.untamable(i, .Some(v), data) is .Some(why) { w.tell_untamable(i, why); return }
+    let .Beast(k) = v else { return }
+    let c = w.creatures[k]
+    let entry = c.kind
+    let mine = w.players[i].c.level
+    let level = std.num.max(c.level, if mine > 5 { mine - 5 } else { 1 })
+    let look = c.display
+    // The wild one is gone, as after a death, without a corpse.
+    w.halt(k)
+    w.shed(k, data)
+    w.dismiss(k, 0, data)
+    let n = w.gain(i, entry, 883, level, look, data)
+    if w.call_pet(i, n, data) { w.around(w.players[i].guid, visual(w.players[i].guid, 0), false) }
+    for q in mut w.players { q.look_at_ms = 0 }
+}
+priv fn visual(guid: u64, kit: u32) -> wire.Packet { let p = wire.Packet.new(0x1F3); p.u64(guid); p.u32(kit); p }
+
+/// A beast that died stands up again.
+pub fn World.revive_pet(mut w: World, i: u64, share: u32, data: content.Content) {
+    w.put_pet_by(i, false)
+    let .Some(n) = w.players[i].c.pets.find_index({ p => p.health == 0 }) else { return }
+    w.players[i].c.pets[n].health = 1
+    if !w.call_pet(i, n, data) { return }
+    let .Some(k) = w.pet(i) else { return }
+    let h = std.num.max((w.creatures[k].max_health.to_u64() * share.to_u64() / 100).to_u32(), 1)
+    w.creatures[k].health = h
+    w.show(k, [(U_HEALTH, h)])
+}
+
+/// Food for a beast: how good it is by the levels between, or zero for what it won't touch.
+pub fn World.food_for(w: World, i: u64, item: u64, data: content.Content) -> u32 {
+    let .Some(k) = w.pet(i) else { return 0 }
+    let id = (item & 0xFFFF_FFFF).to_u32()
+    let .Some(n) = w.players[i].c.items.find_index { h => h.id == id } else { return 0 }
+    let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return 0 }
+    let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return 0 }
+    let .Some(f) = data.kits.families.get_view(kind.family) else { return 0 }
+    if it.food == 0 || it.food > 32 || f.food >> (it.food - 1) & 1 == 0 { return 0 }
+    let level = w.creatures[k].level
+    if level <= it.item_level + 5 { 35000 } else if level <= it.item_level + 10 { 17000 } else if level <= it.item_level + 14 { 8000 } else { 0 }
+}
+
+pub fn World.feed_pet(mut w: World, i: u64, spell: u32, data: content.Content) {
+    let item = w.players[i].aimed
+    let n = w.food_for(i, item, data)
+    let .Some(k) = w.pet(i) else { return }
+    if n == 0 { return }
+    let id = (item & 0xFFFF_FFFF).to_u32()
+    let .Some(at) = w.players[i].c.items.find_index { h => h.id == id } else { return }
+    if w.players[i].c.items[at].count > 1 { w.players[i].c.items[at].count -= 1 } else { let _ = try w.players[i].c.items.remove(at) }
+    w.show_things(i, data)
+    let to = w.creatures[k].guid
+    let _ = w.set_off(.One(i), spell, to, .Some(n.to_i32()), data)
+}
+
+/// Why its spell came to nothing.
+pub fn World.pet_fails(mut w: World, k: u64, sp: content.Spell, why: u8) {
+    if w.creatures[k].keep.sort != PET { return }
+    let .Some(i) = w.player(w.creatures[k].master()) else { return }
+    let p = wire.Packet.new(SMSG_PET_CAST_FAILED)
+    p.u8(0); p.u32(sp.id); p.u8(why); p.u8(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// How content a beast is.
+pub fn World.cheer(mut w: World, k: u64, by: i64) {
+    let was = w.creatures[k].keep.mood
+    let now = std.num.clamp(was.to_i64() + by, 0, MOOD_STEP.to_i64() * 3 + 51000).to_u32()
+    if now == was { return }
+    w.creatures[k].keep.mood = now
+    w.show(k, [(U_POWER1 + HAPPINESS, now)])
+}
+
+/// A companion learns from a kill of its owner's.
+pub fn World.teach_pet(mut w: World, i: u64, xp: u32, data: content.Content) {
+    let .Some(k) = w.pet(i) else { return }
+    if !w.creatures[k].keep.tamed || !w.lives(.Beast(k)) || w.creatures[k].level >= w.players[i].c.level { return }
+    w.creatures[k].keep.xp += xp
+    let grown = false
+    while w.creatures[k].keep.next_xp > 0 && w.creatures[k].keep.xp >= w.creatures[k].keep.next_xp && w.creatures[k].level < w.players[i].c.level {
+        w.creatures[k].keep.xp -= w.creatures[k].keep.next_xp
+        w.creatures[k].level += 1
+        w.grow_pet(k, i, data)
+        grown = true
+    }
+    if w.creatures[k].level >= w.players[i].c.level { w.creatures[k].keep.xp = 0 }
+    let c = w.creatures[k]
+    if grown { let x = [(U_HEALTH, c.max_health), (U_LEVEL, c.level), (U_PET_XP, c.keep.xp), (U_PET_NEXT_XP, c.keep.next_xp)]; w.creatures[k].health = w.creatures[k].max_health; w.show(k, x); w.show_bar(i, k, data) } else { let n = c.keep.xp; w.show(k, [(U_PET_XP, n)]) }
+}
+/// Demons keep up with their master.
+pub fn World.pet_keeps_up(mut w: World, i: u64, data: content.Content) {
+    let .Some(k) = w.pet(i) else { return }
+    if w.creatures[k].keep.tamed || w.creatures[k].level == w.players[i].c.level { return }
+    w.creatures[k].level = w.players[i].c.level
+    w.grow_pet(k, i, data)
+    let c = w.creatures[k]
+    let x = [(U_LEVEL, c.level)]
+    w.show(k, x)
+    w.show_bar(i, k, data)
+}
+
+/// Fields that say whose it is, for `Creature.fields`.
+pub fn Creature.keep_fields(c: Creature, mut f: Vec<u32>) {
+    if c.master() == 0 { return }
+    for at in [U_SUMMONEDBY, U_CREATEDBY] { f[at] = (c.stay.by & 0xFFFF_FFFF).to_u32(); f[at + 1] = (c.stay.by >> 32).to_u32() }
+    f[U_CREATED_BY_SPELL] = c.keep.spell
+    f[U_RESISTANCES] = c.armor
+    f[U_MINDAMAGE] = c.min.to_bits(); f[U_MINDAMAGE + 1] = c.max.to_bits()
+    if c.keep.sort != PET { return }
+    f[U_PETNUMBER] = c.keep.number; f[U_PET_NAMED_AT] = 1
+    f[U_PET_XP] = c.keep.xp; f[U_PET_NEXT_XP] = c.keep.next_xp
+    if c.keep.tamed {
+        // It may be given a name once, and be left.
+        f[U_BYTES_2] |= (if c.keep.named { 2u32 } else { 3 }) << 16
+        f[U_POWER1 + HAPPINESS] = c.keep.mood; f[U_MAXPOWER1 + HAPPINESS] = MOOD_STEP * 3 + 51000
+    }
+}
+
+// ---- What they do
+
+/// The turn of everything that belongs to someone.
+pub fn World.tend_kept(mut w: World, data: content.Content) needs { nav.Ways } {
+    w.tend_traps(data)
+    if w.kept.is_empty() { return }
+    for k32 in w.kept.clone() {
+        let k = k32.to_u64()
+        if w.creatures[k].mode == .Gone { continue }
+        let .Some(i) = w.player(w.creatures[k].master()) else { w.send_off(k); continue }
+        if w.is_due(k) { w.send_off(k); continue }
+        if w.players[i].away { continue }
+        if w.creatures[k].mode == .Dead { if w.now_ms >= w.creatures[k].gone_ms { if w.creatures[k].keep.sort == PET { w.put_pet_by(i, false) } else { w.send_off(k) } }; continue }
+        if w.creatures[k].magic.cast.is_some() || w.creatures[k].magic.auras.list.len() > 0 { w.tend_magic(.Beast(k), data) }
+        if !w.lives(.Beast(k)) { continue }
+        // Another map asks for a new one of it.
+        if w.creatures[k].home.map != w.players[i].c.map { w.put_pet_by(i, true); w.pet_returns(i, data); continue }
+        let far = ground.apart(w.creatures[k].at(), w.players[i].at()) > LOST
+        if w.creatures[k].keep.sort == TOTEM {
+            if !w.players[i].is_alive() { w.send_off(k); continue }
+            w.totem_turn(k, i, data)
+            continue
+        }
+        if far { w.fetch(k, i) }
+        w.recover(k, i, data)
+        w.heel(k, i, data)
+    }
+}
+
+/// Puts a companion beside its owner, wherever they went.
+priv fn World.fetch(mut w: World, k: u64, i: u64) {
+    let at = w.at_side(i, 1.5707964, FOLLOWS)
+    let guid = w.creatures[k].guid
+    w.halt(k)
+    let cell = w.creatures[k].cell
+    if w.grid.index_of_opt(cell) is .Some(n) { w.grid.with_value_mut(n) { v => v.retain { e => e.to_u64() != k } } }
+    w.creatures[k].home = at
+    w.creatures[k].x = at.x; w.creatures[k].y = at.y; w.creatures[k].z = at.z; w.creatures[k].o = at.o
+    let new = content.cell(at.map, at.x, at.y)
+    w.creatures[k].cell = new
+    w.grid.push_entry(new, k.to_u32())
+    w.creatures[k].keep.prey = 0; w.creatures[k].mode = .Rest; w.creatures[k].target = 0
+    // It is there, and not on its way.
+    let p = wire.Packet.new(SMSG_DESTROY_OBJECT)
+    p.u64(guid); p.u8(0)
+    w.around(guid, p, false)
+    for q in mut w.players { let _ = q.seen.remove(guid); q.look_at_ms = 0 }
+}
+
+/// What comes back by itself.
+priv fn World.recover(mut w: World, k: u64, i: u64, data: content.Content) {
+    if w.now_ms < w.creatures[k].regen_ms { return }
+    let tamed = w.creatures[k].keep.tamed
+    w.creatures[k].regen_ms = w.now_ms + if tamed { FOCUS_BACK_MS } else { 2000 }
+    w.fit(k, i, data)
+    let c = w.creatures[k]
+    let spirit = (if data.kits.pet_levels.lookup((if tamed { 1 } else { c.kind }) << 8 | std.num.min(c.level, 255)) is .Some(r) { r.stats[4] } else { 20 }).to_f32()
+    let busy = c.mode == .Fight
+    if tamed { let less = if busy { 536i64 } else { 357 }; w.cheer(k, 0 - less) }
+    let c = w.creatures[k]
+    if c.health < c.max_health && !busy {
+        let h = std.num.min(c.health + std.num.max((spirit * if tamed { 1.6 } else { 0.25 }).to_u32(), 1), c.max_health)
+        w.creatures[k].health = h
+        w.show(k, [(U_HEALTH, h)])
+    }
+    let c = w.creatures[k]
+    if c.mana < c.max_mana {
+        let m = std.num.min(c.mana + if tamed { 24 } else if busy { (spirit / 5.0 + 17.0).to_u32() } else { c.max_mana / 3 }, c.max_mana)
+        let at = U_POWER1 + c.uses.to_u64()
+        w.creatures[k].mana = m
+        w.show(k, [(at, m)])
+    }
+}
+
+/// Whom a companion should fight, by its orders, or zero.
+priv fn World.prey_of(mut w: World, k: u64, i: u64, data: content.Content) -> u64 {
+    let p = w.creatures[k].keep.prey
+    if p != 0 { if w.by_guid.lookup(p) is .Some(v) && w.lives(.Beast(v)) && w.creatures[v].mode != .Home && w.feelings(.One(i), .Beast(v), data).0 && ground.apart(w.creatures[v].at(), w.players[i].at()) < LOST { return p } }
+    if w.creatures[k].keep.react == 0 { return 0 }
+    let me = w.players[i].guid
+    let mine = w.creatures[k].guid
+    let t = w.players[i].attacking
+    if t != 0 && w.by_guid.lookup(t) is .Some(v) && w.lives(.Beast(v)) && w.creatures[v].mode == .Fight { return t }
+    for a in w.active { let c = w.creatures[a.to_u64()]; if c.mode == .Fight && c.master() == 0 && (c.target == me || c.target == mine || w.creatures[k].keep.sort == GUARD && c.foes.any({ f => f.guid == me })) && w.lives(.Beast(a.to_u64())) { return c.guid } }
+    if w.creatures[k].keep.react < 2 { return 0 }
+    let at = w.creatures[k].at()
+    let map = w.creatures[k].home.map
+    for v in w.nearby(map, at, 20.0) { if v is .Beast(b) && w.lives(v) && data.kinds.get_view(w.creatures[b].kind) is .Some(kind) && w.is_enemy(i, kind.faction, data) && w.feelings(.One(i), v, data).0 { return w.creatures[b].guid } }
+    0
+}
+
+/// A companion's turn: it fights, or stays by its owner.
+priv fn World.heel(mut w: World, k: u64, i: u64, data: content.Content) needs { nav.Ways } {
+    let moving = w.follow(k)
+    if w.creatures[k].magic.flags != 0 { w.reel(k, data); return }
+    w.do_wish(k, i, data)
+    if w.creatures[k].magic.cast.is_some() { return }
+    let prey = w.prey_of(k, i, data)
+    if prey != 0 && w.by_guid.lookup(prey) is .Some(v) {
+        w.creatures[k].keep.prey = prey
+        if w.creatures[k].target != prey {
+            w.creatures[k].target = prey
+            w.creatures[k].mode = .Fight
+            w.creatures[k].next_ms = 0
+            let guid = w.creatures[k].guid
+            let p = wire.Packet.new(SMSG_ATTACKSTART)
+            p.u64(guid); p.u64(prey)
+            w.around(guid, p, false)
+            w.show_state(k, data)
+        }
+        if w.casts_eagerly(k, .Beast(v), data) { return }
+        w.clash(k, v, data)
+        return
+    }
+    w.creatures[k].keep.prey = 0
+    if w.creatures[k].target != 0 || w.creatures[k].mode != .Rest {
+        let was = w.creatures[k].target
+        w.creatures[k].target = 0; w.creatures[k].mode = .Rest; w.creatures[k].next_ms = 0
+        let guid = w.creatures[k].guid
+        let p = wire.Packet.new(SMSG_ATTACKSTOP)
+        p.packed(guid); p.packed(was); p.u32(0)
+        w.around(guid, p, false)
+        w.show_state(k, data)
+    }
+    if w.now_ms < w.creatures[k].next_ms { return }
+    w.creatures[k].next_ms = w.now_ms + 300
+    let map = w.creatures[k].home.map
+    let me = w.creatures[k].at()
+    let o = w.players[i].move_.o
+    let to = if w.creatures[k].keep.order == 0 { w.creatures[k].keep.post } else { let b = w.at_side(i, 1.5707964, FOLLOWS); engine.Vec3 { x: b.x, y: b.y, z: b.z } }
+    let gap = ground.apart(me, to)
+    if gap < 1.5 { if !moving && w.creatures[k].o != o && w.creatures[k].keep.order == 1 { w.creatures[k].o = o }; return }
+    if w.creatures[k].path is .Some(p) && ground.apart(p.end(), to) < 1.5 { return }
+    let way = w.ground.route(map, me, to)
+    if way.len() < 2 { way = [me, to] }
+    // As fast as its owner, and faster when it fell behind.
+    let pace = w.players[i].speeds()[1]
+    let _ = w.go(k, move way, if gap > 8.0 { std.num.max(pace * 1.25, w.creatures[k].run) } else { std.num.max(pace, 2.5) })
+}
+
+/// What it was told to cast, as soon as it can.
+priv fn World.do_wish(mut w: World, k: u64, i: u64, data: content.Content) {
+    let s = w.creatures[k].keep.wish
+    if s.0 == 0 || w.creatures[k].magic.cast.is_some() { return }
+    if w.now_ms > s.2 { w.creatures[k].keep.wish = (0, 0, 0); return }
+    let .Some(sp) = data.spells.get(s.0) else { return }
+    let guid = w.creatures[k].guid
+    let to = if s.1 != 0 { s.1 } else { guid }
+    // Too far yet: it goes there first, as its prey.
+    if w.who(to) is .Some(v) && v is .Beast(_) && to != guid && sp.range.most[0] > 0.0 && ground.apart(w.place_of(v).1, w.creatures[k].at()) > sp.range.most[0] + 3.0 { w.creatures[k].keep.prey = to; return }
+    w.halt(k)
+    w.creatures[k].keep.wish = (0, 0, 0)
+    if w.who(to) is .Some(v) && to != guid { let at = w.place_of(v).1; let c = w.creatures[k].at(); w.creatures[k].o = facing(c.x, c.y, at.x, at.y) }
+    if !w.begin_cast(.Beast(k), Cast.of(s.0, 0, Targets.unit(to)), data) { let _ = i }
+}
+
+/// Casts by itself what it may. True when it began one.
+priv fn World.casts_eagerly(mut w: World, k: u64, v: Who, data: content.Content) -> bool {
+    if w.creatures[k].keep.eager.is_empty() || w.now_ms < w.creatures[k].call_ms { return false }
+    // A look once in a while is enough.
+    w.creatures[k].call_ms = w.now_ms + 500
+    let guid = w.creatures[k].guid
+    for s in w.creatures[k].keep.eager.clone() {
+        let .Some(sp) = data.spells.get(s) else { continue }
+        let good = sp.is_positive()
+        if good && w.creatures[k].magic.auras.has_spell(s) { continue }
+        let to = if good { Who.Beast(k) } else { v }
+        let at = w.place_of(to).1
+        if !good && sp.range.most[0] > 0.0 && ground.apart(at, w.creatures[k].at()) > sp.range.most[0] + 3.0 { continue }
+        if !good { let c = w.creatures[k].at(); w.creatures[k].o = facing(c.x, c.y, at.x, at.y) }
+        let on = if good { guid } else { w.guid_of(v) }
+        if w.begin_cast(.Beast(k), Cast.of(s, 0, Targets.unit(on)), data) { if w.creatures[k].magic.cast.is_some() { w.halt(k) }; return true }
+    }
+    false
+}
+
+/// How near a creature wants to be: one that throws spells keeps away while it can.
+priv fn World.stands_off(w: World, k: u64, data: content.Content) -> f32 {
+    let c = w.creatures[k]
+    for s in c.keep.eager { if data.spells.get(s) is .Some(sp) && sp.range.most[0] >= 20.0 && !sp.is_positive() && c.mana >= 10 { return sp.range.most[0] - 5.0 } }
+    0.0
+}
+
+/// A companion comes near its prey and strikes.
+priv fn World.clash(mut w: World, k: u64, v: u64, data: content.Content) needs { nav.Ways } {
+    if w.creatures[k].magic.flags != 0 { w.reel(k, data); return }
+    let _ = w.follow(v)
+    let me = w.creatures[k].at()
+    let it = w.creatures[v].at()
+    let map = w.creatures[k].home.map
+    if w.creatures[k].magic.cast.is_some() { w.creatures[k].o = facing(me.x, me.y, it.x, it.y); return }
+    let reach = melee_of(w.reach_of(.Beast(k)), w.reach_of(.Beast(v)))
+    let d = ground.apart(me, it)
+    let off = w.stands_off(k, data)
+    if off > 0.0 && d < off && w.ground.sees(map, eyes(me), eyes(it)) { w.halt(k); w.creatures[k].o = facing(me.x, me.y, it.x, it.y); return }
+    if d >= reach {
+        if w.now_ms < w.creatures[k].next_ms { return }
+        w.creatures[k].next_ms = w.now_ms + 400
+        if w.creatures[k].path is .Some(p) && ground.apart(p.end(), it) < reach - 0.5 { return }
+        let way = w.ground.route(map, me, it)
+        cut(mut way, std.num.min(reach - 1.5, 2.5))
+        if way.len() < 2 { return }
+        let _ = w.go(k, move way, w.creatures[k].run)
+        return
+    }
+    if d < std.num.min(reach - 1.0, 3.0) { w.halt(k) }
+    w.creatures[k].o = facing(me.x, me.y, it.x, it.y)
+    if w.now_ms >= w.creatures[k].swing_ms { w.blow(k, .Beast(v), data) }
+}
+
+/// One that belonged to someone died.
+pub fn World.kept_fell(mut w: World, k: u64, data: content.Content) {
+    if w.creatures[k].keep.sort == TOTEM { w.send_off(k); return }
+    w.halt(k)
+    w.shed(k, data)
+    w.creatures[k].mode = .Dead
+    w.creatures[k].health = 0
+    w.creatures[k].target = 0
+    w.creatures[k].path = .None
+    w.creatures[k].keep.prey = 0
+    // A beast's body waits for its hunter.
+    w.creatures[k].gone_ms = w.now_ms + if w.creatures[k].keep.tamed { 300_000u64 } else { 10_000 }
+    if w.creatures[k].keep.tamed { w.cheer(k, 0 - MOOD_STEP.to_i64()) }
+    w.show_state(k, data)
+    w.show(k, [(U_HEALTH, 0)])
+    if w.player(w.creatures[k].master()) is .Some(i) { w.note_pet(i) }
+}
+
+/// Totems with something to throw throw it at the nearest foe.
+priv fn World.totem_turn(mut w: World, k: u64, i: u64, data: content.Content) {
+    if w.now_ms < w.creatures[k].next_ms || w.creatures[k].magic.cast.is_some() { return }
+    w.creatures[k].next_ms = w.now_ms + 200
+    let .Some(list) = data.kits.casts.get_cloned(w.creatures[k].kind) else { return }
+    let .Some(sp) = data.spells.get(if list.is_empty() { 0 } else { list[0] }) else { return }
+    if (sp.cast_ms ?? 0) <= 0 { return }
+    let at = w.creatures[k].at()
+    let map = w.creatures[k].home.map
+    let far = std.num.max(sp.range.most[0], 5.0)
+    let t = w.creatures[k].target
+    let held = if t != 0 && w.by_guid.lookup(t) is .Some(b) { w.lives(.Beast(b)) && ground.apart(w.creatures[b].at(), at) <= far } else { false }
+    if !held {
+        let best: (f32, u64) = (far, 0)
+        for v in w.nearby(map, at, far) {
+            let .Beast(b) = v else { continue }
+            let .Some(kind) = data.kinds.get_view(w.creatures[b].kind) else { continue }
+            if !w.lives(v) || !w.feelings(.One(i), v, data).0 || !(w.is_enemy(i, kind.faction, data) || w.creatures[b].mode == .Fight) || kind.kind == 8 { continue }
+            let d = ground.apart(w.creatures[b].at(), at)
+            if d < best.0 && w.ground.sees(map, eyes(at), eyes(w.creatures[b].at())) { best = (d, w.creatures[b].guid) }
+        }
+        t = best.1
+        w.creatures[k].target = t
+    }
+    if t != 0 { let _ = w.begin_cast(.Beast(k), Cast.of(sp.id, 0, Targets.unit(t)), data) }
+}
+
+// ---- Traps
+
+/// Lays a trap where a player stands; one of a kind at a time.
+pub fn World.lay_trap(mut w: World, i: u64, sp: content.Spell, n: u64, slot: u32, data: content.Content) {
+    let kind = sp.effects[n].misc.to_u32()
+    let .Some(k) = data.things.kinds.get_view(kind) else { return }
+    let me = w.players[i].guid
+    w.traps.retain { t => t.owner != me || t.slot != slot }
+    let m = w.players[i].move_
+    let ms = lasting(sp, w.actor(.One(i), data), w.auras_of(.One(i)), Auras.new(), 7)
+    w.next_thing = (w.next_thing + 1) % 0xF_0000
+    let turn = content.packed_turn(0.0, 0.0, std.f32.sin(m.o / 2.0), std.f32.cos(m.o / 2.0))
+    // A trap's data: 2 how far it feels, 3 what it does, 7 how long until it is ready.
+    w.traps.push(Trap {
+        thing: content.Thing { id: PLACED_FROM + w.next_thing, kind: kind, place: content.Place { map: w.players[i].c.map, x: m.x, y: m.y, z: m.z, o: m.o }, turn: turn, state: 1, progress: 100, respawn_s: 0 }
+        owner: me, spell: k.data[3], reach: k.data[2].to_f32() / 2.0, slot: slot, from_ms: w.now_ms + k.data[7].to_u64() * 1000, until_ms: w.now_ms + if ms > 0 { ms.to_u64() } else { 60000 }, level: w.players[i].c.level
+    })
+    for q in mut w.players { q.look_at_ms = 0 }
+}
+
+priv fn World.tend_traps(mut w: World, data: content.Content) {
+    if w.traps.is_empty() { return }
+    let sprung: Vec<(u64, u64, u32)> = []
+    let now = w.now_ms
+    let done: Vec<u32> = []
+    for t in w.traps {
+        let owner = w.player(t.owner)
+        if now >= t.until_ms || owner.is_none() { done.push(t.thing.id); continue }
+        if now < t.from_ms { continue }
+        let .Some(i) = owner else { continue }
+        let at = engine.Vec3 { x: t.thing.place.x, y: t.thing.place.y, z: t.thing.place.z }
+        for v in w.nearby(t.thing.place.map, at, t.reach + 2.0) {
+            if !w.lives(v) || !w.feelings(.One(i), v, data).0 { continue }
+            if v is .Beast(b) && (data.kinds.get_view(w.creatures[b].kind) is .Some(kind) && kind.kind == 8 || ground.apart(w.creatures[b].at(), at) > t.reach) { continue }
+            sprung.push((t.owner, w.guid_of(v), t.spell)); done.push(t.thing.id)
+            break
+        }
+    }
+    if done.is_empty() { return }
+    w.traps.retain { t => !done.contains(t.thing.id) }
+    for s in sprung {
+        if w.player(s.0) is .Some(i) && w.who(s.1) is .Some(v) {
+            let c = triggered(s.2, s.1)
+            // It goes off where the foe set foot in it.
+            c.targets.mask |= AT_GROUND
+            c.targets.ground = Spot { ship: 0, at: w.place_of(v).1 }
+            let _ = w.begin_cast(.One(i), move c, data)
+        }
+    }
+    for q in mut w.players { q.look_at_ms = 0 }
+}
+
+pub fn World.look_at_traps(w: World, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates, data: content.Content) {
+    for t in w.traps {
+        if t.thing.place.map != map || !near(x, y, t.thing.place.x, t.thing.place.y, SIGHT) { continue }
+        let .Some(k) = data.things.kinds.get_view(t.thing.kind) else { continue }
+        let guid = thing_guid(t.thing)
+        let _ = now.insert(guid)
+        if !seen.contains(guid) { u.create_thing(t.thing, k, 1, k.flags, 0, w.now_ms, t.owner) }
+    }
+}
+
+// ---- What a player asks of them
+
+pub fn World.handle_pets(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let sid = w.players[i].sid
+    match op {
+        CMSG_PET_NAME_QUERY => {
+            let number = r.u32()?
+            let p = wire.Packet.new(SMSG_PET_NAME)
+            let name = ""
+            for k in w.kept { let c = w.creatures[k.to_u64()]; if c.keep.sort == PET && c.keep.number == number { name = c.keep.name.clone() } }
+            p.u32(number); p.text(name); p.u32(1); p.u8(0)
+            w.send(sid, p)
+        }
+        CMSG_PET_SET_ACTION => {
+            let _ = r.u64()?
+            let .Some(k) = w.pet(i) else { return true }
+            while r.left() >= 8 {
+                let at = r.u32()?
+                let what = r.u32()?
+                if at >= 10 { continue }
+                let s = what & 0xFF_FFFF
+                let how = what >> 24
+                if how != 6 && how != 7 && s != 0 && !w.creatures[k].keep.book.contains(s) { continue }
+                w.creatures[k].keep.bar[at.to_u64()] = what
+                if how == 0xC1 || how == 0x81 { w.make_eager(k, s, how == 0xC1, data) }
+            }
+        }
+        CMSG_PET_ACTION => {
+            let guid = r.u64()?
+            let what = r.u32()?
+            let to = r.u64()?
+            let .Some(k) = w.pet(i) else { return true }
+            if guid != w.creatures[k].guid || !w.lives(.Beast(k)) { return true }
+            let s = what & 0xFF_FFFF
+            match what >> 24 {
+                7 => match s {
+                    0 => { w.creatures[k].keep.order = 0; w.halt(k); let at = w.creatures[k].at(); w.creatures[k].keep.post = at; w.creatures[k].keep.prey = 0; w.creatures[k].target = 0; w.show_mode(i, k) }
+                    1 => { w.creatures[k].keep.order = 1; w.creatures[k].keep.prey = 0; w.creatures[k].next_ms = 0; w.pet_stops(k, data); w.show_mode(i, k) }
+                    2 => if w.who(to) is .Some(v) && w.lives(v) && w.feelings(.One(i), v, data).0 { w.creatures[k].keep.prey = to } else { let p = wire.Packet.new(SMSG_FEEDBACK); p.u8(2); w.send(sid, p) }
+                    3 => w.put_pet_by(i, false)
+                    _ => ()
+                }
+                6 => if s < 3 { w.creatures[k].keep.react = s; if s == 0 { w.creatures[k].keep.prey = 0 }; w.show_mode(i, k) }
+                0xC1 | 0x81 | 1 => if w.creatures[k].keep.book.contains(s) { w.creatures[k].keep.wish = (s, to, w.now_ms + 8000) }
+                _ => ()
+            }
+        }
+        CMSG_PET_CAST_SPELL => {
+            let guid = r.u64()?
+            let _ = r.u8()?
+            let s = r.u32()?
+            let _ = r.u8()?
+            let t = read_targets(mut r)?
+            let .Some(k) = w.pet(i) else { return true }
+            if guid == w.creatures[k].guid && w.creatures[k].keep.book.contains(s) { w.creatures[k].keep.wish = (s, t.thing, w.now_ms + 8000) }
+        }
+        CMSG_PET_SPELL_AUTOCAST => {
+            let _ = r.u64()?
+            let s = r.u32()?
+            let on = r.u8()? != 0
+            if w.pet(i) is .Some(k) && w.creatures[k].keep.book.contains(s) { w.make_eager(k, s, on, data) }
+        }
+        CMSG_PET_ABANDON => {
+            let guid = r.u64()?
+            let .Some(k) = w.pet(i) else { return true }
+            if guid != w.creatures[k].guid { return true }
+            let number = w.creatures[k].keep.number
+            let tamed = w.creatures[k].keep.tamed
+            w.put_pet_by(i, false)
+            if tamed { w.players[i].c.pets.retain { p => p.number != number } }
+        }
+        CMSG_PET_RENAME => {
+            let guid = r.u64()?
+            let name = r.text()?
+            let .Some(k) = w.pet(i) else { return true }
+            if guid != w.creatures[k].guid || !w.creatures[k].keep.tamed || w.creatures[k].keep.named { return true }
+            if name.len() < 2 || name.len() > 12 || !std.bytes.of_str(name).all({ b => b >= 65 && b <= 90 || b >= 97 && b <= 122 }) { let p = wire.Packet.new(0x178); p.u32(1); p.text(name); p.u8(0); w.send(sid, p); return true }
+            w.creatures[k].keep.name = name.clone(); w.creatures[k].keep.named = true
+            let at = (w.clock_s() & 0xFFFF_FFFF).to_u32()
+            w.show(k, [(U_PET_NAMED_AT, at), (U_BYTES_2, 1 | 2u32 << 16)])
+        }
+        CMSG_PET_STOP_ATTACK => { let _ = r.u64()?; if w.pet(i) is .Some(k) { w.creatures[k].keep.prey = 0; w.pet_stops(k, data) } }
+        CMSG_PET_CANCEL_AURA => {
+            let _ = r.u64()?
+            let s = r.u32()?
+            if w.pet(i) is .Some(k) { let a = w.lift_auras(.Beast(k)); let gone = a.cancel(data.spells, s); w.put_auras(.Beast(k), a); w.lost_auras(.Beast(k), gone, data) }
+        }
+        CMSG_REQUEST_PET_INFO => if w.pet(i) is .Some(k) { w.show_bar(i, k, data) }
+        CMSG_TOTEM_DESTROYED => { let s = r.u8()?; if s < 4 && w.totem(i, s.to_u32() + 1) is .Some(k) { w.send_off(k) } }
+        _ => return false
+    }
+    true
+}
+
+/// It lets go of whom it fights.
+priv fn World.pet_stops(mut w: World, k: u64, data: content.Content) {
+    if w.creatures[k].target == 0 { return }
+    let guid = w.creatures[k].guid
+    let was = w.creatures[k].target
+    w.creatures[k].target = 0; w.creatures[k].mode = .Rest
+    let p = wire.Packet.new(SMSG_ATTACKSTOP)
+    p.packed(guid); p.packed(was); p.u32(0)
+    w.around(guid, p, false)
+    w.show_state(k, data)
+}
+priv fn World.show_mode(mut w: World, i: u64, k: u64) {
+    let c = w.creatures[k]
+    let p = wire.Packet.new(SMSG_PET_MODE)
+    p.u64(c.guid); p.u8(c.keep.react.to_u8()); p.u8(c.keep.order.to_u8()); p.u16(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.make_eager(mut w: World, k: u64, s: u32, on: bool, data: content.Content) {
+    let .Some(sp) = data.spells.get(s) else { return }
+    if !casts_itself(sp) { return }
+    w.creatures[k].keep.eager.retain { x => x != s }
+    if on { w.creatures[k].keep.eager.push(s) }
+    for n in 3..7u64 { if n < w.creatures[k].keep.bar.len() && w.creatures[k].keep.bar[n] & 0xFF_FFFF == s { w.creatures[k].keep.bar[n] = s | (if on { 0xC1u32 } else { 0x81 }) << 24 } }
+}

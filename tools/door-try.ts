@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, held, limits
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, again, held, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -492,6 +492,32 @@ async function obstacles() {
   await c.logout();
 }
 
+/** One who lost everything is told the same again as one who comes in. */
+async function again() {
+  const c = await made("again", 1, 8, 12);
+  const tree = await c.queryTalentTree();
+  const first = tree.tabs?.flatMap((t: any) => t.talents ?? []).find((t: any) => (t.row ?? t.tier ?? 1) === 0);
+  const learned = await c.learnTalent(first?.talentId ?? first?.id, 0).catch((e: any) => ({ status: String(e) }));
+  check("learns a talent", learned.ok, learned.status ?? "");
+  await c.castSpell(c.state.spells().find((s: any) => s.name === "Fire Blast")?.spellId ?? 2136, c.state.self.guid).catch(() => {});
+  const same = ["SMSG_TALENTS_INFO", "SMSG_INITIALIZE_FACTIONS", "SMSG_BINDPOINTUPDATE", "SMSG_ALL_ACHIEVEMENT_DATA"];
+  const listen = async (tag?: string) => { const got = new Map<string, string>(); const e = await connect("again", { subscribeEvents: false, ...(tag ? { token: tag } : {}) }); e.events.onAny((x: any) => { if (!got.has(x.opcode)) got.set(x.opcode, JSON.stringify(x.data)); }); return { e, got }; };
+  const spells = (t: string) => JSON.parse(t).spells?.map((s: any) => s.spellId ?? s).sort().join();
+  const name = c.state.self.name;
+  const one = await listen(c.tag);
+  await one.e.events.connect({ replay: true });
+  for (let i = 0; i < 60 && !one.got.has("WB_REPLAY_DONE"); i++) await Bun.sleep(100);
+  check("is told everything again", one.got.has("WB_REPLAY_DONE"), one.got.size);
+  await c.logout(); await Bun.sleep(500);
+  const two = await listen();
+  await two.e.events.connect();
+  await two.e.createSession({ character: name, race: 1, class: 8 });
+  await Bun.sleep(1000);
+  for (const op of same) check(`the same ${op} as on coming in`, one.got.get(op) !== undefined && one.got.get(op) === two.got.get(op), one.got.get(op) === two.got.get(op) ? "" : [one.got.get(op)?.slice(0, 200), two.got.get(op)?.slice(0, 200)]);
+  check("and the same spells", spells(one.got.get("SMSG_INITIAL_SPELLS")!) === spells(two.got.get("SMSG_INITIAL_SPELLS")!));
+  await two.e.logout();
+}
+
 /** What the holder of the secret sets for those who hold only a lease: accounts, how often, how many lines. */
 async function limits() {
   const t = token("limits");
@@ -525,7 +551,7 @@ else if (what === "up") {
   await up(false, { LEYLINE_SAVE: "none" });
   // Side by side, each on an account of its own.
   // Each run begins with nobody: an account holds ten characters.
-  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles];
+  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, again];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   if (what === "all" || process.argv.includes("held")) { await up(true, { LEYLINE_SAVE: "none" }); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
   if (what === "all" || process.argv.includes("limits")) {
