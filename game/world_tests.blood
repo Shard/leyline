@@ -1,0 +1,150 @@
+namespace game
+
+/// A level plain with one hostile creature `far` yards from where warriors begin.
+priv fn plain(far: f32) -> content.Content {
+    let c = content.Content.blank()
+    c.races.insert(1, content.Race { faction: 1, male: 49, female: 50, team: 7, cinematic: 0 })
+    c.powers.insert(1, 1)
+    c.xp = [0, 60, 200]
+    for l in 1..4u32 { c.class_levels.insert(content.pair(1, l), content.ClassLevel { health: 20 * l, mana: 0, stats: [20, 20, 20, 20, 20] }) }
+    c.race_stats.insert(1, [0i32; 5])
+    let at = content.Place { map: 0, x: 0.0, y: 0.0, z: 0.0, o: 0.0 }
+    let skills: Vec<content.Skill> = [content.Skill { id: 162, value: 5, max: 5, step: 0 }, content.Skill { id: 95, value: 5, max: 5, step: 0 }]
+    c.starts.insert(content.pair(1, 1), content.Start { place: at, zone: 1, buttons: [], skills: skills, spells: [] })
+    c.factions.insert(1, content.Faction { faction: 1, ours: 1, friendly: 0, hostile: 0, enemies: [0u32; 4], friends: [0u32; 4] })
+    c.factions.insert(2, content.Faction { faction: 2, ours: 8, friendly: 0, hostile: 1, enemies: [0u32; 4], friends: [0u32; 4] })
+    c.creature_levels.insert(content.pair(1, 1), content.CreatureLevel { health: [30u32; 3], mana: 0, armor: 0, power: 0, damage: [1.0f32; 3] })
+    c.kinds.insert(7, content.Kind.plain(7, 2))
+    c.put_spawn(1, 7, content.Place { map: 0, x: far, y: 0.0, z: 0.0, o: 3.14 }, 0.0)
+    c
+}
+
+priv fn body(v: [u32]) -> Vec<u8> { let b = std.bytes.Bytes.new(); for x in v { b.push_u32_le(x) }; b.into_vec() }
+
+/// A world with one warrior in it, on ground that is level everywhere.
+priv fn entered(c: content.Content, seed: u64) -> World needs { nav.Ways } {
+    let w = World.new(seed, 1_000_000_000, "")
+    w.ground = ground.Ground.level()
+    w.connect(1, "A")
+    let b = std.bytes.Bytes.new()
+    b.push_str("hero"); b.push_byte(0)
+    for v in [1u8, 1, 0, 0, 0, 0, 0, 0, 0] { b.push_byte(v) }
+    w.receive(c, 1, CMSG_CHAR_CREATE.to_u32(), b.into_vec())
+    w.receive(c, 1, CMSG_PLAYER_LOGIN.to_u32(), body([1, 0]))
+    w
+}
+
+priv fn run(mut w: World, c: content.Content, ms: u64) needs { nav.Ways } { for _i in 0..ms / 50 { let t = w.now_ms + 50; w.step(c, t) } }
+priv fn heard(w: World, op: u16) -> u64 { w.out.count { o => o.packet.op == op } }
+
+test "a hostile creature comes, fights, and dies to the one it attacked" {
+    provide { nav.Ways.None } {
+        let c = plain(18.0)
+        let w = entered(c, 5)
+        run(mut w, c, 4000)
+        assert w.creatures[0].mode == .Rest
+        run(mut w, c, 5000)
+        // Grace after appearing is over, and it is within its sight.
+        assert w.creatures[0].mode == .Fight
+        assert heard(w, SMSG_AI_REACTION) == 1 && heard(w, SMSG_MONSTER_MOVE) >= 1
+        assert w.players[0].fields[U_FLAGS] & IN_COMBAT != 0
+        let g = w.creatures[0].guid
+        w.receive(c, 1, CMSG_ATTACKSWING.to_u32(), body([(g & 0xFFFF_FFFF).to_u32(), (g >> 32).to_u32()]))
+        run(mut w, c, 60000)
+        assert w.creatures[0].mode == .Dead
+        // 50 experience for a creature of its own level.
+        assert w.players[0].c.xp == 50 && w.players[0].c.level == 1
+        assert w.players[0].fields[U_FLAGS] & IN_COMBAT == 0
+        w.receive(c, 1, CMSG_LOOT.to_u32(), body([(g & 0xFFFF_FFFF).to_u32(), (g >> 32).to_u32()]))
+        w.receive(c, 1, CMSG_LOOT_MONEY.to_u32(), [])
+        w.receive(c, 1, CMSG_LOOT_RELEASE.to_u32(), body([0, 0]))
+        assert w.players[0].c.money == 5
+        run(mut w, c, 65000)
+        assert w.creatures[0].mode != .Dead && w.creatures[0].mode != .Gone
+    }
+}
+
+test "one out of its sight is left alone, and one led too far goes home" {
+    provide { nav.Ways.None } {
+        let c = plain(40.0)
+        let w = entered(c, 5)
+        run(mut w, c, 10000)
+        assert w.creatures[0].mode == .Rest
+        w.rouse(0, 0, 1.0, c)
+        w.teleport(0, content.Place { map: 0, x: -20.0, y: 0.0, z: 0.0, o: 0.0 })
+        run(mut w, c, 20000)
+        assert w.creatures[0].mode == .Rest && w.creatures[0].x == 40.0
+        assert w.creatures[0].health == w.creatures[0].max_health
+    }
+}
+
+test "dying, letting go and coming back" {
+    provide { nav.Ways.None } {
+        let c = plain(500.0)
+        c.graves.push(content.Grave { place: content.Place { map: 0, x: 60.0, y: 0.0, z: 0.0, o: 0.0 }, zone: 1, team: 0 })
+        let w = entered(c, 5)
+        w.hurt_player(0, 9999)
+        w.receive(c, 1, CMSG_REPOP_REQUEST.to_u32(), [0])
+        assert w.players[0].c.ghost && w.players[0].move_.x == 60.0
+        // Too soon, then too far, then not.
+        w.receive(c, 1, CMSG_RECLAIM_CORPSE.to_u32(), [])
+        run(mut w, c, 31000)
+        w.receive(c, 1, CMSG_RECLAIM_CORPSE.to_u32(), [])
+        assert w.players[0].c.ghost
+        w.teleport(0, content.Place { map: 0, x: 30.0, y: 0.0, z: 0.0, o: 0.0 })
+        w.receive(c, 1, CMSG_RECLAIM_CORPSE.to_u32(), [])
+        assert w.players[0].is_alive() && w.players[0].fields[U_HEALTH] == w.players[0].stats.health / 2
+    }
+}
+
+/// Everything clients were told, as one number.
+priv fn told(w: World) -> u64 {
+    let h: u64 = 1469598103934665603
+    for o in w.out { h = (h ^ o.packet.op.to_u64()).wrapping_mul(1099511628211); for i in 0..o.packet.body.len() { h = (h ^ o.packet.body.byte(i).to_u64()).wrapping_mul(1099511628211) } }
+    h
+}
+
+test "the same seed and messages tell clients the same, another seed something else" {
+    provide { nav.Ways.None } {
+        let c = plain(12.0)
+        let seen: Vec<u64> = []
+        for seed in [9u64, 9, 10] {
+            let w = entered(c, seed)
+            run(mut w, c, 7000)
+            let g = w.creatures[0].guid
+            w.receive(c, 1, CMSG_ATTACKSWING.to_u32(), body([(g & 0xFFFF_FFFF).to_u32(), (g >> 32).to_u32()]))
+            run(mut w, c, 20000)
+            seen.push(told(w))
+        }
+        assert seen[0] == seen[1] && seen[0] != seen[2]
+    }
+}
+
+/// What a hostile client might send: every message, with bodies of numbers at their edges, of the
+/// guids there are, and of noise. A trap anywhere would take the whole server down.
+test "no message a client can send stops the world" {
+    provide { nav.Ways.None } {
+        let c = plain(8.0)
+        c.graves.push(content.Grave { place: content.Place { map: 0, x: 60.0, y: 0.0, z: 0.0, o: 0.0 }, zone: 1, team: 0 })
+        let rng = engine.Rng.new(77)
+        for round in 0..24u64 {
+            let w = entered(c, round)
+            w.commands = round % 2 == 0
+            run(mut w, c, 6000)
+            for op in 1..0x520u32 {
+                let b = std.bytes.Bytes.new()
+                for _i in 0..rng.next() % 14 {
+                    match rng.next() % 8 {
+                        0 => b.push_u32_le(0), 1 => b.push_u32_le(0xFFFF_FFFF), 2 => b.push_u32_le(0x7FFF_FFFF), 3 => b.push_u32_le((rng.next() % 40).to_u32())
+                        4 => b.push_u64_le(w.creatures[0].guid), 5 => b.push_u64_le(1), 6 => b.push_byte((rng.next() & 255).to_u8())
+                        _ => b.push_u32_le((rng.next() & 0xFFFF_FFFF).to_u32())
+                    }
+                }
+                w.receive(c, 1, op, b.into_vec())
+                if op % 64 == 0 { run(mut w, c, 100) }
+                w.out.clear()
+            }
+            assert w.sessions.len() == 1
+        }
+    }
+}
