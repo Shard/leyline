@@ -132,6 +132,9 @@ pub struct World {
     /// When scripts of auras come round: on whom, which. And whether one just kept an effect back.
     pub beats: Vec<(u64, u32, u64)> = []
     pub hindered: bool = false
+    /// Tips each account was shown, and whether what accounts keep has changed.
+    pub tips: Map<str, Vec<u32>> = []
+    pub desks_changed: bool = false
 }
 
 pub fn World.new(seed: u64, epoch_s: u64, motd: str) -> World {
@@ -168,7 +171,7 @@ pub fn World.around(mut w: World, guid: u64, p: wire.Packet, also: bool) {
 }
 
 /// A new connection that proved it holds `account`.
-pub fn World.connect(mut w: World, sid: u64, account: str) { w.sessions.push(Session { sid: sid, account: account.clone(), guid: 0 }) }
+pub fn World.connect(mut w: World, sid: u64, account: str) { w.sessions.push(Session { sid: sid, account: account.clone(), guid: 0 }); w.tell_tips(sid) }
 
 /// The connection is gone: the character is kept and leaves at once.
 pub fn World.disconnect(mut w: World, sid: u64) {
@@ -218,7 +221,9 @@ pub fn World.receive(mut w: World, data: content.Content, sid: u64, op: u32, mov
 
 pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut r: wire.Reader) fails { wire.Short } {
     let .Some(s) = w.session(sid) else { return }
+    if w.handle_tips(sid, op, mut r)? { return }
     if w.sessions[s].guid == 0 {
+        if w.handle_mirror(sid, op, mut r)? { return }
         match op {
             CMSG_CHAR_ENUM => w.list_characters(sid, data)
             CMSG_CHAR_CREATE => w.create_character(sid, data, mut r)?
@@ -231,7 +236,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
     let .Some(i) = w.player_of(sid) else { return }
     if is_movement(op) { if w.players[i].ride.is_none() { w.moved(i, op, mut r, data)?; w.moves(i, data) }; return }
     if w.is_aloft(i, op, mut r, data)? { return }
-    if w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_crafts(i, op, mut r, data)? || w.handle_works(i, op, mut r, data)? || w.handle_bank(i, op, mut r, data)? || w.handle_mail(i, op, mut r, data)? || w.handle_auction(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? || w.handle_rolls(i, op, mut r, data)? || w.handle_raid(i, op, mut r, data)? || w.handle_duels(i, op, mut r, data)? || w.handle_friends(i, op, mut r, data)? || w.handle_guild(i, op, mut r, data)? { return }
+    if w.handle_odds(i, op, mut r, data)? || w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_crafts(i, op, mut r, data)? || w.handle_works(i, op, mut r, data)? || w.handle_bank(i, op, mut r, data)? || w.handle_mail(i, op, mut r, data)? || w.handle_auction(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? || w.handle_rolls(i, op, mut r, data)? || w.handle_raid(i, op, mut r, data)? || w.handle_duels(i, op, mut r, data)? || w.handle_friends(i, op, mut r, data)? || w.handle_guild(i, op, mut r, data)? { return }
     match op {
         CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
         CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
@@ -292,7 +297,6 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
         CMSG_MESSAGECHAT => w.chat(i, mut r, data)?
         CMSG_JOIN_CHANNEL => w.join_channel(i, mut r)?
         CMSG_LEAVE_CHANNEL => w.leave_channel(i, mut r)?
-        CMSG_SET_ACTIONBAR_TOGGLES => { let b = r.u8()?.to_u32(); w.players[i].set(PF_BYTES, w.players[i].fields[PF_BYTES] & 0xFF00_FFFF | b << 16) }
         // Nothing to queue for yet: no dungeons to offer, and none locked.
         CMSG_LFD_LOCKS => { let p = wire.Packet.new(SMSG_LFG_PLAYER_INFO); p.u8(0); p.u32(0); w.send(sid, p) }
         CMSG_UI_TIME => { let p = wire.Packet.new(SMSG_UI_TIME); p.u32(w.clock_s().to_u32()); w.send(sid, p) }
@@ -355,11 +359,35 @@ pub fn World.handle_anywhere(mut w: World, sid: u64, op: u16, mut r: wire.Reader
             let key = w.settings_key(s, kind)
             let left = r.left()
             w.settings.insert(key, (time, size, r.bytes(left)?))
+            w.desks_changed = true
             let p = wire.Packet.new(SMSG_UPDATE_ACCOUNT_DATA_COMPLETE)
             p.u32(kind); p.u32(0)
             w.send(sid, p)
         }
         _ => { let n = w.unanswered.lookup(op) ?? 0; w.unanswered.insert(op, n + 1) }
+    }
+}
+
+/// What accounts keep, in the order of their names; and what was kept, put back.
+pub fn World.keep_desks(mut w: World) -> Vec<Desk> {
+    w.desks_changed = false
+    let names: Vec<str> = [k.clone() for k in w.tips.keys_view()]
+    let keys = [k.clone() for k in w.settings.keys_view()]
+    keys.sort()
+    for k in keys { let who = k.split("/")[0].clone(); if !names.contains(who) { names.push(who) } }
+    names.sort()
+    let v: Vec<Desk> = []
+    for n in names {
+        let d = Desk { account: n.clone(), tips: w.tips.get_cloned(n) ?? [] }
+        for k in keys { if k.split("/")[0] == n && w.settings.get_view_str(k) is .Some(x) { d.papers.push(Paper { key: k.clone(), time: x.0, size: x.1, body: x.2.clone() }) } }
+        v.push(d)
+    }
+    v
+}
+pub fn World.restore_desks(mut w: World, move all: Vec<Desk>) {
+    for d in move all {
+        if d.tips.len() == 8 { w.tips.insert(d.account.clone(), d.tips.clone()) }
+        for x in d.papers { w.settings.insert(x.key.clone(), (x.time, x.size, x.body.clone())) }
     }
 }
 
@@ -400,8 +428,8 @@ pub fn World.list_characters(mut w: World, sid: u64, data: content.Content) {
         for v in [c.race, c.class, c.gender, c.skin, c.face, c.hair, c.hair_color, c.facial, c.level] { p.u8((v & 255).to_u8()) }
         p.u32(if c.first { 0 } else { c.zone }); p.u32(c.map); p.f32(at.x); p.f32(at.y); p.f32(at.z)
         p.u32(0)
-        // No declined names, nothing to customize, then whether the intro is still to come and no pet.
-        p.u32(0x200_0000); p.u32(0); p.u8(if c.first { 1 } else { 0 }); p.zeros(12)
+        // No declined names, what else marks it, whether it may be made over, then whether the intro is still to come and no pet.
+        p.u32(0x200_0000 | c.marks()); p.u32(if c.habits.may_remake { 1 } else { 0 }); p.u8(if c.first { 1 } else { 0 }); p.zeros(12)
         for slot in 0..23u32 {
             let it: Option<content.Item> = .None
             if c.item_at(slot) is .Some(i) { it = data.items.lookup(c.items[i].entry) }
@@ -547,9 +575,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     let p = wire.Packet.new(SMSG_ALL_ACHIEVEMENT_DATA)
     p.u32(0xFFFF_FFFF); p.u32(0xFFFF_FFFF)
     w.send(sid, p)
-    let p = wire.Packet.new(SMSG_EQUIPMENT_SET_LIST)
-    p.u32(0)
-    w.send(sid, p)
+    w.send(sid, q.c.gear_sets())
     let p = wire.Packet.new(SMSG_LOGIN_SETTIMESPEED)
     p.u32(packed_time((w.clock_s().to_i64() + w.zone_s).to_u64())); p.f32(0.01666667); p.u32(0)
     w.send(sid, p)
@@ -569,7 +595,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     // Ships come first, for one may be aboard.
     w.show_boats(i, data)
     let u = Updates.new()
-    let _ = w.players[i].show_objects(data, mut u)
+    let _ = w.players[i].show_objects(w.now_ms, data, mut u)
     u.create_unit(guid, TYPE_PLAYER, true, w.players[i].move_.block(SPEEDS), w.players[i].fields)
     let _ = w.players[i].take_changed()
     w.send(sid, u.packet())
@@ -590,32 +616,12 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     w.wake_guild(i)
 }
 
-pub fn reputations(c: Character, data: content.Content) -> wire.Packet {
-    let flags: Vec<u8> = Vec.filled(128, 0)
-    let earned: Vec<u32> = Vec.filled(128, 0)
-    let race = 1u32 << (c.race - 1)
-    let class = 1u32 << (c.class - 1)
-    for f in data.reputations {
-        for i in 0..4u64 {
-            if (f.races[i] & race != 0 || f.races[i] == 0 && f.classes[i] != 0) && (f.classes[i] & class != 0 || f.classes[i] == 0) {
-                flags[f.list.to_u64()] = (f.flags[i] & 255).to_u8() | if c.earned(f.faction) != 0 { 1 } else { 0 }
-                earned[f.list.to_u64()] = unsigned(c.earned(f.faction))
-                break
-            }
-        }
-    }
-    let p = wire.Packet.new(SMSG_INITIALIZE_FACTIONS)
-    p.u32(128)
-    for n in 0..128u64 { p.u8(flags[n]); p.u32(earned[n]) }
-    p
-}
-
 // ---- Moving and seeing
 
 pub fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) fails { wire.Short } {
     let guid = r.packed()?
     if guid != w.players[i].guid { return }
-    let m = Movement.read(mut r)?
+    let m = Movement.read_with(mut r, w.players[i].grants)?
     if !m.is_sane() { return }
     if m.flags & ON_TRANSPORT != 0 && !w.may_ride(i, m, data) { return }
     // Everyone else is told in the server's time.

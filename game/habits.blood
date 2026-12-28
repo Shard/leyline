@@ -1,0 +1,318 @@
+/// How a character likes to go about: what of its gear shows, the title it bears, the faction it
+/// watches, its bars, saved sets of gear, its looks, and what an account keeps between visits.
+///
+/// Ported from AzerothCore's `CharacterHandler.cpp`, `MiscHandler.cpp` and `Player.cpp`
+/// (GPL-2.0-or-later). Not ported: names declined for other languages, and changing race or side.
+namespace game
+
+priv const SMSG_TITLE_EARNED: u16 = 0x373
+priv const CMSG_SET_TITLE: u16 = 0x374
+priv const CMSG_SHOWING_HELM: u16 = 0x2B9
+priv const CMSG_SHOWING_CLOAK: u16 = 0x2BA
+priv const CMSG_SET_WATCHED_FACTION: u16 = 0x318
+priv const CMSG_TUTORIAL_FLAG: u16 = 0x0FE
+priv const CMSG_TUTORIAL_CLEAR: u16 = 0x0FF
+priv const CMSG_TUTORIAL_RESET: u16 = 0x100
+priv const CMSG_EQUIPMENT_SET_SAVE: u16 = 0x4BD
+priv const CMSG_EQUIPMENT_SET_DELETE: u16 = 0x13E
+priv const CMSG_EQUIPMENT_SET_USE: u16 = 0x4D5
+priv const SMSG_EQUIPMENT_SET_SAVED: u16 = 0x137
+priv const SMSG_EQUIPMENT_SET_USE_RESULT: u16 = 0x4D6
+priv const CMSG_CHAR_RENAME: u16 = 0x2C7
+priv const SMSG_CHAR_RENAME: u16 = 0x2C8
+priv const CMSG_CHAR_CUSTOMIZE: u16 = 0x473
+priv const SMSG_CHAR_CUSTOMIZE: u16 = 0x474
+priv const CMSG_ALTER_APPEARANCE: u16 = 0x426
+priv const SMSG_ENABLE_BARBER_SHOP: u16 = 0x427
+priv const SMSG_BARBER_SHOP_RESULT: u16 = 0x428
+
+pub const P_TITLE: u64 = 321
+priv const PF_TITLES: u64 = 626
+/// Titles fit in six fields.
+priv const TITLES: u32 = 192
+priv const HIDE_HELM: u32 = 0x400
+priv const HIDE_CLOAK: u32 = 0x800
+priv const NO_FACTION: u32 = 0xFFFF_FFFF
+priv const SETS: u32 = 10
+pub const BARBER_CHAIR: u32 = 32
+
+/// Gear put on together: an item's number for each place, 0 for nothing there and 1 for as it is.
+@derive(std.Json)
+pub struct GearSet { pub id: u32, pub index: u32, pub name: str, pub icon: str, pub items: Vec<u64> }
+
+@derive(std.Json)
+pub struct Habits {
+    /// Which extra bars show.
+    pub bars: u32 = 0
+    /// The list place of the faction whose bar shows.
+    pub watched: u32 = 0xFFFF_FFFF
+    /// Player flags for a helm and a cloak that don't show.
+    pub hides: u32 = 0
+    /// Titles by their bit, and the one that shows.
+    pub titles: Vec<u32> = []
+    pub title: u32 = 0
+    pub sets: Vec<GearSet> = []
+    pub last_set: u32 = 0
+    /// May take another name, or other looks as well, on the character screen.
+    pub may_rename: bool = false
+    pub may_remake: bool = false
+}
+
+/// What the character screen shows of a character by marks: a ghost, a bare head, a name to change.
+pub fn Character.marks(c: Character) -> u32 { c.habits.hides | if c.ghost { 0x2000 } else { 0 } | if c.habits.may_rename { 0x4000 } else { 0 } }
+
+pub fn Player.show_habits(mut p: Player) {
+    p.set(PF_BYTES, p.fields[PF_BYTES] & 0xFF00_FFFF | (p.c.habits.bars & 255) << 16)
+    p.set(PF_WATCHED_FACTION_INDEX, p.c.habits.watched)
+    p.set(P_FLAGS, p.fields[P_FLAGS] & ~(HIDE_HELM | HIDE_CLOAK) | p.c.habits.hides)
+    for t in p.c.habits.titles.clone() { let at = PF_TITLES + (t / 32).to_u64(); if t < TITLES { p.set(at, p.fields[at] | 1u32 << (t % 32)) } }
+    p.set(P_TITLE, p.c.habits.title)
+}
+
+// ---- Titles
+
+/// Gives a title by its number, and says so.
+pub fn World.give_title(mut w: World, i: u64, id: u32, data: content.Content) {
+    let .Some(bit) = data.odds.titles.lookup(id) else { return }
+    if bit >= TITLES || w.players[i].c.habits.titles.contains(bit) { return }
+    w.players[i].c.habits.titles.push(bit)
+    w.players[i].show_habits()
+    let p = wire.Packet.new(SMSG_TITLE_EARNED)
+    p.u32(bit); p.u32(1)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+pub fn Character.is_titled(c: Character, id: u32, data: content.Content) -> bool { if data.odds.titles.lookup(id) is .Some(b) { c.habits.titles.contains(b) } else { false } }
+
+// ---- Sets of gear
+
+pub fn Character.gear_sets(c: Character) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_EQUIPMENT_SET_LIST)
+    p.u32(c.habits.sets.len().to_u32())
+    for s in c.habits.sets {
+        p.packed(s.id.to_u64()); p.u32(s.index); p.text(s.name); p.text(s.icon)
+        for x in s.items { p.packed(x) }
+    }
+    p
+}
+
+priv fn World.keep_set(mut w: World, i: u64, mut r: wire.Reader) fails { wire.Short } {
+    let id = r.packed()?
+    let index = r.u32()?
+    let name = r.text()?
+    let icon = r.text()?
+    if index >= SETS || name.len() > 16 || icon.len() > 100 { return }
+    let items: Vec<u64> = []
+    for slot in 0..19u32 {
+        let g = r.packed()?
+        // Only what is worn there can be part of it.
+        if g > 1 { if w.players[i].c.item_at(slot) is .Some(n) && ITEM_ID | w.players[i].c.items[n].id.to_u64() == g { () } else { return } }
+        items.push(g)
+    }
+    let h = w.players[i].c.habits
+    let was = h.sets.find_index { s => s.id.to_u64() == id }
+    if id != 0 && was.is_none() { return }
+    let number = if id == 0 { h.last_set + 1 } else { id.to_u32() }
+    let s = GearSet { id: number, index: index, name: name, icon: icon, items: move items }
+    if was is .Some(n) { w.players[i].c.habits.sets[n] = move s; return }
+    w.players[i].c.habits.sets.retain { x => x.index != index }
+    w.players[i].c.habits.sets.push(s)
+    w.players[i].c.habits.last_set = number
+    let p = wire.Packet.new(SMSG_EQUIPMENT_SET_SAVED)
+    p.u32(index); p.packed(number.to_u64())
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.put_on_set(mut w: World, i: u64, mut r: wire.Reader, data: content.Content) fails { wire.Short } {
+    let failed = false
+    for slot in 0..19u32 {
+        let g = r.packed()?
+        let _ = r.u16()?
+        if g == 1 || failed { continue }
+        // In a fight only weapons change hands.
+        if w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 && (slot < 15 || slot > 17) { continue }
+        let at: Option<u64> = if g != 0 { w.players[i].c.find_held(g) } else { .None }
+        if at is .Some(n) { let from = w.players[i].c.items[n].slot; if from != slot { w.swap(i, from, slot, data) }; continue }
+        if g != 0 || w.players[i].c.item_at(slot).is_none() { continue }
+        // Nothing belongs there: it goes to the first free place.
+        let free: Option<u32> = .None
+        if w.players[i].c.item_at(slot) is .Some(n) && data.items.lookup(w.players[i].c.items[n].entry) is .Some(it) {
+            for s in w.players[i].c.spots(it, false, data) { if w.players[i].c.item_at(s).is_none() { free = .Some(s); break } }
+        }
+        if free is .Some(s) { w.swap(i, slot, s, data) } else { failed = true }
+    }
+    let p = wire.Packet.new(SMSG_EQUIPMENT_SET_USE_RESULT)
+    p.u8(if failed { 4 } else { 0 })
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- The barber
+
+/// Sits a player down in a barber's chair, and shows the choice of cuts.
+pub fn World.sit_for_cut(mut w: World, i: u64, t: content.Thing, k: content.ThingKind) {
+    w.teleport(i, t.place)
+    let sid = w.players[i].sid
+    w.send(sid, wire.Packet.new(SMSG_ENABLE_BARBER_SHOP))
+    w.stand(i, 4 + std.num.min(k.data[0], 2))
+}
+
+/// What a cut costs; a change of colour alone is half.
+pub fn Player.cut_price(p: Player, hair: u32, color: u32, facial: u32, skin: Option<u32>, data: content.Content) -> u32 {
+    let c = p.c
+    let cuts = data.odds.cuts
+    if cuts.is_empty() { return 0 }
+    let base = cuts[std.num.min(c.level.to_u64() - 1, cuts.len() - 1)]
+    let sum: f32 = 0.0
+    if c.hair != hair { sum += base } else if c.hair_color != color { sum += base * 0.5 }
+    if c.facial != facial { sum += base * 0.75 }
+    if skin is .Some(s) && c.skin != s { sum += base * 0.75 }
+    std.num.clamp(sum, 0.0, 2.0e9).to_u32()
+}
+
+/// The look a style gives, when it is of that kind and for this character.
+priv fn Character.style(c: Character, id: u32, kind: u32, data: content.Content) -> Option<u32> {
+    let .Some(s) = data.odds.styles.lookup(id) else { return .None }
+    if s.kind == kind && s.race == c.race && s.gender == c.gender { .Some(s.look & 255) } else { .None }
+}
+
+priv fn World.cut(mut w: World, i: u64, hair: u32, color: u32, facial: u32, skin: u32, data: content.Content) {
+    let .Some(h) = w.players[i].c.style(hair, 0, data) else { return }
+    let .Some(f) = w.players[i].c.style(facial, 2, data) else { return }
+    let s = w.players[i].c.style(skin, 3, data)
+    if s.is_none() && data.odds.styles.contains(skin) || color > 255 { return }
+    let price = w.players[i].cut_price(h, color, f, s, data)
+    let state = w.players[i].fields[U_BYTES_1] & 255
+    let seated = if w.near_thing(i, BARBER_CHAIR, 5.0, data) is .Some(t) && data.things.kinds.get_view(t.kind) is .Some(k) { state == 4 + std.num.min(k.data[0], 2) } else { false }
+    let p = wire.Packet.new(SMSG_BARBER_SHOP_RESULT)
+    p.u32(if !seated { 2 } else if w.players[i].c.money < price { 1 } else { 0 })
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    if !seated || !w.pay(i, price) { return }
+    w.players[i].c.hair = h; w.players[i].c.hair_color = color; w.players[i].c.facial = f
+    if s is .Some(x) { w.players[i].c.skin = x }
+    w.players[i].show_looks()
+    w.stand(i, 0)
+    w.report("barber", w.players[i].guid, [.Num(price.to_f64())])
+}
+
+pub fn Player.show_looks(mut p: Player) {
+    p.set(P_BYTES, p.c.skin & 255 | (p.c.face & 255) << 8 | (p.c.hair & 255) << 16 | (p.c.hair_color & 255) << 24)
+    p.set(P_BYTES_2, p.fields[P_BYTES_2] & 0xFFFF_FF00 | p.c.facial & 255)
+}
+
+// ---- The character screen
+
+/// A new name, and with `looks` a new face, for a character that may have one.
+priv fn World.remake(mut w: World, sid: u64, looks: bool, mut r: wire.Reader) fails { wire.Short } {
+    let guid = r.u64()?
+    let raw = r.text()?
+    let l: [u8; 6] = [0u8; 6]
+    if looks { for n in 0..6u64 { l[n] = r.u8()? } }
+    let name = proper(raw)
+    let id = (guid & 0xFFFF_FFFF).to_u32()
+    let code: u8 = 0
+    if guid > 0xFFFF_FFFF || !w.owned(sid).contains(id) { return }
+    let .Some(c) = w.characters.get_cloned(id) else { return }
+    if if looks { !c.habits.may_remake || l[0] > 1 } else { !c.habits.may_rename } { code = 0x30 }
+    if name is .Some(n) { for x in w.characters.values_view() { if x.name == n && x.id != id { code = 0x32 } } } else if code == 0 { code = if raw.is_empty() { 0x59 } else { 0x5C } }
+    let p = wire.Packet.new(if looks { SMSG_CHAR_CUSTOMIZE } else { SMSG_CHAR_RENAME })
+    p.u8(code)
+    if code == 0 && name is .Some(n) {
+        c.name = n.clone()
+        if looks {
+            c.habits.may_remake = false
+            c.gender = l[0].to_u32(); c.skin = l[1].to_u32(); c.hair_color = l[2].to_u32(); c.hair = l[3].to_u32(); c.facial = l[4].to_u32(); c.face = l[5].to_u32()
+        } else { c.habits.may_rename = false }
+        w.characters.insert(id, c)
+        w.unsaved = true
+        p.u64(guid); p.text(n)
+        if looks { for n in [0u64, 1, 5, 3, 2, 4] { p.u8(l[n]) } }
+    }
+    w.send(sid, p)
+}
+
+/// Messages of the character screen about names and looks. False when it is about something else.
+pub fn World.handle_mirror(mut w: World, sid: u64, op: u16, mut r: wire.Reader) -> bool fails { wire.Short } {
+    match op {
+        CMSG_CHAR_RENAME => w.remake(sid, false, mut r)?
+        CMSG_CHAR_CUSTOMIZE => w.remake(sid, true, mut r)?
+        _ => return false
+    }
+    true
+}
+
+// ---- What an account keeps
+
+/// Settings a client left here, and the tips it was shown, by account.
+@derive(std.Json)
+pub struct Desk { pub account: str, pub tips: Vec<u32> = [], pub papers: Vec<Paper> = [] }
+@derive(std.Json)
+pub struct Paper { pub key: str, pub time: u32, pub size: u32, pub body: Vec<u8> }
+
+pub fn World.tell_tips(mut w: World, sid: u64) {
+    let .Some(s) = w.session(sid) else { return }
+    let p = wire.Packet.new(SMSG_TUTORIAL_FLAGS)
+    let seen = w.tips.get_cloned(w.sessions[s].account) ?? []
+    // On a server for trying things out nobody needs a tip.
+    for n in 0..8u64 { p.u32(if n < seen.len() { seen[n] } else if w.commands { 0xFFFF_FFFF } else { 0 }) }
+    w.send(sid, p)
+}
+
+priv fn World.mark_tips(mut w: World, sid: u64, op: u16, bit: u32) {
+    let .Some(s) = w.session(sid) else { return }
+    let who = w.sessions[s].account.clone()
+    let seen: Vec<u32> = w.tips.get_cloned(who) ?? Vec.filled(8, if w.commands { 0xFFFF_FFFFu32 } else { 0 })
+    if op == CMSG_TUTORIAL_FLAG { if bit < 256 { seen[(bit / 32).to_u64()] |= 1u32 << (bit % 32) } } else { seen = Vec.filled(8, if op == CMSG_TUTORIAL_CLEAR { 0xFFFF_FFFFu32 } else { 0 }) }
+    w.tips.insert(who, seen)
+    w.desks_changed = true
+}
+
+/// Messages about tips, which come on the character screen too.
+pub fn World.handle_tips(mut w: World, sid: u64, op: u16, mut r: wire.Reader) -> bool fails { wire.Short } {
+    match op {
+        CMSG_TUTORIAL_FLAG => w.mark_tips(sid, op, r.u32()?)
+        CMSG_TUTORIAL_CLEAR | CMSG_TUTORIAL_RESET => w.mark_tips(sid, op, 0)
+        _ => return false
+    }
+    true
+}
+
+/// Messages about habits. False when it is about something else.
+pub fn World.handle_habits(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_SHOWING_HELM | CMSG_SHOWING_CLOAK => {
+            let what = if op == CMSG_SHOWING_HELM { HIDE_HELM } else { HIDE_CLOAK }
+            let shows = r.u8()? != 0
+            w.players[i].c.habits.hides = w.players[i].c.habits.hides & ~what | if shows { 0 } else { what }
+        }
+        CMSG_SET_TITLE => { let t = r.u32()?; w.players[i].c.habits.title = if w.players[i].c.habits.titles.contains(t) { t } else { 0 } }
+        CMSG_SET_WATCHED_FACTION => { let f = r.u32()?; w.players[i].c.habits.watched = if f < 128 { f } else { NO_FACTION } }
+        CMSG_SET_ACTIONBAR_TOGGLES => w.players[i].c.habits.bars = r.u8()?.to_u32()
+        CMSG_EQUIPMENT_SET_SAVE => w.keep_set(i, mut r)?
+        CMSG_EQUIPMENT_SET_DELETE => { let id = r.packed()?; w.players[i].c.habits.sets.retain { s => s.id.to_u64() != id } }
+        CMSG_EQUIPMENT_SET_USE => w.put_on_set(i, mut r, data)?
+        CMSG_ALTER_APPEARANCE => { let hair = r.u32()?; let color = r.u32()?; let facial = r.u32()?; w.cut(i, hair, color, facial, r.u32()?, data) }
+        _ => return false
+    }
+    w.players[i].show_habits()
+    true
+}
+
+// ---- For the owner
+
+/// Commands about what this file and its neighbours keep: `.title ID`, `.rename`, `.remake`,
+/// `.standing FACTION POINTS`; and
+/// `.use KIND`, which uses the nearest thing of that kind for a client that won't.
+pub fn World.odd_command(mut w: World, i: u64, word: Vec<str>, n: u32, data: content.Content) -> bool {
+    match word[0] {
+        ".title" => w.give_title(i, n, data)
+        ".standing" => w.spread(i, n, if word.len() > 2 { (std.num.parse_f64(word[2]) ?? 0.0).to_f32() } else { 0.0 }, .None, true, data)
+        ".rename" => w.players[i].c.habits.may_rename = true
+        ".use" => if w.near_thing(i, n, 10.0, data) is .Some(t) && data.things.kinds.get_view(t.kind) is .Some(k) { w.do_thing(i, t, k, data) }
+        ".remake" => w.players[i].c.habits.may_remake = true
+        _ => return false
+    }
+    true
+}
