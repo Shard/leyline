@@ -44,7 +44,7 @@ Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts t
 
 ## What it can't do yet
 
-Talents, guilds, mail, auctions, banks, mounts, professions, a dungeon for each party, battlegrounds, pets, world events, wear on gear. Creatures only walk about and hit; none cast or follow a script. Each ported file says at its top what was left out.
+Talents, guilds, mail, auctions, banks, mounts, professions, being saved to a raid, battlegrounds, pets, world events, wear on gear. Creatures only walk about and hit; none cast or follow a script. Each ported file says at its top what was left out.
 
 ## Working on it
 

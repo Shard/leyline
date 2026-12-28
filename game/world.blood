@@ -40,7 +40,7 @@ pub struct World {
     /// Live creatures by the cell they stand in now.
     pub grid: Map<u64, Vec<u32>>
     /// Cells whose spawns are live.
-    priv woken: Set<u64>
+    pub woken: Set<u64>
     /// Every character there is; one in the world is as it was on entering until it is saved.
     pub characters: Map<u32, Character>
     pub next_character: u32
@@ -67,6 +67,11 @@ pub struct World {
     /// The map and leg each ship was on when last looked at.
     pub berths: Vec<(u32, u32)>
     pub boats_ms: u64
+    /// Dungeons in use, the last number given out, and creatures' places that copies left free.
+    pub copies: Vec<Copy>
+    pub next_copy: u32
+    pub copies_ms: u64
+    pub spare: Vec<u32>
     /// What was thrown and hasn't landed, and how deep spells set each other off now.
     pub flights: Vec<Flight>
     pub depth: u32
@@ -84,7 +89,7 @@ pub struct World {
 pub fn World.new(seed: u64, epoch_s: u64, motd: str) -> World {
     World {
         now_ms: 0, epoch_s: epoch_s, motd: motd.clone(), zone_s: 0, commands: false, rng: engine.Rng.new(seed), sessions: [], players: [], creatures: [], by_guid: Map.new(), grid: Map.new()
-        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, news: [], listened: false, xp_rate: 1.0, quest_rate: 1.0, flights: [], depth: 0, rests: [], scarce: [], groups: [], next_group: 0, stats_ms: 0, berths: [], boats_ms: 0, out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
+        woken: Set.new(), characters: Map.new(), next_character: 0, next_item: 0, settings: Map.new(), active: [], next_path: 0, ground: ground.Ground.new(), used: Map.new(), tend_ms: 0, news: [], listened: false, xp_rate: 1.0, quest_rate: 1.0, flights: [], depth: 0, rests: [], scarce: [], groups: [], next_group: 0, stats_ms: 0, berths: [], boats_ms: 0, copies: [], next_copy: 0, copies_ms: 0, spare: [], out: [], unanswered: Map.new(), cut_short: 0, unsaved: false
     }
 }
 
@@ -168,7 +173,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
     let .Some(i) = w.player_of(sid) else { return }
     if is_movement(op) { if w.players[i].ride.is_none() { w.moved(i, op, mut r, data)?; w.moves(i, data) }; return }
     if w.is_aloft(i, op, mut r, data)? { return }
-    if w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? { return }
+    if w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? { return }
     match op {
         CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
         CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
@@ -424,15 +429,16 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     if q.c.left_s != 0 && w.clock_s() > q.c.left_s { let slept = std.num.min(w.clock_s() - q.c.left_s, 5_000_000).to_f32(); q.rested(slept, !q.c.left_inn, data) } else { q.show_rest() }
     q.c.left_s = 0
     q.go_aboard(data, w.now_ms)
+    w.come_back(mut q, data)
     let at = q.move_
     let map = q.c.map
     let zone = q.c.zone
 
     let p = wire.Packet.new(MSG_SET_DUNGEON_DIFFICULTY)
-    p.u32(0); p.u32(1); p.u32(0)
+    p.u32(q.c.rigor); p.u32(1); p.u32(if w.group_of(guid).is_some() { 1 } else { 0 })
     w.send(sid, p)
     let p = wire.Packet.new(SMSG_LOGIN_VERIFY_WORLD)
-    p.u32(map); p.f32(at.x); p.f32(at.y); p.f32(at.z); p.f32(at.o)
+    p.u32(ground.land(map)); p.f32(at.x); p.f32(at.y); p.f32(at.z); p.f32(at.o)
     w.send(sid, p)
     w.settings_times(sid, 0xEA)
     let p = wire.Packet.new(SMSG_FEATURE_SYSTEM_STATUS)
@@ -458,7 +464,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
         t.u8(0); t.u32(0); t.u8(1); t.u8(0); t.u8(0); t.u8(6); t.zeros(12)
         w.send(sid, t)
         let d = wire.Packet.new(SMSG_INSTANCE_DIFFICULTY)
-        d.zeros(8)
+        d.u32(w.rigor_of(map)); d.u32(0)
         w.send(sid, d)
         let l = wire.Packet.new(SMSG_INITIAL_SPELLS)
         l.u8(0); l.u16(q.c.spells.len().to_u16())
@@ -503,7 +509,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     let _ = w.players[i].take_changed()
     w.send(sid, u.packet())
     let p = wire.Packet.new(SMSG_INIT_WORLD_STATES)
-    p.u32(map); p.u32(zone); p.u32(0); p.u16(0)
+    p.u32(ground.land(map)); p.u32(zone); p.u32(0); p.u16(0)
     w.send(sid, p)
     w.report("login", guid, [.Text(w.players[i].c.name.clone()), .Num(w.players[i].c.level.to_f64())])
     w.show_professions(i, data)
@@ -561,15 +567,10 @@ pub fn near(ax: f32, ay: f32, bx: f32, by: f32, d: f32) -> bool { let x = ax - b
 /// Makes the spawns of a cell live. They stay live from then on.
 pub fn World.wake(mut w: World, data: content.Content, cell: u64) {
     if !w.woken.insert(cell) { return }
-    let .Some(list) = data.cells.get_view(cell) else { return }
-    for i in list {
-        if Creature.new(i, data, mut w.rng, w.now_ms) is .Some(c) {
-            let at = w.creatures.len()
-            w.by_guid.insert(c.guid, at)
-            w.grid.push_entry(c.cell, at.to_u32())
-            w.creatures.push(c)
-        }
-    }
+    let .Some(list) = data.cells.get_view(cell & 0xFFFF_FFFF_FFFF) else { return }
+    let map = (cell >> 32).to_u32()
+    let rigor = w.rigor_of(map)
+    for i in list { if w.spawned(i, map, rigor, data) is .Some(c) { let _ = w.settle(c) } }
 }
 
 /// Brings one player's view up to date: what came near is created, what went away is dropped.
@@ -774,6 +775,7 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
     w.tend_things(data)
     w.tend_groups()
     w.tend_boats(data)
+    w.tend_copies(data)
     for sid in leaving {
         w.leave(sid)
         w.send(sid, wire.Packet.new(SMSG_LOGOUT_COMPLETE))
