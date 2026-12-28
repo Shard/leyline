@@ -1,0 +1,159 @@
+namespace game
+
+priv const NOTE: u16 = 0x099
+priv fn asks_of(mut w: World, c: content.Content, sid: u64, op: u32, words: [str]) { let b = std.bytes.Bytes.new(); for t in words { b.push_str(t); b.push_byte(0) }; w.receive(c, sid, op, b.into_vec()) }
+priv fn joins(mut w: World, c: content.Content, sid: u64, id: u32, name: str, password: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(id); b.push_u16_le(0); b.push_str(name); b.push_byte(0); b.push_str(password); b.push_byte(0)
+    w.receive(c, sid, CMSG_JOIN_CHANNEL.to_u32(), b.into_vec())
+}
+priv fn speaks_on(mut w: World, c: content.Content, sid: u64, name: str, text: str) { if w.player_of(sid) is .Some(i) { w.channel_line(i, 7, name, text, c) } }
+/// The last notice about a channel: what it says, and what follows its name.
+priv fn noted(w: World, name: str) -> (u8, Vec<u8>) fails { wire.Short } {
+    let r = last_of(w, NOTE)
+    let what = r.u8()?
+    assert r.text()? == name
+    let rest: Vec<u8> = []
+    while r.left() > 0 { rest.push(r.u8()?) }
+    (what, rest)
+}
+priv fn is_named(w: World, name: str) -> bool { w.channels.any { c => c.name == name } }
+
+test "who makes a channel owns it, moderators keep order, and the owner's place goes on" {
+    provide { nav.Ways.None } {
+        let c = plain(5000.0)
+        let w = entered(c, 5)
+        joined(mut w, c)
+        let two = w.players[1].c.name.clone()
+        joins(mut w, c, 1, 0, "Friends", "")
+        assert w.channels.len() == 1 && w.channels[0].owner == 1 && w.channels[0].members[0].marks == OWNS | MODERATES
+        w.out.clear()
+        joins(mut w, c, 2, 0, "friends", "")
+        // The first hears of the second, who hears that they are in.
+        assert w.channels.len() == 1 && times_sent(w, NOTE) == 2 && noted(w, "Friends")? == (YOU_JOINED, [CUSTOM, 0, 0, 0, 0, 0, 0, 0, 0])
+        joins(mut w, c, 2, 0, "Friends", "")
+        assert noted(w, "Friends")?.0 == ALREADY_ON_IT
+        w.out.clear()
+        speaks_on(mut w, c, 2, "Friends", "hello")
+        assert times_sent(w, SMSG_MESSAGECHAT) == 2
+        // Only a moderator may mute, and one who is muted says nothing.
+        asks_of(mut w, c, 2, 0xA1, ["Friends", "Hero"])
+        assert noted(w, "Friends")?.0 == NO_MODERATOR
+        w.out.clear()
+        asks_of(mut w, c, 1, 0xA1, ["Friends", two.clone()])
+        assert noted(w, "Friends")? == (NEW_MODE, [2, 0, 0, 0, 0, 0, 0, 0, 0, MUTED])
+        speaks_on(mut w, c, 2, "Friends", "hello")
+        assert times_sent(w, SMSG_MESSAGECHAT) == 0 && noted(w, "Friends")?.0 == MAY_NOT_SPEAK
+        asks_of(mut w, c, 1, 0xA2, ["Friends", two.clone()])
+        // On a moderated one a moderator speaks, others don't.
+        asks_of(mut w, c, 1, 0xA8, ["Friends"])
+        speaks_on(mut w, c, 2, "Friends", "hello")
+        assert times_sent(w, SMSG_MESSAGECHAT) == 0
+        asks_of(mut w, c, 1, 0x9F, ["Friends", two.clone()])
+        speaks_on(mut w, c, 2, "Friends", "hello")
+        assert times_sent(w, SMSG_MESSAGECHAT) == 2
+        // Nobody but the owner gives the channel away, or lays hands on the owner.
+        asks_of(mut w, c, 2, 0x9D, ["Friends", two.clone()])
+        assert noted(w, "Friends")?.0 == NO_OWNER && w.channels[0].owner == 1
+        asks_of(mut w, c, 2, 0xA4, ["Friends", "Hero"])
+        assert noted(w, "Friends")?.0 == NO_OWNER && w.channels[0].members.len() == 2
+        asks_of(mut w, c, 1, 0x9C, ["Friends", "secret"])
+        assert w.channels[0].password == "secret"
+        w.leave(1)
+        assert w.channels[0].owner == 2 && noted(w, "Friends")?.0 == NEW_OWNER
+        assert w.channels.len() == 1
+    }
+}
+
+test "a password is asked for, a ban lasts a day, and both outlive the server" {
+    provide { nav.Ways.None } {
+        let c = plain(5000.0)
+        let w = entered(c, 5)
+        joined(mut w, c)
+        let two = w.players[1].c.name.clone()
+        joins(mut w, c, 1, 0, "Den", "")
+        asks_of(mut w, c, 1, 0x9C, ["Den", "secret"])
+        joins(mut w, c, 2, 0, "Den", "wrong")
+        assert noted(w, "Den")? == (WRONG_PASSWORD, []) && w.channels[0].members.len() == 1
+        joins(mut w, c, 2, 0, "Den", "secret")
+        assert w.channels[0].members.len() == 2
+        asks_of(mut w, c, 1, 0xA5, ["Den", two.clone()])
+        assert w.channels[0].members.len() == 1
+        joins(mut w, c, 2, 0, "Den", "secret")
+        assert noted(w, "Den")?.0 == YOU_ARE_BANNED
+        asks_of(mut w, c, 1, 0xA3, ["Den", two.clone()])
+        assert noted(w, "Den")?.0 == INVITED_BANNED
+        // Kept without those who were on it.
+        let kept = std.json.encode(w.keep_channels()[0])
+        w.leave(1)
+        assert w.channels.len() == 1 && w.channels[0].owner == 0
+        w.channels.clear()
+        w.restore_channels([std.json.decode<Channel>(kept)?])
+        assert w.channels[0].members.is_empty() && w.channels[0].password == "secret" && w.channels[0].is_banned(2, w.clock_s()) && !w.channels[0].is_banned(2, w.clock_s() + BAN_S + 1)
+        // Whoever comes first owns it now, and may let the other in.
+        w.channels[0].bans.clear()
+        joins(mut w, c, 2, 0, "Den", "secret")
+        assert w.channels[0].owner == 2
+        // One with nothing to it goes with its last member.
+        joins(mut w, c, 2, 0, "Lone", "")
+        assert is_named(w, "Lone")
+        asks_of(mut w, c, 2, 0xA7, ["Lone"])
+        asks_of(mut w, c, 2, 0xA7, ["Lone"])
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(0); b.push_str("Lone"); b.push_byte(0)
+        w.receive(c, 2, CMSG_LEAVE_CHANNEL.to_u32(), b.into_vec())
+        assert !is_named(w, "Lone") && noted(w, "Lone")?.0 == YOU_LEFT
+    }
+}
+
+test "lists, counts and watchers, and nothing of a channel one isn't on" {
+    provide { nav.Ways.None } {
+        let c = plain(5000.0)
+        let w = entered(c, 5)
+        joined(mut w, c)
+        joins(mut w, c, 1, 0, "Den", "")
+        asks_of(mut w, c, 2, 0x9A, ["Den"])
+        assert noted(w, "Den")? == (NOT_ON_IT, []) && times_sent(w, 0x9B) == 0
+        asks_of(mut w, c, 2, 0x9E, ["Nowhere"])
+        assert noted(w, "Nowhere")? == (NOT_ON_IT, [])
+        asks_of(mut w, c, 1, 0x3EF, ["Den"])
+        joins(mut w, c, 2, 0, "Den", "")
+        let r = last_of(w, 0x3F0)
+        assert r.u64()? == 2 && times_sent(w, 0x3F0) == 1
+        asks_of(mut w, c, 2, 0x9A, ["Den"])
+        let r = last_of(w, 0x9B)
+        assert r.u8()? == 1 && r.text()? == "Den" && r.u8()? == CUSTOM && r.u32()? == 2 && r.u64()? == 1 && r.u8()? == 3 && r.u64()? == 2 && r.u8()? == 0
+        asks_of(mut w, c, 2, 0x3D4, ["Den"])
+        let r = last_of(w, 0x3D5)
+        assert r.text()? == "Den" && r.u8()? == CUSTOM && r.u32()? == 2
+        asks_of(mut w, c, 2, 0x9E, ["Den"])
+        assert noted(w, "Den")? == (OWNER_IS, [72, 101, 114, 111, 0])
+        // The other side has its own of the same name.
+        w.players[1].c.race = 2
+        c.races.insert(2, content.Race { faction: 3, male: 51, female: 52, team: 1, cinematic: 0 })
+        joins(mut w, c, 2, 0, "Den", "")
+        assert w.channels.len() == 2 && w.channels[1].side == 1
+    }
+}
+
+test "the client's own channels go by zone, and those of cities stay in cities" {
+    provide { nav.Ways.None } {
+        let c = plain(5000.0)
+        c.odds.rooms.insert(1, content.Room { flags: 0x3, name: "General - %s" })
+        c.odds.rooms.insert(2, content.Room { flags: 0x3B, name: "Trade - %s" })
+        c.odds.room_ids = [1, 2]
+        for z in [(12u32, 0u32, "Wood"), (1519, 8, "Town"), (1537, 8, "Hill")] { c.places.areas.insert(z.0, content.Area { map: 0, zone: 0, bit: 0, flags: z.1, level: 0 }); c.places.names.insert(z.0, z.2.clone()) }
+        let w = entered(c, 5)
+        w.players[0].c.zone = 12
+        joins(mut w, c, 1, 1, "General - Wood", "")
+        joins(mut w, c, 1, 2, "Trade - City", "")
+        assert w.channels.len() == 1 && w.channels[0].flags == 0x18 && w.channels[0].owner == 0 && !w.channels[0].announces
+        w.change_channels(0, 1519, c)
+        assert is_named(w, "General - Town") && is_named(w, "Trade - City") && !is_named(w, "General - Wood") && w.channels.len() == 2
+        w.out.clear()
+        w.change_channels(0, 1537, c)
+        assert times_sent(w, NOTE) == 1 && noted(w, "General - Hill")?.0 == YOU_JOINED && is_named(w, "Trade - City")
+        w.change_channels(0, 12, c)
+        assert w.channels.len() == 1 && w.keep_channels().is_empty()
+    }
+}

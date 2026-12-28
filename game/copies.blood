@@ -7,8 +7,8 @@
 ///
 /// Ported from AzerothCore's `MapInstanced.cpp`, `Map.cpp`, `MapMgr.cpp`, `InstanceSaveMgr.cpp`,
 /// `Player.cpp`, `PlayerMisc.cpp`, `Group.cpp` and `MiscHandler.cpp` (GPL-2.0-or-later). Not ported:
-/// being saved to a raid or a heroic dungeon, their resets, how many one may enter in an hour, and
-/// encounters under way.
+/// how many one may enter in an hour, and that none may enter while an encounter is under way. Being
+/// saved to a raid is in `saved.blood`.
 namespace game
 
 priv const SMSG_TRANSFER_ABORTED: u16 = 0x040
@@ -38,6 +38,8 @@ pub struct Copy {
     /// When it goes, once nobody is inside.
     pub gone_ms: u64
     pub memory: Memory = Memory {}
+    /// What it is saved as, or zero.
+    pub lock: u32 = 0
 }
 
 /// The low id of the `nth` creature or thing of its map in a copy; spawns' own never reach this high.
@@ -86,8 +88,12 @@ priv fn leader_of(w: World, guid: u64) -> u64 { if w.group_of(guid) is .Some(n) 
 /// The copy of a dungeon that a character would enter.
 priv fn World.copy_of(w: World, guid: u64, base: u32, rigor: u32) -> Option<u64> {
     let who = leader_of(w, guid)
+    // What one is saved to goes before all else, and then what one's leader is.
+    if w.kept_for(guid, base, rigor) is .Some(id) { return w.copies.find_index { c => c.lock == id } }
     w.copies.find_index { c => ground.land(c.map) == base && c.rigor == rigor && c.bound.contains(who) }
 }
+
+priv fn World.kept_for(w: World, guid: u64, base: u32, rigor: u32) -> Option<u32> { if w.lock_of(guid, base, rigor) is .Some(id) { .Some(id) } else { w.lock_of(leader_of(w, guid), base, rigor) } }
 
 priv fn rigor_for(c: Character, h: content.Hall) -> u32 { if h.raid { c.raid_rigor } else { c.rigor } }
 
@@ -118,7 +124,7 @@ pub fn World.way_in(mut w: World, i: u64, to: content.Place, data: content.Conte
     let me = w.players[i].guid
     let n = if w.copy_of(me, base, r.mode) is .Some(n) { n } else {
         let .Some(map) = w.free_number(base) else { w.turn_away(i, base, TOO_MANY_COPIES, 0); return .None }
-        w.copies.push(Copy { map: map, rigor: r.mode, bound: [], gone_ms: 0 })
+        w.copies.push(Copy { map: map, rigor: r.mode, bound: [], gone_ms: 0, lock: w.kept_for(me, base, r.mode) ?? 0 })
         w.copies.len() - 1
     }
     w.bind(n, me)
@@ -240,6 +246,7 @@ pub fn World.enter_hall(mut w: World, i: u64, data: content.Content) {
     w.send(sid, p)
     w.players[i].evict_ms = 0
     w.open_copy(i, data)
+    w.ask_lock(i)
     let .Some(h) = data.halls.get_view(ground.land(map)) else { return }
     // A ghost who gets back inside finds its body there.
     if w.players[i].c.ghost && w.players[i].c.corpse.len() > 0 && ground.land(w.players[i].c.corpse[0]) == ground.land(map) { w.revive(i, 0.5) }
@@ -265,8 +272,9 @@ pub fn World.mind_guest(mut w: World, guid: u64, back: bool) {
 
 /// Follows copies: sends out those who may not stay, and drops the ones long empty.
 pub fn World.tend_copies(mut w: World, data: content.Content) {
-    if w.copies.is_empty() || w.now_ms < w.copies_ms { return }
+    if w.copies.is_empty() && w.saved.is_empty() || w.now_ms < w.copies_ms { return }
     w.copies_ms = w.now_ms + 1000
+    w.tend_saved(data)
     for i in 0..w.players.len() {
         let t = w.players[i].evict_ms
         if t == 0 || w.now_ms < t || w.players[i].away { continue }
@@ -279,7 +287,7 @@ pub fn World.tend_copies(mut w: World, data: content.Content) {
         if w.players.any({ p => p.c.map == map }) { w.copies[n].gone_ms = 0; n += 1; continue }
         // One that is nobody's will not be entered again.
         if w.copies[n].gone_ms == 0 { w.copies[n].gone_ms = w.now_ms + if w.copies[n].bound.is_empty() { 0 } else { EMPTY_MS } }
-        if w.now_ms >= w.copies[n].gone_ms || w.copies[n].bound.is_empty() { w.raze(n) } else { n += 1 }
+        if w.now_ms >= w.copies[n].gone_ms || w.copies[n].bound.is_empty() { w.note_copy(n, data); w.raze(n) } else { n += 1 }
     }
 }
 
@@ -319,7 +327,7 @@ pub fn World.raze(mut w: World, n: u64) {
 priv fn World.reset(mut w: World, i: u64, raids: bool, rigor: u32, data: content.Content) {
     let me = w.players[i].guid
     let sid = w.players[i].sid
-    let mine = [c.map for c in w.copies if c.bound.contains(me) && c.rigor == rigor]
+    let mine = [c.map for c in w.copies if c.bound.contains(me) && c.rigor == rigor && c.lock == 0]
     for map in mine {
         let base = ground.land(map)
         if (if data.halls.get_view(base) is .Some(h) { h.raid } else { false }) != raids { continue }

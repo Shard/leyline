@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# What scenarios cost and whether they still come out the same, against a build kept earlier.
+#
+#   tools/trial [NAME...]        plays trial/scenarios (or those named) and compares with what was kept
+#   tools/trial keep [NAME...]   plays them and keeps the result as what to compare with
+#   tools/trial profile NAME     where the instructions go, by function; SECS of game (3000 if unset)
+#
+# A change made for speed leaves every digest as it was; one that changes the rules doesn't, and then a
+# new result has to be kept before the next one for speed. Instructions are counted with `perf`, which
+# a busy machine hardly disturbs; times are only worth comparing on a quiet one. Results are in
+# out/trials. Build first: tools/dev blood build trial.main -o out/trial. TRIAL names another build to play.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+set -a; . ./.env; set +a
+keep=; [[ "${1:-}" == keep ]] && { keep=1; shift; }
+mkdir -p out/trials
+if [[ "${1:-}" == profile ]]; then
+  [[ -n "${2:-}" ]] || { echo "tools/trial profile NAME"; exit 2; }
+  tools/dev blood build trial.main --symbols -o out/trial.sym | tail -1
+  perf record -o out/trials/perf.data -F 997 -e instructions:u -- out/trial.sym out/content "$LEYLINE_DATA" "trial/scenarios/$2.json" "${SECS:-3000}"
+  perf report -i out/trials/perf.data --stdio 2>/dev/null | awk '/%/ { n = $NF; for (i = 1; i <= NF; i++) if ($i ~ /^blood\$|^0x|^[a-z_]+$/) n = $i; sub(/^blood\$/, "", n); gsub(/\$[0-9a-f]+$/, "", n); print $1, n }' | head -40
+  exit 0
+fi
+names=("$@"); [[ $# -gt 0 ]] || for f in trial/scenarios/*.json; do names+=("$(basename "$f" .json)"); done
+count=(); perf stat -e instructions:u true >/dev/null 2>&1 && count=(perf stat -x, -e instructions:u -o out/trials/count.now)
+bad=0
+for n in "${names[@]}"; do
+  if ! "${count[@]}" "${TRIAL:-out/trial}" out/content "$LEYLINE_DATA" "trial/scenarios/$n.json" ${SECS:-} > "out/trials/$n.now"; then echo "$n FAILED"; cat "out/trials/$n.now"; bad=1; continue; fi
+  if [[ ${#count[@]} -gt 0 ]]; then
+    all=$(grep -m1 instructions out/trials/count.now | cut -d, -f1)
+    # Without what loading the tables and setting up took.
+    "${count[@]}" "${TRIAL:-out/trial}" out/content "$LEYLINE_DATA" "trial/scenarios/$n.json" 0
+    echo "  instructions $((all - $(grep -m1 instructions out/trials/count.now | cut -d, -f1)))" >> "out/trials/$n.now"
+  fi
+  cat "out/trials/$n.now"
+  pick() { grep -m1 -o "  $1 [0-9]*" "$2" | grep -o '[0-9]*$' || true; }
+  if [[ -f out/trials/$n.kept && -z $keep ]]; then
+    if [[ "$(pick digest "out/trials/$n.now")" == "$(pick digest "out/trials/$n.kept")" ]]; then echo "  the same as kept"; else echo "  NOT what was kept: something else happened"; bad=1; fi
+    a=$(pick instructions "out/trials/$n.kept"); b=$(pick instructions "out/trials/$n.now")
+    if [[ -n $a && -n $b ]]; then awk -v a="$a" -v b="$b" 'BEGIN { printf "  instructions %+.2f%%\n", (b / a - 1) * 100 }'; fi
+  fi
+  if [[ -n $keep ]]; then mv "out/trials/$n.now" "out/trials/$n.kept"; fi
+done
+exit $bad

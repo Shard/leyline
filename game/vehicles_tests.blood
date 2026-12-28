@@ -1,0 +1,151 @@
+namespace game
+
+/// A wagon with a driver's seat and one behind it, that a gunner comes with.
+priv fn wagons() -> content.Content fails { content.BadContent, std.sys.IoError } {
+    let c = plain(5000.0)
+    add_wagon(mut c)
+    c.spells = content.made_spells([(46598, [(28, 1), (71, 6), (95, 236), (86, 25), (40, 3), (208, 0), (46, 5)]), (555, [(28, 1), (71, 3), (86, 1), (40, 3), (41, 3), (42, 25), (208, 0), (46, 5)])], "", "")?
+    c
+}
+priv fn add_wagon(mut c: content.Content) {
+    let k = content.Kind.plain(700, 35)
+    k.min_level = 10; k.max_level = 10
+    c.kinds.insert(700, k)
+    c.kinds.insert(701, content.Kind.plain(701, 35))
+    c.rides.all.insert(9, content.Ride { id: 9, flags: 0, seats: [90, 91, 92, 0, 0, 0, 0, 0], power: 61 })
+    c.rides.fuels.insert(61, 3)
+    c.rides.seats.insert(90, content.Seat { id: 90, flags: 0x600_0800, flags_b: 0, at: [1.0, 0.0, 2.0], turn: 0.0, leaves: 1, out: [0.0, 5.0, 0.0, 0.0] })
+    c.rides.seats.insert(91, content.Seat { id: 91, flags: 0x600_4000, flags_b: 0, at: [-1.0, 0.0, 2.0], turn: 0.0 })
+    c.rides.seats.insert(92, content.Seat { id: 92, flags: 0, flags_b: 0, at: [0.0, 1.0, 3.0], turn: 0.0 })
+    c.rides.of_kind.insert(700, 9)
+    c.rides.clicks.insert(700, [content.Click { spell: 46598, flags: 1, who: 0 }])
+    c.rides.riders.insert(700, [content.Rider { kind: 701, seat: 2, minion: true, stay: 8, ms: 0 }])
+    c.rides.bars.insert(700, [555, 0, 0, 0, 0, 0, 0, 0])
+}
+priv fn of_guid(guid: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(guid); b.into_vec() }
+/// A driver's client reports where the wagon is.
+priv fn steers(guid: u64, x: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    wire.push_packed(mut b, guid)
+    let m = Movement.at(content.Place { map: 0, x: x, y: 0.0, z: 0.0, o: 0.0 })
+    m.flags = FORWARD
+    m.write(mut b)
+    b.into_vec()
+}
+
+test "a wagon: two get in, one drives, both go along, and out again" {
+    provide { nav.Ways.None } {
+        let c = wagons()?
+        let w = entered(c, 5)
+        joined(mut w, c)
+        w.players[1].move_.x = 5.0
+        let .Some(k) = w.summon(700, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        let g = w.creatures[k].guid
+        // Its gunner sits where nobody gets in.
+        let .Some(n) = w.carriage(g) else { assert false; return }
+        assert w.rides[n].riders[2] != 0 && w.creatures[k].roles & CLICKABLE != 0 && w.creatures[k].max_mana == 100
+        run(mut w, c, 1100)
+        assert w.players[0].seen.contains(g)
+        w.receive(c, 1, 0x3F8, of_guid(g))
+        assert w.driven_by(1) == Option.Some(k) && w.players[0].move_.on == g && w.players[0].fields[6] == (g & 0xFFFF_FFFF).to_u32()
+        assert w.creatures[k].faction == w.players[0].fields[U_FACTIONTEMPLATE] && times_sent(w, 0x179) == 1 && times_sent(w, 0x2AE) >= 1
+        w.receive(c, 2, 0x3F8, of_guid(g))
+        assert w.ridden_by(2) == Option.Some(k) && w.driven_by(2) == .None && w.players[1].move_.seat == 1
+        // The driver can't fight from there, the other can.
+        assert w.hands_full(0) && !w.hands_full(1) && w.creatures[k].roles & CLICKABLE == 0
+        w.receive(c, 1, MSG_MOVE_HEARTBEAT.to_u32(), steers(g, 30.0))
+        assert w.creatures[k].x == 30.0 && w.players[0].move_.x == 31.0 && w.players[1].move_.x == 29.0 && w.players[1].move_.z == 2.0
+        // Nobody else steers it.
+        w.receive(c, 2, MSG_MOVE_HEARTBEAT.to_u32(), steers(g, 90.0))
+        assert w.creatures[k].x == 30.0
+        run(mut w, c, 1000)
+        assert w.players[0].move_.x == 31.0 && w.players[0].move_.on == g
+        // What it can do costs it, and comes back.
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(g); b.push_u32_le(555 | 8 << 24); b.push_u64_le(0)
+        w.receive(c, 1, 0x175, b.into_vec())
+        assert w.creatures[k].mana == 75
+        run(mut w, c, 2500)
+        assert w.creatures[k].mana == 95
+        // Out by the driver's door; the wagon is its own again and the other stays in.
+        w.receive(c, 1, 0x476, [])
+        assert w.driven_by(1) == .None && w.players[0].move_.on == 0 && w.players[0].move_.y == 5.0 && w.players[0].move_.x == 30.0 && w.creatures[k].faction == 35 && w.creatures[k].driver == 0
+        assert w.players[0].fields[6] == 0 && w.creatures[k].roles & CLICKABLE != 0 && w.ridden_by(2) == Option.Some(k)
+        // Forward to the reins, and dead with it.
+        w.receive(c, 2, 0x477, [])
+        assert w.driven_by(2) == Option.Some(k) && w.creatures[k].magic.auras.list.len() == 1
+        w.wound(k, 1_000_000, c)
+        assert w.creatures[k].mode == .Dead && w.players[1].move_.on == 0 && w.rides.is_empty() && w.creatures[k].faction == 35
+        run(mut w, c, 500)
+        assert w.players[1].is_alive() && !w.creatures.any({ x => x.kind == 701 && x.mode != .Gone })
+    }
+}
+
+test "a rider who leaves the world leaves the seat, and a called wagon goes with its caller" {
+    provide { nav.Ways.None } {
+        let c = wagons()?
+        let w = entered(c, 5)
+        joined(mut w, c)
+        w.players[1].move_.x = 5.0
+        c.rides.summons.insert(200, 4)
+        let .Some(sp) = c.spells.get(46598) else { assert false; return }
+        assert w.call_vehicle(0, .One(0), sp, 700, 200, .None, c) && !w.call_vehicle(0, .One(0), sp, 701, 200, .None, c)
+        let .Some(k) = w.driven_by(1) else { assert false; return }
+        assert w.creatures[k].stay.by == 1
+        let g = w.creatures[k].guid
+        assert w.take_seat(2, k, .None, c)
+        w.disconnect(2)
+        assert w.seat_of(2) == .None && w.players.len() == 1 && w.driven_by(1) == Option.Some(k)
+        w.move_to(0, content.Place { map: 0, x: 500.0, y: 0.0, z: 0.0, o: 0.0 }, c)
+        assert w.players[0].move_.on == 0 && w.players[0].move_.x == 500.0
+        run(mut w, c, 1500)
+        assert !w.creatures.any({ x => x.guid == g && x.mode != .Gone }) && w.rides.is_empty()
+    }
+}
+
+test "two driven wagons that come upon each other don't quarrel by themselves" {
+    provide { nav.Ways.None } {
+        let c = wagons()?
+        let w = entered(c, 5)
+        joined(mut w, c)
+        let .Some(a) = w.summon(700, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        let .Some(b) = w.summon(700, content.Place { map: 0, x: 9.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        assert w.take_seat(1, a, .None, c) && w.take_seat(2, b, .None, c)
+        w.provoke(a, .Beast(b), 5.0, c)
+        assert w.creatures[a].foes.is_empty() && w.creatures[b].foes.is_empty() && w.creatures[b].mode == .Rest
+    }
+}
+
+test "a hunter's beast makes room while they ride, and what the wagon does is theirs" {
+    provide { nav.Ways.None } {
+        let c = menagerie([(46598, [(28, 1), (71, 6), (95, 236), (86, 25), (40, 3), (208, 0), (46, 5)])], [])?
+        add_wagon(mut c)
+        let w = begun(c)
+        w.players[0].c.class = 3
+        let wild = w.creatures.find_index({ x => x.kind == 9 }) ?? 99
+        w.tame(0, .Beast(wild), c)
+        let .Some(old) = w.pet(0) else { assert false; return }
+        assert w.master_of(.Beast(old)) == Who.One(0)
+        let m = w.players[0].move_
+        let .Some(k) = w.summon(700, content.Place { map: 0, x: m.x + 2.0, y: m.y, z: m.z, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        assert w.master_of(.Beast(k)) == Who.Beast(k)
+        assert w.take_seat(1, k, .None, c)
+        assert w.pet(0).is_none() && w.kept.is_empty() && w.players[0].c.pets[0].out
+        assert w.master_of(.Beast(k)) == Who.One(0) && w.feelings(.One(0), .Beast(k), c) == (false, true)
+        w.pass(c, 2500)
+        assert w.pet(0).is_none() && w.driven_by(1) == Option.Some(k)
+        w.receive(c, 1, 0x476, [])
+        assert w.master_of(.Beast(k)) == Who.Beast(k)
+        w.pass(c, 1500)
+        assert w.pet(0).is_some() && w.kept.len() == 1
+        // Whoever dies in the seat is out of it, and without a companion.
+        assert w.take_seat(1, k, .None, c)
+        w.players[0].c.class = 1
+        w.hurt_player(0, 9999)
+        w.pass(c, 1500)
+        assert w.players[0].move_.on == 0
+        assert w.seat_of(1).is_none()
+        assert w.pet(0).is_none()
+        assert w.creatures[k].driver == 0
+    }
+}
