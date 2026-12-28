@@ -1,0 +1,236 @@
+/// Where things may be put: bags that take only some, the bank, the ring of keys and the purse of
+/// tokens; and what can be done with a thing in a bag: open it, read it, load it.
+///
+/// Ported from AzerothCore's `PlayerStorage.cpp`, `BankHandler.cpp`, `ItemHandler.cpp`,
+/// `LootHandler.cpp`, `QueryHandler.cpp` and `Item.cpp` (GPL-2.0-or-later). Not ported: wrapped
+/// gifts, and banks of guilds.
+namespace game
+
+pub const BANK_FROM: u32 = 39
+pub const BANK_BAGS: u32 = 67
+pub const BANK_END: u32 = 74
+priv const KEYS_FROM: u32 = 86
+priv const KEYS_END: u32 = 118
+priv const TOKENS_END: u32 = 150
+priv const IS_KEY: u32 = 0x100
+priv const IS_TOKEN: u32 = 0x2000
+
+priv const CMSG_PAGE_TEXT_QUERY: u16 = 0x05A
+priv const SMSG_PAGE_TEXT: u16 = 0x05B
+priv const CMSG_OPEN_ITEM: u16 = 0x0AC
+priv const CMSG_READ_ITEM: u16 = 0x0AD
+priv const SMSG_READ_ITEM_OK: u16 = 0x0AE
+priv const SMSG_READ_ITEM_FAILED: u16 = 0x0AF
+priv const CMSG_BANKER_ACTIVATE: u16 = 0x1B7
+priv const SMSG_SHOW_THE_BANK: u16 = 0x1B8
+priv const CMSG_BUY_BANK_SLOT: u16 = 0x1B9
+priv const SMSG_BUY_BANK_SLOT_RESULT: u16 = 0x1BA
+priv const CMSG_SET_AMMO: u16 = 0x268
+priv const CMSG_AUTOSTORE_BANK_ITEM: u16 = 0x282
+priv const CMSG_AUTOBANK_ITEM: u16 = 0x283
+priv const NPC_BANKER: u32 = 0x2_0000
+
+priv const NO_AMMO_HERE: u8 = 7
+priv const NOT_IN_THAT_BAG: u8 = 15
+priv const NOTHING_THERE: u8 = 23
+priv const TOO_FAR_FROM_BANK: u8 = 35
+priv const ITEM_LOCKED: u8 = 36
+priv const BAGS_FULL: u8 = 50
+priv const BANK_FULL: u8 = 51
+
+pub fn is_banked(at: u32) -> bool { at >= BANK_FROM && at < BANK_END || at >> 8 >= BANK_BAGS && at >> 8 < BANK_END }
+pub fn Character.is_banked(_c: Character, at: u32) -> bool { is_banked(at) }
+
+/// Which families of item a kind of bag takes, or zero for any.
+priv fn takes_only(bag: content.Item) -> u32 {
+    if bag.class == 11 { return match bag.subclass { 2 => 1, 3 => 2, _ => 0 } }
+    if bag.class != 1 { return 0 }
+    match bag.subclass { 1 => 0x4, 2 => 0x20, 3 => 0x40, 4 => 0x80, 5 => 0x200, 6 => 0x400, 7 => 0x8, 8 => 0x10, _ => 0 }
+}
+
+/// Whether a place that isn't for wearing may hold an item.
+pub fn Character.takes(c: Character, it: content.Item, at: u32, data: content.Content) -> bool {
+    if at >= KEYS_FROM && at < KEYS_END { return it.family & IS_KEY != 0 }
+    if at >= KEYS_END && at < TOKENS_END { return it.family & IS_TOKEN != 0 }
+    if at < 256 { return at >= FIRST_PACK && at < BANK_BAGS }
+    let .Some(b) = c.item_at(at >> 8) else { return false }
+    let .Some(bag) = data.items.lookup(c.items[b].entry) else { return false }
+    let only = takes_only(bag)
+    only == 0 || only & it.family != 0
+}
+
+/// Whether there is such a place at all, for things not worn.
+pub fn Character.has_place(c: Character, at: u32, data: content.Content) -> bool {
+    if at < 256 { return at >= FIRST_PACK && at < BANK_BAGS || at >= KEYS_FROM && at < TOKENS_END }
+    let b = at >> 8
+    (b >= 19 && b < 23 || b >= BANK_BAGS && b < BANK_END) && (at & 255) < c.bag_size(b, data)
+}
+
+/// Every place an item may go by itself, the best first: where only its like go, the backpack, the bags.
+pub fn Character.spots(c: Character, it: content.Item, banked: bool, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    if it.family & IS_KEY != 0 && !banked { for s in KEYS_FROM..KEYS_END { v.push(s) } }
+    if it.family & IS_TOKEN != 0 && !banked { for s in KEYS_END..TOKENS_END { v.push(s) } }
+    let bags = if banked { (BANK_BAGS, BANK_END) } else { (19u32, 23u32) }
+    let own: Vec<u32> = []
+    let rest: Vec<u32> = []
+    for b in bags.0..bags.1 {
+        let .Some(n) = c.item_at(b) else { continue }
+        let .Some(bag) = data.items.lookup(c.items[n].entry) else { continue }
+        let only = takes_only(bag)
+        if only != 0 && only & it.family == 0 { continue }
+        for s in 0..c.bag_size(b, data) { if only != 0 { own.push(b << 8 | s) } else { rest.push(b << 8 | s) } }
+    }
+    for s in own { v.push(s) }
+    for s in (if banked { BANK_FROM } else { FIRST_PACK })..(if banked { BANK_BAGS } else { PACK_END }) { v.push(s) }
+    for s in rest { v.push(s) }
+    v
+}
+
+pub fn Character.count_all(c: Character, entry: u32) -> u32 { let n = 0u32; for h in c.items { if h.entry == entry { n += h.count } }; n }
+
+/// Whether `count` more fit there. `unique` asks whether one may have that many at all.
+pub fn Character.fits(c: Character, it: content.Item, count: u32, banked: bool, unique: bool, data: content.Content) -> bool {
+    if unique && it.unique > 0 && c.count_all(it.entry).to_u64() + count.to_u64() > it.unique.to_u64() { return false }
+    let stack = std.num.max(it.stack, 1)
+    let left = count.to_u64()
+    for h in c.items { if h.entry == it.entry && h.slot > 18 && is_banked(h.slot) == banked && h.count < stack && h.spent == 0 { left -= std.num.min(left, (stack - h.count).to_u64()) } }
+    if left == 0 { return true }
+    for s in c.spots(it, banked, data) { if c.item_at(s).is_none() { left -= std.num.min(left, stack.to_u64()); if left == 0 { return true } } }
+    false
+}
+
+/// Takes in a whole thing as it is, with all that was done to it: topping up stacks, then in a free place.
+/// False, and nothing changed, when there is no room.
+pub fn Character.receive(mut c: Character, move h: Held, banked: bool, unique: bool, data: content.Content) -> bool {
+    let .Some(it) = data.items.lookup(h.entry) else { return false }
+    if !c.fits(it, h.count, banked, unique, data) { return false }
+    let stack = std.num.max(it.stack, 1)
+    for x in mut c.items { if x.entry == h.entry && x.slot > 18 && is_banked(x.slot) == banked && x.count < stack && x.spent == 0 && h.count > 0 { let n = std.num.min(h.count, stack - x.count); x.count += n; h.count -= n } }
+    if h.count == 0 { return true }
+    for s in c.spots(it, banked, data) { if c.item_at(s).is_none() { h.slot = s; c.items.push(h); return true } }
+    false
+}
+
+/// Whether something can change hands: not while it is being taken apart or looked into, nor a bag with things in it.
+pub fn Character.is_free(c: Character, n: u64) -> bool {
+    let h = c.items[n]
+    if h.spent > 0 || h.inside.is_some() { return false }
+    if h.slot > 255 { return true }
+    for x in c.items { if x.slot >> 8 == h.slot && x.slot > 255 { return false } }
+    true
+}
+
+// ---- The bank
+
+/// Whether a bank is open and its banker still near.
+pub fn World.at_bank(w: World, i: u64, data: content.Content) -> bool { w.players[i].banker != 0 && w.giver(i, w.players[i].banker, NPC_BANKER, data).is_some() }
+
+pub fn World.show_bank(mut w: World, i: u64, npc: u64, data: content.Content) {
+    if w.giver(i, npc, NPC_BANKER, data).is_none() { return }
+    w.players[i].banker = npc
+    let p = wire.Packet.new(SMSG_SHOW_THE_BANK)
+    p.u64(npc)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.buy_bank_slot(mut w: World, i: u64, npc: u64, data: content.Content) {
+    let have = w.players[i].c.bank_bags.to_u64()
+    let prices = data.trades.bank_slots
+    let r = if w.giver(i, npc, NPC_BANKER, data).is_none() { 2u32 } else if have >= 7 || have >= prices.len() { 0 } else if !w.pay(i, prices[have]) { 1 } else { 3 }
+    if r == 3 { w.players[i].c.bank_bags += 1; w.players[i].show_items() }
+    let p = wire.Packet.new(SMSG_BUY_BANK_SLOT_RESULT)
+    p.u32(r)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Moves something into the bank or out of it, to wherever it fits.
+priv fn World.carry_over(mut w: World, i: u64, from: u32, data: content.Content) {
+    let .Some(n) = w.players[i].c.item_at(from) else { w.refuse(i, NOTHING_THERE, 0, 0, 0); return }
+    let id = ITEM_ID | w.players[i].c.items[n].id.to_u64()
+    if !w.at_bank(i, data) { w.refuse(i, TOO_FAR_FROM_BANK, id, 0, 0); return }
+    if !w.players[i].c.is_free(n) { w.refuse(i, 31, id, 0, 0); return }
+    if from < 15 && w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 { w.refuse(i, 60, id, 0, 0); return }
+    let into = !is_banked(from)
+    let h = w.players[i].c.items[n].clone()
+    let rest = w.players[i].c.clone()
+    let _ = try rest.items.remove(n)
+    if !rest.receive(h, into, false, data) { w.refuse(i, if into { BANK_FULL } else { BAGS_FULL }, id, 0, 0); return }
+    w.players[i].c = move rest
+    w.show_things(i, data)
+}
+
+// ---- Opening, reading, loading
+
+priv fn World.open_item(mut w: World, i: u64, at: u32, data: content.Content) {
+    let .Some(n) = w.players[i].c.item_at(at) else { w.refuse(i, NOTHING_THERE, 0, 0, 0); return }
+    if !w.players[i].is_alive() { w.refuse(i, 38, 0, 0, 0); return }
+    let h = w.players[i].c.items[n].clone()
+    let id = ITEM_ID | h.id.to_u64()
+    let .Some(it) = data.items.lookup(h.entry) else { return }
+    if it.flags & HAS_LOOT == 0 { return }
+    if !h.open && data.trades.locks.contains(data.item_u32(it, "lockid")) { w.refuse(i, ITEM_LOCKED, id, 0, 0); return }
+    if w.players[i].looting != 0 && w.players[i].looting != id { w.close_loot(i, data) }
+    let .Some(n) = w.players[i].c.find_held(id) else { return }
+    if h.inside.is_none() {
+        let s = w.seeker(i, data)
+        let q = w.players[i].c.quests.clone()
+        let l = if data.trades.boxes.get_view(h.entry) is .Some(t) { Loot.of(t, 1, data, { item => q.wants(item, s, data.quests) }, mut w.rng) } else { Loot { money: 0, lots: [] } }
+        l.money = between(mut w.rng, data.item_u32(it, "minMoneyLoot"), data.item_u32(it, "maxMoneyLoot"))
+        w.players[i].c.items[n].inside = .Some(l)
+        w.unsaved = true
+    }
+    w.open_loot(i, id, data)
+}
+
+priv fn World.read_item(mut w: World, i: u64, at: u32, data: content.Content) {
+    let .Some(n) = w.players[i].c.item_at(at) else { w.refuse(i, NOTHING_THERE, 0, 0, 0); return }
+    let h = w.players[i].c.items[n]
+    let .Some(it) = data.items.lookup(h.entry) else { return }
+    if data.item_u32(it, "PageText") == 0 { w.refuse(i, 39, ITEM_ID | h.id.to_u64(), 0, 0); return }
+    let why = w.players[i].may_use(it, data)
+    let p = wire.Packet.new(if why == 0 { SMSG_READ_ITEM_OK } else { SMSG_READ_ITEM_FAILED })
+    p.u64(ITEM_ID | h.id.to_u64())
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    if why != 0 { w.refuse(i, why, ITEM_ID | h.id.to_u64(), 0, it.level) }
+}
+
+/// A page and all that come after it.
+priv fn World.tell_pages(mut w: World, i: u64, first: u32, data: content.Content) {
+    let id = first
+    let sid = w.players[i].sid
+    for _n in 0..64u32 {
+        if id == 0 { return }
+        let p = wire.Packet.new(SMSG_PAGE_TEXT)
+        p.u32(id)
+        if data.trades.pages.get_view(id) is .Some(x) { p.text(x.0); p.u32(x.1); id = x.1 } else { p.text("Item page missing."); p.u32(0); id = 0 }
+        w.send(sid, p)
+    }
+}
+
+priv fn World.set_ammo(mut w: World, i: u64, entry: u32, data: content.Content) {
+    if entry != 0 {
+        let why: u8 = if w.players[i].c.count(entry) == 0 { NOTHING_THERE } else if data.items.lookup(entry) is .Some(it) { if it.slot != 24 { NO_AMMO_HERE } else { w.players[i].may_use(it, data) } } else { NOTHING_THERE }
+        if why != 0 { w.refuse(i, why, 0, 0, if data.items.lookup(entry) is .Some(it) { it.level } else { 0 }); return }
+    }
+    w.players[i].c.ammo = entry
+    w.show_things(i, data)
+}
+
+/// Messages about the bank and about what is in the bags. False when it is about something else.
+pub fn World.handle_bank(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_BANKER_ACTIVATE => w.show_bank(i, r.u64()?, data)
+        CMSG_BUY_BANK_SLOT => w.buy_bank_slot(i, r.u64()?, data)
+        CMSG_AUTOBANK_ITEM | CMSG_AUTOSTORE_BANK_ITEM => { let b = r.u8()?; w.carry_over(i, place(b, r.u8()?), data) }
+        CMSG_OPEN_ITEM => { let b = r.u8()?; w.open_item(i, place(b, r.u8()?), data) }
+        CMSG_READ_ITEM => { let b = r.u8()?; w.read_item(i, place(b, r.u8()?), data) }
+        CMSG_PAGE_TEXT_QUERY => w.tell_pages(i, r.u32()?, data)
+        CMSG_SET_AMMO => w.set_ammo(i, r.u32()?, data)
+        _ => return false
+    }
+    true
+}

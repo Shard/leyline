@@ -1,0 +1,607 @@
+/// Gathering and making: locks and their skills, nodes, skinning, fishing, recipes, tools,
+/// disenchanting, prospecting, milling and enchanting, and how skill grows with them.
+///
+/// Ported from AzerothCore's `Spell.cpp`, `SpellEffects.cpp`, `PlayerUpdates.cpp`, `Player.cpp`,
+/// `GameObject.cpp`, `LootHandler.cpp`, `SkillExtraItems.cpp`, `SkillDiscovery.cpp` and
+/// `SkillHandler.cpp` (GPL-2.0-or-later). Not ported: traps on chests, sharing a chest in a group,
+/// and enchanting in a trade window.
+namespace game
+
+pub const SKILL_LOCKS: u32 = 633
+pub const SKILL_HERBS: u32 = 182
+pub const SKILL_MINING: u32 = 186
+pub const SKILL_SKINNING: u32 = 393
+pub const SKILL_FISHING: u32 = 356
+priv const SKILL_ENGINES: u32 = 202
+priv const SKILL_GEMS: u32 = 755
+priv const SKILL_INKS: u32 = 773
+priv const SKILL_ENCHANTING: u32 = 333
+
+priv const DO_OPEN: u32 = 33
+priv const DO_PLACE: u32 = 50
+priv const DO_ENCHANT: u32 = 53
+priv const DO_ENCHANT_FOR_NOW: u32 = 54
+priv const DO_MAKE_ANY: u32 = 59
+priv const DO_PLACE_WILD: u32 = 76
+priv const DO_SKIN: u32 = 95
+priv const DO_DISENCHANT: u32 = 99
+priv const DO_PROSPECT: u32 = 127
+priv const DO_ENCHANT_SOCKET: u32 = 156
+priv const DO_MAKE_TOO: u32 = 157
+priv const DO_MILL: u32 = 158
+
+priv const NOT_DISENCHANTED: u8 = 14
+priv const NOT_MILLED: u8 = 16
+priv const NOT_PROSPECTED: u8 = 17
+priv const NO_WORD: u8 = 27
+priv const NO_ITEM: u8 = 44
+priv const ITEM_TOO_LOW: u8 = 48
+priv const SKILL_TOO_LOW: u8 = 49
+priv const MORE_ITEMS: u8 = 55
+priv const NOT_FISHABLE: u8 = 58
+priv const NOT_LOOTED: u8 = 121
+priv const UNSKINNABLE: u8 = 126
+priv const TRY_AGAIN: u8 = 132
+
+pub const HAS_LOOT: u32 = 0x4
+priv const PROSPECTS: u32 = 0x4_0000
+priv const MILLS: u32 = 0x2000_0000
+priv const NO_COST: u32 = 0x1000_0000
+
+priv const BOBBER: u32 = 17
+priv const SHOAL: u32 = 25
+/// The bobber may be pulled in for this long, once it has gone under.
+priv const BITE_MS: u64 = 5000
+priv const SMSG_THING_ANIM: u16 = 0x0B3
+priv const SMSG_THING_GOES: u16 = 0x215
+priv const SMSG_NOT_HOOKED: u16 = 0x1C8
+priv const SMSG_ESCAPED: u16 = 0x1C9
+priv const CMSG_UNLEARN_SKILL: u16 = 0x202
+/// Low ids of things put into the world by someone start here, over any in the tables.
+priv const PLACED_FROM: u32 = 0xF0_0000
+
+/// A thing somebody put into the world for a while: a bobber, a campfire.
+pub struct Placed {
+    pub thing: content.Thing
+    pub by: u64
+    /// The spell that goes on while it is there, or zero.
+    pub spell: u32
+    pub until_ms: u64
+    /// When a fish bites, for a bobber.
+    pub bites_ms: u64 = 0
+    pub ready: bool = false
+}
+
+// ---- Skill
+
+/// A skill's value with what worn things and lures add to it.
+pub fn Player.skill_now(p: Player, id: u32) -> u32 {
+    let own = p.skill(id)
+    if own == 0 { 0 } else { std.num.max(own.to_i64() + p.magic.auras.total_of(AURA_SKILL, id.to_i32()).to_i64() + p.magic.auras.total_of(AURA_SKILL_TALENT, id.to_i32()).to_i64(), 0).to_u32() }
+}
+priv const AURA_SKILL: u32 = 30
+priv const AURA_SKILL_TALENT: u32 = 98
+
+/// Tenths of a percent that something teaches, by where the skill stands between its colors.
+pub fn lesson_odds(value: u32, yellow: u32, green: u32, gray: u32) -> u32 { if value >= gray { 0 } else if value >= green { 250 } else if value >= yellow { 750 } else { 1000 } }
+
+/// Tries to raise a skill by one, and teaches what comes with it.
+pub fn World.train_skill(mut w: World, i: u64, id: u32, odds: u32, data: content.Content) {
+    if odds == 0 { return }
+    let .Some(n) = w.players[i].c.skills.find_index { k => k.id == id } else { return }
+    let k = w.players[i].c.skills[n]
+    if k.value == 0 || k.value >= k.max || w.rng.next() % 1000 >= odds.to_u64() { return }
+    w.players[i].c.skills[n].value += 1
+    w.players[i].show_skills()
+    if (k.value + 1) % 75 == 0 { w.skill_spells(i, id, data) }
+    w.report("skill", w.players[i].guid, [.Num(id.to_f64()), .Num((k.value + 1).to_f64())])
+}
+
+/// Learning from a plant, a vein, a lock or a skin that asks for `red`.
+priv fn World.gathered(mut w: World, i: u64, id: u32, red: u32, times: u32, data: content.Content) {
+    if id == SKILL_ENGINES || id == 0 { return }
+    w.train_skill(i, id, lesson_odds(w.players[i].skill(id), red + 25, red + 50, red + 100) * times, data)
+}
+
+/// Learning from making something, and perhaps finding out how to make another.
+pub fn World.crafted(mut w: World, i: u64, spell: u32, data: content.Content) {
+    let .Some(list) = data.trades.abilities.get_view(spell) else { return }
+    let .Some(a) = first_known(list, w.players[i]) else { return }
+    if data.spells.get(spell) is .Some(sp) && sp.mechanic == DISCOVERY {
+        let from = data.trades.finds.get_view(spell.to_i32()) 
+        let .Some(f) = (if from.is_some() { from } else { data.trades.finds.get_view(-a.skill.to_i32()) }) else { return }
+        for x in f { if chance(mut w.rng, x.2) && x.1 <= w.players[i].skill_now(a.skill) && !w.players[i].c.spells.contains(x.0) { w.teach(i, x.0, data); break } }
+    }
+    w.train_skill(i, a.skill, lesson_odds(w.players[i].skill(a.skill), a.yellow, (a.gray + a.yellow) / 2, a.gray), data)
+}
+priv const DISCOVERY: u32 = 28
+priv fn first_known(list: Vec<content.Ability>, p: Player) -> Option<content.Ability> { for a in list { if a.skill != 0 && p.skill(a.skill) > 0 { return .Some(a) } }; .None }
+
+/// The spells that a skill brings by itself at its value now.
+pub fn World.skill_spells(mut w: World, i: u64, id: u32, data: content.Content) {
+    let .Some(list) = data.trades.of_skill.get_view(id) else { return }
+    let race = 1u32 << (w.players[i].c.race - 1)
+    let class = 1u32 << (w.players[i].c.class - 1)
+    let value = w.players[i].skill(id)
+    let new = [a for a in list if (a.how == 1 || a.how == 2) && a.least <= std.num.max(value, 1) && (a.races == 0 || a.races & race != 0) && (a.classes == 0 || a.classes & class != 0)]
+    new.sort_by_key { a => a.least }
+    for a in new { w.teach(i, a.spell, data) }
+}
+
+/// Learns a skill, or takes it to a new tier of 75 more.
+pub fn World.set_tier(mut w: World, i: u64, id: u32, tier: u32, data: content.Content) {
+    if id == 0 || tier == 0 || tier > 6 { return }
+    let most = tier * 75
+    if w.players[i].c.skills.find_index({ k => k.id == id }) is .Some(n) {
+        if w.players[i].c.skills[n].step >= tier { return }
+        w.players[i].c.skills[n].max = std.num.max(w.players[i].c.skills[n].max, most)
+        w.players[i].c.skills[n].step = tier
+        // Riding is known in full at once.
+        if id == RIDING { w.players[i].c.skills[n].value = most }
+    } else {
+        if w.players[i].c.skills.len() >= 128 { return }
+        w.players[i].c.skills.push(Known { id: id, value: if id == RIDING { most } else { 1 }, max: most, step: tier })
+    }
+    w.players[i].show_skills()
+    w.skill_spells(i, id, data)
+    w.show_professions(i, data)
+}
+priv const RIDING: u32 = 762
+
+/// Gives up a profession and all it taught.
+priv fn World.forget_skill(mut w: World, i: u64, id: u32, data: content.Content) {
+    if data.trades.skill_kinds.lookup(id) != .Some(11) || w.players[i].skill(id) == 0 { return }
+    w.players[i].c.skills.retain { k => k.id != id }
+    let sid = w.players[i].sid
+    if data.trades.of_skill.get_view(id) is .Some(list) { for a in list { if w.players[i].c.spells.contains(a.spell) { w.players[i].c.spells.retain { s => s != a.spell }; w.drop_own(i, a.spell, data); w.send(sid, removed_spell(a.spell)) } } }
+    for k in P_SKILL_INFO_1_1..P_SKILL_INFO_1_1 + 384 { w.players[i].set(k, 0) }
+    w.players[i].show_skills()
+    w.show_professions(i, data)
+}
+
+// ---- What stands in the way
+
+priv fn lock_skill(kind: u32) -> u32 { match kind { 1 => SKILL_LOCKS, 2 => SKILL_HERBS, 3 => SKILL_MINING, 19 => SKILL_FISHING, 20 => SKILL_INKS, _ => 0 } }
+
+/// Where a kind of thing names its lock.
+priv fn lock_of(k: content.ThingKind) -> u32 { match k.kind { 0 | 1 => k.data[1], 2 | 3 | 6 | 10 | 12 | 13 | 24 | 26 => k.data[0], SHOAL => k.data[4], _ => 0 } }
+
+/// Whether a spell opens a lock: the skill it takes and how much, or why not. `key` is the item it is cast from.
+priv fn World.opens(w: World, i: u64, lock: u32, sp: content.Spell, e: content.SpellEffect, key: u32, data: content.Content) -> Result<(u32, u32), u8> {
+    if lock == 0 { return .Ok((0, 0)) }
+    let .Some(ways) = data.trades.locks.lookup(lock) else { return .Err(content.FAIL_BAD_TARGETS) }
+    let asks = false
+    for x in ways {
+        match x.kind {
+            1 => { if x.with != 0 && x.with == key { return .Ok((0, 0)) }; asks = true }
+            2 => {
+                asks = true
+                if e.misc.to_u32() != x.with { continue }
+                let skill = lock_skill(x.with)
+                if skill == 0 { return .Ok((0, 0)) }
+                let has = if key != 0 { 0 } else { w.players[i].skill_now(skill) }
+                // Keys and charges bring a strength of their own.
+                if (e.target_a == 26 || e.target_b == 26) && sp.id != PICK_LOCK { has += std.num.max(e.least(), 0).to_u32() }
+                return if has < x.skill { .Err(SKILL_TOO_LOW) } else { .Ok((skill, x.skill)) }
+            }
+            3 => { if x.with == sp.id { return .Ok((0, 0)) }; asks = true }
+            _ => ()
+        }
+    }
+    if asks { .Err(content.FAIL_BAD_TARGETS) } else { .Ok((0, 0)) }
+}
+priv const PICK_LOCK: u32 = 1804
+
+pub fn Character.find_held(c: Character, guid: u64) -> Option<u64> { if guid >> 32 != ITEM_ID >> 32 { return .None }; let id = (guid & 0xFFFF_FFFF).to_u32(); c.items.find_index { h => h.id == id } }
+
+/// A tool, or two, that a craft needs to have at hand.
+pub fn Player.has_tools(p: Player, sp: content.Spell, data: content.Content) -> bool {
+    for t in sp.totems { if t != 0 && p.c.count(t) == 0 { return false } }
+    for t in sp.totem_categories {
+        if t == 0 { continue }
+        let .Some(need) = data.trades.tools.lookup(t) else { return false }
+        let ok = false
+        for h in p.c.items {
+            if p.c.is_banked(h.slot) { continue }
+            if data.items.lookup(h.entry) is .Some(it) && it.tool != 0 && data.trades.tools.lookup(it.tool) is .Some(has) && has.0 == need.0 && has.1 & need.1 == need.1 { ok = true; break }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Why a craft can't be done now, with what is missing, or nothing. Asked when it begins and when it ends.
+pub fn World.hindrance(w: World, i: u64, sp: content.Spell, c: Cast, data: content.Content) -> Option<(u8, u32)> {
+    let key: u32 = if w.players[i].c.find_held(c.item) is .Some(n) { w.players[i].c.items[n].entry } else { 0 }
+    let on: Option<u64> = if c.targets.mask & AT_ITEM != 0 { w.players[i].c.find_held(c.targets.item) } else { .None }
+    for e in sp.effects {
+        match e.kind {
+            DO_OPEN => {
+                let lock: u32 = 0
+                if c.targets.mask & AT_OBJECT != 0 {
+                    let .Some(t) = w.thing_near(i, c.targets.thing, data) else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                    let .Some(k) = data.things.kinds.get_view(t.kind) else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                    lock = lock_of(k)
+                    if lock == 0 { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                    if w.used.get_view(c.targets.thing) is .Some(u) && k.kind == 3 && u.by != w.players[i].guid { return .Some((CHEST_IN_USE, 0)) }
+                } else {
+                    let .Some(n) = on else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                    let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                    lock = data.item_u32(it, "lockid")
+                    if lock == 0 || w.players[i].c.items[n].open { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                }
+                if w.opens(i, lock, sp, e, key, data) is .Err(why) { return .Some((why, 0)) }
+            }
+            DO_SKIN => {
+                let .Some(k) = w.by_guid.lookup(c.targets.thing) else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                let b = w.creatures[k]
+                if b.mode == .Dead && b.skin == 0 && !b.loot.is_empty() { return .Some((NOT_LOOTED, 0)) }
+                if b.mode != .Dead || b.skin != 1 { return .Some((UNSKINNABLE, 0)) }
+                let .Some(kind) = data.kinds.get_view(b.kind) else { return .Some((UNSKINNABLE, 0)) }
+                let has = w.players[i].skill_now(skin_skill(kind))
+                if (if has < 100 { std.num.max(b.level, 10) * 10 - 100 } else { b.level * 5 }) > has { return .Some((SKILL_TOO_LOW, 0)) }
+            }
+            DO_PLACE => {
+                if data.things.kinds.get_view(e.misc.to_u32()) is .Some(k) && k.kind == BOBBER && w.fishing_spot(i, sp).is_none() { return .Some((NOT_FISHABLE, 0)) }
+            }
+            content.EFFECT_CREATE_ITEM | DO_MAKE_TOO => {
+                if c.triggered || e.item == 0 { continue }
+                let .Some(it) = data.items.lookup(e.item) else { return .Some((NO_ITEM, 0)) }
+                if !w.players[i].c.has_room(it, std.num.clamp(e.least(), 1, std.num.max(it.stack, 1).to_i32()).to_u32(), data) { return .Some((NO_WORD, 0)) }
+            }
+            DO_ENCHANT | DO_ENCHANT_FOR_NOW | DO_ENCHANT_SOCKET => {
+                let .Some(n) = on else { return .Some((NO_ITEM, 0)) }
+                let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return .Some((NO_ITEM, 0)) }
+                if vellum(it) { if e.item == 0 || key != 0 { return .Some((content.FAIL_TOTEM_CATEGORY, 0)) }; continue }
+                if !item_fits(sp, it.class.to_u32(), it.subclass.to_u32(), it.slot.to_u32()) { return .Some((content.FAIL_EQUIPPED_ITEM_CLASS, 0)) }
+                if !sp.has(ATTR2_LOW_LEVEL) && (if it.level > 0 { it.level } else { it.item_level }) < sp.base_level { return .Some((ITEM_TOO_LOW, 0)) }
+                if key != 0 && sp.max_level > 0 && it.item_level > sp.max_level { return .Some((content.FAIL_HIGHLEVEL, 0)) }
+                if !data.trades.works.contains(e.misc.to_u32()) { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+            }
+            DO_DISENCHANT => {
+                let .Some(n) = on else { return .Some((NOT_DISENCHANTED, 0)) }
+                let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return .Some((NOT_DISENCHANTED, 0)) }
+                let asks = data.item_i64(it, "RequiredDisenchantSkill")
+                if asks < 0 || it.quality < 2 || it.quality > 4 || it.class != 2 && it.class != 4 || data.item_u32(it, "DisenchantID") == 0 { return .Some((NOT_DISENCHANTED, 0)) }
+                if asks > w.players[i].skill_now(SKILL_ENCHANTING).to_i64() { return .Some((SKILL_TOO_LOW, 0)) }
+            }
+            DO_PROSPECT | DO_MILL => {
+                let mill = e.kind == DO_MILL
+                let no = if mill { NOT_MILLED } else { NOT_PROSPECTED }
+                let .Some(n) = on else { return .Some((no, 0)) }
+                let h = w.players[i].c.items[n]
+                let .Some(it) = data.items.lookup(h.entry) else { return .Some((no, 0)) }
+                if it.flags & (if mill { MILLS } else { PROSPECTS }) == 0 || !(if mill { data.trades.herbs.contains(h.entry) } else { data.trades.ore.contains(h.entry) }) { return .Some((no, 0)) }
+                if it.skill.1 > w.players[i].skill_now(if mill { SKILL_INKS } else { SKILL_GEMS }) { return .Some((SKILL_TOO_LOW, 0)) }
+                if h.count < 5 || h.spent > 0 { return .Some((MORE_ITEMS, h.entry)) }
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+priv const CHEST_IN_USE: u8 = 25
+priv const ATTR2_LOW_LEVEL: u32 = 2 * 32 + 3
+priv fn vellum(it: content.Item) -> bool { it.class == 7 && (it.subclass == 14 || it.subclass == 15) }
+
+// ---- Doing it
+
+/// What a craft's spell does once it is cast, besides what any spell may.
+pub fn World.work(mut w: World, i: u64, sp: content.Spell, c: Cast, data: content.Content) {
+    // One sits down to eat.
+    if sp.aura_interrupts & BY_STANDING != 0 && w.players[i].fields[U_BYTES_1] & 255 == 0 { w.stand(i, 1) }
+    let on: Option<u64> = if c.targets.mask & AT_ITEM != 0 { w.players[i].c.find_held(c.targets.item) } else { .None }
+    let key: u32 = if w.players[i].c.find_held(c.item) is .Some(n) { w.players[i].c.items[n].entry } else { 0 }
+    for e in sp.effects {
+        match e.kind {
+            DO_OPEN => if c.targets.mask & AT_OBJECT != 0 { w.unlock(i, c.targets.thing, sp, e, key, data) } else if on is .Some(n) {
+                w.players[i].c.items[n].open = true
+                let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { continue }
+                if key == 0 && w.opens(i, data.item_u32(it, "lockid"), sp, e, 0, data) is .Ok(r) { w.gathered(i, r.0, r.1, 1, data) }
+                w.show_things(i, data)
+            }
+            DO_SKIN => w.skin(i, c.targets.thing, data)
+            DO_PLACE | DO_PLACE_WILD => w.place_thing(i, sp, e, data)
+            DO_MAKE_TOO | DO_MAKE_ANY => {
+                if e.item != 0 && e.kind == DO_MAKE_TOO { w.make(i, sp, e.item, std.num.max(e.least(), 1).to_u32(), data) }
+                let .Some(t) = data.trades.made.get_view(sp.id) else { continue }
+                if e.item != 0 && !w.players[i].c.take(e.item, 1) { continue }
+                w.pour(i, Loot.of(t, 1, data, { _x => false }, mut w.rng), data)
+            }
+            DO_ENCHANT | DO_ENCHANT_SOCKET | DO_ENCHANT_FOR_NOW => {
+                let .Some(n) = on else { continue }
+                let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { continue }
+                if vellum(it) && e.kind == DO_ENCHANT {
+                    w.players[i].c.items[n].count -= 1
+                    w.players[i].c.items.retain { h => h.count > 0 }
+                    w.make(i, sp, e.item, 1, data)
+                    continue
+                }
+                // A scroll teaches nothing.
+                let scroll = if data.items.lookup(key) is .Some(k) { k.flags & NO_COST != 0 } else { false }
+                if e.kind == DO_ENCHANT && !scroll { w.crafted(i, sp.id, data) }
+                let id = e.misc.to_u32()
+                let .Some(x) = data.trades.works.lookup(id) else { continue }
+                let at = match e.kind { DO_ENCHANT => WORK_LASTING, DO_ENCHANT_SOCKET => WORK_SOCKET, _ => WORK_PASSING }
+                w.put_work(i, n, at, id, if at == WORK_PASSING { lasts_ms(sp) } else { 0 }, x.charges, data)
+            }
+            DO_DISENCHANT => if on is .Some(n) {
+                let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { continue }
+                w.crafted(i, sp.id, data)
+                if data.trades.dust.get_view(data.item_u32(it, "DisenchantID")) is .Some(t) { let l = Loot.of(t, 4, data, { _x => false }, mut w.rng); w.look_into(i, n, l, 1, data) }
+            }
+            DO_PROSPECT | DO_MILL => if on is .Some(n) {
+                let entry = w.players[i].c.items[n].entry
+                let mill = e.kind == DO_MILL
+                if (if mill { data.trades.herbs.get_view(entry) } else { data.trades.ore.get_view(entry) }) is .Some(t) { let l = Loot.of(t, if mill { 8 } else { 7 }, data, { _x => false }, mut w.rng); w.look_into(i, n, l, 5, data) }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// How long something put on an item for a while stays, in thousandths of a second.
+priv fn lasts_ms(sp: content.Spell) -> u32 {
+    (match sp.id {
+        37360 => 300u32
+        8087 | 8088 | 8089 | 8090 | 8532 | 9092 | 43699 | 45731 => 600
+        3594 | 3595 | 6650 | 38615 => 1800
+        _ => if sp.family == FAMILY_SHAMAN { 1800 } else { 3600 }
+    }) * 1000
+}
+priv const FAMILY_SHAMAN: u32 = 11
+
+/// Shows what comes out of a carried item, of which `spent` are gone afterwards.
+priv fn World.look_into(mut w: World, i: u64, n: u64, move l: Loot, spent: u32, data: content.Content) {
+    let guid = ITEM_ID | w.players[i].c.items[n].id.to_u64()
+    w.players[i].c.items[n].inside = .Some(move l)
+    w.players[i].c.items[n].spent = spent
+    w.open_loot(i, guid, data)
+}
+
+/// The things a player looked into and is done with. Also when they leave in the middle of it.
+pub fn Character.finish_spent(mut c: Character) -> bool {
+    let any = false
+    for h in mut c.items { if h.spent > 0 { any = true; h.count -= std.num.min(h.count, h.spent); h.spent = 0; h.inside = .None } }
+    if any { c.items.retain { h => h.count > 0 } }
+    any
+}
+
+/// Puts everything of a loot in the bags, as far as it fits.
+pub fn World.pour(mut w: World, i: u64, l: Loot, data: content.Content) { for x in l.lots { let _ = w.give_lot(i, x, .Made, data) } }
+
+/// Gives what a craft makes, more or better for those who know how, signed where that is done.
+pub fn World.make(mut w: World, i: u64, sp: content.Spell, entry: u32, count: u32, data: content.Content) {
+    let .Some(it) = data.items.lookup(entry) else { return }
+    let n = std.num.min(count, std.num.max(it.stack, 1))
+    let times = 1u32
+    if data.trades.better.lookup(sp.id) is .Some(b) && w.players[i].c.spells.contains(b.needs) && chance(mut w.rng, b.chance) && data.items.lookup(b.instead) is .Some(x) { it = x }
+    if data.trades.more.lookup(sp.id) is .Some(b) && w.players[i].c.spells.contains(b.needs) { while times <= std.num.min(b.most, 20) && chance(mut w.rng, b.chance) { times += 1 } }
+    let whole = n * times
+    while whole > n && !w.players[i].c.has_room(it, whole, data) { whole -= 1 }
+    let r = random_of(it, data, mut w.rng)
+    let signed_ = it.stack <= 1 && it.class != 0 && it.class != 12 && it.flags & 0x2_0000 == 0
+    if w.give_as(i, it, whole, .Made, Make { random: r.0, seed: r.1, maker: if signed_ { w.players[i].c.id } else { 0 } }, data) { w.crafted(i, sp.id, data) }
+}
+
+// ---- Nodes and chests
+
+/// What an opening spell does to the thing it was cast on, and what is learned by it, once for each time it comes back.
+pub fn World.unlock(mut w: World, i: u64, guid: u64, sp: content.Spell, e: content.SpellEffect, key: u32, data: content.Content) {
+    let .Some(t) = w.thing_near(i, guid, data) else { return }
+    let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
+    let .Ok(r) = w.opens(i, lock_of(k), sp, e, key, data) else { return }
+    if k.kind == 3 { w.open_chest(i, guid, if r.0 != 0 { 6 } else { 1 }, data) } else { w.do_thing(i, t, k, data) }
+    if key != 0 || r.0 == 0 { return }
+    let new = false
+    if w.used.index_of_opt(guid) is .Some(n) { w.used.with_value_mut(n) { u => if !u.taught { u.taught = true; new = true } } }
+    if new { w.gathered(i, r.0, r.1, 1, data) }
+}
+
+// ---- Skins
+
+/// Which skill takes something off this kind of creature.
+priv fn skin_skill(k: content.Kind) -> u32 { if k.type_flags & 0x100 != 0 { SKILL_HERBS } else if k.type_flags & 0x200 != 0 { SKILL_MINING } else if k.type_flags & 0x8000 != 0 { SKILL_ENGINES } else { SKILL_SKINNING } }
+
+/// A corpse with nothing left in it may be skinned, if there is anything to its skin.
+pub fn World.bare(mut w: World, k: u64, data: content.Content) {
+    if w.creatures[k].mode != .Dead || w.creatures[k].skin != 0 { return }
+    let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
+    if kind.skin == 0 || !data.trades.skins.contains(kind.skin) { return }
+    w.creatures[k].skin = 1
+    w.show_state(k, data)
+}
+
+priv fn World.skin(mut w: World, i: u64, guid: u64, data: content.Content) {
+    let .Some(k) = w.by_guid.lookup(guid) else { return }
+    if w.creatures[k].skin != 1 { return }
+    let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
+    let .Some(t) = data.trades.skins.get_view(kind.skin) else { return }
+    let me = w.players[i].guid
+    let s = w.seeker(i, data)
+    let l = w.players[i].c.quests.clone()
+    w.creatures[k].skin = 2
+    w.creatures[k].loot = Loot.of(t, 6, data, { item => l.wants(item, s, data.quests) }, mut w.rng)
+    w.creatures[k].owner = me
+    w.creatures[k].sharers = [me]
+    w.creatures[k].turn = 0
+    w.show_state(k, data)
+    w.show_marks(k, data)
+    w.open_loot(i, guid, data)
+    let level = w.creatures[k].level
+    w.gathered(i, skin_skill(kind), if level < 10 { 0 } else if level < 20 { (level - 10) * 10 } else { level * 5 }, if kind.rank == 1 || kind.rank == 2 { 2 } else { 1 }, data)
+}
+
+// ---- Things put into the world
+
+/// Where a line cast now comes down, if that is water.
+priv fn World.fishing_spot(w: World, i: u64, sp: content.Spell) -> Option<content.Place> {
+    let m = w.players[i].move_
+    let least = std.num.max(sp.range.least[1], 8.0)
+    let most = std.num.max(sp.range.most[1], least)
+    // Always the same place for the same stance, so that what was looked at first still holds at the end.
+    let far = (least + most) / 2.0
+    for d in [far, most, least] {
+        let x = m.x + std.f32.cos(m.o) * d
+        let y = m.y + std.f32.sin(m.o) * d
+        let .Some(z) = w.ground.water(w.players[i].c.map, x, y) else { continue }
+        // Not through the ground, nor off a cliff.
+        if w.ground.height(w.players[i].c.map, x, y) is .Some(h) && h > z - 0.5 || std.f32.abs(m.z - z) > 30.0 { continue }
+        return .Some(content.Place { map: w.players[i].c.map, x: x, y: y, z: z, o: m.o })
+    }
+    .None
+}
+
+priv fn World.place_thing(mut w: World, i: u64, sp: content.Spell, e: content.SpellEffect, data: content.Content) {
+    let entry = e.misc.to_u32()
+    let .Some(k) = data.things.kinds.get_view(entry) else { return }
+    let me = w.players[i].guid
+    let m = w.players[i].move_
+    let bobber = k.kind == BOBBER
+    let ms = std.num.max(sp.duration_ms[1], sp.duration_ms[0]).to_i64()
+    if ms <= 0 { return }
+    let at = content.Place { map: w.players[i].c.map, x: m.x + std.f32.cos(m.o) * 2.0, y: m.y + std.f32.sin(m.o) * 2.0, z: m.z, o: m.o }
+    if bobber { let .Some(s) = w.fishing_spot(i, sp) else { return }; at = s; w.lift_placed(me, sp.id) } else if w.ground.floor(at.map, engine.Vec3 { x: at.x, y: at.y, z: at.z }) is .Some(z) { at.z = z }
+    w.next_thing = (w.next_thing + 1) % 0xF_0000
+    let t = content.Thing { id: PLACED_FROM + w.next_thing, kind: entry, place: at, turn: content.packed_turn(0.0, 0.0, std.f32.sin(at.o / 2.0), std.f32.cos(at.o / 2.0)), respawn_s: 0, progress: if bobber { 0 } else { 100 }, state: 1 }
+    let p = Placed { thing: t, by: me, spell: if bobber { sp.id } else { 0 }, until_ms: w.now_ms + ms.to_u64() }
+    if bobber {
+        // The fish bites three, seven or thirteen seconds before the line would come in.
+        let late = match w.rng.next() % 3 { 0 => 3000u64, 1 => 7000, _ => 13000 }
+        p.bites_ms = w.now_ms + std.num.max(ms.to_u64(), late + 2000) - late
+        p.until_ms = p.bites_ms + BITE_MS
+        w.players[i].set_id(U_CHANNEL_OBJECT, thing_guid(t))
+    }
+    w.placed.push(move p)
+    for q in mut w.players { if q.c.map == at.map { q.look_at_ms = 0 } }
+}
+
+/// Takes away what someone put there with a spell that is over; with `spell` zero, all of theirs.
+pub fn World.lift_placed(mut w: World, by: u64, spell: u32) {
+    if w.placed.is_empty() { return }
+    let gone = [thing_guid(p.thing) for p in w.placed if p.by == by && (spell == 0 || p.spell == spell)]
+    for g in gone { w.lift_one(g) }
+}
+pub fn World.lift_one(mut w: World, guid: u64) {
+    if !w.placed.any({ p => thing_guid(p.thing) == guid }) { return }
+    w.placed.retain { p => thing_guid(p.thing) != guid }
+    let _ = w.used.remove(guid)
+    let p = wire.Packet.new(SMSG_THING_GOES)
+    p.u64(guid)
+    w.around(guid, p, false)
+    for q in mut w.players { if q.seen.contains(guid) { q.look_at_ms = 0 } }
+}
+pub fn World.placed_at(w: World, guid: u64) -> Option<u64> { if (guid & 0xFF_FFFF).to_u32() < PLACED_FROM { .None } else { w.placed.find_index { p => thing_guid(p.thing) == guid } } }
+
+/// Lets fish bite and get away, and fires burn down.
+pub fn World.tend_placed(mut w: World, data: content.Content) {
+    if w.placed.is_empty() { return }
+    let over: Vec<u64> = []
+    for n in 0..w.placed.len() {
+        let guid = thing_guid(w.placed[n].thing)
+        // What was caught waits for as long as someone looks at it.
+        if w.placed[n].until_ms <= w.now_ms && !w.used.contains(guid) { over.push(guid) }
+        if w.placed[n].bites_ms == 0 || w.placed[n].ready || w.now_ms < w.placed[n].bites_ms { continue }
+        w.placed[n].ready = true
+        let .Some(i) = w.player(w.placed[n].by) else { continue }
+        let sid = w.players[i].sid
+        let u = Updates.new()
+        u.values(guid, [(G_FLAGS, 0x20), (G_BYTES_1, 0u32 | BOBBER << 8)])
+        w.send(sid, u.packet())
+        let p = wire.Packet.new(SMSG_THING_ANIM)
+        p.u64(guid); p.u32(0)
+        w.send(sid, p)
+    }
+    for g in over {
+        if w.placed_at(g) is .Some(n) && w.placed[n].bites_ms != 0 && w.player(w.placed[n].by) is .Some(i) { let sid = w.players[i].sid; w.send(sid, wire.Packet.new(SMSG_ESCAPED)) }
+        w.lift_one(g)
+    }
+}
+
+/// Pulls in one's line.
+pub fn World.pull_in(mut w: World, i: u64, guid: u64, data: content.Content) {
+    let .Some(n) = w.placed_at(guid) else { return }
+    let me = w.players[i].guid
+    if w.placed[n].by != me || w.used.contains(guid) { return }
+    let at = w.placed[n].thing.place
+    if !w.placed[n].ready { let sid = w.players[i].sid; w.send(sid, wire.Packet.new(SMSG_NOT_HOOKED)); w.break_cast(.One(i), 0, data); w.lift_one(guid); return }
+    // The channel ends, and the bobber stays while its catch is looked at.
+    w.placed[n].spell = 0
+    let area = w.ground.area(at.map, at.x, at.y)
+    let zone = if data.places.areas.lookup(area) is .Some(a) && a.zone != 0 { a.zone } else { w.players[i].c.zone }
+    let base = data.trades.waters.lookup(area) ?? data.trades.waters.lookup(zone) ?? 0
+    let sure = std.num.max(base + 95, 1).to_u32()
+    let skill = w.players[i].skill_now(SKILL_FISHING)
+    let shoal = w.shoal_near(at, data)
+    let odds = if shoal.is_some() || skill >= sure { 100u32 } else { std.num.max(skill * skill * 100 / (sure * sure), 1) }
+    let value = w.players[i].skill(SKILL_FISHING)
+    w.train_skill(i, SKILL_FISHING, fishing_odds(value), data)
+    let good = w.rng.next() % 100 < odds.to_u64()
+    let l = Loot { money: 0, lots: [], kind: 3 }
+    let s = w.seeker(i, data)
+    let q = w.players[i].c.quests.clone()
+    if good && shoal is .Some(x) && data.things.kinds.get_view(x.kind) is .Some(k) {
+        if data.things.drops.get_view(k.data[1]) is .Some(t) { l = Loot.of(t, 3, data, { item => q.wants(item, s, data.quests) }, mut w.rng) }
+        w.fished_out(x, k, data)
+    } else {
+        for z in [area, zone, 1] {
+            if !l.lots.is_empty() || z == 0 { continue }
+            if (if good { data.trades.fish.get_view(z) } else { data.trades.junk.get_view(z) }) is .Some(t) { l = Loot.of(t, 3, data, { item => q.wants(item, s, data.quests) }, mut w.rng) }
+        }
+    }
+    w.used.insert(guid, Used { until_ms: w.now_ms + 300_000, open: true, gone: false, loot: l, by: me })
+    w.break_cast(.One(i), 0, data)
+    w.open_loot(i, guid, data)
+}
+
+/// Tenths of a percent that a catch teaches.
+pub fn fishing_odds(value: u32) -> u32 {
+    if value == 0 { return 0 }
+    let bounds: [(u32, u32); 10] = [(115, 1000), (135, 500), (160, 330), (190, 250), (215, 200), (295, 160), (315, 110), (355, 100), (425, 90), (450, 80)]
+    for b in bounds { if value <= b.0 { return b.1 } }
+    1000
+}
+
+/// A school of fish that a bobber lies in.
+priv fn World.shoal_near(w: World, at: content.Place, data: content.Content) -> Option<content.Thing> {
+    let cx = (content.cell_index(at.x - 21.0), content.cell_index(at.x + 21.0))
+    let cy = (content.cell_index(at.y - 21.0), content.cell_index(at.y + 21.0))
+    for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
+        let .Some(list) = data.things.cells.get_view(content.cell_of(at.map, a, b)) else { continue }
+        for n in list {
+            let t = data.things.all[n.to_u64()]
+            if !near(at.x, at.y, t.place.x, t.place.y, 21.0) || !w.is_out(t) { continue }
+            if data.things.kinds.get_view(t.kind) is .Some(k) && k.kind == SHOAL { return .Some(t) }
+        }
+    } }
+    .None
+}
+/// One fish less in a school, which goes when it is empty.
+priv fn World.fished_out(mut w: World, t: content.Thing, k: content.ThingKind, data: content.Content) {
+    let guid = thing_guid(t)
+    let n = 1 + if w.catches.lookup(guid) is .Some(x) { x } else { 0u32 }
+    let most = between(mut w.rng, std.num.max(k.data[2], 1), std.num.min(std.num.max(k.data[3], 1), 1000))
+    if n < most { w.catches.insert(guid, n); return }
+    let _ = w.catches.remove(guid)
+    w.use_up_thing(t, data)
+}
+
+/// Closes the loot of a thing or a carried item.
+pub fn World.closed(mut w: World, i: u64, guid: u64, l: Loot, data: content.Content) {
+    if w.placed_at(guid).is_some() { w.lift_one(guid); return }
+    if guid >> 32 == ITEM_ID >> 32 {
+        let done = w.players[i].c.finish_spent()
+        // An empty box goes, one of a stack of them.
+        if !done && l.is_empty() && w.players[i].c.find_held(guid) is .Some(n) { w.players[i].c.items[n].count -= 1; w.players[i].c.items[n].inside = .None; w.players[i].c.items[n].open = false; w.players[i].c.items.retain { h => h.count > 0 }; done = true }
+        if done { w.show_things(i, data) }
+        return
+    }
+    if l.is_empty() { w.emptied_thing(i, guid, data) }
+}
+
+/// Messages about crafts. False when it is about something else.
+pub fn World.handle_crafts(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op != CMSG_UNLEARN_SKILL { return false }
+    w.forget_skill(i, r.u32()?, data)
+    true
+}

@@ -1,7 +1,7 @@
 /// Objects that stand in the world, and using them.
 ///
 /// Ported from AzerothCore's `GameObject.cpp`, `QueryHandler.cpp` and `SpellHandler.cpp`
-/// (GPL-2.0-or-later). Not ported: locks and keys, traps, transports, fishing, scripts, and
+/// (GPL-2.0-or-later). Locks and fishing are in `crafts.blood`. Not ported: traps, transports, scripts, and
 /// buttons that set off something else.
 namespace game
 
@@ -21,7 +21,7 @@ priv const NOT_SELECTABLE: u32 = 0x10
 priv const STANDS: u16 = 0x350
 
 /// A thing that isn't as its spawn says: open, or used up for a while.
-pub struct Used { pub until_ms: u64, pub open: bool, pub gone: bool, pub loot: Loot, pub by: u64 }
+pub struct Used { pub until_ms: u64, pub open: bool, pub gone: bool, pub loot: Loot, pub by: u64, pub taught: bool = false }
 
 pub fn thing_guid(t: content.Thing) -> u64 { THING_ID | t.kind.to_u64() << 24 | (t.id & 0xFF_FFFF).to_u64() }
 
@@ -42,11 +42,13 @@ priv fn thing_bytes(t: content.Thing, k: content.ThingKind, open: bool) -> u32 {
 }
 
 /// The create block of a thing.
-priv fn Updates.create_thing(mut u: Updates, t: content.Thing, k: content.ThingKind, open: bool, shine: u32) {
+priv fn Updates.create_thing(mut u: Updates, t: content.Thing, k: content.ThingKind, open: bool, shine: u32, by: u64) {
     let f: Vec<u32> = Vec.filled(G_END, 0)
     let guid = thing_guid(t)
     f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32(); f[O_GUID + 1] = (guid >> 32).to_u32()
     f[O_TYPE] = 0x21; f[O_ENTRY] = t.kind; f[O_SCALE_X] = k.size.to_bits()
+    // Whoever put it there.
+    f[6] = (by & 0xFFFF_FFFF).to_u32(); f[7] = (by >> 32).to_u32()
     f[G_DISPLAYID] = k.display; f[G_FLAGS] = k.flags; f[G_FACTION] = k.faction
     f[G_PARENTROTATION + 3] = (1.0f32).to_bits()
     // Its flags of the moment, and no way along a path.
@@ -81,16 +83,28 @@ pub fn World.look_at_things(w: World, i: u64, data: content.Content, map: u32, x
                     if who.is_none() { who = .Some(w.seeker(i, data)) }
                     if who is .Some(s) { shine_ = shine(k, w.players[i].c.quests, s, data) }
                 }
-                u.create_thing(t, k, open, shine_)
+                u.create_thing(t, k, open, shine_, 0)
             }
         }
     } }
+    for p in w.placed {
+        let t = p.thing
+        let guid = thing_guid(t)
+        if t.place.map != map || !near(x, y, t.place.x, t.place.y, SIGHT) { continue }
+        let _ = now.insert(guid)
+        if !seen.contains(guid) && data.things.kinds.get_view(t.kind) is .Some(k) { u.create_thing(t, k, p.ready, 0, p.by) }
+    }
 }
+
+/// Whether a thing is there now, and not used up.
+pub fn World.is_out(w: World, t: content.Thing) -> bool { if w.used.get_view(thing_guid(t)) is .Some(s) { !s.gone } else { true } }
 
 /// The thing a client names, when it is near the player and may be used.
 pub fn World.thing_near(w: World, i: u64, guid: u64, data: content.Content) -> Option<content.Thing> {
     if guid >> 48 != THING_ID >> 48 || !w.players[i].seen.contains(guid) { return .None }
     let m = w.players[i].move_
+    // One's own line reaches far.
+    if w.placed_at(guid) is .Some(n) { let p = w.placed[n]; return if p.by == w.players[i].guid || near(m.x, m.y, p.thing.place.x, p.thing.place.y, 10.0) { .Some(p.thing) } else { .None } }
     let cx = (content.cell_index(m.x - 20.0), content.cell_index(m.x + 20.0))
     let cy = (content.cell_index(m.y - 20.0), content.cell_index(m.y + 20.0))
     for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
@@ -102,8 +116,8 @@ pub fn World.thing_near(w: World, i: u64, guid: u64, data: content.Content) -> O
 
 priv fn auto_close_ms(v: u32) -> u64 { if v > 0x1_0000 { (v / 0x1_0000).to_u64() * 1000 } else { v.to_u64() } }
 
-/// Opens a chest, or whatever else holds loot, for one player.
-pub fn World.open_chest(mut w: World, i: u64, guid: u64, data: content.Content) {
+/// Opens a chest, or whatever else holds loot, for one player. `kind` is how, as `Loot.kind` has it.
+pub fn World.open_chest(mut w: World, i: u64, guid: u64, kind: u8, data: content.Content) {
     let .Some(t) = w.thing_near(i, guid, data) else { return }
     let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
     if k.kind != CHEST || k.data[1] == 0 || !w.players[i].is_alive() { return }
@@ -113,6 +127,7 @@ pub fn World.open_chest(mut w: World, i: u64, guid: u64, data: content.Content) 
         let s = w.seeker(i, data)
         let l = w.players[i].c.quests.clone()
         let loot = Loot.of_thing(k, data, { item => l.wants(item, s, data.quests) }, mut w.rng)
+        loot.kind = kind
         w.used.insert(guid, Used { until_ms: w.now_ms + 300_000, open: true, gone: false, loot: loot, by: me })
         w.show_thing(t, k, true)
     }
@@ -121,7 +136,10 @@ pub fn World.open_chest(mut w: World, i: u64, guid: u64, data: content.Content) 
 
 /// A chest that was emptied is gone until it fills again.
 pub fn World.emptied_thing(mut w: World, i: u64, guid: u64, data: content.Content) {
-    let .Some(t) = w.thing_near(i, guid, data) else { return }
+    if w.thing_near(i, guid, data) is .Some(t) { w.use_up_thing(t, data) }
+}
+pub fn World.use_up_thing(mut w: World, t: content.Thing, data: content.Content) {
+    let guid = thing_guid(t)
     let back = w.now_ms + std.num.max(t.respawn_s, 10).to_u64() * 1000
     w.used.insert(guid, Used { until_ms: back, open: false, gone: true, loot: Loot { money: 0, lots: [] }, by: 0 })
     for p in mut w.players { if p.seen.contains(guid) { p.look_at_ms = 0 } }
@@ -131,10 +149,17 @@ pub fn World.use_thing(mut w: World, i: u64, guid: u64, data: content.Content) {
     if !w.players[i].is_alive() { return }
     let .Some(t) = w.thing_near(i, guid, data) else { return }
     let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
-    if k.flags & (LOCKED | NOT_SELECTABLE) != 0 { return }
+    if k.flags & (LOCKED | NOT_SELECTABLE) != 0 || k.kind < 2 && k.data[1] != 0 { return }
+    w.do_thing(i, t, k, data)
+}
+
+/// What a thing does once nothing holds it shut.
+pub fn World.do_thing(mut w: World, i: u64, t: content.Thing, k: content.ThingKind, data: content.Content) {
+    let guid = thing_guid(t)
     match k.kind {
         // Those with a lock are opened by a spell.
-        CHEST => if k.data[0] == 0 { w.open_chest(i, guid, data) }
+        CHEST => if k.data[0] == 0 || data.trades.locks.lookup(k.data[0]).is_none() { w.open_chest(i, guid, 1, data) }
+        17 => w.pull_in(i, guid, data)
         QUEST_GIVER => w.greet(i, guid, data)
         GOOBER => {
             if w.used.contains(guid) { return }
@@ -147,7 +172,6 @@ pub fn World.use_thing(mut w: World, i: u64, guid: u64, data: content.Content) {
             if ms > 0 { w.used.insert(guid, Used { until_ms: w.now_ms + ms, open: true, gone: false, loot: Loot { money: 0, lots: [] }, by: 0 }); w.show_thing(t, k, true) }
         }
         DOOR | BUTTON => {
-            if k.data[1] != 0 { return }
             let open = if w.used.get_view(guid) is .Some(s) { s.open } else { false }
             // How long it stays, in thousandths of its data.
             let ms = if k.data[2] == 0 { 3_600_000u64 } else { auto_close_ms(k.data[2]) }
@@ -177,6 +201,7 @@ priv fn World.show_thing(mut w: World, t: content.Thing, k: content.ThingKind, o
 
 /// Closes what was opened, and brings back what was used up, when its time comes.
 pub fn World.tend_things(mut w: World, data: content.Content) {
+    w.tend_placed(data)
     if w.used.is_empty() || w.now_ms < w.tend_ms { return }
     w.tend_ms = w.now_ms + 500
     let over: Vec<u64> = []
@@ -237,15 +262,12 @@ pub fn World.focus_near(w: World, i: u64, focus: u32, data: content.Content) -> 
         for n in list {
             let t = data.things.all[n.to_u64()]
             let .Some(k) = data.things.kinds.get_view(t.kind) else { continue }
-            if k.kind == FOCUS && k.data[0] == focus && near(m.x, m.y, t.place.x, t.place.y, std.num.max(k.data[1], 10).to_f32()) { return true }
+            if w.is_out(t) && k.kind == FOCUS && k.data[0] == focus && near(m.x, m.y, t.place.x, t.place.y, std.num.max(k.data[1], 10).to_f32()) { return true }
         }
     } }
+    for p in w.placed {
+        let t = p.thing
+        if t.place.map == w.players[i].c.map && data.things.kinds.get_view(t.kind) is .Some(k) && k.kind == FOCUS && k.data[0] == focus && near(m.x, m.y, t.place.x, t.place.y, std.num.max(k.data[1], 10).to_f32()) { return true }
+    }
     false
-}
-
-/// What an opening spell does to the thing it was cast on.
-pub fn World.unlock(mut w: World, i: u64, guid: u64, data: content.Content) {
-    let .Some(t) = w.thing_near(i, guid, data) else { return }
-    let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
-    match k.kind { CHEST => w.open_chest(i, guid, data), GOOBER => w.use_thing(i, guid, data), _ => () }
 }

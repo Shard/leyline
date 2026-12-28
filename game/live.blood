@@ -409,7 +409,7 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
     w.around(guid, p, false)
     let level = w.creatures[k].level
     w.players[i].practise(data, false, level, mut w.rng)
-    if blow.damage > 0 { w.shaken(.One(i), blow.damage, 0, true, data); w.hurt_player(i, blow.damage) }
+    if blow.damage > 0 { w.shaken(.One(i), blow.damage, 0, true, data); w.hurt_player(i, blow.damage); w.scuff(i, data) }
     if blow.outcome is .Miss | .Dodge | .Parry { return }
     w.thorns(.One(i), .Beast(k), data)
     w.answer(.One(i), .Beast(k), 0x8 | if blow.damage > 0 { 0x10_0000 } else { 0 }, blow.outcome == .Crit, .None, data)
@@ -503,6 +503,7 @@ pub fn World.strike(mut w: World, i: u64, data: content.Content) {
     }
     if blow.damage > 0 { w.shaken(.Beast(k), blow.damage, 0, true, data) }
     w.hurt_creature(k, i, blow.damage, data)
+    w.works_strike(i, guid, data)
     if blow.outcome is .Miss | .Dodge | .Parry { return }
     w.thorns(.Beast(k), .One(i), data)
     if w.lives(.Beast(k)) { w.answer(.One(i), .Beast(k), 0x40_0004, blow.outcome == .Crit, .None, data) }
@@ -545,6 +546,7 @@ pub fn World.hurt_creature_as(mut w: World, k: u64, i: u64, damage: u32, threat:
     w.rouse(k, i, threat, data)
     w.creatures[k].hurt_ms = w.now_ms
     if damage == 0 { return }
+    w.scuff(i, data)
     if w.creatures[k].owner == 0 { w.creatures[k].owner = w.players[i].guid; w.creatures[k].sharers = [w.players[n].guid for n in w.party(i)]; w.show_marks(k, data) }
     let left = w.creatures[k].health - std.num.min(damage, w.creatures[k].health)
     w.creatures[k].health = left
@@ -580,7 +582,7 @@ pub fn World.fell(mut w: World, k: u64, data: content.Content) {
         w.fill_corpse(k, who, kind, data)
     }
     w.show_marks(k, data)
-    if w.creatures[k].loot.is_empty() { w.emptied(k) }
+    if w.creatures[k].loot.is_empty() { w.emptied(k); w.bare(k, data) }
 }
 
 /// Rolls what a corpse holds for those who share it. Each gets their own of what quests want.
@@ -761,6 +763,7 @@ pub fn World.teleport(mut w: World, i: u64, to: content.Place) {
 pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
     let sid = w.players[i].sid
     let ok = false
+    if w.players[i].c.find_held(guid) is .Some(n) && w.players[i].c.items[n].inside is .Some(l) { w.send(sid, l.packet(guid, w.players[i].guid, data)); w.players[i].looting = guid; return }
     if w.used.get_view(guid) is .Some(u) && u.open && u.by == w.players[i].guid && w.thing_near(i, guid, data).is_some() {
         w.send(sid, u.loot.packet(guid, w.players[i].guid, data))
         w.players[i].looting = guid
@@ -779,11 +782,14 @@ pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
 priv fn World.loot_of(w: World, guid: u64) -> Option<Loot> {
     if w.by_guid.lookup(guid) is .Some(k) { return .Some(w.creatures[k].loot.clone()) }
     if w.used.get_view(guid) is .Some(u) { return .Some(u.loot.clone()) }
+    // Something carried that was opened.
+    for p in w.players { if p.looting == guid && p.c.find_held(guid) is .Some(n) { return p.c.items[n].inside.clone() } }
     .None
 }
 
 priv fn World.put_loot(mut w: World, guid: u64, l: Loot) {
     if w.by_guid.lookup(guid) is .Some(k) { w.creatures[k].loot = l.clone() } else if w.used.index_of_opt(guid) is .Some(n) { w.used.with_value_mut(n) { u => u.loot = l.clone() } }
+    else { for p in mut w.players { if p.looting == guid && p.c.find_held(guid) is .Some(n) { p.c.items[n].inside = .Some(l.clone()) } } }
 }
 
 pub fn World.give_money(mut w: World, i: u64, n: u32) {
@@ -819,7 +825,7 @@ pub fn World.take_item(mut w: World, i: u64, slot: u8, data: content.Content) {
     if n >= l.lots.len() || !l.lots[n].is_for(w.players[i].guid) { return }
     if w.by_guid.lookup(from) is .Some(k) { let c = w.creatures[k]; if c.turn != 0 && c.turn != w.players[i].guid && l.lots[n].whose == 0 { return } }
     let lot = l.lots[n]
-    if !w.give_item(i, lot.item, lot.count, .Looted, data) { return }
+    if !w.give_lot(i, lot, .Looted, data) { return }
     l.lots[n].taken = true
     w.put_loot(from, l)
     let p = wire.Packet.new(SMSG_LOOT_REMOVED)
@@ -829,8 +835,10 @@ pub fn World.take_item(mut w: World, i: u64, slot: u8, data: content.Content) {
 }
 
 pub fn World.close_loot(mut w: World, i: u64, data: content.Content) {
-    let guid = std.mem.replace(mut w.players[i].looting, 0)
+    let guid = w.players[i].looting
     if guid == 0 { return }
+    let left = w.loot_of(guid)
+    w.players[i].looting = 0
     let sid = w.players[i].sid
     let p = wire.Packet.new(SMSG_LOOT_RELEASE_RESPONSE)
     p.u64(guid); p.u8(1)
@@ -839,10 +847,10 @@ pub fn World.close_loot(mut w: World, i: u64, data: content.Content) {
     if w.by_guid.lookup(guid) is .Some(k) {
         // What the one whose turn it was left is anyone's.
         if w.creatures[k].turn == w.players[i].guid { w.creatures[k].turn = 0 }
-        if w.creatures[k].loot.is_empty() { w.emptied(k) }
+        if w.creatures[k].loot.is_empty() { w.emptied(k); w.bare(k, data) }
         w.show_marks(k, data)
     }
-    else if w.loot_of(guid) is .Some(l) { if l.is_empty() { w.emptied_thing(i, guid, data) } }
+    else if left is .Some(l) { w.closed(i, guid, l, data) }
 }
 
 // ---- Every step, for one player
@@ -852,10 +860,11 @@ pub fn World.live_player(mut w: World, i: u64, data: content.Content) {
         w.players[i].regen_ms = w.now_ms + REGEN_MS
         let now = w.now_ms
         w.players[i].rest(data, now)
+        w.tend_works(i, REGEN_MS.to_u32(), data)
         w.fail_quests(i, false, data)
     }
     if w.now_ms >= w.players[i].around_ms { w.players[i].around_ms = w.now_ms + 1000; w.look_around(i, 1000, data) }
-    if w.players[i].fell { w.players[i].fell = false; w.fail_quests(i, true, data); w.players[i].magic.cast = .None; w.players[i].magic.next = .None; w.stop_shooting(i); w.die_auras(.One(i), data) }
+    if w.players[i].fell { w.players[i].fell = false; w.worn_by_death(i, data); w.fail_quests(i, true, data); w.players[i].magic.cast = .None; w.players[i].magic.next = .None; w.stop_shooting(i); w.die_auras(.One(i), data) }
     w.strike(i, data)
     if w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 {
         let me = w.players[i].guid
