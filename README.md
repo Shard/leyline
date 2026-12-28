@@ -24,6 +24,12 @@ tools/play agent claude 17990  # an account without a window, for an agent to pl
 
 The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, and `LEYLINE_SEASONS=0` turns holidays off. The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
+## Agents
+
+A program can play too, over the protocol of WrathBench's module (HTTP for what it does, a WebSocket for what it sees), so wrath-mcp's SDK and MCP server work on Leyline as they are. `LEYLINE_MODULE_PORT` opens the door and `LEYLINE_MODULE_SECRET`, 32 characters or more, is what they must show. An agent is a player like any other: it sends the game what a client would, and hears what a client would.
+
+With `LEYLINE_CLOCK=held` the world stands still until `POST /advance` moves it, so a program that thinks for a minute misses nothing, and one that thinks fast plays hundreds of times faster than life. `LEYLINE_EPOCH` sets the date such a world begins at. `tools/door-try.ts` tries all of it.
+
 ## Mods
 
 Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has two to copy, and `script/README.md` explains the language's limits. `mods/mods.blood` lists what mods hear, may ask and may do.
@@ -37,6 +43,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 | `game/` | The rules. A world takes messages and time and gives packets: no files, sockets or clock, so the same input always gives the same world. |
 | `content/` | AzerothCore's tables and the client's, in memory. `tools/content` exports them to `out/`. |
 | `server/` | The one thread that owns the sockets, the files and the clock. |
+| `door/` | The door for agents: requests, events, and the walking that a client does itself. |
 | `store/` | What is kept, in a SQLite file: a save writes what changed, all of it or none. `tools/crash` kills it in the middle and checks. |
 | `ground/`, `terrain/`, `nav/`, `sight/`, `loader/` | Heights, routes over AzerothCore's navmesh through Detour, line of sight and floors; and the loading of all that. |
 | `wire/`, `auth/` | Packets, ciphers and the login server. |
