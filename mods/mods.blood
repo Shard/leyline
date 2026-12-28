@@ -6,7 +6,7 @@
 namespace mods
 
 /// What mods can do. The first argument is a player unless said otherwise.
-priv const DOES: [str; 11] = ["world.say", "world.announce", "world.teleport", "world.give_item", "world.take_item", "world.give_money", "world.give_xp", "world.heal", "world.hurt"
+priv const DOES: [str; 12] = ["world.say", "world.send", "world.announce", "world.teleport", "world.give_item", "world.take_item", "world.give_money", "world.give_xp", "world.heal", "world.hurt"
     "world.set_rate", "log"]
 /// What mods can ask.
 priv const ASKS: [str; 10] = ["world.players", "world.name", "world.level", "world.health", "world.money", "world.position", "world.items", "world.find", "os.time", "math.random"]
@@ -20,9 +20,18 @@ pub struct Host {
     priv second: u64
     /// Some mod came, went or changed: the world's settings go back to normal and mods start again.
     priv changed: bool
+    /// The part of each mod that runs in clients, and the players whose client takes it.
+    priv sent: Map<str, str>
+    priv clients: Set<u64>
+    /// Code that clients have yet to be sent.
+    priv fresh: Vec<str>
 }
 
-pub fn Host.new() -> Host needs { script.Lua } { Host { mods: script.Mods.new(DOES, ASKS, script.Limits {}), said: [], second: 0, changed: false } }
+/// What the addon in `client/AddOns/Leyline` listens for, and how much fits in one of its messages.
+priv const PREFIX: str = "LEY"
+priv const PIECE: u64 = 200
+
+pub fn Host.new() -> Host needs { script.Lua } { Host { mods: script.Mods.new(DOES, ASKS, script.Limits {}), said: [], second: 0, changed: false, sent: Map.new(), clients: Set.new(), fresh: [] } }
 
 /// Runs new code for a mod, over the old if there is any. Says how it went.
 pub fn Host.put(mut h: Host, name: str, files: [(str, str)], state: str) -> str needs { script.Lua } {
@@ -60,12 +69,15 @@ pub fn Host.hear(mut h: Host, mut w: game.World, data: content.Content) needs { 
     if h.changed { h.changed = false; w.xp_rate = 1.0; w.quest_rate = 1.0; h.tell(mut w, data, "start", []) }
     if h.mods.names().is_empty() { w.listened = false; w.news.clear(); return }
     w.listened = true
+    if !h.fresh.is_empty() { h.update_clients(mut w, .None) }
     let now = w.now_ms / 1000
     if now != h.second { h.second = now; h.tell(mut w, data, "second", [.Num(now.to_f64())]) }
     for _i in 0..ECHOES {
         let news = std.mem.take(mut w.news)
         if news.is_empty() { return }
         for n in news {
+            if n.name == "addon" { h.hear_client(mut w, data, n.facts); continue }
+            if n.name == "logout" && n.facts[0] is .Num(id) { let _ = h.clients.remove(id.to_u64()) }
             let args: Vec<script.Value> = []
             for f in n.facts { args.push(match f { .Num(x) => script.Value.Num(x), .Text(s) => script.Value.Str(s.clone()) }) }
             h.tell(mut w, data, n.name, args)
@@ -74,10 +86,71 @@ pub fn Host.hear(mut h: Host, mut w: game.World, data: content.Content) needs { 
     w.news.clear()
 }
 
+/// The code of a mod's `client.lua`, or nothing when it has none any more.
+pub fn Host.put_client(mut h: Host, name: str, code: str) {
+    if h.sent.get_view_str(name) is .Some(was) { if was == code { return } } else if code.is_empty() { return }
+    h.sent.insert(name.clone(), code.clone())
+    h.fresh.push(name.clone())
+}
+
+/// Sends a mod's code to one player's client, in pieces that end between letters.
+priv fn send_code(mut w: game.World, i: u64, name: str, code: str) {
+    let pieces: Vec<str> = []
+    let from: u64 = 0
+    while from < code.len() {
+        let to = std.num.min(from + PIECE, code.len())
+        while to < code.len() && !code.is_char_boundary(to) { to -= 1 }
+        pieces.push(code[from..to].clone())
+        from = to
+    }
+    if pieces.is_empty() { pieces.push("") }
+    for n in 0..pieces.len() { w.tell_addon(i, PREFIX, "c$name\u{1}${n + 1}/${pieces.len()}\u{1}${pieces[n]}") }
+}
+
+/// Keeps clients up to date with the mods' own code. `new` is a client that just said it is there.
+priv fn Host.update_clients(mut h: Host, mut w: game.World, new: Option<u64>) {
+    let fresh = std.mem.take(mut h.fresh)
+    for i in 0..w.players.len() {
+        let guid = w.players[i].guid
+        if !h.clients.contains(guid) { continue }
+        let all = new == Option.Some(guid)
+        for n in h.sent.keys_view() {
+            let code = h.sent.get_cloned(n) ?? ""
+            if fresh.contains(n) || all && !code.is_empty() { send_code(mut w, i, n, code) }
+        }
+    }
+}
+
+/// What a client's addon says: that it is there, or something for one mod.
+priv fn Host.hear_client(mut h: Host, mut w: game.World, data: content.Content, facts: Vec<game.Fact>) needs { script.Lua } {
+    if facts.len() < 3 { return }
+    let .Num(id) = facts[0] else { return }
+    let .Text(prefix) = facts[1] else { return }
+    let .Text(text) = facts[2] else { return }
+    if prefix != PREFIX { return }
+    if text.starts_with("hello") { let guid = id.to_u64(); let _ = h.clients.insert(guid); h.update_clients(mut w, .Some(guid)); return }
+    if !text.starts_with("m") { return }
+    let cut = try std.text.split_once(text[1..text.len()], "\u{1}")
+    let .Ok(p) = cut else { return }
+    h.tell_one(mut w, data, p.before, "client", [.Num(id), .Str(p.after.clone())])
+}
+
 priv fn Host.tell(mut h: Host, mut w: game.World, data: content.Content, event: str, args: [script.Value]) needs { script.Lua } {
     // Dice are thrown beforehand, since a question can only read the world.
     let dice = w.rng.next()
     let r = h.mods.fire(event, args, { what, about => answer(w, mut dice, what, about) })
+    h.settle(mut w, data, r)
+}
+
+/// As `tell`, for one mod alone.
+priv fn Host.tell_one(mut h: Host, mut w: game.World, data: content.Content, name: str, event: str, args: [script.Value]) needs { script.Lua } {
+    let dice = w.rng.next()
+    let r = h.mods.fire_one(name, event, args, { what, about => answer(w, mut dice, what, about) })
+    h.settle(mut w, data, r)
+}
+
+/// Carries out what handlers asked for.
+priv fn Host.settle(mut h: Host, mut w: game.World, data: content.Content, r: script.Fired) {
     for f in r.failures { h.said.push("mod ${f.mod_name}: ${f.message}") }
     for c in r.commands { if !act(mut h, mut w, data, c) { h.said.push("mod ${c.mod_name}: ${c.name} was given something it can't use") } }
 }
@@ -140,6 +213,8 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
     let .Some(i) = who(w, c.args) else { return true }
     let sid = w.players[i].sid
     match c.name {
+        // To this mod's own code in the player's client.
+        "world.send" => { let s = text(c.args, 1); if h.clients.contains(w.players[i].guid) { w.tell_addon(i, PREFIX, "s${c.mod_name}\u{1}$s") }; return true }
         "world.say" => { w.tell(sid, text(c.args, 1)); return true }
         "world.heal" => { w.players[i].heal(whole(c.args, 1) ?? 0xFFFF); return true }
         "world.teleport" => {

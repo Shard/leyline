@@ -28,6 +28,8 @@ The first `server` takes a minute or two to prepare the world tables. Characters
 
 Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has two to copy, and `script/README.md` explains the language's limits. `mods/mods.blood` lists what mods hear, may ask and may do.
 
+A mod may also reach into the game client. Put a `client.lua` beside its other files, and install the addon in `client/AddOns/Leyline` (`tools/play` does that for you). The server sends that file to everyone who has the addon, and again whenever it changes, so an edit shows in every client within seconds. The two halves talk with `world.send(player, text)` and `server.send(text)`. `examples/mods/kill-race` shows a window with everyone's kills. The addon runs whatever Lua the server sends, with the powers of any other addon: install it for servers you trust.
+
 ## The parts
 
 | | |

@@ -42,6 +42,7 @@ typedef struct {
   int guarded, loading;    // running mod code; running a mod's top level
   Mod* mod;                // whose code runs
   int at_mod, at_handler, handler_count;  // progress of the current event
+  int only;                // the one mod it is for, or -1
   Buf event, args, out, ask, reply, at, trace;
 } Runtime;
 
@@ -564,6 +565,7 @@ static uint32_t resume_event(Runtime* rt) {
   lua_State* L = rt->L;
   for (; rt->at_mod < rt->mod_count; rt->at_mod++, rt->at_handler = 0) {
     Mod* m = &rt->mods[rt->at_mod];
+    if (rt->only != -1 && rt->only != rt->at_mod) continue;
     for (;;) {
       lua_rawgeti(L, LUA_REGISTRYINDEX, m->handlers);
       lua_pushlstring(L, (const char*)rt->event.p, rt->event.n); lua_rawget(L, -2);
@@ -803,6 +805,15 @@ uint32_t ley_script_save(uint64_t h, const uint8_t* name, size_t n) {
 
 uint32_t ley_script_fire(uint64_t h, const uint8_t* event, size_t n, const uint8_t* args, size_t an) {
   Runtime* rt = (Runtime*)(uintptr_t)h;
+  // An event for one mod alone carries that mod's name after a byte 1.
+  const uint8_t* cut = n ? memchr(event, 1, n) : 0;
+  rt->only = -1;
+  if (cut) {
+    size_t len = n - (size_t)(cut + 1 - event);
+    rt->only = -2;
+    for (int i = 0; i < rt->mod_count; i++) if (strlen(rt->mods[i].name) == len && !memcmp(rt->mods[i].name, cut + 1, len)) rt->only = i;
+    n = (size_t)(cut - event);
+  }
   set(&rt->event, event, n); set(&rt->args, args, an);
   rt->out.n = 0; rt->at_mod = rt->at_handler = 0;
   return resume_event(rt);
