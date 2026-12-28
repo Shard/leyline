@@ -2,7 +2,7 @@
 
 A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory. It aims to stand in for AzerothCore one proven piece at a time: for evals and training, for WrathPlus and mods, and later for servers that link together.
 
-You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds, choose talents, fight beside a pet or a totem, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
+You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds with a charter and share a bank, choose talents, fight beside a pet or a totem, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
 
 ## Playing
 
@@ -22,7 +22,7 @@ tools/play                     # in another terminal: opens the game
 tools/play agent claude 17990  # an account without a window, for an agent to play through that port
 ```
 
-The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, and `LEYLINE_SEASONS=0` turns holidays off. The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
+The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
 ## Agents
 
@@ -54,7 +54,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 
 ## What it can't do yet
 
-Class spells and talents are whole to about level 20 and patchy above. Glyphs, a second set of talents, the stable, vehicles, the dungeon finder, guild banks and charters, the calendar, Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp are missing. Dungeons from Deadmines to Outland run their bosses' scripts; Northrend's and the raids follow only what AzerothCore's tables say. Ground that was loaded stays loaded, about 3 GB for the whole world. Each ported file says at its top what was left out.
+Class spells and talents are whole to about level 20 and patchy above. Glyphs, a second set of talents, the stable, vehicles, the dungeon finder, the calendar, Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp are missing. Dungeons from Deadmines to Outland run their bosses' scripts; Northrend's and the raids follow only what AzerothCore's tables say. Ground that was loaded stays loaded, about 3 GB for the whole world. Each ported file says at its top what was left out.
 
 `spike/` is a trial, not an integration: WrathBench runs on a clock that stands still while the model thinks.
 
