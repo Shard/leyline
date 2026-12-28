@@ -1,0 +1,194 @@
+/// Things that act, what a dungeon remembers, and roles, on made-up rows.
+namespace game
+
+priv fn thing_kind(entry: u32, kind: u32, set: [(u64, u32)], smart: bool) -> content.ThingKind {
+    let d = [0u32; 24]
+    for x in set { d[x.0] = x.1 }
+    content.ThingKind { entry: entry, kind: kind, display: 1, name: "thing $entry", icon: "", caption: "", note: "", size: 1.0, data: d, faction: 0, flags: 0, money: (0, 0), smart: smart }
+}
+priv fn put_thing(mut c: content.Content, id: u32, kind: u32, map: u32, x: f32) {
+    let p = content.Place { map: map, x: x, y: 2.0, z: 0.0, o: 0.0 }
+    let n = c.things.all.len().to_u32()
+    let nth = if c.things.on.get_view(map) is .Some(v) { v.len().to_u16() } else { 0 }
+    c.things.on.push_entry(map, n)
+    c.things.cells.push_entry(content.cell(map, p.x, p.y), n)
+    if c.things.kinds.get_view(kind) is .Some(k) && k.waits_for_someone() { c.things.traps.push_entry(content.cell(map, p.x, p.y), n) }
+    c.things.all.push(content.Thing { id: id, kind: kind, place: p, turn: 0, respawn_s: 60, progress: 100, state: 1, nth: nth })
+}
+/// A dungeon with a lever, two doors, a cannon that is fired by a spell, and three creatures.
+priv fn vault(rows: Vec<Row>, when: str) -> content.Content fails { content.BadContent, std.sys.IoError } {
+    let c = cellar()
+    for k in [thing_kind(20, 1, [], true), thing_kind(21, 0, [], false), thing_kind(22, 0, [(2, 3000)], false), thing_kind(23, 10, [(3, 1000), (2, 77)], true), thing_kind(24, 6, [(2, 8), (3, 406), (5, 2)], false)] { c.things.kinds.insert(k.entry, k.clone()) }
+    put_thing(mut c, 100, 20, 36, 1.0)
+    put_thing(mut c, 101, 21, 36, 30.0)
+    put_thing(mut c, 102, 22, 36, 31.0)
+    put_thing(mut c, 103, 23, 36, 3.0)
+    c.plots.halls.insert(36, "instance_deadmines")
+    c.plots.house(c.spawns, c.things, c.halls)
+    scripted_on(move c, rows, when, "8\t2\t0\tswap\t12\t0\t100\t0\t0\t0\t0\t0\n8\t3\t0\tagain\t12\t0\t100\t0\t0\t0\t0\t0\n")?
+}
+priv fn inside(c: content.Content) -> World needs { nav.Ways } { let w = entered(c, 5); run(mut w, c, 500); walks_in(mut w, c, 1, 1); run(mut w, c, 1000); w }
+priv fn at_thing(w: World, kind: u32) -> u64 { for g in w.players[0].seen.items_view() { if g >> 48 == THING_ID >> 48 && (g >> 24 & 0xFF_FFFF).to_u32() == kind { return g } }; 0 }
+
+test "a lever's script opens a door for good, in its copy and no other" {
+    provide { nav.Ways.None } {
+        let c = vault([Row { who: 20, sort: 1, id: 0, event: 70, e: [2, 0, 0, 0, 0, 0], action: 9, target: 14, t: [101, 21, 0, 0] }], "")?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let lever = at_thing(w, 20)
+        let door = at_thing(w, 21)
+        assert lever != 0 && door != 0 && w.spirits.len() == 2 && w.creatures.len() == 3
+        let .Some(d) = w.thing_of(door, c) else { assert false; return }
+        assert d.place.map == map && w.thing_state(d) == 1
+        w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), named_id(lever))
+        assert w.thing_state(d) == 0
+        // Again does nothing, and it doesn't fall shut.
+        w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), named_id(lever))
+        run(mut w, c, 60_000)
+        assert w.thing_state(d) == 0 && w.used.contains(door)
+        // Nobody can fight a lever.
+        w.receive(c, 1, CMSG_ATTACKSWING.to_u32(), named_id(lever))
+        run(mut w, c, 1000)
+        assert w.players[0].attacking == 0
+        // All of it goes with the copy.
+        walks_in(mut w, c, 1, 2)
+        run(mut w, c, 1000)
+        w.receive(c, 1, 0x31D, [])
+        assert w.copies.is_empty() && w.spirits.is_empty() && w.used.is_empty() && w.by_guid.is_empty()
+    }
+}
+priv fn named_id(g: u64) -> Vec<u8> { body([(g & 0xFFFF_FFFF).to_u32(), (g >> 32).to_u32()]) }
+
+test "a door with a time of its own shuts again, and one its script breaks stays broken" {
+    provide { nav.Ways.None } {
+        let c = vault([
+            Row { who: 20, sort: 1, id: 0, link: 1, event: 70, e: [2, 0, 0, 0, 0, 0], action: 9, target: 20, t: [22, 50, 0, 0] }
+            Row { who: 20, sort: 1, id: 1, event: 61, action: 118, a: [2, 0, 0, 0, 0, 0], target: 15, t: [21, 50, 0, 0] }
+        ], "")?
+        let w = inside(c)
+        w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), named_id(at_thing(w, 20)))
+        let .Some(a) = w.thing_of(at_thing(w, 22), c) else { assert false; return }
+        let .Some(b) = w.thing_of(at_thing(w, 21), c) else { assert false; return }
+        assert w.thing_state(a) == 0 && w.thing_state(b) == 2
+        run(mut w, c, 4000)
+        assert w.thing_state(a) == 1 && w.thing_state(b) == 2
+    }
+}
+
+test "using a thing sets off its event, whose steps come in their time" {
+    provide { nav.Ways.None } {
+        let c = vault([Row { who: 23, sort: 1, id: 0, event: 71, e: [77, 0, 0, 0, 0, 0], action: 34, a: [4, 9, 0, 0, 0, 0] }], "")?
+        c.plots.put_steps(content.Rows.new("id\tdelay\tcommand\tdatalong\tdatalong2\tdataint\tx\ty\tz\to\n77\t2\t10\t8\t5000\t0\t9\t9\t0\t0\n"))?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let many = w.by_guid.len()
+        w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), named_id(at_thing(w, 23)))
+        assert w.fact(map, 4) == 9 && w.by_guid.len() == many
+        run(mut w, c, 2600)
+        assert w.by_guid.len() == many + 1 && w.mates(map, 8, c).len() == 2
+    }
+}
+
+test "a trap goes off at whoever comes near, and again after its rest" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        put_thing(mut c, 104, 24, 36, 2.0)
+        let w = inside(c)
+        let hurt = times_sent(w, SMSG_SPELL_GO)
+        assert hurt >= 1
+        run(mut w, c, 5000)
+        assert times_sent(w, SMSG_SPELL_GO) >= hurt + 2
+    }
+}
+
+test "scripts ask what the dungeon remembers, and what is over stays over" {
+    provide { nav.Ways.None } {
+        let c = vault([
+            Row { who: 8, id: 0, event: 6, action: 34, a: [1, 3, 1, 0, 0, 0] }
+            Row { who: 20, sort: 1, id: 0, event: 70, e: [2, 0, 0, 0, 0, 0], action: 9, target: 14, t: [101, 21, 0, 0] }
+        ], "22\t1\t20\t1\t0\t13\t1\t1\t3\t2\t0\n")?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let .Some(d) = w.thing_of(at_thing(w, 21), c) else { assert false; return }
+        w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), named_id(at_thing(w, 20)))
+        assert w.thing_state(d) == 1
+        let .Some(k) = w.mate(map, 8, c) else { assert false; return }
+        w.end_life(k, c)
+        assert w.encounter(map, 1) == 3
+        w.set_encounter(map, 1, 0, c)
+        assert w.encounter(map, 1) == 3
+        let t = d
+        t = w.thing_of(at_thing(w, 20), c) ?? d
+        if c.things.kinds.get_view(20) is .Some(o) { let _ = w.rest_thing(t, o, c) }
+        w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), named_id(thing_guid(t)))
+        assert w.thing_state(d) == 0
+    }
+}
+
+test "a dungeon's boss that died doesn't come back in its copy, others do" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.plots.bosses.insert(8, 1)
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let .Some(k) = w.mate(map, 8, c) else { assert false; return }
+        w.end_life(k, c)
+        run(mut w, c, 200_000)
+        assert !w.lives(.Beast(k))
+        let c = vault([], "")?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let .Some(k) = w.mate(map, 8, c) else { assert false; return }
+        w.end_life(k, c)
+        run(mut w, c, 200_000)
+        assert w.lives(.Beast(k))
+    }
+}
+
+test "a role hears of its fight, its health and its times: Mr. Smite changes weapons twice" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.plots.parts.insert(8, "boss_mr_smite")
+        c.equipment.insert(8 << 8 | 1, [11, 0, 0])
+        c.equipment.insert(8 << 8 | 2, [12, 12, 0])
+        c.equipment.insert(8 << 8 | 3, [13, 0, 0])
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let .Some(k) = w.mate(map, 8, c) else { assert false; return }
+        w.creatures[k].max_health = 300; w.creatures[k].health = 300
+        w.players[0].set(U_HEALTH, 100_000)
+        w.put(k, engine.Vec3 { x: 5.0, y: 0.0, z: 0.0 }, 0.0)
+        w.provoke(k, .One(0), 1.0, c)
+        w.creatures[k].mind.swings = false
+        run(mut w, c, 1000)
+        assert w.creatures[k].weapons[0] == 11 && spoke(w, "swap") == 0
+        w.creatures[k].health = 150
+        run(mut w, c, 100)
+        assert spoke(w, "swap") == 1 && w.creatures[k].mind.react == PASSIVE
+        // No way there without a navmesh: it is where it goes.
+        w.creatures[k].mind.order = .None
+        w.hear(k, MOVED, 0, 8, 2, 0, c)
+        run(mut w, c, 1700)
+        assert w.creatures[k].weapons[1] == 12 && w.creatures[k].mind.react == PASSIVE
+        run(mut w, c, 2000)
+        assert w.creatures[k].mind.react == AGGRESSIVE
+        w.creatures[k].health = 60
+        run(mut w, c, 100)
+        assert spoke(w, "again") == 1
+    }
+}
+
+test "a company fights together and gives up together" {
+    provide { nav.Ways.None } {
+        let c = plain(5.0)
+        c.put_spawn(60, 7, content.Place { map: 0, x: 40.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+        c.put_spawn(61, 7, content.Place { map: 0, x: 70.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+        c.plots.put_ranks(content.Rows.new("leaderGUID\tmemberGUID\tdist\tangle\tgroupAI\n60\t60\t0\t0\t3\n60\t61\t0\t0\t3\n"))?
+        let w = entered(c, 5)
+        run(mut w, c, 500)
+        let .Some(a) = w.creatures.find_index({ x => x.home.x == 40.0 }) else { assert false; return }
+        let .Some(b) = w.creatures.find_index({ x => x.home.x == 70.0 }) else { assert false; return }
+        w.provoke(b, .One(0), 0.0, c)
+        assert w.creatures[a].mode == .Fight && w.creatures[b].mode == .Fight
+    }
+}

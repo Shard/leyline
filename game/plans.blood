@@ -1,0 +1,296 @@
+/// What a copy of a dungeon remembers: how far each encounter got, numbers and names its scripts
+/// share, the doors that go by encounters, and who stays dead.
+///
+/// Ported from AzerothCore's `InstanceScript.cpp`, `CreatureGroups.cpp` and `Map.cpp` (GPL-2.0-or-later).
+/// Not ported: keeping any of it when the server stops, as copies themselves aren't kept.
+///
+/// A dungeon's own rules are a `Plan`, by the name of AzerothCore's script for it. They are in
+/// files by dungeon, which `halls.blood` lists; a dungeon without one still keeps states and numbers for the scripts of the table.
+namespace game
+
+pub const NOT_BEGUN: u32 = 0
+pub const UNDER_WAY: u32 = 1
+pub const FAILED: u32 = 2
+pub const OVER: u32 = 3
+pub const SPECIAL: u32 = 4
+
+/// When a door is open: unless its fight is on, once it is won, or only while it is on.
+@derive(Copy, Eq)
+pub enum Way { Room, Passage, Hole }
+/// All doors of a kind go by an encounter; those that go by several must please all.
+@derive(Copy)
+pub struct Gate { pub kind: u32, pub boss: u32, pub way: Way }
+
+/// Something that happens to a dungeon. Creatures are by index, players and things by id.
+@derive(Copy)
+pub enum Word {
+    Opened
+    /// A script set a number.
+    Set(u32, u32)
+    /// An encounter got to a state.
+    State(u32, u32)
+    Died(u64)
+    /// A creature was called here.
+    Born(u64)
+    /// A player, by index.
+    Entered(u64)
+    /// An event was set off, by whom.
+    Event(u32, u64)
+    Time(u32)
+}
+
+pub struct Plan {
+    /// As in `instance_template`.
+    pub name: str
+    pub bosses: u32 = 0
+    pub gates: Vec<Gate> = []
+    /// Kinds of creatures that fight along in an encounter, and come back with it.
+    pub guards: Vec<(u32, u32)> = []
+    /// Kinds whose death ends an encounter.
+    pub ends: Vec<(u32, u32)> = []
+    /// Numbers that scripts know creatures and things by, and their kinds.
+    pub names: Vec<(u32, u32)> = []
+    pub act: fn(mut World, u32, Word, content.Content) -> ()
+}
+/// A plan with so many encounters, to be filled in.
+pub fn plan_of(name: str, bosses: u32, act: fn(mut World, u32, Word, content.Content) -> ()) -> Plan { Plan { name: name.clone(), bosses: bosses, act: act } }
+pub fn no_plan() -> Plan { plan_of("", 0, no_act) }
+pub fn no_act(mut _w: World, _map: u32, _x: Word, _data: content.Content) {}
+
+/// What a copy remembers.
+pub struct Memory {
+    /// Its plan's place in `halls.blood`, and one more; zero for none.
+    pub plan: u32 = 0
+    pub gates: Vec<Gate> = []
+    pub guards: Vec<(u32, u32)> = []
+    pub ends: Vec<(u32, u32)> = []
+    pub names: Vec<(u32, u32)> = []
+    pub states: Vec<u32> = []
+    pub facts: Vec<(u32, u32)> = []
+    pub clocks: Vec<(u64, u32)> = []
+    /// Creatures that were called here.
+    pub made: Vec<u64> = []
+    pub open: bool = false
+}
+
+pub fn World.copy_at(w: World, map: u32) -> Option<u64> { if map <= 0xFFFF { .None } else { w.copies.find_index { c => c.map == map } } }
+pub fn World.copy_plan(w: World, map: u32) -> Option<u64> { if w.copy_at(map) is .Some(n) && w.copies[n].memory.plan != 0 { .Some(n) } else { .None } }
+pub fn World.tell_plan(mut w: World, n: u64, x: Word, data: content.Content) {
+    let p = w.copies[n].memory.plan
+    if p == 0 { return }
+    let act = plan_in(p - 1).act
+    let map = w.copies[n].map
+    act(mut w, map, x, data)
+}
+
+/// The first player is in: all of a dungeon's creatures and things are there from now on, though
+/// they stand still until someone is near.
+pub fn World.open_copy(mut w: World, i: u64, data: content.Content) {
+    let map = w.players[i].c.map
+    let .Some(n) = w.copy_at(map) else { return }
+    if !w.copies[n].memory.open {
+        w.copies[n].memory.open = true
+        if data.plots.halls.get_view(ground.land(map)) is .Some(name) {
+            if w.book.plans.lookup_str(name) is .Some(p) {
+                let x = plan_in(p - 1)
+                w.copies[n].memory = Memory { plan: p, gates: x.gates.clone(), guards: x.guards.clone(), ends: x.ends.clone(), names: x.names.clone(), states: Vec.filled(x.bosses.to_u64(), NOT_BEGUN), open: true }
+            }
+        }
+        w.open_pools(map, data)
+        if data.plots.rooms.get_view(ground.land(map)) is .Some(cells) { for c in cells { w.wake(data, c | (map >> 16).to_u64() << 48) } }
+        w.set_gates(map, .None, data)
+        if w.copy_at(map) is .Some(m) { w.tell_plan(m, .Opened, data) }
+    }
+    if w.copy_at(map) is .Some(m) { w.tell_plan(m, .Entered(i), data) }
+}
+
+// ---- Numbers and names
+
+pub fn World.fact(w: World, map: u32, key: u32) -> u32 { if w.copy_at(map) is .Some(n) { for f in w.copies[n].memory.facts { if f.0 == key { return f.1 } } }; 0 }
+/// Keeps a number, and tells the plan.
+pub fn World.set_fact(mut w: World, map: u32, key: u32, value: u32, data: content.Content) {
+    let .Some(n) = w.copy_at(map) else { return }
+    w.note_fact(map, key, value)
+    w.tell_plan(n, .Set(key, value), data)
+}
+/// Keeps a number and tells nobody.
+pub fn World.note_fact(mut w: World, map: u32, key: u32, value: u32) {
+    let .Some(n) = w.copy_at(map) else { return }
+    w.copies[n].memory.facts.retain { f => f.0 != key }
+    if w.copies[n].memory.facts.len() < 256 { w.copies[n].memory.facts.push((key, value)) }
+}
+/// Tells the plan something after a while.
+pub fn World.plan_after(mut w: World, map: u32, id: u32, ms: u64) { if w.copy_at(map) is .Some(n) { let at = w.now_ms + ms; w.copies[n].memory.clocks.retain { c => c.1 != id }; w.copies[n].memory.clocks.push((at, id)) } }
+pub fn World.tend_plans(mut w: World, data: content.Content) {
+    if w.copies.is_empty() { return }
+    let rung: Vec<(u32, u32)> = []
+    let now = w.now_ms
+    for c in mut w.copies { if !c.memory.clocks.is_empty() { for x in c.memory.clocks { if x.0 <= now { rung.push((c.map, x.1)) } }; c.memory.clocks.retain { x => x.0 > now } } }
+    for r in rung { if w.copy_at(r.0) is .Some(n) { w.tell_plan(n, .Time(r.1), data) } }
+}
+
+/// The creatures of a kind in a dungeon's copy that are there, dead or alive.
+pub fn World.mates(w: World, map: u32, kind: u32, data: content.Content) -> Vec<u64> {
+    let v: Vec<u64> = []
+    if data.plots.housed.get_view(content.Kind.lives_in(ground.land(map), kind)) is .Some(list) {
+        for s in list { let g = CREATURE_ID | kind.to_u64() << 24 | (if map > 0xFFFF { copied_id(map, data.spawns[s.to_u64()].nth) } else { data.spawns[s.to_u64()].id }).to_u64(); if w.by_guid.lookup(g) is .Some(k) { v.push(k) } }
+    }
+    if w.copy_at(map) is .Some(n) { for g in w.copies[n].memory.made { if (g >> 24 & 0xFF_FFFF).to_u32() == kind && w.by_guid.lookup(g) is .Some(k) { v.push(k) } } }
+    v.retain { k => w.creatures[k].mode != .Gone }
+    v
+}
+/// The one of a kind that lives, or else any.
+pub fn World.mate(w: World, map: u32, kind: u32, data: content.Content) -> Option<u64> {
+    let all = w.mates(map, kind, data)
+    for k in all { if w.lives(.Beast(k)) { return .Some(k) } }
+    if all.is_empty() { .None } else { .Some(all[0]) }
+}
+
+/// What a dungeon's scripts know by a number: a creature's id or a thing's.
+pub fn World.named_in(w: World, map: u32, key: u32, data: content.Content) -> u64 {
+    let .Some(n) = w.copy_plan(map) else { return 0 }
+    let names = w.copies[n].memory.names.clone()
+    for x in names {
+        if x.0 != key { continue }
+        if w.mate(map, x.1, data) is .Some(k) { return w.creatures[k].guid }
+        let t = w.fittings(map, x.1, data)
+        if !t.is_empty() { return thing_guid(t[0]) }
+    }
+    0
+}
+
+// ---- Encounters
+
+pub fn World.encounter(w: World, map: u32, boss: u32) -> u32 { if w.copy_at(map) is .Some(n) && boss.to_u64() < w.copies[n].memory.states.len() { w.copies[n].memory.states[boss.to_u64()] } else { NOT_BEGUN } }
+
+/// An encounter gets to another state; one that is done stays so.
+pub fn World.set_encounter(mut w: World, map: u32, boss: u32, state: u32, data: content.Content) {
+    let .Some(n) = w.copy_at(map) else { return }
+    let b = boss.to_u64()
+    if b > 100 { return }
+    while w.copies[n].memory.states.len() <= b { w.copies[n].memory.states.push(NOT_BEGUN) }
+    let was = w.copies[n].memory.states[b]
+    if was == state || was == OVER { return }
+    w.copies[n].memory.states[b] = state
+    w.set_gates(map, .Some(boss), data)
+    if w.copies[n].memory.plan != 0 {
+        let guards = [g.0 for g in w.copies[n].memory.guards if g.1 == boss]
+        for kind in guards {
+            for k in w.mates_or_gone(map, kind, data) {
+                if state > UNDER_WAY { continue }
+                if !w.lives(.Beast(k)) { w.respawn(k, data) }
+                if state == UNDER_WAY { w.all_in(k, data) } else if w.creatures[k].mode == .Fight { w.creatures[k].mind.evades = true }
+            }
+        }
+    }
+    if w.copy_at(map) is .Some(m) { w.tell_plan(m, .State(boss, state), data) }
+}
+priv fn World.mates_or_gone(w: World, map: u32, kind: u32, data: content.Content) -> Vec<u64> {
+    let v: Vec<u64> = []
+    if data.plots.housed.get_view(content.Kind.lives_in(ground.land(map), kind)) is .Some(list) { for s in list { if w.by_guid.lookup(CREATURE_ID | kind.to_u64() << 24 | copied_id(map, data.spawns[s.to_u64()].nth).to_u64()) is .Some(k) { v.push(k) } } }
+    v
+}
+
+/// Doors stand as their encounters say: those of one encounter, or all.
+priv fn World.set_gates(mut w: World, map: u32, boss: Option<u32>, data: content.Content) {
+    let .Some(n) = w.copy_plan(map) else { return }
+    let gates = w.copies[n].memory.gates.clone()
+    let set: Vec<u32> = []
+    for g in gates {
+        if boss is .Some(b) && g.boss != b || set.contains(g.kind) { continue }
+        set.push(g.kind)
+        let open = true
+        for x in gates {
+            if x.kind != g.kind { continue }
+            let s = w.encounter(map, x.boss)
+            let ok = match x.way { .Room => s != UNDER_WAY, .Passage => s == OVER, .Hole => s == UNDER_WAY }
+            if !ok { open = false }
+        }
+        w.door(map, g.kind, open, data)
+    }
+}
+
+/// A creature in a dungeon died: an encounter may be over by it.
+pub fn World.died_in_copy(mut w: World, k: u64, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let .Some(n) = w.copy_plan(map) else { return }
+    let entry = w.creatures[k].entry()
+    let ends = [e.1 for e in w.copies[n].memory.ends if e.0 == entry]
+    for b in ends { w.set_encounter(map, b, OVER, data) }
+    if w.copy_at(map) is .Some(m) { w.tell_plan(m, .Died(k), data) }
+}
+
+/// Whether a dead creature has to stay so: a dungeon's bosses do, and whoever is bound to one.
+pub fn World.stays_dead(w: World, k: u64, data: content.Content) -> bool {
+    let c = w.creatures[k]
+    if c.spawn == 0 { return false }
+    if data.plots.masters.lookup(data.spawns[c.spawn.to_u64()].id) is .Some(m) && data.spawn_of(m) is .Some(s) {
+        let id = if c.home.map > 0xFFFF { copied_id(c.home.map, data.spawns[s].nth) } else { m }
+        if w.by_guid.lookup(CREATURE_ID | data.spawns[s].kind.to_u64() << 24 | id.to_u64()) is .Some(x) && x != k && !w.lives(.Beast(x)) { return true }
+    }
+    if c.home.map <= 0xFFFF { return false }
+    if data.plots.bosses.contains(c.entry()) { return true }
+    if c.mind.part.role != 0 && w.boss_of(k) is .Some(b) && w.encounter(c.home.map, b) == OVER { return true }
+    false
+}
+
+/// Everyone alive in the dungeon becomes a creature's enemy.
+pub fn World.all_in(mut w: World, k: u64, data: content.Content) {
+    let map = w.creatures[k].home.map
+    if !w.lives(.Beast(k)) || w.creatures[k].mode == .Home { return }
+    let at = w.creatures[k].at()
+    for i in 0..w.players.len() { if i < w.players.len() && w.players[i].c.map == map && !w.players[i].away && w.players[i].is_alive() && !w.players[i].c.ghost && ground.apart(w.players[i].at(), at) < SIGHT { w.provoke(k, .One(i), 0.0, data) } }
+}
+
+// ---- Companies: creatures that walk and fight together
+
+/// A company's other members that are there, with how each belongs to it.
+priv fn World.company(w: World, k: u64, data: content.Content) -> Vec<(u64, content.Rank)> {
+    let v: Vec<(u64, content.Rank)> = []
+    let c = w.creatures[k]
+    if c.spawn == 0 { return v }
+    let .Some(r) = data.plots.ranks.lookup(data.spawns[c.spawn.to_u64()].id) else { return v }
+    let .Some(all) = data.plots.companies.get_view(r.leader) else { return v }
+    for id in all {
+        let .Some(s) = data.spawn_of(id) else { continue }
+        let g = CREATURE_ID | data.spawns[s].kind.to_u64() << 24 | (if c.home.map > 0xFFFF { copied_id(c.home.map, data.spawns[s].nth) } else { id }).to_u64()
+        if w.by_guid.lookup(g) is .Some(n) && n != k && data.plots.ranks.lookup(id) is .Some(o) { v.push((n, o)) }
+    }
+    v
+}
+priv fn World.rank_of(w: World, k: u64, data: content.Content) -> Option<content.Rank> { let c = w.creatures[k]; if c.spawn == 0 || data.plots.ranks.is_empty() { .None } else { data.plots.ranks.lookup(data.spawns[c.spawn.to_u64()].id) } }
+
+/// One of a company is in a fight: the others join in, as far as they do that for each other.
+pub fn World.rally(mut w: World, k: u64, foe: u64, data: content.Content) {
+    let .Some(r) = w.rank_of(k, data) else { return }
+    let leads = r.leader == data.spawns[w.creatures[k].spawn.to_u64()].id
+    if r.ways & (if leads { content.HELPS_LEADER } else { content.HELPED_BY_LEADER }) == 0 { return }
+    for m in w.company(k, data) {
+        let first = data.spawns[w.creatures[m.0].spawn.to_u64()].id == r.leader
+        if m.1.ways & (if first { content.HELPED_BY_LEADER } else { content.HELPS_LEADER }) == 0 { continue }
+        // Nobody already at it, which also ends the round.
+        if w.creatures[m.0].mode != .Rest || w.creatures[m.0].mind.react == PASSIVE { continue }
+        if w.who(foe) is .Some(u) && w.lives(u) { w.provoke(m.0, u, 0.0, data) }
+    }
+}
+/// One of a company gave up: the others do too, and may come back to life.
+pub fn World.disperse(mut w: World, k: u64, data: content.Content) {
+    let .Some(r) = w.rank_of(k, data) else { return }
+    if r.ways & content.GOES_HOME_TOGETHER == 0 { return }
+    for m in w.company(k, data) {
+        if w.creatures[m.0].mode == .Fight { w.creatures[m.0].mind.evades = true; continue }
+        if w.lives(.Beast(m.0)) || m.1.ways & content.RISES_TOGETHER == 0 { continue }
+        if m.1.ways & content.LEADER_STAYS_DEAD != 0 && data.spawns[w.creatures[m.0].spawn.to_u64()].id == r.leader { continue }
+        if !w.stays_dead(m.0, data) { w.respawn(m.0, data) }
+    }
+}
+/// Those who walk with a leader set out after them.
+pub fn World.fall_in(mut w: World, k: u64, data: content.Content) {
+    let .Some(r) = w.rank_of(k, data) else { return }
+    let id = data.spawns[w.creatures[k].spawn.to_u64()].id
+    if r.leader == id || r.ways & content.WALKS_ALONG == 0 { return }
+    let map = w.creatures[k].home.map
+    let .Some(s) = data.spawn_of(r.leader) else { return }
+    let g = CREATURE_ID | data.spawns[s].kind.to_u64() << 24 | (if map > 0xFFFF { copied_id(map, data.spawns[s].nth) } else { r.leader }).to_u64()
+    w.creatures[k].mind.order = .Follow(g, r.far, r.angle)
+}

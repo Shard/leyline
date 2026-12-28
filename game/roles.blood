@@ -1,0 +1,433 @@
+/// The shape of what AzerothCore scripts in C++: one function for each kind of creature or thing,
+/// which hears what happens and says what to do, with times, thresholds and summons kept for it.
+///
+/// Follows AzerothCore's `ScriptedCreature.cpp`, `EventMap.h`, `TaskScheduler.h` and `CreatureAI.cpp`
+/// (GPL-2.0-or-later). Which script is whose comes from the tables (`Plots.parts`); the functions are
+/// in files of their own by dungeon, which `halls.blood` lists.
+///
+/// A role, whole:
+///
+///     priv fn rhahk(mut w: World, k: u64, on: On, data: content.Content) {
+///         match on {
+///             .Fight(_) => { w.casts(k, 6304, .Foe, (5000, 9000), (12000, 15000)); w.below(k, [50]) }
+///             .Below(50) => { let _ = w.talk(k, 1, data); w.after(k, 1, 3000, 3000) }
+///             .Time(1) => w.enrage(k)
+///             _ => ()
+///         }
+///     }
+namespace game
+
+/// Something that happens to a creature or thing with a role. Others are by id.
+@derive(Copy)
+pub enum On {
+    /// It is new, or as good as new after a fight.
+    Reset
+    Fight(u64)
+    Died(u64)
+    /// A fight ended without a winner.
+    Left
+    Home
+    /// A time it set for itself.
+    Time(u32)
+    /// Its health fell below a part of a hundred that it asked about.
+    Below(u32)
+    /// It got to a point it was sent to.
+    Arrived(u32)
+    /// It got to a point of its way, and to the last.
+    Passed(u32)
+    WayOver
+    Killed(u64)
+    Hit(u64, u32)
+    HitFoe(u64, u32)
+    Harmed(u64, u32)
+    Called(u64)
+    Summoned(u64)
+    SummonDied(u64)
+    SummonGone(u64)
+    /// Someone came into view; only for those that `sees`.
+    Seen(u64)
+    Greeted(u64)
+    /// A line of its window: whose choice, the window, the line.
+    Picked(u64, u32, u32)
+    Taken(u64, u32)
+    Paid(u64, u32)
+    Emoted(u64, u32)
+    /// A script told it a number, or set one of its own.
+    Told(u32)
+    Set(u32, u32)
+    /// A thing changed: by whom, to what.
+    Turned(u64, u32)
+    WalkedIn(u64)
+}
+
+pub struct Role {
+    /// As in the tables.
+    pub name: str
+    /// The encounter it is the boss of: its fight, its end and its failure are the encounter's.
+    pub boss: Option<u32> = .None
+    pub sees: bool = false
+    pub act: fn(mut World, u64, On, content.Content) -> ()
+}
+pub fn role(name: str, act: fn(mut World, u64, On, content.Content) -> ()) -> Role { Role { name: name.clone(), act: act } }
+/// One whose fight is an encounter of the dungeon's.
+pub fn boss(name: str, nth: u32, act: fn(mut World, u64, On, content.Content) -> ()) -> Role { Role { name: name.clone(), boss: .Some(nth), act: act } }
+/// One that hears of whoever comes into view.
+pub fn watcher(name: str, act: fn(mut World, u64, On, content.Content) -> ()) -> Role { Role { name: name.clone(), sees: true, act: act } }
+/// What ends a list.
+pub fn no_role() -> Role { role("", idle) }
+priv fn idle(mut _w: World, _k: u64, _on: On, _data: content.Content) {}
+
+/// What a spell's script hears of.
+@derive(Copy)
+pub enum Spelled {
+    /// A dummy or scripted effect landed: who cast it, on whom, which effect, and its value.
+    Lands(Option<Who>, Who, u64, i32)
+    /// A dummy aura came round: whose it is, on whom, which effect.
+    Beats(u64, Who, u64)
+    /// An aura began on someone or left them.
+    Puts(u64, Who)
+    Leaves(u64, Who)
+    /// It is about to set off another spell, this one; `World.hindered` keeps it from that.
+    Tries(u32)
+    /// It opened a thing, by id, for someone.
+    Opens(Who, u64)
+}
+pub struct SpellRole { pub name: str, pub act: fn(mut World, u32, Spelled, content.Content) -> () }
+pub fn spell_role(name: str, act: fn(mut World, u32, Spelled, content.Content) -> ()) -> SpellRole { SpellRole { name: name.clone(), act: act } }
+pub fn no_spell() -> SpellRole { spell_role("", inert) }
+priv fn inert(mut _w: World, _spell: u32, _on: Spelled, _data: content.Content) {}
+
+/// Which script has which number: names to places in `halls.blood`. Zero is none.
+pub struct Book { pub roles: Vec<Entry> = [], pub by_name: Map<str, u32> = [], pub plans: Map<str, u32> = [], pub spells: Map<str, u32> = [] }
+@derive(Copy)
+pub struct Entry { pub hall: u32, pub nth: u32, pub boss: Option<u32>, pub sees: bool }
+
+pub fn Book.new() -> Book {
+    let b = Book {}
+    for h in 0..HALLS {
+        for n in 0..256u32 {
+            let r = role_in(h, n)
+            if r.name.is_empty() { break }
+            b.roles.push(Entry { hall: h, nth: n, boss: r.boss, sees: r.sees })
+            b.by_name.insert(r.name, b.roles.len().to_u32())
+        }
+        for n in 0..256u32 { let s = spell_in(h, n); if s.name.is_empty() { break }; b.spells.insert(s.name, h << 8 | n + 1) }
+        let p = plan_in(h)
+        if !p.name.is_empty() { b.plans.insert(p.name, h + 1) }
+    }
+    b
+}
+pub fn Book.role_named(b: Book, name: str) -> u32 { if name.is_empty() { 0 } else { b.by_name.lookup_str(name) ?? 0 } }
+pub fn World.role_of(w: World, kind: u32, spawn: u32, data: content.Content) -> u32 {
+    if spawn != 0 && data.plots.spawn_parts.get_view(data.spawns[spawn.to_u64()].id) is .Some(n) { return w.book.role_named(n) }
+    if data.plots.parts.get_view(kind) is .Some(n) { w.book.role_named(n) } else { 0 }
+}
+
+/// Whom a role's spell is for.
+@derive(Copy)
+pub enum Aim {
+    Foe
+    Me
+    /// Any of its enemies within so many yards, the last one a player that isn't its foe if it can.
+    Any(f32)
+    Other(f32)
+    /// The farthest within so many yards.
+    Far(f32)
+    /// Whoever of its friends within so many yards is hurt worst.
+    Friend(f32)
+    /// Whoever of its friends within so many yards misses most health, at least so much.
+    Hurt(f32, u32)
+    Nobody
+}
+
+/// A time a role set: what for, when, and for one that comes again how long between.
+@derive(Copy)
+pub struct Clock { pub id: u32, pub at_ms: u64, pub low: u32, pub high: u32, pub spell: u32, pub aim: Aim, pub calm: bool }
+
+/// What a role keeps of its creature.
+pub struct Part {
+    pub role: u32 = 0
+    pub clocks: Vec<Clock> = []
+    /// Parts of its health it asked about, and has not fallen below.
+    pub marks: Vec<u32> = []
+    pub nums: Vec<(u32, i64)> = []
+    pub ids: Vec<(u32, u64)> = []
+}
+
+// ---- Hearing
+
+/// Hands a role what `World.hear` heard.
+pub fn World.play(mut w: World, k: u64, event: u32, by: u64, a: u32, b: u32, spell: u32, data: content.Content) {
+    let on: On = match event {
+        AGGRO => { w.enter_fight(k, data); .Fight(by) }
+        DIED => { w.leave_fight(k, OVER, data); .Died(by) }
+        EVADED => { w.leave_fight(k, NOT_BEGUN, data); w.act(k, .Left, data); .Reset }
+        RESPAWNED => .Reset
+        CAME_HOME => .Home
+        KILLED => .Killed(by)
+        SPELL_HIT => .Hit(by, spell)
+        SPELL_HIT_FOE => .HitFoe(by, spell)
+        HARMED => .Harmed(by, a)
+        WAS_SUMMONED => .Called(by)
+        SUMMONED_ONE => { if w.creatures[k].mode == .Fight && w.is_boss(k) { if w.by_guid.lookup(by) is .Some(n) && w.creatures[n].mind.react != PASSIVE { w.all_in(n, data) } }; .Summoned(by) }
+        SUMMON_DIED => .SummonDied(by)
+        SUMMON_LEFT => .SummonGone(by)
+        SEEN_AT_REST | SEEN_FIGHTING => .Seen(by)
+        GREETED => .Greeted(by)
+        LINE_PICKED => .Picked(by, a, b)
+        QUEST_TAKEN => .Taken(by, a)
+        QUEST_PAID => .Paid(by, a)
+        EMOTED_AT => .Emoted(by, a)
+        TOLD => .Told(a)
+        DATA_SET => .Set(a, b)
+        MOVED => if a == 8 { .Arrived(b) } else { return }
+        WAY_REACHED | PATH_REACHED => .Passed(a)
+        WAY_ENDED | PATH_ENDED => .WayOver
+        STATE_CHANGED => .Turned(by, a)
+        WALKED_IN => .WalkedIn(by)
+        _ => return
+    }
+    w.act(k, on, data)
+}
+pub fn World.act(mut w: World, k: u64, on: On, data: content.Content) {
+    let r = w.creatures[k].mind.part.role
+    if r == 0 || w.depth > 6 { return }
+    let e = w.book.roles[r.to_u64() - 1]
+    let act = role_in(e.hall, e.nth).act
+    w.depth += 1
+    act(mut w, k, on, data)
+    w.depth -= 1
+}
+pub fn World.boss_of(w: World, k: u64) -> Option<u32> { let r = w.creatures[k].mind.part.role; if r == 0 { .None } else { w.book.roles[r.to_u64() - 1].boss } }
+pub fn World.is_boss(w: World, k: u64) -> bool { w.boss_of(k).is_some() }
+
+priv fn World.enter_fight(mut w: World, k: u64, data: content.Content) {
+    w.creatures[k].mind.part.clocks.retain { c => c.calm }
+    w.creatures[k].mind.part.marks.clear()
+    if w.boss_of(k) is .Some(b) { let map = w.creatures[k].home.map; w.set_encounter(map, b, UNDER_WAY, data); w.all_in(k, data) }
+}
+priv fn World.leave_fight(mut w: World, k: u64, state: u32, data: content.Content) {
+    w.cancel_all(k)
+    w.creatures[k].mind.part.marks.clear()
+    if w.boss_of(k) is .Some(b) { w.free_all(k, data); let map = w.creatures[k].home.map; w.set_encounter(map, b, state, data) }
+}
+
+/// What has come due for a role; called at every step while someone is near.
+pub fn World.keep_time(mut w: World, k: u64, data: content.Content) {
+    let guid = w.creatures[k].guid
+    for _t in 0..16 {
+        let c = w.creatures[k]
+        if c.guid != guid || c.mode == .Gone { return }
+        let fighting = c.mode == .Fight
+        let busy = c.magic.cast.is_some() || c.magic.flags & 0x4_0000 != 0
+        if fighting && !busy {
+            let part = c.health.to_u64() * 100
+            let whole = std.num.max(c.max_health, 1).to_u64()
+            if c.mind.part.marks.find_index({ m => part < m.to_u64() * whole }) is .Some(n) { let m = c.mind.part.marks[n]; w.creatures[k].mind.part.marks.retain { x => x != m }; w.act(k, .Below(m), data); continue }
+        }
+        let first: Option<u64> = .None
+        for n in 0..c.mind.part.clocks.len() {
+            let x = c.mind.part.clocks[n]
+            if x.at_ms > w.now_ms || !x.calm && (!fighting || busy) { continue }
+            if first is .Some(f) && c.mind.part.clocks[f].at_ms <= x.at_ms { continue }
+            first = .Some(n)
+        }
+        let .Some(n) = first else { return }
+        let x = c.mind.part.clocks[n]
+        if x.high == 0 { let _ = try w.creatures[k].mind.part.clocks.remove(n) } else { let wait = std.num.max(w.draw(x.low, x.high), 1); w.creatures[k].mind.part.clocks[n].at_ms = w.now_ms + wait.to_u64() }
+        if x.spell != 0 { let _ = w.cast_at(k, x.spell, x.aim, data) } else { w.act(k, .Time(x.id), data) }
+    }
+}
+
+// ---- What roles are written with: times
+
+priv fn World.set_clock(mut w: World, k: u64, c: Clock) { if w.creatures[k].mind.part.clocks.len() < 64 { w.creatures[k].mind.part.clocks.push(c) } }
+/// Casts a spell again and again while the fight lasts.
+pub fn World.casts(mut w: World, k: u64, spell: u32, aim: Aim, first: (u32, u32), again: (u32, u32)) { let at = w.now_ms + w.draw(first.0, first.1).to_u64(); w.set_clock(k, Clock { id: spell, at_ms: at, low: again.0, high: again.1, spell: spell, aim: aim, calm: false }) }
+/// `.Time(id)` once, while the fight lasts; it waits for a cast to end.
+pub fn World.after(mut w: World, k: u64, id: u32, low: u32, high: u32) { let at = w.now_ms + w.draw(low, high).to_u64(); w.set_clock(k, Clock { id: id, at_ms: at, low: 0, high: 0, spell: 0, aim: .Nobody, calm: false }) }
+pub fn World.every(mut w: World, k: u64, id: u32, first: (u32, u32), again: (u32, u32)) { let at = w.now_ms + w.draw(first.0, first.1).to_u64(); w.set_clock(k, Clock { id: id, at_ms: at, low: again.0, high: std.num.max(again.1, 1), spell: 0, aim: .Nobody, calm: false }) }
+/// `.Time(id)` once, whatever it is doing then.
+pub fn World.later(mut w: World, k: u64, id: u32, ms: u32) { let at = w.now_ms + ms.to_u64(); w.set_clock(k, Clock { id: id, at_ms: at, low: 0, high: 0, spell: 0, aim: .Nobody, calm: true }); w.stir(k) }
+/// `.Time(id)` again and again, whatever it is doing.
+pub fn World.always(mut w: World, k: u64, id: u32, first: u32, again: (u32, u32)) { let at = w.now_ms + first.to_u64(); w.set_clock(k, Clock { id: id, at_ms: at, low: again.0, high: std.num.max(again.1, 1), spell: 0, aim: .Nobody, calm: true }) }
+/// Forgets a time, by its id or its spell.
+pub fn World.cancel(mut w: World, k: u64, id: u32) { w.creatures[k].mind.part.clocks.retain { c => c.id != id } }
+pub fn World.cancel_all(mut w: World, k: u64) { w.creatures[k].mind.part.clocks.clear() }
+/// Puts off all that is still to come in this fight.
+pub fn World.put_off(mut w: World, k: u64, ms: u64) { for c in mut w.creatures[k].mind.part.clocks { if !c.calm { c.at_ms += ms } } }
+/// Asks to hear `.Below` when its health falls below parts of a hundred, once each.
+pub fn World.below(mut w: World, k: u64, parts: [u32]) { for p in parts { w.creatures[k].mind.part.marks.push(p) } }
+
+// ---- Numbers and ids it keeps
+
+pub fn World.num(w: World, k: u64, id: u32) -> i64 { for n in w.creatures[k].mind.part.nums { if n.0 == id { return n.1 } }; 0 }
+pub fn World.set_num(mut w: World, k: u64, id: u32, v: i64) { w.creatures[k].mind.part.nums.retain { n => n.0 != id }; w.creatures[k].mind.part.nums.push((id, v)) }
+pub fn World.id_kept(w: World, k: u64, id: u32) -> u64 { for n in w.creatures[k].mind.part.ids { if n.0 == id { return n.1 } }; 0 }
+pub fn World.keep_id(mut w: World, k: u64, id: u32, guid: u64) { w.creatures[k].mind.part.ids.retain { n => n.0 != id }; w.creatures[k].mind.part.ids.push((id, guid)) }
+
+// ---- Spells
+
+/// Who an aim means now; zero for nobody.
+pub fn World.aimed(mut w: World, k: u64, aim: Aim, data: content.Content) -> u64 {
+    let me = Who.Beast(k)
+    let top = w.creatures[k].target
+    let far: (f32, u32) = match aim {
+        .Foe => return if w.who(top).is_some() { top } else { 0 }
+        .Me => return w.creatures[k].guid
+        .Nobody => return 0
+        .Friend(r) => {
+            let best = (0u64, 1.0f32)
+            for u in w.all_near(k, r) { if w.lives(u) && w.is_fighting(u) && !w.is_foe(k, u, data) { let h = w.health_of(u); let part = h.0.to_f32() / std.num.max(h.1, 1).to_f32(); if part < best.1 { best = (w.guid_of(u), part) } } }
+            return best.0
+        }
+        .Hurt(r, least) => {
+            let best = (0u64, least)
+            for u in w.all_near(k, r) { if w.lives(u) && w.is_fighting(u) && !w.is_foe(k, u, data) { let h = w.health_of(u); let lack = h.1 - std.num.min(h.0, h.1); if lack >= best.1 { best = (w.guid_of(u), lack) } } }
+            return best.0
+        }
+        .Any(r) => (r, 0)
+        .Other(r) => (r, 1)
+        .Far(r) => (r, 2)
+    }
+    let v: Vec<(u64, f32)> = []
+    for f in w.creatures[k].foes { if w.who(f.guid) is .Some(u) && w.lives(u) { let d = w.gap(me, u); if (far.0 <= 0.0 || d <= far.0) && (far.1 != 1 || f.guid != top) { v.push((f.guid, d)) } } }
+    if v.is_empty() { return 0 }
+    if far.1 != 2 { return v[w.rng.next() % v.len()].0 }
+    let best = v[0]
+    for x in v { if x.1 > best.1 { best = x } }
+    best.0
+}
+
+/// Casts as anyone would: it takes its time, and may fail.
+pub fn World.cast_at(mut w: World, k: u64, spell: u32, aim: Aim, data: content.Content) -> bool {
+    let to = w.aimed(k, aim, data)
+    if to == 0 && !(aim is .Nobody) { return false }
+    w.cast_on(k, spell, to, false, data)
+}
+/// Casts at once and for nothing.
+pub fn World.cast_now(mut w: World, k: u64, spell: u32, aim: Aim, data: content.Content) -> bool { let to = w.aimed(k, aim, data); if to == 0 && !(aim is .Nobody) { return false }; w.cast_on(k, spell, to, true, data) }
+pub fn World.cast_on(mut w: World, k: u64, spell: u32, to: u64, free: bool, data: content.Content) -> bool {
+    if free { return w.cast_freely(.Beast(k), spell, to, data) }
+    let .Some(sp) = data.spells.get(spell) else { return false }
+    if w.depth > 6 { return false }
+    if to != w.creatures[k].guid && w.who(to) is .Some(v) { let at = w.place_of(v).1; let c = w.creatures[k]; if c.path.is_none() { w.creatures[k].o = facing(c.x, c.y, at.x, at.y) } }
+    let c = Cast.of(spell, 0, if sp.target_mask & (0x11_018E | 0x8200) != 0 && to != 0 { Targets.unit(to) } else { Targets.none() })
+    if sp.target_mask & AT_GROUND != 0 { if w.who(to) is .Some(v) { c.targets.mask |= AT_GROUND; c.targets.ground.at = w.place_of(v).1 } }
+    w.depth += 1
+    let ok = w.begin_cast(.Beast(k), move c, data)
+    w.depth -= 1
+    ok
+}
+
+// ---- Words and deeds
+
+/// Says one of a group of its texts, to its foe if it has one.
+pub fn World.talk(mut w: World, k: u64, group: u32, data: content.Content) -> bool { let to = w.creatures[k].target; w.utter(k, group, to, data) }
+
+/// Calls a creature to a place on its map.
+pub fn World.calls(mut w: World, k: u64, kind: u32, at: [f32; 4], stay: u32, ms: u64, data: content.Content) -> Option<u64> {
+    let c = w.creatures[k]
+    if c.mind.summons.len() >= 100 { return .None }
+    let map = c.home.map
+    let by = c.guid
+    w.summon(kind, content.Place { map: map, x: at[0], y: at[1], z: at[2], o: at[3] }, by, stay, ms, data)
+}
+/// Calls one somewhere around it.
+pub fn World.calls_near(mut w: World, k: u64, kind: u32, far: f32, stay: u32, ms: u64, data: content.Content) -> Option<u64> {
+    let turn = w.draw(0, 6283).to_f32() / 1000.0
+    let c = w.creatures[k]
+    let at = [c.x + std.f32.cos(turn) * far, c.y + std.f32.sin(turn) * far, c.z, c.o]
+    w.calls(k, kind, at, stay, ms, data)
+}
+/// Sends away all it called.
+pub fn World.free_all(mut w: World, k: u64, data: content.Content) { for g in w.creatures[k].mind.summons.clone() { if w.by_guid.lookup(g) is .Some(n) { w.dismiss(n, 0, data) } } }
+
+/// Sends it to a point; `.Arrived(id)` when it is there. Until then it fights nobody.
+pub fn World.goes(mut w: World, k: u64, id: u32, x: f32, y: f32, z: f32) { w.halt(k); w.creatures[k].mind.order = .Point(id, engine.Vec3 { x: x, y: y, z: z }, false); w.creatures[k].next_ms = 0; w.stir(k) }
+/// Makes it stand and take what comes, or fight on.
+pub fn World.pacify(mut w: World, k: u64, on: bool, data: content.Content) {
+    w.creatures[k].mind.react = if on { PASSIVE } else { AGGRESSIVE }
+    let f = w.creatures[k].flags
+    w.creatures[k].flags = if on { f | 0x2_0000 } else { f & ~0x2_0000 }
+    if on { w.halt(k) }
+    w.creatures[k].next_ms = 0
+    w.show_state(k, data)
+}
+/// Gives it unit flags or takes them.
+pub fn World.flag(mut w: World, k: u64, bits: u32, on: bool, data: content.Content) { let f = w.creatures[k].flags; w.creatures[k].flags = if on { f | bits } else { f & ~bits }; w.show_state(k, data) }
+/// Standing 0, sitting 1, asleep 3, dead 7, kneeling 8.
+pub fn World.pose(mut w: World, k: u64, how: u32) { let b = w.creatures[k].bytes1 & 0xFFFF_FF00 | how & 255; w.creatures[k].bytes1 = b; w.show(k, [(U_BYTES_1, b)]) }
+/// Holds what one of its sets of weapons says.
+pub fn World.arm(mut w: World, k: u64, set: u32, data: content.Content) { w.arm_with(k, data.equipment.lookup(w.creatures[k].kind << 8 | set & 255) ?? [0u32; 3]) }
+pub fn World.arm_with(mut w: World, k: u64, held: [u32; 3]) { for i in 0..3u64 { w.creatures[k].weapons[i] = held[i]; w.show(k, [(U_VIRTUAL_ITEM_SLOT_ID + i, held[i])]) } }
+/// Forgets how much it resents whom.
+pub fn World.forget_threat(mut w: World, k: u64) { for f in mut w.creatures[k].foes { f.threat = 0.0 }; w.creatures[k].next_ms = 0 }
+/// Tells another creature or thing a number.
+pub fn World.tell_one(mut w: World, guid: u64, what: u32, data: content.Content) { if w.soul(guid) is .Some(n) { w.hear(n, TOLD, 0, what, 0, 0, data) } }
+/// Hides a creature from everyone, or shows it.
+pub fn World.veil(mut w: World, k: u64, on: bool) { w.creatures[k].hidden = on; let map = w.creatures[k].home.map; for p in mut w.players { if p.c.map == map { p.look_at_ms = 0 } } }
+/// Makes it someone's enemy, a player's or a creature's.
+pub fn World.sets_on(mut w: World, k: u64, guid: u64, threat: f32, data: content.Content) { if w.who(guid) is .Some(u) { w.provoke(k, u, threat, data) } }
+/// Players in the same dungeon, by index.
+pub fn World.visitors(w: World, map: u32) -> Vec<u64> { let v: Vec<u64> = []; for i in 0..w.players.len() { if w.players[i].c.map == map && !w.players[i].away { v.push(i) } }; v }
+
+/// It goes for good, or until its time to come back, after a while.
+pub fn World.goes_away(mut w: World, k: u64, ms: u64) { w.creatures[k].mind.leaves_ms = w.now_ms + std.num.max(ms, 1); w.creatures[k].mind.back_s = 0; w.creatures[k].mind.wake_ms = w.now_ms; w.stir(k) }
+/// Shows a player its window: a text of the tables, and lines to pick from; `.Picked` has the number of one.
+pub fn World.offers(mut w: World, who: u64, guid: u64, text: u32, lines: [str], data: content.Content) {
+    let .Some(i) = w.player(who) else { return }
+    let all: Vec<content.Choice> = []
+    for l in lines { all.push(content.Choice { id: all.len().to_u32(), icon: 0, kind: 1, flags: 0, text: (l.clone(), l.clone()), box: ("", "") }) }
+    let p = gossip_message(guid, OWN_MENU, text, all, [], false, data.quests)
+    w.players[i].talking = guid
+    w.players[i].menu = OWN_MENU
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+/// No menu of the tables has this number.
+priv const OWN_MENU: u32 = 0xFFFF_FF00
+pub fn World.shuts_window(mut w: World, who: u64) { if w.player(who) is .Some(i) { let sid = w.players[i].sid; w.send(sid, gossip_complete()) } }
+
+/// Changes whose side it is on.
+pub fn World.take_side(mut w: World, k: u64, faction: u32, data: content.Content) {
+    w.creatures[k].faction = faction
+    if data.kinds.get_view(w.creatures[k].kind) is .Some(o) { w.creatures[k].mind.wary = is_wary(o, faction, data) }
+    w.show(k, [(U_FACTIONTEMPLATE, faction)])
+}
+/// A quest's event came to pass for a player and all of their party who are near.
+pub fn World.all_did(mut w: World, i: u64, quest: u32, data: content.Content) { let at = w.place_of(.One(i)); for m in w.sharers(i, at.0, at.1) { w.happened(m, quest, data) } }
+
+// ---- Spells with scripts
+
+/// Lets an aura's script come round once after a while, if the aura is still there.
+pub fn World.beats_after(mut w: World, v: Who, spell: u32, ms: u32) { let g = w.guid_of(v); let at = w.now_ms + ms.to_u64(); w.beats.retain { b => b.0 != g || b.1 != spell }; w.beats.push((g, spell, at)) }
+pub fn World.tend_beats(mut w: World, data: content.Content) {
+    if w.beats.is_empty() { return }
+    let now = w.now_ms
+    let ripe = [b for b in w.beats if b.2 <= now]
+    if ripe.is_empty() { return }
+    w.beats.retain { b => b.2 > now }
+    for b in ripe {
+        let .Some(v) = w.who(b.0) else { continue }
+        if w.lives(v) && w.auras_of(v).list.find_index({ x => x.spell == b.1 }) is .Some(n) { let by = w.auras_of(v).list[n].caster; let _ = w.spell_plays(b.1, .Beats(by, v, 0), data) }
+    }
+}
+/// The first amount of an aura on someone.
+pub fn World.amount_on(w: World, v: Who, spell: u32) -> i32 { for x in w.auras_of(v).list { if x.spell == spell { return x.parts[0].amount } }; 0 }
+
+/// Whether a spell has a script here; it hears what became of the spell.
+pub fn World.spell_plays(mut w: World, spell: u32, on: Spelled, data: content.Content) -> bool {
+    let .Some(names) = data.plots.spell_parts.get_view(spell) else { return false }
+    let any = false
+    for name in names {
+        let n = w.book.spells.lookup_str(name) ?? 0
+        if n == 0 || w.depth > 6 { continue }
+        let act = spell_in(n >> 8, (n & 255) - 1).act
+        w.depth += 1
+        act(mut w, spell, on, data)
+        w.depth -= 1
+        any = true
+    }
+    any
+}
