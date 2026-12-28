@@ -2,7 +2,7 @@
 
 A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory. It aims to stand in for AzerothCore one proven piece at a time: for evals and training, for WrathPlus and mods, and later for servers that link together.
 
-You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
+You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds, choose talents, fight beside a pet or a totem, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
 
 ## Playing
 
@@ -54,7 +54,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 
 ## What it can't do yet
 
-Talents and most class spells above level 20, pets and totems, mounts, achievements, honor, Alterac Valley, Strand of the Ancients and Isle of Conquest, vehicles, the dungeon finder, guild banks and charters, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
+Many class spells and talents above level 20, a stable and talents for hunters' pets, glyphs, mounts, achievements, Alterac Valley, Strand of the Ancients and Isle of Conquest, vehicles, the dungeon finder, guild banks and charters, the calendar, being saved to a raid. Creatures follow the scripts in AzerothCore's tables, but not those written in C++, so dungeon bosses only do part of what they should. Each ported file says at its top what was left out.
 
 ## Working on it
 
