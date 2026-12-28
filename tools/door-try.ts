@@ -5,11 +5,11 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, again, held, limits
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, again, held, back, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
- * Ports are 38060 to 38062; the state is in out/door-try. Build out/leyline first (tools/dev).
+ * Ports are 38060 to 38062, or the three from DOOR_TRY_PORT; the state is in out/door-try. Build out/leyline first (tools/dev).
  */
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -19,7 +19,8 @@ const ROOT = resolve(import.meta.dir, "..");
 const HOME = `${ROOT}/out/door-try`;
 const MCP = resolve(process.env.WRATH_MCP ?? `${ROOT}/../wrathbench/wrath-mcp`);
 const SECRET = "door-try-only-0123456789-0123456789-ab";
-const BASE = "http://127.0.0.1:38062";
+const PORT = Number(process.env.DOOR_TRY_PORT ?? 38060);
+const BASE = `http://127.0.0.1:${PORT + 2}`;
 const sdk = await import(`${MCP}/sdk/src/index.ts`);
 const HAND = { authorization: `Bearer ${SECRET}`, "content-type": "application/json" };
 
@@ -38,7 +39,7 @@ export async function up(held: boolean, extra: Record<string, string> = {}) {
     if (m) env[m[1]!] ??= m[2]!.replace(/^["']|["']$/g, "");
   }
   Object.assign(env, {
-    LEYLINE_LOGIN_PORT: "38060", LEYLINE_WORLD_PORT: "38061", LEYLINE_MODULE_PORT: "38062", LEYLINE_MODULE_SECRET: SECRET,
+    LEYLINE_LOGIN_PORT: `${PORT}`, LEYLINE_WORLD_PORT: `${PORT + 1}`, LEYLINE_MODULE_PORT: `${PORT + 2}`, LEYLINE_MODULE_SECRET: SECRET,
     LEYLINE_STATE: `${HOME}/state`, LEYLINE_MODS: `${HOME}/mods.d`, LEYLINE_COMMANDS: "1", LEYLINE_CLOCK: held ? "held" : "", LEYLINE_SEED: "7", ...extra,
   });
   writeFileSync(`${HOME}/leyline`, readFileSync(`${ROOT}/out/leyline`), { mode: 0o755 });
@@ -276,7 +277,7 @@ async function rubbish() {
   for (let i = 0; i < 12; i++) await Promise.all(raws.map((o) => act({ action: "raw", opcode: o, payload: Array.from({ length: roll(40) }, () => roll(256).toString(16).padStart(2, "0")).join("") })));
   check("odd requests are answered", (await health()).ok, sent);
   const { connect: dial } = await import("node:net");
-  const line = (data: string | Uint8Array) => new Promise<void>((f) => { const x = dial(38062, "127.0.0.1", () => { x.write(data); setTimeout(() => { x.destroy(); f(); }, 100); }); x.on("error", () => f()); });
+  const line = (data: string | Uint8Array) => new Promise<void>((f) => { const x = dial(PORT + 2, "127.0.0.1", () => { x.write(data); setTimeout(() => { x.destroy(); f(); }, 100); }); x.on("error", () => f()); });
   const auth = `Authorization: Bearer ${SECRET}\r\n`;
   const noise = () => Uint8Array.from({ length: roll(900) }, () => roll(256));
   const up = `GET /events?token=${c.tag} HTTP/1.1\r\nHost: a\r\n${auth}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`;
@@ -530,13 +531,57 @@ async function limits() {
   await Bun.sleep(1100);
   check("and a second later it may again", (await post("/action", { token: t, action: "stop" }, "POST", lease)).status !== 429);
   const { connect: dial } = await import("node:net");
-  const lines = await Promise.all(Array.from({ length: 30 }, () => new Promise<any>((f) => { const x: any = dial(38062, "127.0.0.1", () => setTimeout(() => f(x), 300)); x.on("close", () => { x.gone ??= performance.now(); }); x.on("error", () => {}); })));
+  const lines = await Promise.all(Array.from({ length: 30 }, () => new Promise<any>((f) => { const x: any = dial(PORT + 2, "127.0.0.1", () => setTimeout(() => f(x), 300)); x.on("close", () => { x.gone ??= performance.now(); }); x.on("error", () => {}); })));
   const began = performance.now();
   const kept = lines.filter((x) => !x.gone);
   check("half the lines at most are strangers'", kept.length > 0 && kept.length <= 20, { kept: kept.length, of: 30 });
   await Bun.sleep(10_300);
   check("who have ten seconds to say who they are", kept.every((x) => x.gone), kept.map((x) => Math.round(x.gone - began)));
   check("and the door still answers", (await health()).ok);
+}
+
+/** Going back to a moment: what was done since is undone, and the same again comes out the same. */
+async function back() {
+  const c = await connect("again", { allowGm: true }), name = fresh("Ag");
+  await c.createSession({ character: name, race: 1, class: 1 });
+  await c.say(".levelup 4"); await c.say(".money 100");
+  let now = (await health()).clock.nowMs as number;
+  const step = async (t: string, ms: number) => { now = (await post("/advance", { token: t, untilMs: now + ms })).body.nowMs; await Bun.sleep(100); };
+  await step(c.tag, 8000);
+  const purse = c.state.money.value, start = now, me = c.state.self.guid, where = point(c.state.self.position.value);
+  const kept = await post("/moment", { name: "start" });
+  check("a moment is kept", kept.status === 200 && kept.body.nowMs === start, kept.body);
+  check("not by whoever holds a lease only", await (async () => { const t = token("low"); const l = (await post("/lease", { token: t, account: "LOW" })).body.secret; return (await post("/moment", { name: "x" }, "POST", l)).body.error; })() === "operator_only");
+  const deeds = async (k: any) => {
+    const heard: string[] = [];
+    const off = k.events.onAny((e: any) => { if (e.ts > start) heard.push(`${e.ts} ${e.opcode} ${JSON.stringify(e.data)}`); });
+    await k.say(".money 7");
+    await post("/action", { token: k.tag, action: "move_to", x: -8913.2, y: -137.6, z: 80.9 });
+    for (let i = 0; i < 20; i++) await step(k.tag, 1000);
+    off?.();
+    return heard;
+  };
+  const first = await deeds(c);
+  check("time goes on after it", c.state.money.value === purse + 7 && first.length > 20, { money: c.state.money.value, events: first.length });
+  const r = await post("/moment/back", { name: "start" });
+  now = r.body.nowMs;
+  await step(c.tag, 0); await Bun.sleep(300);
+  check("and the world goes back", r.status === 200 && now === start && c.state.money.value === purse, { ...r.body, money: c.state.money.value });
+  const second = await deeds(c);
+  check("one who still listens can go on from there", c.state.money.value === purse + 7, second.length);
+  // As a run that begins anew does it: a program of its own, on the same account.
+  c.close?.();
+  now = (await post("/moment/back", { name: "start" })).body.nowMs;
+  const d = await connect("again", { allowGm: true });
+  const s = await d.createSession({ character: name });
+  await step(d.tag, 0); await Bun.sleep(300);
+  check("another program goes on as the one that stands there", String(d.state.self.guid) === String(me) && d.state.money?.value === purse && JSON.stringify(point(d.state.self.position.value)) === JSON.stringify(where), { s, money: d.state.money?.value });
+  const third = await deeds(d);
+  // Each program asks things of its own, but the world's creatures go where they went.
+  const moves = (v: string[]) => v.filter((l) => l.includes("SMSG_MONSTER_MOVE"));
+  const a = moves(second), b = moves(third), odd = a.findIndex((l, i) => b[i] !== l);
+  check("and what the world does is the same to the letter", a.length > 10 && a.length === b.length && odd < 0, { moves: [a.length, b.length], ...(odd < 0 ? {} : { a: a[odd]?.slice(0, 160), b: b[odd]?.slice(0, 160) }) });
+  check("no moment of that name", (await post("/moment/back", { name: "none" })).body.error === "no_moment");
 }
 
 const what = process.argv[2] ?? "all";
@@ -554,6 +599,7 @@ else if (what === "up") {
   const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, again];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   if (what === "all" || process.argv.includes("held")) { await up(true, { LEYLINE_SAVE: "none" }); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
+  if (what === "all" || process.argv.includes("back")) { await up(true, { LEYLINE_SAVE: "none" }); try { await back(); } catch (e) { failed++; console.log("FAIL back", e); } }
   if (what === "all" || process.argv.includes("limits")) {
     await up(true, { LEYLINE_SAVE: "none", LEYLINE_MODULE_ACCOUNTS: "listed, Other", LEYLINE_MODULE_RATE: "5", LEYLINE_MODULE_BURST: "5", LEYLINE_MODULE_LINES: "40" });
     try { await limits(); } catch (e) { failed++; console.log("FAIL limits", e); }

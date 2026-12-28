@@ -30,6 +30,12 @@ A program can play too, over the protocol of WrathBench's module (HTTP for what 
 
 With `LEYLINE_CLOCK=held` the world stands still until `POST /advance` moves it, so a program that thinks for a minute misses nothing, and one that thinks fast plays hundreds of times faster than life. `LEYLINE_EPOCH` sets the date such a world begins at. `tools/door-try.ts` tries all of it.
 
+The holder of the secret may keep a moment of such a world (`POST /moment {name}`) and take it back there (`POST /moment/back {name}`), which takes less than a millisecond: a boss fight again from its start, as often as needed. Whoever then opens a session on an account that was there goes on as its character. Moments are gone when the server stops.
+
+## Scenarios, and making them fast
+
+`trial/scenarios` holds short files that say who is where, with what, and for how long: one player questing, forty in Molten Core. `tools/trial` plays them without a network, much faster than life, and says what each cost and one number for all that came of it. Keep a result (`tools/trial keep`), change something for speed, run it again: the cost should fall and the number stay. The rules are the same ones the server runs, so what is made faster there is faster for everyone.
+
 ## Mods
 
 Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has two to copy, and `script/README.md` explains the language's limits. `mods/mods.blood` lists what mods hear, may ask and may do.
@@ -49,6 +55,7 @@ A mod may also reach into the game client. Put a `client.lua` beside its other f
 | `wire/`, `auth/` | Packets, ciphers and the login server. |
 | `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
 | `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
+| `trial/` | Plays a scenario and measures it. |
 | `crowd/` | Fills a world with hunting players and measures what that costs. |
 | `oracle/`, `lab/` | AzerothCore's own code compiled to compare against, and our side of the comparison. |
 
