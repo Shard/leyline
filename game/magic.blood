@@ -140,7 +140,7 @@ pub fn World.actor(w: World, u: Who, data: content.Content) -> Actor {
             let c = w.creatures[k]
             let a = Actor.plain(c.guid, c.level)
             a.alive = c.mode != .Dead && c.mode != .Gone; a.moving = c.path.is_some(); a.fighting = c.mode == .Fight; a.casting = c.magic.cast.is_some()
-            a.spell_power = c.keep.spell_power; a.at = c.at(); a.facing = c.o; a.reach = c.reach * c.size; a.health = c.health; a.max_health = c.max_health; a.base_health = c.max_health; a.base_mana = c.max_mana
+            a.spell_power = c.keep.spell_power; if c.keep.sort == TOTEM { a.healing_power = c.keep.spell_power }; a.at = c.at(); a.facing = c.o; a.reach = c.reach * c.size; a.health = c.health; a.max_health = c.max_health; a.base_health = c.max_health; a.base_mana = c.max_mana
             a.uses = c.uses; a.power[c.uses.to_u64()] = c.mana; a.max_power[c.uses.to_u64()] = c.max_mana
             if c.keep.tamed { a.power[4] = c.keep.mood; a.max_power[4] = 1_050_000 }
             let .Some(kind) = data.kinds.get_view(c.kind) else { return a }
@@ -237,7 +237,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
     if c.triggered && sp.has(content.ATTR1_EXCLUDE_CASTER) && sp.target_mask & AT_ANY == 0 && c.targets.thing == w.guid_of(u) { c.targets.thing = 0; c.targets.mask &= ~AT_ANY }
     let v = w.pointed(c.targets)
     let me = w.actor(u, data)
-    let ca = w.auras_of(u)
+    let ca = w.minds_of(u)
     let other = v ?? u
     let x = if other == u { me } else { w.actor(other, data) }
     let xa = w.auras_of(other)
@@ -347,8 +347,10 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     sp.school = w.school_of(u, sp, data)
     let guid = w.guid_of(u)
     let v = w.pointed(c.targets)
+    // A grounding totem draws the spell to itself.
+    if !c.triggered && v is .Some(t) && t != u && w.redirected(u, t, sp, data) is .Some(o) { c.targets.thing = w.guid_of(o); v = .Some(o) }
     let me = w.actor(u, data)
-    let ca = w.auras_of(u)
+    let ca = w.minds_of(u)
     let other = v ?? u
     let x = if other == u { me } else { w.actor(other, data) }
     let xa = w.auras_of(other)
@@ -425,7 +427,8 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
             .Beast(k) => if price > 0 && sp.power == content.POWER_HEALTH { w.creatures[k].health = std.num.max(w.creatures[k].health, price + 1) - price; let h = w.creatures[k].health; w.show(k, [(U_HEALTH, h)]) } else if price > 0 && sp.power == w.creatures[k].uses { w.creatures[k].mana -= std.num.min(price, w.creatures[k].mana); w.creatures[k].spent_ms = w.now_ms; let m = w.creatures[k].mana; let at = U_POWER1 + w.creatures[k].uses.to_u64(); w.show(k, [(at, m)]) }
         }
         let swing = me.ranged.swing_ms
-        if !sp.cools_after() {
+        // A bow that keeps shooting waits by its own pace alone.
+        if !sp.cools_after() && !sp.is_auto_repeat() {
             match u { .One(i) => w.players[i].magic.waits.start(sp, ca, swing, w.now_ms), .Beast(k) => { w.creatures[k].magic.waits.start(sp, ca, swing, w.now_ms); if w.creatures[k].driver != 0 { w.tell_driver_wait(k, sp) } } }
         }
     }
@@ -505,7 +508,7 @@ priv fn World.land(mut w: World, f: Flight, data: content.Content) {
     let u = w.who(f.caster)
     if u is .Some(x) { sp.school = w.school_of(x, sp, data) }
     let me = if u is .Some(x) { w.actor(x, data) } else { Actor.plain(f.caster, 1) }
-    let ca = if u is .Some(x) { w.auras_of(x) } else { Auras.new() }
+    let ca = if u is .Some(x) { w.minds_of(x) } else { Auras.new() }
     let hostile = if f.reflected { true } else if u is .Some(x) { w.feelings(x, v, data).0 } else { true }
     if f.value is .Some(n) { for i in 0..3u64 { sp.effects[i].base = n; sp.effects[i].sides = 0 } }
     let list = deeds(data.spells, sp, f.effects, f.jump, me, ca, w.actor(v, data), w.auras_of(v), hostile, f.item, mut w.rng)
@@ -605,8 +608,9 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
         .Trigger(spell, value) => if u is .Some(x) && w.lets(sp.id, spell, data) { let c = Cast.of(spell, 0, Targets.unit(to)); c.triggered = true; c.value = value; if tick.is_some() && x == v && w.channels_at(x, sp.id) is .Some(g) { c.targets = Targets.unit(g) }; if w.rained_on(x, sp.id) is .Some(s) { c.targets = Targets { mask: AT_GROUND, thing: 0, ground: s, ..Targets.none() } }; if w.depth < 4 { w.depth += 1; let _ = w.begin_cast(x, move c, data); w.depth -= 1 } }
         .Teleport(p) => if v is .One(i) { w.move_to(i, p, data) }
         .Create(item, n) => if v is .One(i) { w.make(i, sp, item, n, data) }
-        .Summon(what, sort) => if u is .Some(.Beast(k)) { if what > 0 && w.lets(sp.id, 0, data) { w.call_up(k, v, sp, what.to_u32(), sort, data) } } else if u is .Some(.One(i)) && what > 0 && w.call_vehicle(i, v, sp, what.to_u32(), sort, .None, data) { () } else if u is .Some(x) && v == x { for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_SUMMON && sp.effects[n].misc == what { w.summon_for(x, sp, n, data); break } } }
-        .Other(kind, n) => w.named_deed(u, v, sp, kind, n, f, data)
+        .Summon(what, sort) => if u is .Some(.Beast(k)) && !w.is_totem_of_player(k) { if what > 0 && w.lets(sp.id, 0, data) { w.call_up(k, v, sp, what.to_u32(), sort, data) } } else if u is .Some(.One(i)) && what > 0 && w.call_vehicle(i, v, sp, what.to_u32(), sort, .None, data) { () } else if u is .Some(x) { for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_SUMMON && sp.effects[n].misc == what { w.summon_for(x, sp, n, data); break } } }
+        // A tick may be its aura's last, so it brings along what it is worth.
+        .Other(kind, n) => if tick is .Some(t) && kind == content.EFFECT_APPLY_AURA { let g = f; g.value = .Some(t.0.parts[t.1].amount); w.named_deed(u, v, sp, kind, n, g, data) } else { w.named_deed(u, v, sp, kind, n, f, data) }
     }
 }
 
@@ -925,7 +929,7 @@ priv fn World.tick_auras(mut w: World, u: Who, data: content.Content) {
                 if x.max_ms > 0 && x.ends_ms > w.now_ms && w.auras_of(u).find(x.spell, x.caster).is_none() { continue }
                 let by = w.who(x.caster)
                 let me = if by is .Some(b) { w.actor(b, data) } else { Actor.plain(x.caster, x.caster_level) }
-                let ca = if by is .Some(b) { w.auras_of(b) } else { Auras.new() }
+                let ca = if by is .Some(b) { w.minds_of(b) } else { Auras.new() }
                 let .Some(sp) = data.spells.get(x.spell) else { continue }
                 let f = Flight { lands_ms: 0, caster: x.caster, target: to, spell: x.spell, effects: 7, jump: 0, item: x.item, reflected: false, triggered: true, value: .None }
                 let x = w.kit_tick(u, x, k, sp, data)

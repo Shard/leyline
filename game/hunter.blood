@@ -1,0 +1,129 @@
+/// What hunters' spells and talents do that no table says.
+///
+/// Ported from AzerothCore's `spell_hunter.cpp`, and from what `Aura::HandleAuraSpecificMods` and
+/// `AuraEffect::HandleAuraDummy` do for hunters (GPL-2.0-or-later); `lab crowns` counts which scripts
+/// are here and which aren't. The Aspect of the Viper is in `kits.blood`, and what the shots are
+/// worth in `class_rules.blood`.
+namespace game
+
+priv const KILL_COMMAND: u32 = 34027
+priv const ORDERED_TO_KILL: u32 = 58914
+priv const TAKEN_BY_SIGHT: u32 = 34477
+
+pub fn World.hunter_lands(mut w: World, u: Who, v: Who, sp: content.Spell, n: u64, data: content.Content) -> bool {
+    let me = w.guid_of(u)
+    let to = w.guid_of(v)
+    match sp.first {
+        23989 => if u is .One(i) { w.refresh(i, { s => s.family == content.FAMILY_HUNTER && s.id != 23989 && s.id != 19574 }, data); w.rests.retain { r => r.0 != me || r.1 != 53359 } }
+        // The shooter lets go of whom they scattered.
+        37506 => if u is .One(i) { w.stop_shooting(i); let at = w.players[i].attacking; if at != 0 { w.stop_attack(i, at) } }
+        53209 => w.chimera(u, v, me, to, data)
+        // The beast goes to help a friend, and is free itself.
+        53271 => if u is .One(i) && w.pet(i) is .Some(k) { if n == 0 { let _ = w.set_off(.Beast(k), 54216, to, .None, data) } else { let g = w.creatures[k].guid; let _ = w.set_off(.Beast(k), 62305, g, .None, data) } }
+        53412 => for x in w.auras_of(v).list { if x.first == 53252 && (w.rng.next() % 100).to_i32() < x.parts[0].amount { let _ = w.set_off(v, 53398, to, .None, data) } }
+        _ => return false
+    }
+    true
+}
+/// What a chimera's shot makes of the sting it finds, which then starts over.
+priv fn World.chimera(mut w: World, u: Who, v: Who, me: u64, to: u64, data: content.Content) {
+    for x in w.auras_of(v).list {
+        if x.caster != me || x.family != content.FAMILY_HUNTER { continue }
+        let .Some(sp) = data.spells.get(x.spell) else { continue }
+        let f = sp.family_flags
+        let p = x.parts[0]
+        let ticks = if p.period_ms > 0 && x.max_ms > 0 { x.max_ms / p.period_ms.to_i32() } else { 0 }
+        if f[0] & 0x4000 != 0 {
+            let n = damage_taken(data.spells, sp, std.num.max(p.amount * ticks * 40 / 100, 0).to_u32(), w.actor(u, data), w.auras_of(v), .Tick, x.stacks.to_u32())
+            let _ = w.set_off(u, 53353, to, .Some(n.to_i32()), data)
+        } else if f[1] & 0x80 != 0 {
+            let theirs = match v { .One(k) => w.players[k].stats.mana, .Beast(k) => if w.creatures[k].uses == POWER_MANA { w.creatures[k].max_mana } else { 0 } }
+            let mine = if u is .One(i) { w.players[i].stats.mana } else { 0 }
+            let each = std.num.min(theirs.to_i64() * p.amount.to_i64() / 100, mine.to_i64() * p.amount.to_i64() / 50)
+            let _ = w.set_off(u, 53358, to, .Some((each * ticks.to_i64() * 60 / 100).to_i32()), data)
+        } else if f[0] & 0x8000 != 0 {
+            // It disarms no more than once a minute.
+            if !w.waits_for(me, 53359) { w.rests.push((me, 53359, w.now_ms + 60_000)); let _ = w.set_off(u, 53359, to, .None, data) }
+        } else { continue }
+        w.renew(v, x.spell, me, x.max_ms)
+        return
+    }
+}
+
+pub fn hunter_answers(x: Aura) -> bool { match x.first { 34497 | 53290 | 53228 | 53234 | 56342 | 53256 | 19572 | ORDERED_TO_KILL | TAKEN_BY_SIGHT => true, _ => false } }
+
+pub fn World.hunter_declines(mut w: World, v: Who, _other: Who, x: Aura, e: Event, by: Option<content.Spell>) -> bool {
+    match x.first {
+        // Volley is many small blows.
+        34074 => by is .Some(b) && b.family_flags[0] & 0x2000 != 0 && b.has_effect(content.EFFECT_SCHOOL_DAMAGE)
+        19577 => by is .Some(b) && b.is_positive()
+        19572 => (w.rng.next() % 100).to_i32() >= x.parts[0].amount
+        TAKEN_BY_SIGHT => e.types & 2 != 0 && e.types & 1 == 0 || by is .Some(b) && b.family == content.FAMILY_HUNTER && b.family_flags[0] & 0x80_0000 != 0
+        // Traps of frost, and fire that burns on; seldom one after the other.
+        56342 => w.has_on(v, 67544) || if e.flags & 0x20_0000 != 0 { !(by is .Some(b) && b.school & 16 != 0) || (w.rng.next() % 100).to_i32() >= x.parts[0].amount } else { e.flags & 0x4_0000 == 0 || (w.rng.next() % 100).to_i32() >= x.parts[1].amount }
+        _ => false
+    }
+}
+
+pub fn World.hunter_answer(mut w: World, v: Who, other: Who, x: Aura, _sp: content.Spell, e: Event, by: Option<content.Spell>, data: content.Content) -> bool {
+    let me = w.guid_of(v)
+    let them = w.guid_of(other)
+    match x.first {
+        // Two fifths of what the shot cost come back; of an explosive one, a third of that with each burst.
+        34497 => if v is .One(i) && by is .Some(b) {
+            let from = if b.family_flags[2] & 0x200 != 0 { let s: Option<content.Spell> = .None; for y in w.auras_of(other).list { if y.first == 53301 && y.caster == me { s = data.spells.get(y.spell) } }; s } else { Option.Some(b) }
+            if from is .Some(s) {
+                let cost = s.cost + w.players[i].stats.base.mana * s.cost_percent / 100
+                let n = cost * 4 / 10 / if s.first == 53301 { 3 } else { 1 }
+                if n > 0 { let _ = w.set_off(v, 34720, me, .Some(n.to_i32()), data) }
+            }
+        }
+        53290 => { let _ = w.set_off(v, 57669, me, .None, data) }
+        53228 => if by is .Some(b) {
+            let second = x.spell != 53228
+            if b.family_flags[0] & 0x20 != 0 { let _ = w.set_off(v, if second { 54227 } else { 53230 }, me, .None, data) }
+            else if b.family_flags[1] & 0x100_0000 != 0 { let _ = w.set_off(v, if second { 58882 } else { 56654 }, me, .None, data) }
+        }
+        53234 => { let n = part_of(e.amount, x.parts[0].amount) / 8; if n > 0 { let left = w.still_due(other, 63468, me); let _ = w.set_off(v, 63468, them, .Some(n + left), data) } }
+        56342 => { let _ = w.set_off(v, 56453, me, .None, data); let _ = w.set_off(v, 67544, me, .None, data) }
+        53256 => { let _ = w.set_off(v, 53257, me, .None, data); let _ = w.set_off(v, 53257, me, .None, data) }
+        19572 => { let _ = w.set_off(v, 24406, me, .None, data) }
+        ORDERED_TO_KILL => { w.unstack(v, ORDERED_TO_KILL, x.caster, data); if v is .Beast(k) && w.player(w.creatures[k].master()) is .Some(i) { let g = w.players[i].guid; w.unstack(.One(i), KILL_COMMAND, g, data) } }
+        // From here on it is the other whom they hate, for a few moments.
+        TAKEN_BY_SIGHT => { let _ = w.set_off(v, 35079, me, .None, data); w.take_aura(v, TAKEN_BY_SIGHT, 0, data) }
+        _ => return false
+    }
+    true
+}
+
+pub fn World.hunter_on(mut w: World, v: Who, sp: content.Spell, data: content.Content) {
+    match sp.first {
+        34026 => if v is .One(i) && w.pet(i) is .Some(k) {
+            let me = w.players[i].guid
+            let _ = w.set_off(v, KILL_COMMAND, me, .None, data)
+            for x in [(v, KILL_COMMAND), (Who.Beast(k), ORDERED_TO_KILL)] { w.heap(x.0, x.1, me, 3) }
+        }
+        19574 => if v is .Beast(k) && w.player(w.creatures[k].master()) is .Some(i) && w.has_on(.One(i), 34692) { let g = w.players[i].guid; let _ = w.set_off(.One(i), 34471, g, .None, data) }
+        _ => ()
+    }
+}
+pub fn World.hunter_off(mut w: World, v: Who, x: Aura, data: content.Content) {
+    match x.first {
+        19574 => if v is .Beast(k) && w.player(w.creatures[k].master()) is .Some(i) { w.take_aura(.One(i), 34471, 0, data) }
+        // Waking up from a wyvern's sting, one feels the poison.
+        19386 => if w.who(x.caster) is .Some(u) && w.lives(v) { let r = std.num.clamp(data.spells.rank(x.spell).to_u64(), 1, 6); let to = w.guid_of(v); let _ = w.set_off(u, VENOM[r - 1], to, .None, data) }
+        TAKEN_BY_SIGHT | 35079 => if x.spell == 35079 || !w.has_on(v, 35079) { w.turn_back(v, TAKEN_BY_SIGHT) }
+        _ => ()
+    }
+}
+priv const VENOM: [u32; 6] = [24131, 24134, 24135, 27069, 49009, 49010]
+
+/// Someone who has stood still for six seconds takes better aim.
+pub fn World.takes_aim(mut w: World, v: Who, x: Aura) -> bool {
+    let .One(i) = v else { return false }
+    let left = if w.players[i].move_.flags & MOVES != 0 { 7 } else { x.parts[0].amount - 1 }
+    let a = w.lift_auras(v)
+    a.retune(x.spell, x.caster, 0, if left <= 0 { 7 } else { left })
+    w.put_auras(v, a)
+    left <= 0
+}
