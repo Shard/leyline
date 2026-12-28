@@ -1,0 +1,165 @@
+/// Raids: up to forty in eight parties, with helpers of the leader's, signs over heads, and asking
+/// whether everyone is ready.
+///
+/// Ported from AzerothCore's `Group.cpp`, `GroupHandler.cpp` and `ChatHandler.cpp`
+/// (GPL-2.0-or-later). Not ported: turning a raid's rules back into a party's, and raids made by the
+/// dungeon finder or for battlegrounds.
+namespace game
+
+priv const CMSG_GROUP_CHANGE_SUB_GROUP: u16 = 0x27E
+priv const CMSG_GROUP_SWAP_SUB_GROUP: u16 = 0x280
+priv const CMSG_GROUP_RAID_CONVERT: u16 = 0x28E
+priv const CMSG_GROUP_ASSISTANT_LEADER: u16 = 0x28F
+priv const MSG_RAID_TARGET_UPDATE: u16 = 0x321
+priv const MSG_RAID_READY_CHECK: u16 = 0x322
+priv const MSG_PARTY_ASSIGNMENT: u16 = 0x38E
+priv const MSG_RAID_READY_CHECK_CONFIRM: u16 = 0x3AE
+priv const MSG_RAID_READY_CHECK_FINISHED: u16 = 0x3C6
+priv const TOO_YOUNG: u32 = 25
+priv const RAID_LEVEL: u32 = 10
+priv const PARTIES: u64 = 8
+
+pub const ASSISTANT: u8 = 1
+priv const MAIN_TANK: u8 = 2
+priv const MAIN_ASSIST: u8 = 4
+
+/// What is said to a raid, by its leader, and as a warning in the middle of the screen.
+pub const SAY_RAID: u32 = 3
+pub const SAY_RAID_LEADER: u32 = 39
+pub const SAY_RAID_WARNING: u32 = 40
+
+pub fn Group.at(g: Group, guid: u64) -> Option<u64> { g.members.find_index { m => m.guid == guid } }
+/// Whether someone may act for the group: its leader, or in a raid an assistant.
+pub fn Group.leads(g: Group, guid: u64) -> bool { g.leader == guid || g.raid && g.members.any { m => m.guid == guid && m.flags & ASSISTANT != 0 } }
+priv fn Group.has_room(g: Group, sub: u8) -> bool { g.members.count { m => m.sub == sub } < 5 }
+/// The first of a raid's parties with room for one more.
+pub fn Group.free_party(g: Group) -> u8 { if g.raid { for s in 0..PARTIES { if g.has_room(s.to_u8()) { return s.to_u8() } } }; 0 }
+
+/// Whether two are in the same party; in a raid, the same one of its eight.
+pub fn World.same_party(w: World, a: u64, b: u64) -> bool {
+    let .Some(n) = w.group_of(a) else { return false }
+    let g = w.groups[n]
+    let .Some(x) = g.at(a) else { return false }
+    let .Some(y) = g.at(b) else { return false }
+    g.members[x].sub == g.members[y].sub
+}
+
+pub fn World.in_raid(w: World, guid: u64) -> bool { if w.group_of(guid) is .Some(n) { w.groups[n].raid } else { false } }
+
+priv fn World.to_group(mut w: World, n: u64, p: wire.Packet, helpers: bool) {
+    for m in w.groups[n].clone().members {
+        if helpers && !w.groups[n].leads(m.guid) { continue }
+        if w.player(m.guid) is .Some(k) { let sid = w.players[k].sid; w.send(sid, p.clone()) }
+    }
+}
+
+/// Says something to a raid or, inside one, to one's own party. False when it goes to no raid.
+pub fn World.raid_chat(mut w: World, i: u64, kind: u32, language: u32, text: str) -> bool {
+    let me = w.players[i].guid
+    let .Some(n) = w.group_of(me) else { return false }
+    if !w.groups[n].raid { return false }
+    let leader = w.groups[n].leader == me
+    if kind == SAY_RAID_WARNING && !w.groups[n].leads(me) { return true }
+    let party = kind == 2 || kind == 51
+    let as_: u8 = if party { if leader { 51 } else { 2 } } else if kind == SAY_RAID_WARNING { 40 } else if leader { 39 } else { 3 }
+    let p = chat_packet(as_, language, me, me, text)
+    if party { for k in w.party(i) { if w.same_party(me, w.players[k].guid) { let sid = w.players[k].sid; w.send(sid, p.clone()) } } } else { w.to_group(n, p, false) }
+    w.report(if party { "party_chat" } else { "raid_chat" }, me, [.Text(text.clone())])
+    true
+}
+
+priv fn World.set_icon(mut w: World, n: u64, icon: u8, who: u64, target: u64) {
+    let at = icon.to_u64()
+    if at >= 8 { return }
+    let clear: Vec<u8> = []
+    if target != 0 { for k in 0..8u64 { if w.groups[n].icons[k] == target { clear.push(k.to_u8()) } } }
+    for c in clear { w.groups[n].icons[c.to_u64()] = 0; w.to_group(n, icon_packet(c, 0, 0), false) }
+    w.groups[n].icons[at] = target
+    w.to_group(n, icon_packet(icon, who, target), false)
+}
+priv fn icon_packet(icon: u8, who: u64, target: u64) -> wire.Packet { let p = wire.Packet.new(MSG_RAID_TARGET_UPDATE); p.u8(0); p.u64(who); p.u8(icon); p.u64(target); p }
+
+priv fn World.icons(mut w: World, i: u64, n: u64) {
+    let p = wire.Packet.new(MSG_RAID_TARGET_UPDATE)
+    p.u8(1)
+    for k in 0..8u64 { let t = w.groups[n].icons[k]; if t != 0 { p.u8(k.to_u8()); p.u64(t) } }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Messages about raids. False when it is about something else.
+pub fn World.handle_raid(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let ours = match op { CMSG_GROUP_CHANGE_SUB_GROUP | CMSG_GROUP_SWAP_SUB_GROUP | CMSG_GROUP_RAID_CONVERT | CMSG_GROUP_ASSISTANT_LEADER | MSG_RAID_TARGET_UPDATE | MSG_RAID_READY_CHECK | MSG_PARTY_ASSIGNMENT | MSG_RAID_READY_CHECK_FINISHED => true, _ => false }
+    if !ours { return false }
+    let me = w.players[i].guid
+    let .Some(n) = w.group_of(me) else { return true }
+    let leads = w.groups[n].leads(me)
+    match op {
+        CMSG_GROUP_RAID_CONVERT => {
+            if w.groups[n].leader != me || w.groups[n].raid { return true }
+            for k in w.party(i) { if w.players[k].c.level < RAID_LEVEL { w.party_result(i, 0, "", TOO_YOUNG); return true } }
+            w.party_result(i, 0, "", 0)
+            w.groups[n].raid = true
+            w.tell_group(n)
+        }
+        CMSG_GROUP_CHANGE_SUB_GROUP => {
+            let name = proper(r.text()?) ?? ""
+            let to = r.u8()?
+            if !w.groups[n].raid || !leads || to.to_u64() >= PARTIES || !w.groups[n].has_room(to) { return true }
+            let .Some(m) = w.groups[n].members.find_index { m => m.name == name } else { return true }
+            w.groups[n].members[m].sub = to
+            w.tell_group(n)
+        }
+        CMSG_GROUP_SWAP_SUB_GROUP => {
+            let a = proper(r.text()?) ?? ""
+            let b = proper(r.text()?) ?? ""
+            if !w.groups[n].raid || !leads { return true }
+            let .Some(x) = w.groups[n].members.find_index { m => m.name == a } else { return true }
+            let .Some(y) = w.groups[n].members.find_index { m => m.name == b } else { return true }
+            let s = w.groups[n].members[x].sub
+            w.groups[n].members[x].sub = w.groups[n].members[y].sub
+            w.groups[n].members[y].sub = s
+            w.tell_group(n)
+        }
+        CMSG_GROUP_ASSISTANT_LEADER => {
+            let who = r.u64()?
+            let on = r.u8()? != 0
+            if w.groups[n].leader != me || !w.groups[n].raid { return true }
+            if w.groups[n].at(who) is .Some(m) { w.mark_member(n, m, ASSISTANT, on); w.tell_group(n) }
+        }
+        MSG_PARTY_ASSIGNMENT => {
+            let what = r.u8()?
+            let on = r.u8()? != 0
+            let who = r.u64()?
+            let flag = if what == 0 { MAIN_TANK } else { MAIN_ASSIST }
+            if !leads || what > 1 { return true }
+            // Only one at a time.
+            for m in 0..w.groups[n].members.len() { w.mark_member(n, m, flag, false) }
+            if w.groups[n].at(who) is .Some(m) { w.mark_member(n, m, flag, on) }
+            w.tell_group(n)
+        }
+        MSG_RAID_TARGET_UPDATE => {
+            let icon = r.u8()?
+            if icon == 0xFF { w.icons(i, n); return true }
+            let target = r.u64()?
+            if w.groups[n].raid && !leads { return true }
+            if w.player(target) is .Some(k) && w.feelings(.One(i), .One(k), data).0 { return true }
+            w.set_icon(n, icon, me, target)
+        }
+        MSG_RAID_READY_CHECK => {
+            if r.left() == 0 {
+                if !leads { return true }
+                let p = wire.Packet.new(MSG_RAID_READY_CHECK)
+                p.u64(me)
+                w.to_group(n, p, false)
+                for m in w.groups[n].clone().members { if w.player(m.guid).is_none() { w.to_group(n, ready(m.guid, 0), true) } }
+                return true
+            }
+            w.to_group(n, ready(me, r.u8()?), true)
+        }
+        _ => if leads { w.to_group(n, wire.Packet.new(MSG_RAID_READY_CHECK_FINISHED), false) }
+    }
+    true
+}
+priv fn ready(who: u64, state: u8) -> wire.Packet { let p = wire.Packet.new(MSG_RAID_READY_CHECK_CONFIRM); p.u64(who); p.u8(state); p }
+priv fn World.mark_member(mut w: World, n: u64, m: u64, flag: u8, on: bool) { let f = w.groups[n].members[m].flags & ~flag; w.groups[n].members[m].flags = if on { f | flag } else { f } }
