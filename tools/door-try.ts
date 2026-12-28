@@ -511,11 +511,12 @@ async function road() {
 async function shed() {
   const c = await made("sheds", 1, 2, 5);
   const raw = walker(c);
-  for (const y of [-244.8, -242.12729]) {
-    await c.order(`.go -8938.253 ${y} 79.33`, 2500);
-    const r = await raw({ x: -8850.29, y: -224.03, z: 81.7778 });
-    check(`on from the shed at ${y}`, r.end.status === "arrived", r.end);
-  }
+  await c.order(".go -8938.253 -252 76.7", 2500);
+  // Someone inside is walked up to, as far as the opening.
+  const to = await raw({ x: -8938.2525, y: -242.12729, z: 78.45684 });
+  check("up to the shed", to.end.status === "arrived" && to.end.pos.y < -243.5, to.end);
+  const on = await raw({ x: -8850.29, y: -224.03, z: 81.7778 });
+  check("and on from it", on.end.status === "arrived", on.end);
 }
 
 /** One who lost everything is told the same again as one who comes in. */
