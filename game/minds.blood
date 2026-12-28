@@ -1,0 +1,623 @@
+/// Creatures' scripts: when their lines come up, and what a creature remembers between them.
+///
+/// Ported from AzerothCore's `SmartScript.cpp`, `SmartAI.cpp`, `SmartScriptMgr.h` and
+/// `ConditionMgr.cpp` (GPL-2.0-or-later). What lines do and to whom is in `minds_deeds.blood`, where
+/// they send creatures in `orders.blood`, what they say in `speech.blood`.
+/// Not ported: scripts of objects and areas, events about vehicles, charms, transports, instances,
+/// objects and the calendar, creatures noticing other creatures by script, and conditions other than
+/// those in `holds_for`; a line with one of these doesn't come up.
+///
+/// A creature's script costs nothing until something happens to it or one of its times comes:
+/// `wake_ms` says when that is, and `hears` which events any of its lines asks for.
+namespace game
+
+// Events by their number in the table; those with a time of their own have none here.
+priv const FIGHTING_TIME: u32 = 0
+priv const RESTING_TIME: u32 = 1
+pub const AGGRO: u32 = 4
+pub const KILLED: u32 = 5
+pub const DIED: u32 = 6
+pub const EVADED: u32 = 7
+pub const SPELL_HIT: u32 = 8
+pub const SEEN_AT_REST: u32 = 10
+pub const RESPAWNED: u32 = 11
+pub const SUMMONED_ONE: u32 = 17
+pub const QUEST_TAKEN: u32 = 19
+pub const QUEST_PAID: u32 = 20
+pub const CAME_HOME: u32 = 21
+pub const EMOTED_AT: u32 = 22
+pub const WAS_RESET: u32 = 25
+pub const SEEN_FIGHTING: u32 = 26
+pub const SPELL_HIT_FOE: u32 = 31
+pub const HARMED: u32 = 32
+pub const HARMED_FOE: u32 = 33
+pub const MOVED: u32 = 34
+pub const SUMMON_LEFT: u32 = 35
+priv const BEGAN: u32 = 37
+pub const DATA_SET: u32 = 38
+pub const PATH_BEGUN: u32 = 39
+pub const PATH_REACHED: u32 = 40
+priv const TEXT_OVER: u32 = 52
+pub const HEALED: u32 = 53
+pub const WAS_SUMMONED: u32 = 54
+pub const PATH_PAUSED: u32 = 55
+pub const PATH_RESUMED: u32 = 56
+pub const PATH_STOPPED: u32 = 57
+pub const PATH_ENDED: u32 = 58
+pub const TIME_CAME: u32 = 59
+priv const LINKED: u32 = 61
+pub const LINE_PICKED: u32 = 62
+priv const MADE: u32 = 63
+pub const GREETED: u32 = 64
+priv const PHASE_CHANGED: u32 = 66
+pub const TOLD: u32 = 72
+pub const COUNTED: u32 = 77
+pub const SUMMON_DIED: u32 = 82
+pub const SUMMON_EVADED: u32 = 107
+pub const WAY_REACHED: u32 = 108
+pub const WAY_ENDED: u32 = 109
+
+/// Never, as far as anything here is concerned.
+pub const NO_TIME: u64 = 0xFFFF_FFFF_FFFF
+priv const ONCE: u32 = 0x1
+priv const KEEPS: u32 = 0x100
+/// How often a line that waits for a state is looked at, in a fight and at rest.
+priv const LOOK_FIGHTING: u64 = 250
+priv const LOOK_RESTING: u64 = 1000
+priv const RETRY: u32 = 1200
+/// Phases are bits of a mask.
+priv const LAST_PHASE: u32 = 12
+/// How deep scripts may set each other off.
+priv const DEEPEST: u32 = 5
+priv const NOT_OURS: u64 = 0xFFFF_FFFF
+
+/// What a creature remembers of one of its lines: how long it waits, whether it was done, whether it
+/// goes before the others as it was put off, and whether its chance was drawn already.
+@derive(Copy)
+pub struct Beat { pub left: u32, pub ran: bool, pub late: bool, pub sure: bool }
+
+/// A time that a script set for itself.
+@derive(Copy)
+pub struct Alarm { pub id: u32, pub left: u32, pub low: u32, pub high: u32, pub chance: u32 }
+
+pub struct Mind {
+    pub begun: bool
+    /// Its lines in `Scripts.lines`: the first, and how many.
+    pub lines: (u32, u32)
+    pub beats: Vec<Beat>
+    /// Bits of the events that its lines ask for.
+    pub hears: [u64; 2]
+    pub phase: u32
+    pub keeps_phase: bool
+    pub last_ms: u64
+    pub wake_ms: u64
+    pub watch_ms: u64
+    pub deep: u32
+    /// The list of actions under way: its next line, its end, how long until it, and when its time runs:
+    /// 0 at rest, 1 in a fight, else always.
+    pub list: (u32, u32)
+    pub list_left: u32
+    pub list_kind: u32
+    pub in_list: bool
+    pub alarms: Vec<Alarm>
+    /// Who set it off last.
+    pub invoker: u64
+    pub slayer: u64
+    pub stored: Vec<(u32, Vec<u64>)>
+    pub counters: Vec<(u32, u32)>
+    pub facts: Vec<(u32, u32)>
+    /// Which of each group of its texts it has said.
+    pub said: Vec<(u32, Vec<u32>)>
+    /// When the last text is over, its group and whose it was.
+    pub over: (u64, u32, u32)
+    /// 0 never fights by itself, 1 only when attacked, 2 whoever it hates.
+    pub react: u32
+    /// Whether it strikes, whether it goes after its foe, and how far from it a caster stays.
+    pub swings: bool
+    pub chases: bool
+    pub keep: f32
+    pub reach: f32
+    /// Whether it saw its foe when it last looked.
+    pub clear: bool
+    /// Health it can't be brought below.
+    pub floor: u32
+    pub summons: Vec<u64>
+    pub order: Order
+    pub walk: Option<Walk>
+    pub runs: bool
+    pub slow: bool
+    /// How far it roams at rest, when a script said so.
+    pub roams: Option<f32>
+    pub evades: bool
+    pub stays: bool
+    pub wary: bool
+    /// When it goes, and how many seconds until it is back.
+    pub leaves_ms: u64
+    pub back_s: u32
+    pub look: u32
+}
+
+pub fn Mind.new(k: content.Kind) -> Mind {
+    Mind {
+        begun: false, lines: (0, 0), beats: [], hears: [0u64; 2], phase: 0, keeps_phase: false, last_ms: 0, wake_ms: NO_TIME, watch_ms: 0, deep: 0, list: (0, 0), list_left: 0, list_kind: 0
+        in_list: false, alarms: [], invoker: 0, slayer: 0, stored: [], counters: [], facts: [], said: [], over: (0, 0, 0)
+        react: if k.kind == 8 || k.flags_extra & 0x80 != 0 || k.ai == "NullCreatureAI" || k.ai == "PassiveAI" { PASSIVE } else { AGGRESSIVE }
+        swings: true, chases: true, keep: 0.0, reach: 0.0, clear: true, floor: 0, summons: [], order: .None, walk: .None, runs: true, slow: false, roams: .None, evades: false, stays: false
+        wary: false, leaves_ms: 0, back_s: 0, look: 0
+    }
+}
+
+pub fn Mind.asks(m: Mind, event: u32) -> bool { event < 128 && m.hears[(event / 64).to_u64()] >> (event % 64).to_u64() & 1 != 0 }
+pub fn Mind.stored_at(m: Mind, id: u32) -> Vec<u64> { for s in m.stored { if s.0 == id { return s.1.clone() } }; [] }
+pub fn Mind.store(mut m: Mind, id: u32, move list: Vec<u64>) { m.stored.retain { s => s.0 != id }; if m.stored.len() < 32 { m.stored.push((id, move list)) } }
+pub fn Mind.count_of(m: Mind, id: u32) -> u32 { for s in m.counters { if s.0 == id { return s.1 } }; 0 }
+priv fn is_phase(phase: u32, mask: u32) -> bool { phase != 0 && phase <= 32 && mask >> (phase - 1) & 1 != 0 }
+
+/// A number from `low` to `high`.
+pub fn World.draw(mut w: World, low: u32, high: u32) -> u32 { if high <= low { low } else { low + (w.rng.next() % ((high - low).to_u64() + 1)).to_u32() } }
+
+/// Lines that are looked at when their time comes, instead of when something happens.
+priv fn has_time(event: u32) -> bool { match event { 0 | 1 | 2 | 3 | 9 | 12 | 13 | 14 | 15 | 16 | 18 | 23 | 24 | 60 | 67 | 74 | 75 | 101 | 102 | 103 | 104 | 105 | 106 | 110 => true, _ => false } }
+/// Of those, the ones that mean nothing at rest.
+priv fn needs_fight(l: content.Line) -> bool { match l.event { 0 | 2 | 3 | 9 | 12 | 13 | 14 | 15 | 18 | 24 | 67 | 74 | 105 | 106 | 110 => true, 16 => l.e[4] != 0, _ => false } }
+
+/// How long a line waits before it first comes up.
+priv fn World.first_wait(mut w: World, l: content.Line) -> u32 {
+    match l.event { 101 | 102 => l.e[2], 0 | 1 | 9 | 60 | 67 | 74 | 105 | 106 | 110 => w.draw(l.e[0], l.e[1]), 75 => l.e[3], 103 | 104 => l.e[4], _ => 0 }
+}
+
+/// Gives a creature its script and lasting auras, the first time any of it matters.
+pub fn World.begin_mind(mut w: World, k: u64, data: content.Content) {
+    if w.creatures[k].mind.begun { return }
+    w.creatures[k].mind.begun = true
+    w.creatures[k].mind.last_ms = w.now_ms
+    let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
+    w.creatures[k].mind.wary = is_wary(kind, w.creatures[k].faction, data)
+    let id = data.spawns[w.creatures[k].spawn.to_u64()].id
+    if kind.ai == "SmartAI" {
+        let of = data.scripts.of(id, kind)
+        let beats: Vec<Beat> = Vec.with_capacity(of.1.to_u64())
+        let hears = [0u64; 2]
+        let far: f32 = 0.0
+        let main = false
+        for n in 0..of.1.to_u64() {
+            let l = data.scripts.lines[of.0.to_u64() + n]
+            beats.push(Beat { left: w.first_wait(l), ran: false, late: false, sure: false })
+            if l.event < 128 { hears[(l.event / 64).to_u64()] |= 1u64 << (l.event % 64).to_u64() }
+            // Its main spell says how far from its foe it stays; without one the first that asks for it.
+            if l.action == 11 && l.a[1] & (0x400 | 0x40) != 0 && !main && (far == 0.0 || l.a[1] & 0x400 != 0) && data.spells.get(l.a[0]) is .Some(sp) {
+                if !sp.is_positive() && sp.range.most[0] > 5.0 { far = sp.range.most[0] - 5.0; main = l.a[1] & 0x400 != 0 }
+            }
+        }
+        w.creatures[k].mind.lines = of
+        w.creatures[k].mind.beats = beats
+        w.creatures[k].mind.hears = hears
+        w.creatures[k].mind.keep = far
+        w.creatures[k].mind.reach = far
+        w.creatures[k].mind.wake_ms = if of.1 > 0 { w.now_ms } else { NO_TIME }
+    }
+    w.put_lasting(k, data)
+    w.hear(k, BEGAN, 0, 0, 0, 0, data)
+    w.hear(k, MADE, 0, 0, 0, 0, data)
+    w.hear(k, WAS_RESET, 0, 0, 0, 0, data)
+    w.hear(k, RESPAWNED, 0, 0, 0, 0, data)
+}
+
+pub fn World.put_lasting(mut w: World, k: u64, data: content.Content) {
+    let id = data.spawns[w.creatures[k].spawn.to_u64()].id
+    for s in data.scripts.auras_of(id, w.creatures[k].kind) { if !w.creatures[k].magic.auras.has_spell(s) { w.give_aura(.Beast(k), s, .Beast(k), data) } }
+}
+
+/// Starts a script over, as after a fight.
+pub fn World.reset_mind(mut w: World, k: u64, data: content.Content) {
+    let of = w.creatures[k].mind.lines
+    w.creatures[k].mind.keep = w.creatures[k].mind.reach
+    w.creatures[k].mind.slow = false
+    if of.1 == 0 { return }
+    if !w.creatures[k].mind.keeps_phase { w.set_phase(k, 0, data) }
+    for n in 0..of.1.to_u64() {
+        let l = data.scripts.lines[of.0.to_u64() + n]
+        if l.flags & KEEPS != 0 || n >= w.creatures[k].mind.beats.len() { continue }
+        w.creatures[k].mind.beats[n] = Beat { left: w.first_wait(l), ran: false, late: false, sure: false }
+    }
+    w.creatures[k].mind.wake_ms = w.now_ms
+    w.creatures[k].mind.last_ms = w.now_ms
+    w.hear(k, WAS_RESET, 0, 0, 0, 0, data)
+    w.creatures[k].mind.invoker = 0
+    w.creatures[k].mind.counters.clear()
+}
+
+/// Whether time passes for a line, given its phase and whether there is a fight.
+priv fn runs_on(l: content.Line, phase: u32, fighting: bool) -> bool { l.event != LINKED && (l.phases == 0 || is_phase(phase, l.phases)) && (l.event != FIGHTING_TIME || fighting) && (l.event != RESTING_TIME || !fighting) }
+
+/// Lets the time since the last look pass for every line, before something changes how it passes.
+pub fn World.settle(mut w: World, k: u64, data: content.Content) {
+    let of = w.creatures[k].mind.lines
+    let diff = w.now_ms - std.num.min(w.creatures[k].mind.last_ms, w.now_ms)
+    w.creatures[k].mind.last_ms = w.now_ms
+    if of.1 > 0 || w.creatures[k].mind.list.1 != 0 { w.creatures[k].mind.wake_ms = std.num.min(w.creatures[k].mind.wake_ms, w.now_ms) }
+    if diff == 0 { return }
+    let past = std.num.min(diff, NOT_OURS).to_u32()
+    let phase = w.creatures[k].mind.phase
+    let fighting = w.creatures[k].mode == .Fight
+    for n in 0..w.creatures[k].mind.beats.len() {
+        let left = w.creatures[k].mind.beats[n].left
+        if left > 0 && runs_on(data.scripts.lines[of.0.to_u64() + n], phase, fighting) { w.creatures[k].mind.beats[n].left = left - std.num.min(left, past) }
+    }
+    for x in mut w.creatures[k].mind.alarms { x.left -= std.num.min(x.left, past) }
+    if w.creatures[k].mind.list.1 != 0 && w.list_runs(k) { w.creatures[k].mind.list_left -= std.num.min(w.creatures[k].mind.list_left, past) }
+}
+priv fn World.list_runs(w: World, k: u64) -> bool { let fighting = w.creatures[k].mode == .Fight; match w.creatures[k].mind.list_kind { 0 => !fighting, 1 => fighting, _ => true } }
+
+pub fn World.set_phase(mut w: World, k: u64, phase: u32, data: content.Content) {
+    if w.creatures[k].mind.phase == phase { return }
+    w.settle(k, data)
+    w.creatures[k].mind.phase = phase
+    w.hear(k, PHASE_CHANGED, 0, 0, 0, 0, data)
+}
+
+/// Runs whatever has come due.
+pub fn World.think(mut w: World, k: u64, data: content.Content) {
+    if w.now_ms < w.creatures[k].mind.wake_ms { return }
+    let leaves = w.creatures[k].mind.leaves_ms
+    if leaves != 0 && w.now_ms >= leaves { w.creatures[k].mind.leaves_ms = 0; let back = w.creatures[k].mind.back_s; w.dismiss(k, back, data); return }
+    // Set first, so that whatever happens meanwhile can ask to be looked at sooner.
+    w.creatures[k].mind.wake_ms = NO_TIME
+    let diff = std.num.min(w.now_ms - std.num.min(w.creatures[k].mind.last_ms, w.now_ms), NOT_OURS).to_u32()
+    w.creatures[k].mind.last_ms = w.now_ms
+    let count = w.creatures[k].mind.lines.1.to_u64()
+    let begun = w.creatures[k].born_ms
+    // Those that were put off go first.
+    let late: Vec<bool> = if w.creatures[k].mind.beats.any({ b => b.late }) { [b.late for b in w.creatures[k].mind.beats] } else { [] }
+    for n in 0..late.len() { if late[n] && n < w.creatures[k].mind.beats.len() { w.creatures[k].mind.beats[n].late = false; w.beat(k, n, diff, data) } }
+    for n in 0..count { if (late.is_empty() || !late[n]) && n < w.creatures[k].mind.beats.len() { w.beat(k, n, diff, data) } }
+    if w.creatures[k].mode == .Gone || w.creatures[k].born_ms != begun { return }
+    w.ring(k, diff, data)
+    w.run_list(k, diff, data)
+    let over = w.creatures[k].mind.over
+    if over.0 != 0 && w.now_ms >= over.0 { w.creatures[k].mind.over = (0, 0, 0); w.hear(k, TEXT_OVER, 0, over.1, over.2, 0, data) }
+
+    // When to look again.
+    let fighting = w.creatures[k].mode == .Fight
+    let phase = w.creatures[k].mind.phase
+    let first = w.creatures[k].mind.lines.0.to_u64()
+    let next = NO_TIME
+    for n in 0..w.creatures[k].mind.beats.len() {
+        let l = data.scripts.lines[first + n]
+        if !has_time(l.event) { continue }
+        let b = w.creatures[k].mind.beats[n]
+        if b.ran && l.flags & ONCE != 0 || !fighting && needs_fight(l) || !runs_on(l, phase, fighting) { continue }
+        next = std.num.min(next, w.now_ms + if b.left > 0 { b.left.to_u64() } else if fighting { LOOK_FIGHTING } else { LOOK_RESTING })
+    }
+    let m = w.creatures[k].mind
+    for x in m.alarms { next = std.num.min(next, w.now_ms + x.left.to_u64()) }
+    if m.list.1 != 0 && w.list_runs(k) { next = std.num.min(next, w.now_ms + m.list_left.to_u64()) }
+    if m.over.0 != 0 { next = std.num.min(next, m.over.0) }
+    if m.leaves_ms != 0 { next = std.num.min(next, m.leaves_ms) }
+    let soon = std.num.min(next, m.wake_ms)
+    w.creatures[k].mind.wake_ms = soon
+}
+
+/// Time passes for one line, which may come up.
+priv fn World.beat(mut w: World, k: u64, n: u64, diff: u32, data: content.Content) {
+    let l = data.scripts.lines[w.creatures[k].mind.lines.0.to_u64() + n]
+    let b = w.creatures[k].mind.beats[n]
+    if b.ran && l.flags & ONCE != 0 { return }
+    let fighting = w.creatures[k].mode == .Fight
+    if !runs_on(l, w.creatures[k].mind.phase, fighting) { return }
+    if b.left > diff { w.creatures[k].mind.beats[n].left = b.left - diff; return }
+    if b.left > 0 { w.creatures[k].mind.beats[n].left = 0 }
+    if !has_time(l.event) || !fighting && needs_fight(l) { return }
+    if w.is_busy(k, l) { w.creatures[k].mind.beats[n].left = RETRY; w.creatures[k].mind.beats[n].late = l.action == 11; return }
+    let .Some(by) = w.is_so(k, n, l, data) else { return }
+    w.come_up(k, n, l, by, data)
+}
+/// A cast waits for the one before it, and so does running for help.
+priv fn World.is_busy(w: World, k: u64, l: content.Line) -> bool { (l.action == 11 && l.a[1] & 0x1 == 0 || l.action == 25) && w.creatures[k].magic.cast.is_some() }
+
+/// A line whose time came and whose state is so: does it, and waits again.
+priv fn World.come_up(mut w: World, k: u64, n: u64, l: content.Line, by: u64, data: content.Content) {
+    let again: (u32, u32) = match l.event { 13 => (l.e[0], l.e[1]), 15 => (l.e[1], l.e[2]), 75 => (l.e[3], l.e[3]), 101 | 102 => (l.e[3], l.e[4]), 103 | 104 => (l.e[4], l.e[4]), _ => (l.e[2], l.e[3]) }
+    let ok = w.agrees(k, l.needs, by, data)
+    if ok { w.do_line(k, n, l, by, 0, 0, 0, data) }
+    let wait = if ok { w.draw(again.0, again.1) } else { 5000 }
+    if n < w.creatures[k].mind.beats.len() { w.creatures[k].mind.beats[n].left = wait }
+}
+
+/// Whether what a timed line waits for is so, and with whom; zero for nobody.
+priv fn World.is_so(mut w: World, k: u64, n: u64, l: content.Line, data: content.Content) -> Option<u64> {
+    let me = Who.Beast(k)
+    let foe = w.creatures[k].target
+    let v = w.who(foe)
+    let ok = false
+    let by = 0u64
+    match l.event {
+        0 | 1 | 60 => ok = true
+        2 | 3 | 12 | 18 => {
+            let of = if l.event >= 12 { by = foe; v } else { Option.Some(me) }
+            let .Some(u) = of else { return .None }
+            let h = if l.event == 2 || l.event == 12 { w.health_of(u) } else { w.mana_of(u) }
+            if h.1 == 0 { return .None }
+            let part = (h.0.to_u64() * 100 / h.1.to_u64()).to_u32()
+            ok = part >= l.e[0] && part <= l.e[1]
+        }
+        9 => {
+            let .Some(u) = v else { return .None }
+            by = foe
+            ok = w.is_within(me, u, l.e[4], l.e[5])
+            if !ok { w.creatures[k].mind.beats[n].left = RETRY }
+        }
+        13 => { by = foe; if v is .Some(u) && w.casting(u) is .Some(s) { ok = l.e[2] == 0 || l.e[2] == s } }
+        14 | 74 => {
+            // Whoever of its friends needs help most.
+            let worst: f32 = if l.event == 14 { l.e[0].to_f32() } else { l.e[4].to_f32() + 0.99 }
+            let reach = if l.event == 14 { l.e[1] } else { l.e[5] }
+            for u in w.all_near(k, reach.to_f32()) {
+                if !w.lives(u) || !w.is_fighting(u) || w.is_foe(k, u, data) { continue }
+                let h = w.health_of(u)
+                let bad = if l.event == 14 { h.1.to_f32() - h.0.to_f32() } else { h.0.to_f32() * 100.0 / std.num.max(h.1, 1).to_f32() }
+                if if l.event == 14 { bad > worst } else { bad <= worst && bad < 100.0 } { worst = bad; by = w.guid_of(u) }
+            }
+            ok = by != 0
+            if !ok && l.event == 14 { w.creatures[k].mind.beats[n].left = w.draw(1000, 3000) }
+        }
+        15 | 16 => {
+            let some: Vec<u64> = []
+            for u in w.all_near(k, (if l.event == 15 { l.e[0] } else { l.e[1] }).to_f32()) {
+                if u is .Beast(i) && w.lives(u) && w.is_fighting(u) && !w.is_foe(k, u, data) { if if l.event == 15 { w.creatures[i].magic.flags != 0 } else { !w.creatures[i].magic.auras.has_spell(l.e[0]) } { some.push(w.creatures[i].guid) } }
+            }
+            if some.is_empty() { if l.event == 15 { w.creatures[k].mind.beats[n].left = w.draw(1000, 3000) }; return .None }
+            by = some[w.rng.next() % some.len()]
+            ok = true
+        }
+        23 | 24 => {
+            let of = if l.event == 24 { by = foe; v } else { Option.Some(me) }
+            let .Some(u) = of else { return .None }
+            let has = w.stacks_of(u, l.e[0])
+            ok = if l.event == 23 && l.e[1] == 0 { has == 0 } else { has >= l.e[1] }
+        }
+        67 => if v is .Some(u) { by = foe; let c = w.creatures[k].at(); ok = l.e[5] != 0 && w.is_within(me, u, l.e[4], l.e[5]) && !w.faces(u, c) }
+        110 => if v is .Some(u) { by = foe; ok = (w.gap(me, u) <= l.e[4].to_f32() + 2.0) == (l.e[5] == 0) }
+        75 => for u in w.all_near(k, l.e[2].to_f32()) { if u is .Beast(i) && i != k { let c = w.creatures[i]; if (if l.e[0] != 0 { (c.guid & 0xFF_FFFF).to_u32() == l.e[0] } else { c.kind == l.e[1] && w.lives(u) }) { ok = true } } }
+        101 | 102 => {
+            let many = 0u32
+            for u in w.all_near(k, l.e[1].to_f32()) { if u is .One(_) { many += 1 } }
+            ok = if l.event == 101 { many >= l.e[0] } else { many < l.e[0] }
+            if !ok { w.creatures[k].mind.beats[n].left = w.draw(l.e[3], l.e[4]) }
+        }
+        103 | 104 => {
+            let many = 0u32
+            if l.e[0] == 0 { for u in w.all_near(k, l.e[3].to_f32()) { if u is .Beast(i) && i != k { if w.creatures[i].kind == l.e[1] { many += 1 } } } }
+            ok = l.e[0] == 0 && if l.event == 103 { many >= l.e[2] } else { many < l.e[2] }
+            if !ok { w.creatures[k].mind.beats[n].left = l.e[4] }
+        }
+        105 | 106 => {
+            for f in w.creatures[k].foes {
+                let .Some(u) = w.who(f.guid) else { continue }
+                if l.event == 105 && (!(u is .One(_)) || w.casting(u).is_none()) || !w.is_within(me, u, l.e[4], l.e[5]) { continue }
+                by = f.guid; ok = true
+                break
+            }
+            if !ok { w.creatures[k].mind.beats[n].left = if l.event == 105 { w.draw(l.e[2], l.e[3]) } else { RETRY } }
+        }
+        _ => ()
+    }
+    if ok { .Some(by) } else { .None }
+}
+
+pub fn World.is_within(w: World, a: Who, b: Who, low: u32, high: u32) -> bool { let d = w.gap(a, b); d >= low.to_f32() && d <= high.to_f32() }
+pub fn World.mana_of(w: World, u: Who) -> (u32, u32) { match u { .One(i) => if w.players[i].stats.power == 0 { (w.players[i].power(), w.players[i].stats.max_power()) } else { (0, 0) }, .Beast(k) => (w.creatures[k].mana, w.creatures[k].max_mana) } }
+priv fn World.casting(w: World, u: Who) -> Option<u32> {
+    let c = match u { .One(i) => w.players[i].magic.cast, .Beast(k) => w.creatures[k].magic.cast }
+    if c is .Some(x) { .Some(x.spell) } else { .None }
+}
+pub fn World.is_fighting(w: World, u: Who) -> bool { match u { .One(i) => w.players[i].fields[U_FLAGS] & IN_COMBAT != 0, .Beast(k) => w.creatures[k].mode == .Fight } }
+pub fn World.is_foe(w: World, k: u64, u: Who, data: content.Content) -> bool { match u { .One(i) => { let g = w.players[i].guid; w.creatures[k].foes.any { f => f.guid == g } || w.hates(.Beast(k), u, data) || w.hates(u, .Beast(k), data) }, .Beast(n) => n != k && w.at_odds(k, n, data) } }
+priv fn World.stacks_of(w: World, u: Who, spell: u32) -> u32 {
+    let n = 0u32
+    match u { .One(i) => for x in w.players[i].magic.auras.list { if x.spell == spell { n += std.num.max(x.stacks.to_u32(), 1) } }, .Beast(k) => for x in w.creatures[k].magic.auras.list { if x.spell == spell { n += std.num.max(x.stacks.to_u32(), 1) } } }
+    n
+}
+priv fn World.faces(w: World, u: Who, at: engine.Vec3) -> bool { match u { .One(i) => { let m = w.players[i].move_; is_ahead(m.x, m.y, m.o, at.x, at.y, 1.5707964) }, .Beast(k) => { let c = w.creatures[k]; is_ahead(c.x, c.y, c.o, at.x, at.y, 1.5707964) } } }
+/// Players and creatures within `reach` of a creature, itself included.
+pub fn World.all_near(w: World, k: u64, reach: f32) -> Vec<Who> { w.nearby(w.creatures[k].home.map, w.creatures[k].at(), std.num.min(reach, 250.0) + 1.5) }
+
+// ---- What happens to it
+
+/// Something happened to a creature: its lines that ask for it come up. `by` is who it was with, or
+/// zero, `a` and `b` numbers that depend on the event, `spell` the one it is about.
+pub fn World.hear(mut w: World, k: u64, event: u32, by: u64, a: u32, b: u32, spell: u32, data: content.Content) {
+    if !w.creatures[k].mind.begun { w.begin_mind(k, data) }
+    if !w.creatures[k].mind.asks(event) || w.creatures[k].mind.deep >= DEEPEST { return }
+    w.settle(k, data)
+    w.creatures[k].mind.deep += 1
+    let first = w.creatures[k].mind.lines.0.to_u64()
+    for n in 0..w.creatures[k].mind.beats.len() {
+        if n >= w.creatures[k].mind.beats.len() { break }
+        let l = data.scripts.lines[first + n]
+        if l.event != event { continue }
+        let x = w.creatures[k].mind.beats[n]
+        if x.left > 0 || x.ran && l.flags & ONCE != 0 || l.phases != 0 && !is_phase(w.creatures[k].mind.phase, l.phases) { continue }
+        let .Some(wait) = w.is_meant(k, l, by, a, b, spell, data) else { continue }
+        if !w.agrees(k, l.needs, by, data) { continue }
+        if wait.1 > 0 { w.creatures[k].mind.beats[n].left = w.draw(wait.0, wait.1) }
+        w.do_line(k, n, l, by, a, b, spell, data)
+    }
+    let deep = w.creatures[k].mind.deep
+    w.creatures[k].mind.deep = deep - std.num.min(deep, 1)
+}
+
+/// Whether a line means this very event, and for how long it won't come up again.
+priv fn World.is_meant(w: World, k: u64, l: content.Line, by: u64, a: u32, b: u32, spell: u32, data: content.Content) -> Option<(u32, u32)> {
+    let e = l.e
+    let never = (0u32, 0u32)
+    let entry = if by >> 48 == CREATURE_ID >> 48 { (by >> 24 & 0xFF_FFFF).to_u32() } else { 0 }
+    let is_player = by != 0 && by >> 48 == 0
+    let r: (bool, (u32, u32)) = match l.event {
+        EMOTED_AT => (e[0] == a, (e[1], e[2]))
+        KILLED => ((e[2] == 0 || is_player) && (e[3] == 0 || entry == e[3]), (e[0], e[1]))
+        SPELL_HIT | SPELL_HIT_FOE => ((e[0] == 0 || e[0] == spell) && (e[1] == 0 || data.spells.get(spell) is .Some(sp) && sp.school & e[1] != 0), (e[2], e[3]))
+        SEEN_AT_REST | SEEN_FIGHTING => {
+            let .Some(u) = w.who(by) else { return .None }
+            let foe = w.is_foe(k, u, data)
+            (w.gap(.Beast(k), u) <= e[1].to_f32() && (e[0] == 2 || e[0] == 1 && !foe || e[0] == 0 && foe) && (e[4] == 0 || is_player) && w.sees(.Beast(k), u), (e[2], e[3]))
+        }
+        RESPAWNED => (e[0] == 0 || e[0] == 1 && e[1] == w.creatures[k].home.map, never)
+        SUMMONED_ONE | SUMMON_DIED | SUMMON_EVADED => (e[0] == 0 || entry == e[0], (e[1], e[2]))
+        SUMMON_LEFT => (e[0] == 0 || a == e[0], (e[1], e[2]))
+        HEALED | HARMED_FOE => (a >= e[0] && a <= e[1], (e[2], e[3]))
+        HARMED => if e[4] != 0 { let h = w.health_of(.Beast(k)); ((h.0 - std.num.min(a, h.0)).to_u64() * 100 < h.1.to_u64() * e[4].to_u64(), never) } else { (a >= e[0] && a <= e[1], (e[2], e[3])) }
+        MOVED => ((e[0] == 0 || e[0] == a) && (e[1] == 0 || e[1] == b), never)
+        PATH_BEGUN => (e[1] == 0 || e[1] == b, never)
+        PATH_REACHED | PATH_PAUSED | PATH_RESUMED | PATH_STOPPED | PATH_ENDED | WAY_REACHED | WAY_ENDED => ((e[0] == 0 || e[0] == a) && (e[1] == 0 || e[1] == b), never)
+        QUEST_TAKEN | QUEST_PAID => (e[0] == 0 || e[0] == a, (e[1], e[2]))
+        TEXT_OVER => (e[0] == a && (e[1] == 0 || e[1] == b), never)
+        DATA_SET => (e[0] == a && e[1] == b, (e[2], e[3]))
+        TIME_CAME => (e[0] == a, never)
+        LINE_PICKED => (e[0] == a && e[1] == b, never)
+        GREETED => (e[0] != 2, never)
+        PHASE_CHANGED => (is_phase(w.creatures[k].mind.phase, e[0]), never)
+        TOLD => (e[0] == a, (e[1], e[2]))
+        COUNTED => (e[0] == a && w.creatures[k].mind.count_of(a) == e[1], (e[2], e[3]))
+        AGGRO | DIED | EVADED | CAME_HOME | WAS_RESET | BEGAN | WAS_SUMMONED | MADE => (true, never)
+        _ => (false, never)
+    }
+    if r.0 { .Some(r.1) } else { .None }
+}
+
+/// Does what a line says and what its links say after it.
+priv fn World.do_line(mut w: World, k: u64, n: u64, l: content.Line, by: u64, a: u32, b: u32, spell: u32, data: content.Content) {
+    let first = w.creatures[k].mind.lines.0.to_u64()
+    let now = l
+    let at = n
+    for _i in 0..32 {
+        let sure = false
+        if at < w.creatures[k].mind.beats.len() { sure = w.creatures[k].mind.beats[at].sure; w.creatures[k].mind.beats[at].ran = true; w.creatures[k].mind.beats[at].sure = false }
+        if now.chance < 100 && now.chance != 0 && !sure && now.chance <= w.draw(1, 100) { return }
+        if by != 0 { w.creatures[k].mind.invoker = by }
+        if !w.do_deed(k, now, by, spell, data) {
+            // It couldn't: once more soon, without drawing its chance again.
+            if at < w.creatures[k].mind.beats.len() { w.creatures[k].mind.beats[at] = Beat { left: RETRY, ran: false, late: true, sure: true } }
+            return
+        }
+        if at == NOT_OURS || now.link == 0 || now.link == now.id { return }
+        let next: Option<u64> = .None
+        for m in 0..w.creatures[k].mind.beats.len() { if data.scripts.lines[first + m].id == now.link { next = .Some(m); break } }
+        let .Some(m) = next else { return }
+        now = data.scripts.lines[first + m]
+        at = m
+        if now.event != LINKED || now.phases != 0 && !is_phase(w.creatures[k].mind.phase, now.phases) || now.flags & ONCE != 0 && w.creatures[k].mind.beats[m].ran { return }
+    }
+}
+
+// ---- Lists of actions, and times it set itself
+
+/// Starts a list. `kind` says when its time runs; one under way goes on unless `anyway`.
+pub fn World.start_list(mut w: World, k: u64, id: u32, kind: u32, anyway: bool, by: u64, data: content.Content) {
+    if !w.creatures[k].mind.begun { w.begin_mind(k, data) }
+    let m = w.creatures[k].mind
+    if m.in_list || m.list.1 != 0 && !anyway || !w.is_scripted(k, data) { return }
+    let .Some(of) = data.scripts.lists.lookup(id) else { return }
+    if of.1 == 0 { return }
+    w.settle(k, data)
+    if by != 0 { w.creatures[k].mind.invoker = by }
+    let l = data.scripts.lines[of.0.to_u64()]
+    let wait = w.draw(l.e[0], l.e[1])
+    w.creatures[k].mind.list = (of.0, of.0 + of.1)
+    w.creatures[k].mind.list_kind = kind
+    w.creatures[k].mind.list_left = wait
+    w.creatures[k].mind.wake_ms = w.now_ms
+}
+pub fn World.is_scripted(w: World, k: u64, data: content.Content) -> bool { if data.kinds.get_view(w.creatures[k].kind) is .Some(o) { o.ai == "SmartAI" } else { false } }
+
+priv fn World.run_list(mut w: World, k: u64, diff: u32, data: content.Content) {
+    let past = diff
+    for _i in 0..64 {
+        let list = w.creatures[k].mind.list
+        if list.1 == 0 || !w.list_runs(k) || w.creatures[k].mode == .Gone { return }
+        let left = w.creatures[k].mind.list_left
+        if left > past { w.creatures[k].mind.list_left = left - past; return }
+        past -= left
+        let l = data.scripts.lines[list.0.to_u64()]
+        if w.is_busy(k, l) { w.creatures[k].mind.list_left = RETRY; return }
+        let next = list.0 + 1
+        let phase = w.creatures[k].mind.phase
+        if (l.phases == 0 || is_phase(phase, l.phases)) && w.agrees(k, l.needs, 0, data) {
+            w.creatures[k].mind.in_list = true
+            w.do_line(k, NOT_OURS, l, 0, 0, 0, 0, data)
+            w.creatures[k].mind.in_list = false
+        }
+        if next >= list.1 { w.creatures[k].mind.list = (0, 0); return }
+        let l = data.scripts.lines[next.to_u64()]
+        let wait = w.draw(l.e[0], l.e[1])
+        w.creatures[k].mind.list = (next, list.1)
+        w.creatures[k].mind.list_left = wait
+    }
+}
+
+priv fn World.ring(mut w: World, k: u64, diff: u32, data: content.Content) {
+    if w.creatures[k].mind.alarms.is_empty() { return }
+    let rung: Vec<Alarm> = []
+    for x in mut w.creatures[k].mind.alarms { if x.left > diff { x.left -= diff } else { x.left = 0; rung.push(x) } }
+    for x in rung {
+        let id = x.id
+        if x.low == 0 && x.high == 0 { w.creatures[k].mind.alarms.retain { y => y.id != id || y.left > 0 } } else {
+            let wait = std.num.max(w.draw(x.low, x.high), 1)
+            for y in mut w.creatures[k].mind.alarms { if y.id == id && y.left == 0 { y.left = wait } }
+        }
+        if x.chance < 100 && x.chance != 0 && x.chance <= w.draw(1, 100) { continue }
+        w.hear(k, TIME_CAME, 0, id, 0, 0, data)
+    }
+}
+
+// ---- Conditions
+
+/// Whether a line's conditions hold: every one of some group. `by` is who set the line off.
+priv fn World.agrees(mut w: World, k: u64, needs: u32, by: u64, data: content.Content) -> bool {
+    if needs == 0 { return true }
+    let list = data.scripts.needs[needs.to_u64() - 1]
+    for n in 0..list.len() {
+        // Each group is judged at its first.
+        let group = list[n].group
+        let earlier = false
+        for m in 0..n { if list[m].group == group { earlier = true } }
+        if earlier { continue }
+        let all = true
+        for x in list { if x.group == group && all && !w.holds_for(k, x, by, data) { all = false } }
+        if all { return true }
+    }
+    false
+}
+
+priv fn World.holds_for(w: World, k: u64, x: content.Need, by: u64, data: content.Content) -> bool {
+    // About no unit in particular. Nothing of the calendar goes on, and nothing in an instance has begun.
+    if x.kind == 0 || x.kind == 12 { return (x.kind == 0) != x.not }
+    if x.kind == 13 { return (x.b == 0) != x.not }
+    let u: Option<Who> = if x.of_npc { .Some(.Beast(k)) } else { w.who(by) }
+    let .Some(v) = u else { return false }
+    let yes = match x.kind {
+        1 => w.stacks_of(v, x.a) > 0
+        22 => w.place_of(v).0 == x.a
+        26 => x.a & 1 != 0
+        19 => x.a & 1 != 0
+        29 => {
+            let found = false
+            let at = w.place_of(v)
+            let dead = x.c != 0
+            for t in w.nearby(at.0, at.1, std.num.min(x.b.to_f32(), 250.0) + 1.5) { if t is .Beast(i) && t != v { if w.creatures[i].kind == x.a && w.lives(t) != dead { found = true } } }
+            found
+        }
+        31 => match v { .One(_) => x.a == 4, .Beast(i) => x.a == 3 && (x.b == 0 || w.creatures[i].kind == x.b) && (x.c == 0 || (w.creatures[i].guid & 0xFF_FFFF).to_u32() == x.c) }
+        36 => w.lives(v)
+        38 => { let h = w.health_of(v); compares((h.0.to_u64() * 100 / std.num.max(h.1, 1).to_u64()).to_u32(), x.a, x.b) }
+        37 => compares(w.health_of(v).0, x.a, x.b)
+        27 => compares(w.level_of(v), x.a, x.b)
+        106 => w.is_fighting(v)
+        23 => { let at = w.place_of(v); w.ground.area(at.0, at.1.x, at.1.y) == x.a }
+        48 => match v { .One(i) => { let l = w.players[i].c.quests; l.find(x.a) is .Some(n) && x.b < 4 && l.taken[n].counts[x.b.to_u64()] == x.c }, .Beast(_) => false }
+        104 => match v { .Beast(i) => { let has = 0u32; for f in w.creatures[i].mind.facts { if f.0 == x.a { has = f.1 } }; has == x.b }, .One(_) => false }
+        _ => match v { .One(i) => return holds(x, w.seeker(i, data), w.players[i].c.quests, data.quests), .Beast(_) => return false }
+    }
+    yes != x.not
+}
+priv fn compares(v: u32, to: u32, how: u32) -> bool { match how { 0 => v == to, 1 => v > to, 2 => v < to, 3 => v >= to, 4 => v <= to, _ => false } }

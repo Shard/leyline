@@ -1,0 +1,132 @@
+/// What creatures say and sound like.
+///
+/// Ported from AzerothCore's `CreatureTextMgr.cpp`, `Chat.cpp` and `Object.cpp` (GPL-2.0-or-later).
+/// Not ported: other languages, limits on how often a text is said, and texts for one side only.
+/// Names and forms of address in a text are filled in here for the one it is said to; AzerothCore
+/// leaves them to the client, which can only fill in its own player's.
+namespace game
+
+priv const HEARD: f32 = 40.0
+priv const YELLED: f32 = 300.0
+pub const MONSTER_SAY: u8 = 12
+priv const MONSTER_YELL: u8 = 14
+priv const MONSTER_WHISPER: u8 = 15
+pub const MONSTER_EMOTE: u8 = 16
+priv const BOSS_WHISPER: u8 = 42
+priv const SMSG_PLAY_SOUND: u16 = 0x2D2
+priv const SMSG_PLAY_OBJECT_SOUND: u16 = 0x278
+
+/// Fills in a text's `$n` and `$g he:she;` for the one it is said to.
+pub fn filled(text: str, name: str, woman: bool) -> str {
+    if !text.contains("$$") { return text.clone() }
+    let o = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b != 0x24 || i + 1 >= n { o.push_byte(b); i += 1; continue }
+        let what = std.text.ascii_lower(text.byte(i + 1))
+        if what == 'n' { o.push_str(name); i += 2; continue }
+        if what == 'b' { o.push_byte('\n'); i += 2; continue }
+        if what == 'g' {
+            let j = i + 2
+            let second = false
+            let from = o.len()
+            while j < n && text.byte(j) != ';' {
+                let c = text.byte(j)
+                if c == ':' && !second { second = true } else if second == woman && !(c == ' ' && o.len() == from) { o.push_byte(c) }
+                j += 1
+            }
+            i = j + 1
+            continue
+        }
+        o.push_byte(b); i += 1
+    }
+    o.into_str_lossy()
+}
+
+priv fn monster_chat(kind: u8, language: u32, from: u64, name: str, to: u64, to_name: str, text: str) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_MESSAGECHAT)
+    p.u8(kind); p.u32(language); p.u64(from); p.u32(0)
+    p.u32(name.len().to_u32() + 1); p.text(name)
+    p.u64(to)
+    if to >> 48 != 0 { p.u32(to_name.len().to_u32() + 1); p.text(to_name) }
+    p.u32(text.len().to_u32() + 1); p.text(text); p.u8(0)
+    p
+}
+
+/// Who hears something of this sort from a creature: sessions.
+priv fn World.hearers(w: World, k: u64, kind: u8, range: u8, to: u64) -> Vec<u64> {
+    let c = w.creatures[k]
+    let map = c.home.map
+    if range == 0 && (kind == MONSTER_WHISPER || kind == BOSS_WHISPER) { return if w.player(to) is .Some(i) { [w.players[i].sid] } else { [] } }
+    let reach = if kind == MONSTER_YELL { YELLED } else { HEARD }
+    // An area or a zone is as far as any of those who hear it are in the zone of someone close by.
+    let zone = 0u32
+    if range == 1 || range == 2 { let best = 1.0e9f32; for q in w.players { let d = ground.apart(q.at(), c.at()); if q.c.map == map && d < best { best = d; zone = q.c.zone } } }
+    [q.sid for q in w.players if !q.away && (range == 4 || q.c.map == map && match range { 0 => near(q.move_.x, q.move_.y, c.x, c.y, reach), 1 | 2 => q.c.zone == zone, _ => true })]
+}
+
+/// A creature says one of a group of its texts. `to` is whom it speaks to, or zero. False when it
+/// has no such text.
+pub fn World.utter(mut w: World, k: u64, group: u32, to: u64, data: content.Content) -> bool {
+    let kind = w.creatures[k].kind
+    let .Some(all) = data.scripts.texts.get_view(kind << 8 | group & 255) else { return false }
+    // None comes twice before all have come once.
+    let at = w.creatures[k].mind.said.find_index { s => s.0 == group }
+    let had: Vec<u32> = if at is .Some(n) { w.creatures[k].mind.said[n].1.clone() } else { [] }
+    if all.all({ t => had.contains(t.id) }) { had.clear() }
+    let total: f32 = 0.0
+    for t in all { if !had.contains(t.id) { total += t.chance } }
+    let roll = (w.rng.next() % 10000).to_f32() / 10000.0 * total
+    let which = 0u64
+    let found = false
+    for n in 0..all.len() {
+        if had.contains(all[n].id) || found && total > 0.0 { continue }
+        which = n
+        if roll < all[n].chance { found = true } else { roll -= all[n].chance }
+    }
+    let t = all[which]
+    had.push(t.id)
+    if at is .Some(n) { w.creatures[k].mind.said[n].1 = move had } else { w.creatures[k].mind.said.push((group, move had)) }
+    if t.sound != 0 { w.noise(k, t.sound, t.kind, t.range, to) }
+    if t.emote != 0 { w.gesture(.Beast(k), t.emote) }
+    let text = if w.creatures[k].gender == 1 && !t.female.is_empty() { t.female.clone() } else { t.male.clone() }
+    w.speak(k, t.kind, t.language, t.range, text, to, data)
+    true
+}
+
+/// Says a line as it is, but for the name of the one it is said to.
+pub fn World.speak(mut w: World, k: u64, kind: u8, language: u32, range: u8, text: str, to: u64, data: content.Content) {
+    let who = w.hearers(k, kind, range, to)
+    if who.is_empty() || text.is_empty() { return }
+    let .Some(mine) = data.kinds.get_view(w.creatures[k].kind) else { return }
+    let name = if w.player(to) is .Some(i) { w.players[i].c.name.clone() } else if w.by_guid.lookup(to) is .Some(n) && data.kinds.get_view(w.creatures[n].kind) is .Some(o) { o.name.clone() } else { "" }
+    let woman = if w.player(to) is .Some(i) { w.players[i].c.gender == 1 } else { false }
+    let p = monster_chat(kind, language, w.creatures[k].guid, mine.name, if name.is_empty() { 0 } else { to }, name, filled(text, name, woman))
+    for sid in who { w.send(sid, p.clone()) }
+}
+
+/// A sound for those who would hear a text of this sort.
+priv fn World.noise(mut w: World, k: u64, sound: u32, kind: u8, range: u8, to: u64) {
+    let p = wire.Packet.new(SMSG_PLAY_SOUND)
+    p.u32(sound)
+    for sid in w.hearers(k, kind, range, to) { w.send(sid, p.clone()) }
+}
+
+/// A sound from where someone stands, or heard as loud anywhere; for one player alone when `only` isn't zero.
+pub fn World.sound(mut w: World, u: Who, sound: u32, from_there: bool, only: u64) {
+    let guid = w.guid_of(u)
+    let p = wire.Packet.new(if from_there { SMSG_PLAY_OBJECT_SOUND } else { SMSG_PLAY_SOUND })
+    p.u32(sound)
+    if from_there { p.u64(guid) }
+    if only != 0 { if w.player(only) is .Some(i) { let sid = w.players[i].sid; w.send(sid, p) } } else { w.around(guid, p, true) }
+}
+
+/// One movement of the body: a bow, a wave, a roar.
+pub fn World.gesture(mut w: World, u: Who, emote: u32) {
+    let guid = w.guid_of(u)
+    let p = wire.Packet.new(SMSG_EMOTE)
+    p.u32(emote); p.u64(guid)
+    w.around(guid, p, true)
+}
