@@ -1,0 +1,73 @@
+/// What a corpse holds.
+///
+/// Ported from AzerothCore's `LootMgr.cpp` (GPL-2.0-or-later). Not ported: conditions on lines,
+/// random item properties, and sharing among a group.
+namespace game
+
+@derive(Copy)
+pub struct Lot { pub item: u32, pub count: u32, pub taken: bool }
+
+pub struct Loot { pub money: u32, pub lots: Vec<Lot> }
+
+pub fn Loot.is_empty(l: Loot) -> bool { l.money == 0 && l.lots.all { x => x.taken } }
+
+priv fn chance(mut rng: engine.Rng, percent: f32) -> bool { percent >= 100.0 || (rng.next() % 100000).to_f32() / 1000.0 < percent }
+priv fn between(mut rng: engine.Rng, low: u32, high: u32) -> u32 { if high <= low { low } else { low + (rng.next() % (high - low + 1).to_u64()).to_u32() } }
+
+/// Rolls a creature's loot for one player; `wants` says which quest items they still need.
+pub fn Loot.roll(k: content.Kind, data: content.Content, wants: u32 -> bool, mut rng: engine.Rng) -> Loot {
+    let l = Loot { money: between(mut rng, k.min_gold, k.max_gold), lots: [] }
+    if k.loot != 0 && data.drops.get_view(k.loot) is .Some(t) { l.table(t, 0, data, wants, mut rng, 0) }
+    l
+}
+
+priv fn Loot.add(mut l: Loot, d: content.Drop, data: content.Content, wants: u32 -> bool, mut rng: engine.Rng) {
+    if d.quest && !wants(d.item) || l.lots.len() >= 16 { return }
+    if !data.items.contains(d.item) { return }
+    l.lots.push(Lot { item: d.item, count: between(mut rng, d.min, d.max), taken: false })
+}
+
+/// `only` picks one group of the table; zero means all of it.
+priv fn Loot.table(mut l: Loot, t: Vec<content.Drop>, only: u8, data: content.Content, wants: u32 -> bool, mut rng: engine.Rng, depth: u32) {
+    if depth > 6 { return }
+    if only == 0 {
+        for d in t { if d.group == 0 && chance(mut rng, d.chance) { l.line(d, data, wants, mut rng, depth) } }
+    }
+    let top: u8 = 0
+    for d in t { if d.group > top { top = d.group } }
+    for g in 1..top.to_u32() + 1 {
+        if only != 0 && only.to_u32() != g { continue }
+        // Each group gives one thing at most: by its chance, or else any of those without one.
+        let roll = (rng.next() % 100000).to_f32() / 1000.0
+        let picked: Option<content.Drop> = .None
+        let even: Vec<content.Drop> = []
+        for d in t {
+            if d.group.to_u32() != g { continue }
+            if d.quest && !wants(d.item) { continue }
+            if d.chance <= 0.0 { even.push(d); continue }
+            if picked.is_none() { roll -= d.chance; if roll < 0.0 || d.chance >= 100.0 { picked = .Some(d) } }
+        }
+        if picked.is_none() && even.len() > 0 { picked = .Some(even[rng.next() % even.len()]) }
+        if picked is .Some(d) { l.line(d, data, wants, mut rng, depth) }
+    }
+}
+
+priv fn Loot.line(mut l: Loot, d: content.Drop, data: content.Content, wants: u32 -> bool, mut rng: engine.Rng, depth: u32) {
+    if d.table == 0 { l.add(d, data, wants, mut rng); return }
+    let .Some(t) = data.shared_drops.get_view(d.table) else { return }
+    for _i in 0..std.num.max(d.max, 1) { l.table(t, d.group, data, wants, mut rng, depth + 1) }
+}
+
+/// The loot window.
+pub fn Loot.packet(l: Loot, guid: u64, data: content.Content) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_LOOT_RESPONSE)
+    p.u64(guid); p.u8(1); p.u32(l.money)
+    p.u8([x for x in l.lots if !x.taken].len().to_u8())
+    for i in 0..l.lots.len() {
+        let x = l.lots[i]
+        if x.taken { continue }
+        let display = if data.items.lookup(x.item) is .Some(it) { it.display } else { 0 }
+        p.u8(i.to_u8()); p.u32(x.item); p.u32(x.count); p.u32(display); p.u32(0); p.u32(0); p.u8(4)
+    }
+    p
+}

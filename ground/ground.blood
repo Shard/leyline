@@ -1,0 +1,119 @@
+/// The ground worlds walk on: terrain heights and routes, holding only the map tiles asked for.
+///
+/// It never opens a file. What it lacks it notes in `wanted`, and whoever owns the files puts it
+/// in between steps. Until then there is no height and no route there, and creatures stand still.
+namespace ground
+
+@derive(Copy, Eq)
+pub struct Spot { pub map: u32, pub gx: u32, pub gy: u32 }
+
+/// Finding ways. A service, so that worlds without a navmesh need no Detour.
+pub service Ways default Ways.Mesh {
+    fn way(mut q: nav.Query, from: engine.Vec3, to: engine.Vec3) -> nav.Route;
+}
+pub layer Ways.Mesh: Ways needs { nav.Detour } {
+    fn way(mut q: nav.Query, from: engine.Vec3, to: engine.Vec3) -> nav.Route { q.route((from.x, from.y, from.z), (to.x, to.y, to.z)) }
+}
+pub layer Ways.None: Ways {
+    fn way(mut q: nav.Query, from: engine.Vec3, to: engine.Vec3) -> nav.Route { nav.Route { points: [], partial: true } }
+}
+
+priv struct Maze { mesh: nav.Mesh, query: nav.Query }
+
+pub struct Ground {
+    priv tiles: Map<u64, terrain.Tile>
+    priv mazes: Map<u32, Maze>
+    priv known: Set<u64>
+    pub wanted: Vec<Spot>
+    /// Everywhere is open and level, at height zero: ground for tests.
+    priv level: bool
+}
+
+pub fn Ground.new() -> Ground { Ground { tiles: Map.new(), mazes: Map.new(), known: Set.new(), wanted: [], level: false } }
+pub fn Ground.level() -> Ground { let g = Ground.new(); g.level = true; g }
+
+priv fn grid(v: f32) -> u32 { let g = (32.0 - v / terrain.GRID).to_i64(); if g < 0 { 0 } else if g > 63 { 63 } else { g.to_u32() } }
+priv fn key(map: u32, gx: u32, gy: u32) -> u64 { map.to_u64() << 16 | gx.to_u64() << 8 | gy.to_u64() }
+
+/// Asks for the tile under a point and those within `reach` yards of it.
+pub fn Ground.ask(mut g: Ground, map: u32, x: f32, y: f32, reach: f32) {
+    if g.level { return }
+    for gx in grid(x + reach)..grid(x - reach) + 1 { for gy in grid(y + reach)..grid(y - reach) + 1 {
+        if g.known.insert(key(map, gx, gy)) { g.wanted.push(Spot { map: map, gx: gx, gy: gy }) }
+    } }
+}
+
+/// A `.map` file for one spot. A damaged one is as good as none.
+pub fn Ground.put_tile(mut g: Ground, s: Spot, file: [u8]) -> bool {
+    let .Ok(t) = try terrain.Tile.parse(file) else { return false }
+    g.tiles.insert(key(s.map, s.gx, s.gy), t)
+    true
+}
+
+/// A map's `.mmap` file, before any of its `.mmtile` files.
+pub fn Ground.put_mesh(mut g: Ground, map: u32, file: [u8]) -> bool needs { nav.Detour } {
+    if g.mazes.contains(map) { return true }
+    let .Ok(m) = try nav.Mesh.new(file) else { return false }
+    let .Ok(q) = try m.query(4096) else { return false }
+    g.mazes.insert(map, Maze { mesh: m, query: q })
+    true
+}
+pub fn Ground.has_mesh(g: Ground, map: u32) -> bool { g.mazes.contains(map) }
+pub fn Ground.put_mesh_tile(mut g: Ground, map: u32, file: [u8]) -> bool needs { nav.Detour } {
+    let .Some(m) = g.mazes.get_view(map) else { return false }
+    (try m.mesh.add(file)).is_ok()
+}
+
+/// Terrain height, without buildings.
+pub fn Ground.height(g: Ground, map: u32, x: f32, y: f32) -> Option<f32> {
+    if g.level { return .Some(0.0) }
+    let .Some(t) = g.tiles.get_view(key(map, grid(x), grid(y))) else { return .None }
+    let h = t.height(x, y)
+    if h <= terrain.INVALID_HEIGHT { .None } else { .Some(h) }
+}
+
+pub fn Ground.area(g: Ground, map: u32, x: f32, y: f32) -> u32 {
+    if g.tiles.get_view(key(map, grid(x), grid(y))) is .Some(t) { t.area(x, y).to_u32() } else { 0 }
+}
+
+/// How often a route gets a point of its own, so that walkers follow the slope between corners.
+priv const STRIDE: f32 = 4.0
+
+/// The way from one point to another, start included, following the ground. Empty when there is
+/// none that reaches the end.
+pub fn Ground.route(mut g: Ground, map: u32, from: engine.Vec3, to: engine.Vec3) -> Vec<engine.Vec3> needs { Ways } {
+    if g.level { return [from, to] }
+    let corners: Vec<engine.Vec3> = []
+    let .Some(i) = g.mazes.index_of_opt(map) else { return corners }
+    let whole = false
+    g.mazes.with_value_mut(i) { m =>
+        let r = Ways.way(mut m.query, from, to)
+        whole = !r.partial
+        for p in r.points { corners.push(engine.Vec3 { x: p.0, y: p.1, z: p.2 }) }
+    }
+    if !whole || corners.len() < 2 { return [] }
+    // The mesh may start and end the way a little off; the walker is where it is.
+    corners[0] = from
+    let out: Vec<engine.Vec3> = [from]
+    for k in 1..corners.len() {
+        let a = corners[k - 1]
+        let b = corners[k]
+        let d = apart(a, b)
+        let n = std.num.min((d / STRIDE).to_u64() + 1, 64)
+        for s in 1..n + 1 {
+            let f = s.to_f32() / n.to_f32()
+            let p = engine.Vec3 { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f }
+            // On open ground take the terrain's height; indoors and on bridges the mesh knows better.
+            if g.height(map, p.x, p.y) is .Some(h) && std.f32.abs(h - p.z) < 1.5 { p.z = h }
+            out.push(p)
+        }
+    }
+    out
+}
+
+pub fn apart(a: engine.Vec3, b: engine.Vec3) -> f32 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    let z = a.z - b.z
+    std.f32.sqrt(x * x + y * y + z * z)
+}

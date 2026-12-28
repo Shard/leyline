@@ -1,0 +1,114 @@
+/// A creature's way from one place to another, which clients play back by themselves.
+///
+/// Ported from AzerothCore's `MoveSpline.cpp`, `MoveSplineInit.cpp` and
+/// `MovementPacketBuilder.cpp` (GPL-2.0-or-later). Not ported: curved, flying and endless paths.
+namespace game
+
+pub struct Path {
+    pub points: Vec<engine.Vec3>
+    pub start_ms: u64
+    pub took_ms: u64
+    pub id: u32
+    /// Yards from the start to each point.
+    priv at: Vec<f32>
+}
+
+/// The way through `points`, two or more, at `speed` yards a second.
+pub fn Path.new(move points: Vec<engine.Vec3>, speed: f32, now_ms: u64, id: u32) -> Path {
+    let at: Vec<f32> = [0.0]
+    for i in 1..points.len() { at.push(at[i - 1] + ground.apart(points[i - 1], points[i])) }
+    let took = std.num.max((at[at.len() - 1] / speed * 1000.0).to_u64(), 1)
+    Path { points: move points, start_ms: now_ms, took_ms: took, id: id, at: move at }
+}
+
+pub fn Path.length(p: Path) -> f32 { p.at[p.at.len() - 1] }
+pub fn Path.end(p: Path) -> engine.Vec3 { p.points[p.points.len() - 1] }
+pub fn Path.is_over(p: Path, now_ms: u64) -> bool { now_ms >= p.start_ms + p.took_ms }
+
+/// Where the walker is, and which way it faces.
+pub fn Path.place(p: Path, now_ms: u64) -> (engine.Vec3, f32) {
+    let n = p.points.len()
+    let gone = if p.is_over(now_ms) { p.length() } else { (now_ms - p.start_ms).to_f32() / p.took_ms.to_f32() * p.length() }
+    let i: u64 = 1
+    while i + 1 < n && p.at[i] < gone { i += 1 }
+    let a = p.points[i - 1]
+    let b = p.points[i]
+    let leg = p.at[i] - p.at[i - 1]
+    let f = if leg > 0.0 { std.num.clamp((gone - p.at[i - 1]) / leg, 0.0, 1.0) } else { 1.0 }
+    (engine.Vec3 { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f }, facing(a.x, a.y, b.x, b.y))
+}
+
+/// The angle from one point to another, 0 to 2π.
+pub fn facing(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let a = std.f32.atan2(by - ay, bx - ax)
+    if a < 0.0 { a + 6.2831855 } else { a }
+}
+
+/// Ends the way `short` yards before its last point. Nothing is left when it isn't that long.
+pub fn cut(mut points: Vec<engine.Vec3>, short: f32) {
+    let left = short
+    while points.len() >= 2 {
+        let b = points[points.len() - 1]
+        let a = points[points.len() - 2]
+        let d = ground.apart(a, b)
+        if d > left {
+            let f = (d - left) / d
+            let last = points.len() - 1
+            points[last] = engine.Vec3 { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f }
+            return
+        }
+        left -= d
+        points.truncate(points.len() - 1)
+    }
+    points.clear()
+}
+
+priv fn point(mut p: wire.Packet, v: engine.Vec3) { p.f32(v.x); p.f32(v.y); p.f32(v.z) }
+priv fn quarter(v: f32, mask: i64) -> u32 { ((v / 0.25).to_i64() & mask).to_u32() }
+
+/// Tells clients to play the way back from its start.
+pub fn Path.packet(p: Path, guid: u64) -> wire.Packet {
+    let o = wire.Packet.new(SMSG_MONSTER_MOVE)
+    o.packed(guid); o.u8(0)
+    point(mut o, p.points[0])
+    o.u32(p.id); o.u8(0); o.u32(0); o.u32(p.took_ms.to_u32())
+    let last = p.points.len() - 1
+    o.u32(last.to_u32())
+    point(mut o, p.points[last])
+    // The points between are packed as quarter yards from the middle of the way.
+    let a = p.points[0]
+    let b = p.points[last]
+    let mid = engine.Vec3 { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, z: (a.z + b.z) / 2.0 }
+    for i in 1..last {
+        let v = p.points[i]
+        o.u32(quarter(mid.x - v.x, 0x7FF) | quarter(mid.y - v.y, 0x7FF) << 11 | quarter(mid.z - v.z, 0x3FF) << 22)
+    }
+    o
+}
+
+/// A way that spans more than this can't be packed; it is walked in parts.
+pub const LONGEST: f32 = 200.0
+
+pub fn stop_packet(guid: u64, at: engine.Vec3, id: u32) -> wire.Packet {
+    let o = wire.Packet.new(SMSG_MONSTER_MOVE)
+    o.packed(guid); o.u8(0)
+    point(mut o, at)
+    o.u32(id); o.u8(1)
+    o
+}
+
+/// The part of a create update that says how far along the way the walker is.
+pub fn Path.push_create(p: Path, now_ms: u64, mut b: std.bytes.Bytes) {
+    b.push_u32_le(0); b.push_u32_le(std.num.min(now_ms - p.start_ms, p.took_ms).to_u32()); b.push_u32_le(p.took_ms.to_u32()); b.push_u32_le(p.id)
+    b.push_u32_le((1.0f32).to_bits()); b.push_u32_le((1.0f32).to_bits()); b.push_u32_le(0); b.push_u32_le(0)
+    let n = p.points.len()
+    b.push_u32_le(n.to_u32() + 2)
+    // The first and last points come twice.
+    for i in 0..n + 2 {
+        let v = p.points[if i == 0 { 0 } else if i > n { n - 1 } else { i - 1 }]
+        b.push_u32_le(v.x.to_bits()); b.push_u32_le(v.y.to_bits()); b.push_u32_le(v.z.to_bits())
+    }
+    b.push_byte(0)
+    let v = p.end()
+    b.push_u32_le(v.x.to_bits()); b.push_u32_le(v.y.to_bits()); b.push_u32_le(v.z.to_bits())
+}

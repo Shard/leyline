@@ -1,0 +1,135 @@
+/// One weapon swing, and what killing is worth.
+///
+/// Ported from AzerothCore's `Unit.cpp`, `Player.cpp`, `StatSystem.cpp` and `Formulas.h`
+/// (GPL-2.0-or-later). Not ported: ratings, expertise, resilience, armor penetration, off-hand
+/// weapons, absorbs and anything auras change.
+namespace game
+
+/// What a swing needs to know of either side.
+@derive(Copy)
+pub struct Fighter {
+    pub is_player: bool
+    pub level: u32
+    /// Skill with the weapon in hand, and in defense.
+    pub skill: u32
+    pub defense: u32
+    pub armor: u32
+    /// Chances in percent.
+    pub crit: f32
+    pub dodge: f32
+    pub parry: f32
+    pub block: f32
+    pub blocks: u32
+    pub min: f32
+    pub max: f32
+    pub swing_ms: u32
+}
+
+@derive(Copy, Eq)
+pub enum Outcome { Miss, Dodge, Parry, Block, Glance, Crush, Crit, Hit }
+
+@derive(Copy)
+pub struct Blow { pub outcome: Outcome, pub damage: u32, pub blocked: u32 }
+
+/// Damage that gets through armor.
+pub fn through_armor(damage: f32, armor: u32, level: u32) -> f32 {
+    let l = level.to_f32()
+    if level > 59 { l += 4.5 * (l - 59.0) }
+    let t = 0.1 * armor.to_f32() / (8.5 * l + 40.0)
+    let v = damage * (1.0 - std.num.min(t / (1.0 + t), 0.75))
+    std.f32.ceil(v)
+}
+
+priv fn percent(v: f32) -> i64 { (v * 100.0).to_i64() }
+
+/// Rolls one swing. `front` is whether the victim faces the attacker.
+pub fn swing(a: Fighter, v: Fighter, front: bool, mut rng: engine.Rng) -> Blow {
+    let roll = (rng.next() % 10001).to_i64()
+    let top = (a.level * 5).to_i64()
+    let guard = (v.level * 5).to_i64()
+    let skill = a.skill.to_i64()
+    let defense = v.defense.to_i64()
+    let bonus = 4 * (skill - guard)
+    let raw = a.min + (rng.next() % 10001).to_f32() / 10000.0 * (a.max - a.min)
+    let damage = std.num.max(through_armor(raw, v.armor, a.level), 1.0)
+
+    let lag = (guard - skill).to_f32()
+    let miss = 5.0f32
+    if v.is_player { miss += (defense - guard).to_f32() * 0.04 + lag * if lag > 0.0 { 0.04 } else { 0.02 } } else {
+        miss += if lag > 10.0 { 1.0 + (lag - 10.0) * 0.4 } else { lag * 0.1 }
+    }
+    let sum = percent(std.num.clamp(miss, 0.0, 60.0))
+    if roll < sum { return Blow { outcome: .Miss, damage: 0, blocked: 0 } }
+    if front || !v.is_player {
+        let c = percent(v.dodge) - bonus
+        if v.dodge > 0.0 && c > 0 { sum += c; if roll < sum { return Blow { outcome: .Dodge, damage: 0, blocked: 0 } } }
+    }
+    if front {
+        let c = percent(v.parry) - bonus
+        if v.parry > 0.0 && c > 0 { sum += c; if roll < sum { return Blow { outcome: .Parry, damage: 0, blocked: 0 } } }
+        let b = percent(v.block) - bonus
+        if v.block > 0.0 && b > 0 {
+            sum += b
+            if roll < sum {
+                let kept = std.num.min(v.blocks, damage.to_u32())
+                return Blow { outcome: .Block, damage: damage.to_u32() - kept, blocked: kept }
+            }
+        }
+    }
+    if a.is_player && !v.is_player && a.level < v.level {
+        sum += std.num.min((10 + defense - std.num.min(skill, top)) * 100, 4000)
+        if roll < sum {
+            let below = std.num.min(v.level - a.level, 3).to_f32()
+            return Blow { outcome: .Glance, damage: (damage * (1.0 - below * 0.1)).to_u32(), blocked: 0 }
+        }
+    }
+    if !a.is_player && a.level >= v.level + 4 {
+        let gap = top - std.num.min(defense, guard)
+        if gap >= 15 { sum += gap * 200 - 1500; if roll < sum { return Blow { outcome: .Crush, damage: (damage * 1.5).to_u32(), blocked: 0 } } }
+    }
+    let crit = a.crit + (top - defense).to_f32() * 0.04
+    sum += percent(std.num.max(crit, 0.0))
+    if roll < sum { Blow { outcome: .Crit, damage: (damage * 2.0).to_u32(), blocked: 0 } } else { Blow { outcome: .Hit, damage: damage.to_u32(), blocked: 0 } }
+}
+
+/// What everyone near sees of a swing; `left` is the victim's health before it.
+pub fn swing_packet(from: u64, to: u64, b: Blow, left: u32) -> wire.Packet {
+    let info = match b.outcome { .Miss => 0x10u32, .Dodge | .Parry | .Hit => 0x2, .Block => 0x2002, .Glance => 0x1_0002, .Crush => 0x2_0002, .Crit => 0x202 }
+    let p = wire.Packet.new(SMSG_ATTACKERSTATEUPDATE)
+    p.u32(info); p.packed(from); p.packed(to); p.u32(b.damage)
+    p.u32(if b.damage > left { b.damage - left } else { 0 })
+    p.u8(1); p.u32(1); p.f32(b.damage.to_f32()); p.u32(b.damage)
+    p.u8(match b.outcome { .Miss => 0, .Dodge => 2, .Parry => 3, _ => 1 })
+    p.u32(0); p.u32(0)
+    if b.outcome is .Block { p.u32(b.blocked) }
+    p
+}
+
+/// Rage, in tenths, from a blow given or taken.
+pub fn rage(level: u32, damage: u32, given: bool, swing_ms: u32, crit: bool) -> u32 {
+    let l = level.to_f32()
+    let per = 0.0091107836 * l * l + 3.225598133 * l + 4.2652911
+    if level > 70 { per += 13.27 * (l - 70.0) }
+    if !given { return (damage.to_f32() / per * 2.5 * 10.0).to_u32() }
+    let dealt = damage.to_f32() / per * 7.5
+    let weapon = (swing_ms.to_f32() / 1000.0 * if crit { 7.0 } else { 3.5 }).to_u32().to_f32()
+    (std.num.min((dealt + weapon) / 2.0, dealt * 2.0) * 10.0).to_u32()
+}
+
+/// Creatures of this level and below are worth nothing.
+pub fn gray(level: u32) -> u32 {
+    if level <= 5 { 0 } else if level <= 39 { level - 5 - level / 10 } else if level <= 59 { level - 1 - level / 5 } else { level - 9 }
+}
+
+priv fn zero_difference(level: u32) -> u32 {
+    if level < 8 { 5 } else if level < 10 { 6 } else if level < 12 { 7 } else if level < 16 { 8 } else if level < 20 { 9 } else if level < 30 { 11 } else if level < 40 { 12 } else if level < 45 { 13 } else if level < 50 { 14 } else if level < 55 { 15 } else if level < 60 { 16 } else { 17 }
+}
+
+/// Experience for a kill before what the creature itself changes. `expansion` is the map's.
+pub fn kill_xp(level: u32, victim: u32, expansion: u32) -> u32 {
+    let base = level * 5 + match expansion { 0 => 45u32, 1 => 235, _ => 580 }
+    if victim >= level { return (base * (20 + std.num.min(victim - level, 4)) / 10 + 1) / 2 }
+    if victim <= gray(level) { return 0 }
+    let zd = zero_difference(level)
+    base * (zd + victim - level) / zd
+}

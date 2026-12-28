@@ -2,9 +2,18 @@
 ///
 /// Ported from AzerothCore's `Creature.cpp` and `CreatureData.h` (GPL-2.0-or-later).
 /// Not ported: vehicles, auras, spells, scripts, and events or pools choosing what is there.
+/// What creatures do is in `live.blood`.
 namespace game
 
 pub const CREATURE_ID: u64 = 0xF130_0000_0000_0000
+
+/// Resting where it lives, fighting, going back after a fight, a corpse, or not there at all.
+@derive(Copy, Eq)
+pub enum Mode { Rest, Fight, Home, Dead, Gone }
+
+/// Someone it fights, and how much it wants to.
+@derive(Copy)
+pub struct Foe { pub guid: u64, pub threat: f32 }
 
 pub struct Creature {
     pub guid: u64
@@ -31,12 +40,37 @@ pub struct Creature {
     pub weapons: [u32; 3]
     pub target: u64
     pub cell: u64
+    pub mode: Mode
+    pub path: Option<Path>
+    pub foes: Vec<Foe>
+    /// Who gets the kill, or zero.
+    pub owner: u64
+    pub loot: Loot
+    /// When it next does something of its own accord while resting, or looks for a new way to its foe.
+    pub next_ms: u64
+    pub swing_ms: u64
+    pub regen_ms: u64
+    /// When it last was hurt; a creature led too far from home for too long gives up.
+    pub hurt_ms: u64
+    /// When it calls others to help; zero once it has.
+    pub call_ms: u64
+    /// When a corpse goes, and when it lives again.
+    pub gone_ms: u64
+    pub back_ms: u64
+    pub born_ms: u64
+    /// Where a fight took it from.
+    pub left: engine.Vec3
+    pub step: u32
+    pub strolls: u32
+    /// It moves only while a player was near this recently.
+    pub near_ms: u64
+    pub active: bool
 }
 
 priv fn ceil(v: f32) -> u32 { let f = std.f32.floor(v); if f < v { f.to_u32() + 1 } else { f.to_u32() } }
 
 /// Rolls a creature's level and looks at its spawn.
-pub fn Creature.new(i: u32, data: content.Content, mut rng: engine.Rng) -> Option<Creature> {
+pub fn Creature.new(i: u32, data: content.Content, mut rng: engine.Rng, now_ms: u64) -> Option<Creature> {
     let s = data.spawns[i.to_u64()]
     let .Some(k) = data.kinds.get_view(s.kind) else { return .None }
     let low = std.num.min(k.min_level, k.max_level)
@@ -64,11 +98,38 @@ pub fn Creature.new(i: u32, data: content.Content, mut rng: engine.Rng) -> Optio
         health: health, max_health: health, mana: ceil(b.mana.to_f32() * k.mana), armor: ceil(b.armor.to_f32() * k.armor)
         min: (base + power) * k.damage * swing, max: (base * 1.5 + power) * k.damage * swing
         weapons: if s.equipment == 255 { [0u32; 3] } else { data.equipment.lookup(k.entry << 8 | set) ?? [0u32; 3] }
-        target: 0, cell: content.cell(s.place.map, s.place.x, s.place.y)
+        target: 0, cell: content.cell(s.place.map, s.place.x, s.place.y), mode: .Rest, path: .None, foes: [], owner: 0, loot: Loot { money: 0, lots: [] }
+        next_ms: now_ms + 1000 + rng.next() % 5000, swing_ms: 0, regen_ms: 0, hurt_ms: 0, call_ms: 0, gone_ms: 0, back_ms: 0, born_ms: now_ms
+        left: engine.Vec3 { x: s.place.x, y: s.place.y, z: s.place.z }, step: 0, strolls: 0, near_ms: 0, active: false
     })
 }
 
 pub fn Creature.is_dead(c: Creature) -> bool { c.health == 0 }
+pub fn Creature.at(c: Creature) -> engine.Vec3 { engine.Vec3 { x: c.x, y: c.y, z: c.z } }
+
+priv const HUMANOID: u32 = 7
+pub const IN_COMBAT: u32 = 0x8_0000
+
+pub fn Creature.unit_flags(c: Creature, k: content.Kind, s: content.Spawn) -> u32 {
+    let f = if s.unit_flags != 0 { s.unit_flags } else { k.unit_flags }
+    if c.mode == .Fight { f | IN_COMBAT } else { f & ~IN_COMBAT }
+}
+pub fn Creature.npc_flags(_c: Creature, k: content.Kind, s: content.Spawn) -> u32 { if s.npc_flags != 0 { s.npc_flags } else { k.npc_flags } }
+
+/// Whose kill it is, and whether there is something to take, as one viewer sees it.
+pub fn Creature.marks(c: Creature, k: content.Kind, viewer: u64) -> u32 {
+    if c.owner == 0 { return k.dynamic_flags }
+    if c.owner != viewer { return k.dynamic_flags | 0x4 }
+    k.dynamic_flags | 0x8 | if c.mode == .Dead && !c.loot.is_empty() { 1 } else { 0 }
+}
+
+pub fn Creature.fighter(c: Creature, k: content.Kind) -> Fighter {
+    Fighter {
+        is_player: false, level: c.level, skill: c.level * 5, defense: c.level * 5, armor: c.armor, crit: 5.0, dodge: 5.0
+        parry: if k.flags_extra & 0x4 != 0 || k.kind != HUMANOID { 0.0 } else { 5.0 }
+        block: if k.flags_extra & 0x10 != 0 { 0.0 } else { 5.0 }, blocks: c.level / 2, min: c.min, max: c.max, swing_ms: std.num.max(k.attack_ms, 500)
+    }
+}
 
 /// What a client that comes into view is told.
 pub fn Creature.fields(c: Creature, data: content.Content) -> Vec<u32> {
@@ -83,7 +144,7 @@ pub fn Creature.fields(c: Creature, data: content.Content) -> Vec<u32> {
     f[U_POWER1] = c.mana; f[U_MAXPOWER1] = c.mana
     f[U_LEVEL] = c.level; f[U_FACTIONTEMPLATE] = k.faction
     for i in 0..3u64 { f[U_VIRTUAL_ITEM_SLOT_ID + i] = c.weapons[i] }
-    f[U_FLAGS] = if s.unit_flags != 0 { s.unit_flags } else { k.unit_flags }
+    f[U_FLAGS] = c.unit_flags(k, s)
     f[U_FLAGS_2] = k.unit_flags2
     f[U_BASEATTACKTIME] = k.attack_ms; f[U_BASEATTACKTIME + 1] = k.attack_ms; f[U_RANGEDATTACKTIME] = 2000
     f[U_BOUNDINGRADIUS] = (c.radius * c.size).to_bits(); f[U_COMBATREACH] = (c.reach * c.size).to_bits()
@@ -92,7 +153,7 @@ pub fn Creature.fields(c: Creature, data: content.Content) -> Vec<u32> {
     f[U_BYTES_2] = if s.bytes2 != 0xFFFF_FFFF { s.bytes2 } else { k.bytes2 }
     f[U_DYNAMIC_FLAGS] = k.dynamic_flags
     f[U_MOD_CAST_SPEED] = (1.0f32).to_bits(); f[U_HOVERHEIGHT] = (1.0f32).to_bits()
-    f[U_NPC_FLAGS] = if s.npc_flags != 0 { s.npc_flags } else { k.npc_flags }
+    f[U_NPC_FLAGS] = c.npc_flags(k, s)
     f[U_NPC_EMOTESTATE] = if s.emote != 0 { s.emote } else { k.emote }
     f
 }
@@ -102,5 +163,11 @@ pub fn Creature.movement(c: Creature, k: content.Kind, now_ms: u64) -> std.bytes
     m.time = (now_ms & 0xFFFF_FFFF).to_u32()
     let s = SPEEDS
     s[0] = 2.5 * k.walk; s[1] = 7.0 * k.run
+    if c.path is .Some(p) && !p.is_over(now_ms) {
+        m.flags = FORWARD | SPLINE | if c.mode == .Rest { WALKING } else { 0 }
+        let b = m.block(s)
+        p.push_create(now_ms, mut b)
+        return b
+    }
     m.block(s)
 }
