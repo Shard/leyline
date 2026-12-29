@@ -25,6 +25,26 @@ A 3.3.5a client logs in with `set realmlist "127.0.0.1:3725"` in its `realmlist.
 
 Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
+## How much it takes
+
+The same players did the same things on both servers at the same moment (`tools/versus.ts`), three times 45 seconds each; the figures are the means, in percent of one processor core. AzerothCore stands there twice: as it comes, when it goes round its loop every millisecond and its maps every ten whether anyone plays or not, and slowed to Leyline's pace of 50 ms (`MinWorldUpdateTime` and `MapUpdateInterval` at 50).
+
+| | Leyline | AzerothCore at the same pace | AzerothCore as it comes |
+|---|---|---|---|
+| nobody there | 0 | 14 | 86 |
+| 120 players standing in one place | 2 | 19 | 95 |
+| 120 walking about | 9 to 10 | 82 | 124 |
+| 120 hunting wolves | 9 | 74 | 118 |
+| 120 of level 80 round a raid's training dummy | 9 to 10 | 67 | 116 |
+| memory | 0.3 GB | 2.1 GB | 2.1 GB |
+
+So where players do something it takes between a seventh and a tenth of what AzerothCore takes at the same pace. Both fought alike: 12,568 blows against 12,497 in the last load at the same pace. To know before you quote it:
+
+- The players come through WrathBench's module in AzerothCore and through Leyline's own door, not through game clients. The module also writes an audit log of what passes, which is in AzerothCore's figure.
+- AzerothCore's database isn't in its figure. Leyline saves into a file by itself, and that is.
+- It was one machine (Ryzen 7 5800X) that had other work to do, one kind of raid fight with two classes, and at most 120 players. What a thousand would take, nobody has measured.
+- Leyline's memory grows with the ground that was walked on, up to about 3 GB for the whole world.
+
 ## Agents
 
 A program can play too, over the protocol of WrathBench's module (HTTP for what it does, a WebSocket for what it sees), so wrath-mcp's SDK and MCP server work on Leyline as they are. `LEYLINE_MODULE_PORT` opens the door and `LEYLINE_MODULE_SECRET`, 32 characters or more, is what they must show. `LEYLINE_MODULE_ACCOUNTS` lists the accounts that may be played, by commas (any, if it isn't set); `LEYLINE_MODULE_RATE` and `LEYLINE_MODULE_BURST` limit what one of them may do in a second, and `LEYLINE_MODULE_LINES` and `LEYLINE_MODULE_LINES_PER_LEASE` how many connections there may be. An agent is a player like any other: it sends the game what a client would, and hears what a client would.
