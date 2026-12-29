@@ -1,0 +1,103 @@
+/// What a client sends, for programs that play without one: walking, casting, talking, coming into the
+/// world. Every player of `trial`, `sweep` and `gym` goes by these.
+namespace hands
+
+/// A name nobody else has, by a number.
+pub fn letters(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Aa")
+    let v = n
+    for _i in 0..5 { b.push_byte('a' + (v % 26).to_u8()); v /= 26 }
+    b.into_str_lossy()
+}
+pub fn guid_body(g: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(g); b.into_vec() }
+
+/// Makes a character and brings it into the world.
+pub fn come_in(mut w: game.World, c: content.Content, sid: u64, account: str, name: str, race: u8, class: u8) {
+    w.connect(sid, account)
+    let b = std.bytes.Bytes.new()
+    b.push_str(name); b.push_byte(0); b.push_byte(race); b.push_byte(class)
+    for _i in 0..7 { b.push_byte(0) }
+    w.receive(c, sid, game.CMSG_CHAR_CREATE.to_u32(), b.into_vec())
+    let guid = w.next_character.to_u64()
+    w.receive(c, sid, game.CMSG_PLAYER_LOGIN.to_u32(), guid_body(guid))
+}
+
+/// Makes them as well practised with what they hold as one of their level is: a level alone trains no skill.
+pub fn practise(mut w: game.World, c: content.Content, sid: u64) {
+    let .Some(i) = w.player_of(sid) else { return }
+    let most = w.players[i].c.level * 5
+    for k in w.players[i].c.skills.clone() { if k.max == most && k.value < most { say(mut w, c, sid, ".skill ${k.id} $most $most") } }
+}
+
+/// Where somebody has walked to and which way they look, still `going` or standing there.
+pub fn walk(mut w: game.World, c: content.Content, sid: u64, guid: u64, at: engine.Vec3, o: f32, going: bool) {
+    let p = std.bytes.Bytes.new()
+    wire.push_packed(mut p, guid)
+    p.push_u32_le(if going { 1 } else { 0 }); p.push_u16_le(0); p.push_u32_le((w.now_ms & 0xFFFF_FFFF).to_u32())
+    for v in [at.x, at.y, at.z, o] { p.push_u32_le(v.to_bits()) }
+    p.push_u32_le(0)
+    w.receive(c, sid, if going { game.MSG_MOVE_HEARTBEAT.to_u32() } else { 0xB7 }, p.into_vec())
+}
+
+/// Goes up to `far` yards along a way, to its next point at most; what is left of `far` after that.
+pub fn along(mut at: engine.Vec3, mut way: Vec<engine.Vec3>, far: f32) -> f32 {
+    let to = way[0]
+    let left = ground.apart(at, to)
+    if left <= far { at = to; let _ = way.remove(0) ?? to; return far - left }
+    let s = far / left
+    at = engine.Vec3 { x: at.x + (to.x - at.x) * s, y: at.y + (to.y - at.y) * s, z: at.z + (to.z - at.z) * s }
+    0.0
+}
+
+/// A spell aimed at a unit.
+pub fn cast(mut w: game.World, c: content.Content, sid: u64, spell: u32, at: u64) {
+    let p = std.bytes.Bytes.new()
+    p.push_byte(1); p.push_u32_le(spell); p.push_byte(0); p.push_u32_le(2)
+    wire.push_packed(mut p, at)
+    w.receive(c, sid, 0x12E, p.into_vec())
+}
+
+/// A line of chat, in the tongue of the speaker's side.
+pub fn say(mut w: game.World, c: content.Content, sid: u64, text: str) {
+    let .Some(i) = w.player_of(sid) else { return }
+    let tongue: u32 = match w.players[i].c.race { 1 | 3 | 4 | 7 | 11 => 7, _ => 1 }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1); b.push_u32_le(tongue); b.push_str(text); b.push_byte(0)
+    w.receive(c, sid, game.CMSG_MESSAGECHAT.to_u32(), b.into_vec())
+}
+pub fn wait(mut w: game.World, c: content.Content, data: str, ms: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for _n in 0..ms / 50 { let to = w.now_ms + 50; w.step(c, to); loader.load(mut w.ground, data); arrive(mut w, c); w.out.clear() }
+}
+
+/// Whoever is on the way to another map says that they have loaded it, as a client does.
+pub fn arrive(mut w: game.World, c: content.Content) {
+    let who: Vec<u64> = []
+    for o in w.out { if o.packet.op == 0x03E { who.push(o.sid) } }
+    for sid in who { w.receive(c, sid, 0x0DC, []) }
+}
+
+/// One talent up to its top, by the client's own request; how many points went into it.
+pub fn learn(mut w: game.World, c: content.Content, sid: u64, id: u32) -> u32 {
+    let .Some(t) = c.kits.talents.lookup(id) else { return 0 }
+    let before = if w.player_of(sid) is .Some(i) { w.players[i].c.points_left() } else { 0u32 }
+    for rank in 0..5u32 {
+        if t.ranks[rank.to_u64()] == 0 { break }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(id); b.push_u32_le(rank)
+        w.receive(c, sid, 0x251, b.into_vec())
+    }
+    before - if w.player_of(sid) is .Some(i) { w.players[i].c.points_left() } else { 0u32 }
+}
+
+/// Puts points into a page of talents: down the page first, no more a row than the last one asks for,
+/// what is cast and what it builds on before the others; then into the rest from the top.
+pub fn study(mut w: game.World, c: content.Content, sid: u64, tree: u32) {
+    let rows: Vec<(u32, u32, u32)> = []
+    let bases: Vec<u32> = []
+    for id in c.kits.talents.keys() { if c.kits.talents.lookup(id) is .Some(t) { if t.tab == tree && t.in_book && t.needs != 0 { bases.push(t.needs) } } }
+    for id in c.kits.talents.keys() { if c.kits.talents.lookup(id) is .Some(t) { if t.tab == tree { rows.push((t.row, if t.in_book || bases.contains(id) { 0 } else { 1 }, id)) } } }
+    rows.sort()
+    let spent = 0u32
+    for pass in 0..2u64 { for r in rows { if pass > 0 || r.1 == 0 || spent < (r.0 + 1) * 5 + 2 { spent += learn(mut w, c, sid, r.2) } } }
+}

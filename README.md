@@ -75,6 +75,7 @@ Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` bui
 | `wire/`, `auth/` | Packets, ciphers and the login server. |
 | `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
 | `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
+| `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
 | `trial/` | Plays a scenario and measures it. |
 | `sweep/` | Plays every quest and says which can be done. |
 | `crowd/` | Fills a world with hunting players and measures what that costs. |
