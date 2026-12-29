@@ -2,8 +2,8 @@
 ///
 /// The rules themselves are in `spell.blood` and its neighbours and only say what happens; here it
 /// happens. Ported from AzerothCore's `Spell.cpp`, `SpellAuras.cpp`, `SpellHandler.cpp` and
-/// `Unit.cpp` (GPL-2.0-or-later). Not ported: rituals, soulstones,
-/// and most dummy effects beyond level 20.
+/// `Unit.cpp` (GPL-2.0-or-later). Not ported: most dummy effects
+/// beyond level 20.
 namespace game
 
 priv const CMSG_CANCEL_AUTO_REPEAT: u16 = 0x26D
@@ -61,9 +61,10 @@ pub struct Cast {
     /// Set off by another spell: free, and at once.
     pub triggered: bool
     pub value: Option<i32>
-    /// A script has them cast it, who needn't know it.
+    /// A script or a thing has them cast it, who needn't know it.
     pub bidden: bool = false
 }
+pub fn Cast.bid(spell: u32, move targets: Targets) -> Cast { let c = Cast.of(spell, 0, move targets); c.bidden = true; c }
 pub fn Cast.of(spell: u32, count: u8, move targets: Targets) -> Cast { Cast { spell: spell, count: count, targets: move targets, item: 0, began_ms: 0, ends_ms: 0, hits: 0, channel: false, triggered: false, value: .None } }
 
 /// All of a unit's magic.
@@ -172,16 +173,18 @@ pub fn World.actor(w: World, u: Who, data: content.Content) -> Actor {
             a.kept = w.master_of(u) is .One(_); a.is_pet = c.keep.sort == PET; a.boss = kind.type_flags & BOSS_MOB != 0 && !a.is_pet
             a.gentle = kind.flags_extra & NO_CRUSH != 0; a.dull = kind.flags_extra & NO_CRIT != 0
             let born = kind.resist
+            let sure = 0u64
             if a.owner != 0 && w.player(a.owner) is .Some(m) {
                 let o = w.players[m]
                 a.is_eased = true; a.tough = o.stats.resilience; a.pierce = [o.stats.pierce; 7]; a.lent = true
-                if c.keep.sort != TOTEM && c.keep.sort != CHARMED { let aim = lent_aim(o); a.main.hit = aim.0.to_f32(); a.spell_hit = aim.1.to_f32(); a.main.expertise = aim.2.to_f32() / 4.0; a.off = a.main; a.ranged.hit = a.main.hit }
-                // Two fifths of what its owner resists, but for what death knights raise.
-                if c.keep.sort != TOTEM && c.keep.sort != CHARMED && o.c.class != 6 { for i in 1..7u64 { born[i] += o.stats.resist[i] * 2 / 5 } }
+                let from = if c.keep.sort == TOTEM || c.keep.sort == CHARMED { (false, false, false) } else { shares_by_kind(c.kind, c.keep.tamed) }
+                if from.1 { let aim = lent_aim(o); if from.0 { a.main.hit = aim.0.to_f32() }; a.spell_hit = aim.1.to_f32(); a.main.expertise = aim.2.to_f32() / 4.0; a.off = a.main; a.ranged.hit = a.main.hit }
+                if from.2 { let more = lent_wards(o); for i in 2..7u64 { born[i] += more[i] } }
+                sure = sure_already(from)
                 if o.magic.auras.has(content.AURA_MOD_TARGET_RESISTANCE) { for i in 0..7u64 { a.pierce[i] -= o.magic.auras.total_in(content.AURA_MOD_TARGET_RESISTANCE, 1u32 << i.to_u32()) } }
             }
             let y = c.magic.auras
-            a.immune = kind.immune; a.immune_schools = kind.immune_schools; a.shuts = kind.shuts; a.resist = born
+            a.immune = kind.immune; a.immune_schools = kind.immune_schools; a.shuts = kind.shuts | sure; a.resist = born
             if y.has(content.AURA_MOD_RESISTANCE) || y.has(content.AURA_MOD_RESISTANCE_PCT) || y.has(content.AURA_MOD_BASE_RESISTANCE_PCT) || y.has(content.AURA_MOD_RESISTANCE_EXCLUSIVE) || y.has(AURA_BASE_RESISTANCE) {
                 for i in 1..7u64 { a.resist[i] = std.num.max(y.resistance(1u32 << i.to_u32(), born[i].to_f32(), y.total_in(AURA_BASE_RESISTANCE, 1u32 << i.to_u32()).to_f32()), 0).to_u32() }
             }
@@ -527,12 +530,8 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
 
     if sp.is_channeled() {
         let ms = lasting(sp, me, ca, xa, 7)
-        if ms > 0 {
-            w.around(guid, channel_start(guid, sp.id, ms.to_u32()), true)
-            w.show_channel(u, if v.is_some() { x.guid } else { 0 }, sp.id)
-            let ch = Cast { spell: c.spell, count: c.count, targets: c.targets.clone(), item: 0, began_ms: w.now_ms, ends_ms: w.now_ms + ms.to_u64(), hits: 0, channel: true, triggered: false, value: .None }
-            match u { .One(i) => w.players[i].magic.cast = .Some(move ch), .Beast(k) => w.creatures[k].magic.cast = .Some(move ch) }
-        }
+        // Creatures' beams that last for good are only for show here, and keep them from nothing.
+        if ms > 0 || ms == -1 && u is .One(_) { w.channels(u, sp, c, if v.is_some() { x.guid } else { 0 }, ms) }
     }
     if laid != 0 { w.lay_area(u, sp, here.0, spot ?? aim ?? here.1, data) }
     if u is .One(i) && sp.has_effect(FAR_SIGHT) { w.sees_afar(i, sp, spot ?? aim ?? here.1, data) }
@@ -558,6 +557,25 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     }
     w.answer_cast(u, sp, 4, c.triggered, 0, data)
     w.kit_cast(u, v, sp, c, data)
+}
+
+priv fn World.channels(mut w: World, u: Who, sp: content.Spell, c: Cast, at: u64, ms: i32) {
+    let guid = w.guid_of(u)
+    w.around(guid, channel_start(guid, sp.id, if ms < 0 { 0xFFFF_FFFF } else { ms.to_u32() }), true)
+    w.show_channel(u, at, sp.id)
+    let ch = Cast { spell: c.spell, count: c.count, targets: c.targets.clone(), item: 0, began_ms: w.now_ms, ends_ms: if ms < 0 { NEVER_MS } else { w.now_ms + ms.to_u64() }, hits: 0, channel: true, triggered: false, value: .None }
+    match u { .One(i) => w.players[i].magic.cast = .Some(move ch), .Beast(k) => w.creatures[k].magic.cast = .Some(move ch) }
+}
+/// A player channels a spell of someone else's along with them: it does nothing of its own.
+pub fn World.channels_only(mut w: World, i: u64, sp: content.Spell, data: content.Content) {
+    let ms = lasting(sp, w.actor(.One(i), data), w.minds_of(.One(i)), Auras.new(), 7)
+    if ms == 0 { return }
+    let guid = w.players[i].guid
+    let c = Cast.of(sp.id, 0, Targets.none())
+    let note = CastNote.of(guid, 0)
+    note.triggered = true
+    w.around(guid, spell_go(sp, note, (w.now_ms & 0xFFFF_FFFF).to_u32(), [], [], .Hit, c.targets), true)
+    w.channels(.One(i), sp, c, 0, ms)
 }
 
 /// Leaves as many of those in an area as a spell reaches at most, by chance; whom it was aimed at feels the rest of it.
@@ -793,7 +811,7 @@ pub fn World.shaken(mut w: World, v: Who, damage: u32, by: u32, direct: bool, da
     let ca = w.auras_of(v)
     if c.channel {
         // Only some channels are cut short by it; taming isn't.
-        if sp.channel_interrupts & CHANNEL_DELAYS == 0 { return }
+        if sp.channel_interrupts & CHANNEL_DELAYS == 0 || c.ends_ms == NEVER_MS { return }
         let left = (std.num.max(c.ends_ms, w.now_ms) - w.now_ms).to_u32()
         let by_ms = channel_pushback(sp, ca, left, (c.ends_ms - c.began_ms).to_u32(), c.hits)
         if by_ms == 0 { return }
@@ -1372,7 +1390,6 @@ pub fn World.handle_magic(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
 /// Effects that no general rule covers.
 priv const KILL_CREDIT: u32 = 90
 priv const KILL_CREDIT_ALL: u32 = 134
-priv const SUMMON_PLAYER: u32 = 85
 priv const REPUTATION: u32 = 103
 priv fn World.named_deed(mut w: World, u: Option<Who>, v: Who, sp: content.Spell, kind: u32, n: u64, f: Flight, data: content.Content) {
     match kind {
@@ -1387,7 +1404,6 @@ priv fn World.named_deed(mut w: World, u: Option<Who>, v: Who, sp: content.Spell
         EFFECT_HONOR => if v is .One(i) { w.spell_honor(i, sp.effects[n].least(), f.item != 0) }
         EFFECT_DUEL => if u is .Some(.One(i)) && v is .One(k) { for e in sp.effects { if e.kind == EFFECT_DUEL { w.challenge(i, k, std.num.max(e.misc, 0).to_u32(), data) } } }
         REPUTATION => if v is .One(i) { w.earn(i, sp.effects[n].misc.to_u32(), sp.effects[n].least().to_f32(), .Spell, .None, data) }
-        SUMMON_PLAYER => if v is .One(i) && u is .Some(.One(k)) && i != k { let c = w.players[k].c; let m = w.players[k].move_; let by = w.players[k].guid; let zone = c.zone; w.summon_to(by, i, content.Place { map: c.map, x: m.x, y: m.y, z: m.z, o: m.o }, zone) }
         // What classes do is in `kits.blood`.
         _ => { w.kit_deed(u, v, sp, kind, n, f, data); w.script_deed(u, v, sp, kind, n, f.value, data) }
     }
