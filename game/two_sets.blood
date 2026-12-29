@@ -1,0 +1,104 @@
+/// A second set of talents, glyphs and buttons, learned once from a trainer, and changing from one to the other.
+/// `Character.other` is the set that rests; the one in use is where a single one always was.
+///
+/// Ported from AzerothCore's `Player::ActivateSpec`, `Player::UpdateSpecCount`, `Player::OnGossipSelect` and the
+/// cases of `Spell::CheckCast` and `SpellEffects.cpp` for effects 161 and 162 (GPL-2.0-or-later). One
+/// difference: AzerothCore keeps by set which ranks a trainer taught of a talent's spell, here what was
+/// taught with one set is there with the other too, once that has the talent.
+namespace game
+
+/// One of them.
+@derive(std.Json, keep.Keep)
+pub struct TalentSet { pub talents: Vec<Chosen> = [], pub glyphs: Vec<u32> = [], pub buttons: Vec<u32> = [] }
+
+/// The level from which there may be two, what the trainer casts then, and what goes for good with a change.
+const TWO_SETS_FROM: u32 = 40
+priv const TEACHES_CHANGE: u32 = 63680
+priv const TEACHES_SECOND: u32 = 63624
+priv const RIGHTEOUS_FURY: u32 = 25780
+priv const CLEAR_BUTTONS: u8 = 2
+
+pub fn Character.sets(c: Character) -> u32 { if c.other.is_empty() { 1 } else { 2 } }
+
+/// The buttons of the set in use; without them the client empties its own.
+pub fn buttons_told(c: Character, how: u8) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_ACTION_BUTTONS)
+    p.u8(how)
+    if how != CLEAR_BUTTONS { for b in c.buttons { p.u32(b) } }
+    p
+}
+
+/// Bought from a trainer.
+pub fn World.learn_second(mut w: World, i: u64, data: content.Content) {
+    if w.players[i].c.sets() != 1 || w.players[i].c.level < TWO_SETS_FROM { return }
+    let me = w.players[i].guid
+    for s in [TEACHES_CHANGE, TEACHES_SECOND] { let _ = w.set_off(.One(i), s, me, .None, data) }
+}
+
+/// Has them have so many sets. The second begins without talents or glyphs, and with the buttons as they are.
+pub fn World.count_sets(mut w: World, i: u64, many: u32, data: content.Content) {
+    if many == 0 || many > 2 || w.players[i].c.sets() == many { return }
+    if many == 2 { let b = w.players[i].c.buttons.clone(); w.players[i].c.other = [TalentSet { buttons: move b }] }
+    else {
+        if w.players[i].c.in_use != 0 { w.change_set(i, 0, data) }
+        w.players[i].c.other = []
+    }
+    w.show_talents(i)
+}
+
+/// Why they can't change now.
+pub fn World.change_refuses(w: World, i: u64) -> Option<u8> {
+    if w.match_on(w.players[i].c.map) is .Some(n) { if w.war.matches[n].phase == .On { return .Some(content.FAIL_NOT_IN_BATTLEGROUND) } }
+    .None
+}
+
+/// Changes to the first set or to the second.
+pub fn World.change_set(mut w: World, i: u64, to: u32, data: content.Content) {
+    if to == w.players[i].c.in_use || to >= w.players[i].c.sets() { return }
+    let v: Who = .One(i)
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    w.break_cast(v, INTERRUPTED, data)
+    // Whoever is with them goes.
+    w.put_pet_by(i, false)
+    for k in [k.to_u64() for k in w.kept if w.creatures[k.to_u64()].master() == me] { w.send_off(k) }
+    w.guardians_go(i)
+    w.lets_all_go(me)
+    w.send(sid, buttons_told(w.players[i].c, CLEAR_BUTTONS))
+    let next = w.players[i].c.other[0].clone()
+    let had = w.players[i].c.talent_ranks(data)
+    let gone = had.clone()
+    for g in w.players[i].c.glyph_spells(data) { gone.push(g); w.lift_glyph_aura(i, g, data) }
+    let was = TalentSet { talents: w.players[i].c.talents.clone(), glyphs: w.players[i].c.glyphs.clone(), buttons: w.players[i].c.buttons.clone() }
+    let buttons = next.buttons.clone()
+    w.players[i].c.talents = next.talents.clone()
+    let has = w.players[i].c.talent_ranks(data)
+    let knew = w.players[i].c.spells.clone()
+    for s in had { if has.contains(s) { w.talent_sheds(i, s, data) } else { w.drop_talent(i, s, data) } }
+    w.players[i].c.glyphs = next.glyphs.clone()
+    w.players[i].c.other = [move was]
+    w.players[i].c.in_use = to
+    for t in next.talents {
+        let .Some(x) = data.kits.talents.lookup(t.id) else { continue }
+        let .Some(sp) = data.spells.get(x.ranks[std.num.min(t.rank, 4).to_u64()]) else { continue }
+        if had.contains(sp.id) { w.take_up(i, sp, data) } else { w.comes_by(i, sp, x.in_book, data) }
+    }
+    w.wake_glyphs(i, data)
+    // What answered for the old ones goes with them.
+    for s in knew { if !w.players[i].c.spells.contains(s) { gone.push(s) } }
+    let now = w.players[i].c.glyph_spells(data)
+    gone.retain { s => !has.contains(s) && !now.contains(s) }
+    w.take_auras(v, { x => x.due_to != 0 && gone.contains(x.due_to) }, data)
+    w.players[i].c.buttons = move buttons
+    w.reckon(v, data)
+    w.show_talents(i)
+    w.send(sid, buttons_told(w.players[i].c, 1))
+    w.players[i].change_power(POWER_MANA, 0)
+    w.players[i].set_power(0)
+    if !w.players[i].has_two_hands() { w.lower_off_hand(i, data) }
+    if w.players[i].c.class == 2 { w.take_aura(v, RIGHTEOUS_FURY, 0, data) }
+    for x in w.has_out(me) { if !w.players[i].c.spells.contains(x.spell) && !has.contains(x.spell) && w.who(x.target) is .Some(t) { w.take_aura(t, x.spell, me, data) } }
+    // What a shape gives by talents is worked out anew.
+    w.druid_shape(i, data)
+    w.report("talent_set", me, [.Num(to.to_f64())])
+}
