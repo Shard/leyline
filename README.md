@@ -78,6 +78,7 @@ Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` bui
 | `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
 | `trial/` | Plays a scenario and measures it. |
 | `sweep/` | Plays every quest and says which can be done. |
+| `gym/`, `python/` | Tasks for training language models: a program that plays many small worlds over JSON lines, and the Python package for it. |
 | `crowd/` | Fills a world with hunting players and measures what that costs. |
 | `oracle/`, `lab/` | AzerothCore's own code compiled to compare against, and our side of the comparison. |
 

@@ -1,0 +1,143 @@
+"""One episode at a time, its tools as methods."""
+
+import inspect
+import typing
+
+from . import program, seeds
+
+
+class EpisodeOver(ValueError):
+    """The episode has ended. A trainer hands the message to the model as the tool's answer."""
+
+
+class Env:
+    """A character in a small world. Read `score` (0 to 1), `parts` and `done` whenever you like; the
+    model is told none of them. Every public method but `reset` is a tool."""
+
+    task = ""
+    held_out = False
+
+    def __init__(self) -> None:
+        self.score = 0.0
+        self.parts: dict[str, float] = {}
+        self.done = False
+        self._id: int | None = None
+
+    def reset(self, seed: int = 0, **columns) -> str:
+        """Begins the episode that a seed stands for and returns what the player is told first."""
+        seed = seeds.check(seed, self.held_out)
+        self._close()
+        return self._take(program.shared().ask({"op": "new", "task": self.task, "seed": seed}))
+
+    def look(self) -> str:
+        """Look around: who you are, your spells and what they do, and who is near and where. Takes no time.
+
+        Returns:
+            What you see.
+        """
+        return self._call("look")
+
+    def go(self, to: str, within: float | None = None) -> str:
+        """Run to somebody or to a point. You stop striking and shooting when you go.
+
+        Args:
+            to: A name as you see it, such as "Tarantula #1", or a point as "x, y".
+            within: How many yards away to stop. Left out, you go all the way.
+
+        Returns:
+            Where you got to and what happened on the way.
+        """
+        return self._call("go", to=to, within=within)
+
+    def attack(self, target: str = "") -> str:
+        """Run to a creature and strike at it with your weapon, on and on, until you go elsewhere or stop.
+
+        Args:
+            target: Its name, such as "Tarantula #1". Left out, it is your present target.
+
+        Returns:
+            What happened.
+        """
+        return self._call("attack", target=target)
+
+    def cast(self, spell: str, target: str = "") -> str:
+        """Cast one of your spells and see it through. You stand still for one that takes time.
+
+        Args:
+            spell: The spell's name.
+            target: Whom to cast it on. Left out, harm goes to your present target and help to yourself.
+
+        Returns:
+            What came of it, or why it couldn't be cast.
+        """
+        return self._call("cast", spell=spell, target=target)
+
+    def wait(self, seconds: float) -> str:
+        """Let time pass while you go on with what you are doing. It ends early when something happens.
+
+        Args:
+            seconds: How long to wait, from 0.5 to 30.
+
+        Returns:
+            What happened meanwhile.
+        """
+        return self._call("wait", seconds=seconds)
+
+    def stop(self) -> str:
+        """Stop striking and shooting, and stand still.
+
+        Returns:
+            How things stand.
+        """
+        return self._call("stop")
+
+    def _call(self, tool: str, **args) -> str:
+        if self._id is None:
+            raise EpisodeOver("There is no episode yet.")
+        if self.done:
+            raise EpisodeOver("The episode is over.")
+        return self._take(program.shared().ask({"op": "call", "id": self._id, "tool": tool, "args": args}))
+
+    def _take(self, answer: dict) -> str:
+        self._id, self.done, self.score, self.parts = answer["id"], answer["done"], answer["score"], answer["parts"]
+        return answer["text"]
+
+    def _close(self) -> None:
+        if self._id is not None:
+            number, self._id = self._id, None
+            try:
+                program.shared().ask({"op": "close", "id": number})
+            except program.ProgramError:
+                # The program was started anew and knows nothing of it.
+                pass
+
+
+class Duel(Env):
+    """One character with a handful of spells against one creature about its match. The seed chooses
+    class, level, foe, place and distance."""
+
+    task = "duel"
+
+
+def held_out(kind: type[Env]) -> type[Env]:
+    """The same environment, but for held-out seeds and no others."""
+    return type(f"HeldOut{kind.__name__}", (kind,), {"held_out": True, "__doc__": kind.__doc__})
+
+
+def tool_schemas(kind: type[Env] = Env) -> list[dict]:
+    """The tools as the JSON that chat templates and APIs take."""
+    names = {str: "string", float: "number"}
+    out = []
+    for name, tool in inspect.getmembers(kind, inspect.isfunction):
+        if name.startswith("_") or name == "reset":
+            continue
+        doc = inspect.getdoc(tool)
+        told = dict(line.strip().split(": ", 1) for line in doc.partition("Args:\n")[2].partition("\n\n")[0].splitlines())
+        properties, required = {}, []
+        for parameter in list(inspect.signature(tool).parameters.values())[1:]:
+            types = [t for t in typing.get_args(parameter.annotation) if t is not type(None)] or [parameter.annotation]
+            properties[parameter.name] = {"type": names[types[0]], "description": told[parameter.name]}
+            if parameter.default is inspect.Parameter.empty:
+                required.append(parameter.name)
+        out.append({"type": "function", "function": {"name": name, "description": doc.partition("\n\n")[0], "parameters": {"type": "object", "properties": properties, "required": required}}})
+    return out
