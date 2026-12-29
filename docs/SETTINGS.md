@@ -1,0 +1,66 @@
+# Settings
+
+Put these in `.env` in the top folder, one `NAME=value` per line. Put values with spaces in quotes. `./setup` creates that file and fills in the first two.
+
+## Files
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_DATA` | set by `./setup` | AzerothCore's extracted game data |
+| `LEYLINE_AC` | set by `./setup` | AzerothCore's source code, used to build the world tables |
+| `LEYLINE_STATE` | `state` | Where accounts and characters are saved |
+| `LEYLINE_MODS` | `mods.d` | Where mods are loaded from |
+| `LEYLINE_SAVE` | `sqlite` | `none` saves nothing, so every start is a fresh world |
+
+Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite file.
+
+## Network
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_LISTEN` | `127.0.0.1` | Address to listen on. Use `0.0.0.0` to accept other machines |
+| `LEYLINE_ADDRESS` | same as `LEYLINE_LISTEN` | Address that clients are told to connect to. Set this to your public address if you listen on `0.0.0.0` |
+| `LEYLINE_LOGIN_PORT` | `3725` | Login port |
+| `LEYLINE_WORLD_PORT` | `8086` | World port |
+
+## Realm
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_NAME` | `Leyline` | Realm name |
+| `LEYLINE_MOTD` | `Welcome to Leyline.` | Message shown at login |
+| `LEYLINE_PVP` | off | `1` makes it a PvP realm |
+| `LEYLINE_COMMANDS` | off | `1` lets **everyone** use admin commands. Type `.help` in chat for the list |
+| `LEYLINE_OWNERS` | nobody | Accounts that see mod errors in chat, separated by commas |
+| `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
+| `LEYLINE_SIGNATURES` | `9` | Signatures needed to found a guild |
+
+## Battlegrounds and arenas
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_FIELD_MIN` | the game's own | Players needed on each side to start. Use `1` on a small server |
+| `LEYLINE_FIELD_READY` | the game's own | Seconds before the gates open |
+| `LEYLINE_ARENAS` | all | Only use these arena maps, by number, such as `4,8` |
+
+## Agent API
+
+The API is off until both the port and the secret are set. See [AGENT-API.md](AGENT-API.md).
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_MODULE_PORT` | off | Port for the API |
+| `LEYLINE_MODULE_SECRET` | none | Secret that programs must send, at least 32 characters |
+| `LEYLINE_MODULE_ACCOUNTS` | all | Accounts that may be played, separated by commas |
+| `LEYLINE_MODULE_RATE` | no limit | Actions per second for one agent |
+| `LEYLINE_MODULE_BURST` | `40` | How many actions an agent may send at once before the rate limit applies |
+| `LEYLINE_MODULE_LINES` | `4096` | Most connections in total |
+| `LEYLINE_MODULE_LINES_PER_LEASE` | no limit | Most connections for one agent |
+
+## Repeatable runs
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_SEED` | random | Use the same random numbers every run |
+| `LEYLINE_CLOCK` | normal time | `held` stops time until a program moves it on |
+| `LEYLINE_EPOCH` | now | Date the world starts at, in seconds since 1970 |

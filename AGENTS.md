@@ -1,22 +1,27 @@
-# Working on Leyline
+# Rules for working on Leyline
 
-- **Prove it against AzerothCore.** A ported rule lands with a comparison against AzerothCore's own code or a running server. Show that the comparison can fail: break the port on purpose once and see it notice.
-- **Say what isn't covered.** Name the parts of a file that weren't ported, and the cases the data never reaches.
-- **`engine/` stays independent.** It holds no code ported from AzerothCore and no game rules, and depends on no other package here. Ported code goes in its own package, with the source file named at the top.
-- **Leave AzerothCore's AGPL files alone.** Check the header before porting: files marked AGPL are written from observed behaviour, or not yet.
-- **Worlds are deterministic.** No wall clock, I/O, threads or globals in a world. Anything from outside is an `Input` with a game time. Never iterate an unordered container into world state.
-- **Nothing a client sends may stop the server.** Blood ends the process when a sum overflows or an index is out of range. Widen or clamp numbers from a client before counting with them; `game/world_tests.blood` throws junk at every message.
-- **The world never waits and never opens a file.** It lists what it lacks and the server fetches it between steps. Mods hear of things after they happened.
-- **No game data in git,** nor anything made from it: tiles, tables, text, captures.
-- **Blood is pre-alpha.** Its version is pinned in `workspace.blood`, `tools/Dockerfile` and `tools/dev`; change them together. Isolate a suspected compiler bug to a small program and record it here.
-- **See it in a client.** After a change to what players see, try it with `tools/try`: a server and a windowless WrathPlus in five seconds, away from anyone's own game. Tests can't tell that a window stayed shut. `LEYLINE_TRY=3` picks another set of ports, so that several can run at once. In a fight WrathPlus's own agent strikes back by itself (`Combat.defend`), plays on once `Goals.on` was set, and its `Upkeep` sells, trains and shuts vendors' windows; `enter` turns all three off. An account holds ten characters: when a new one "was not made", empty `out/try-N/state`.
-- Run `tools/check` before a commit.
+For people and AI agents. How to build and where things are: [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
-## Blood 0.0.25, as learnt here
+- Run `tools/check` before you commit.
+- **Compare with AzerothCore.** When you port a rule, add a test that compares it with AzerothCore's own code or a running server. Break your port on purpose once to see the test fail.
+- **Say what you left out.** At the top of a ported file, name the AzerothCore source files and anything you didn't port.
+- **Don't port AGPL files.** Check the header of an AzerothCore file first. If it says AGPL, don't use the code: work from observed behaviour, or skip it.
+- **Never commit game data,** or anything made from it: maps, tables, game text, network captures.
+- **Worlds must be deterministic.** No clock, files, network, threads or global variables in `src/game`. Anything from outside comes in as an `Input` with a game time. Never let the order of an unordered map or set affect the world.
+- **Never block the world.** It doesn't open files: it lists what it needs, and the server loads that between steps. Mods hear about events after they happened.
+- **A client must never be able to crash the server.** Blood exits on integer overflow and out-of-range indexes, so check or clamp every number that comes from a client. `src/game/world_tests.blood` sends junk to every message handler.
+- **`src/engine` stays independent.** No AzerothCore code, no game rules, and no dependencies except `keep`.
+- **Test visible changes in a real client.** `tools/try` starts a server and a WrathPlus client without a window. `LEYLINE_TRY=3` uses other ports, so several can run at once. Two things to know:
+  - WrathPlus's own agent fights back, sells and trains by itself. `tools/try as` turns that off.
+  - An account holds ten characters. If a new one "was not made", empty `out/try-N/state`.
 
-- A call that can fail in more than one way: `let x: Option<T> = try f()`. A bare `.None` or `.Some(x)` needs a type to go by: annotate the `let`.
-- `w.players[i]` in a `let` is a view that borrows `w`. Copy plain numbers out before changing the world, or take the view again after. A binding from `is .Some(c)` is a copy: change it and put it back.
-- A closure in the head of an `if` or `match` needs parentheses: `if v.any({ x => ... }) {`. One that captures can't be kept in a `let`.
-- `priv` hides per file, but names must differ across a whole package, tests included. That is so for `priv fn T.f`; a plain `priv fn` or `priv const` can be used from the package's other files.
-- A field's default may be a number, a list or a map, not a tuple. Give such a struct a function that makes an empty one.
-- Building a long text by `"$text$more"` copies it each time. Write it out in pieces.
+## Blood 0.0.25
+
+Blood is pre-alpha and its version is pinned in `workspace.blood`, `tools/Dockerfile` and `tools/dev`. Change all three together. If you suspect a compiler bug, reduce it to a small program and note it here.
+
+- If a call can fail in more than one way, write the type: `let x: Option<T> = try f()`. A bare `.None` or `.Some(x)` also needs one.
+- `let p = w.players[i]` borrows `w`. Copy the values you need before you change the world, or read it again afterwards. In `is .Some(c)`, `c` is a copy: change it and write it back.
+- A closure in the condition of an `if` or `match` needs parentheses: `if v.any({ x => ... }) {`. A closure that captures variables can't be stored in a `let`.
+- Names must be unique in a whole package, including its tests, even for `priv fn T.f`. A plain `priv fn` or `priv const` can be used from other files of the package.
+- A field's default can be a number, list or map, but not a tuple. For those structs, write a function that returns an empty one.
+- `"$text$more"` copies the whole string each time. Build long text in pieces.

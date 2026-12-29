@@ -12,7 +12,7 @@ Some of AzerothCore's files are under the GNU Affero General Public License inst
 
 ## wrath-mcp, MIT
 
-`door/` speaks the protocol of [wrath-mcp](https://github.com/Shard/wrath-mcp)'s AzerothCore module, and parts of it are ported from there, as its files say.
+`src/door/` speaks the protocol of [wrath-mcp](https://github.com/Shard/wrath-mcp)'s AzerothCore module, and parts of it are ported from there, as its files say.
 
 > Copyright (c) 2026 Mark Beukers
 >
@@ -46,4 +46,4 @@ Some of AzerothCore's files are under the GNU Affero General Public License inst
 
 ## Test values
 
-The expected values in `auth/srp_tests.blood` come from the public SRP6 vectors and from OpenSSL, by way of WrathPlus's tests (MIT or Apache-2.0).
+The expected values in `src/auth/srp_tests.blood` come from the public SRP6 vectors and from OpenSSL, by way of WrathPlus's tests (MIT or Apache-2.0).

@@ -2,84 +2,77 @@
 
 A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory.
 
-**This is an alpha.** Much is missing and the repo is a bit of a mess still but the basics should be functional [what it can't do yet](#what-it-cant-do-yet).
+**This is an alpha.** The basics should work, but a lot is missing: see [What's missing](#whats-missing).
 
-## Playing
+## Performance
 
-You need Linux with Docker and git, a processor from 2013 or later, and AzerothCore's extracted game data: a folder with `dbc`, `maps`, `vmaps` and `mmaps` in it, which [AzerothCore's own guide](https://www.azerothcore.org/wiki/server-setup) says how to make from a 3.3.5a client. Then, once:
+Being measured again. Our first numbers had AzerothCore's ships and zeppelins running, which use a lot of CPU and memory even on an empty server, so they weren't a fair comparison.
+
+## Getting started
+
+You need:
+
+- Linux with Docker and git, and a CPU from 2013 or later
+- AzerothCore's extracted game data: a folder containing `dbc`, `maps`, `vmaps` and `mmaps`. [AzerothCore's guide](https://www.azerothcore.org/wiki/server-setup) explains how to make it from a 3.3.5a client.
+
+Set it up once:
 
 ```sh
 ./setup /path/to/data
 ```
 
-It builds the server in a container and prepares the world's tables, from AzerothCore's source at the commit Leyline is checked against (or from a tree of yours: `./setup DATA AZEROTHCORE`). What it finds it writes to `.env`, which git ignores. After that:
+This builds the server and downloads AzerothCore's world database. Then create an account and start the server:
 
 ```sh
-tools/play account mark        # asks for a password
-tools/play server              # leave it running; Ctrl-C saves everyone and stops
-tools/play                     # in another terminal: opens the game
-tools/play agent claude 17990  # an account without a window, for an agent to play through that port
+tools/play account yourname    # asks for a password
+tools/play server              # Ctrl-C saves and stops
 ```
 
-A 3.3.5a client logs in with `set realmlist "127.0.0.1:3725"` in its `realmlist.wtf`. To have `tools/play` open WrathPlus by itself, name it in `.env`: `LEYLINE_CLIENT=/path/to/wrathplus` and `LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"`.
+To connect, put `set realmlist "127.0.0.1:3725"` in your client's `realmlist.wtf`.
 
-Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. `LEYLINE_LOGIN_PORT` (3725) and `LEYLINE_WORLD_PORT` (8086) are its ports, `LEYLINE_NAME` and `LEYLINE_MOTD` the realm's name and greeting, and `LEYLINE_PVP=1` makes it a realm where the two sides fight. `LEYLINE_STATE` and `LEYLINE_MODS` name other folders than `state` and `mods.d`. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
+To use WrathPlus instead, add these to `.env` and run `tools/play`:
 
-## Performance
+```sh
+LEYLINE_CLIENT=/path/to/wrathplus
+LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"
+```
 
-| | AzerothCore | Leyline |
-|---|---:|---:|
-| CPU, empty server | 86% | 0% |
-| CPU, 120 players standing around | 95% | 2% |
-| CPU, 120 players walking | 124% | 10% |
-| CPU, 120 players killing mobs | 118% | 9% |
-| CPU, 120 players hitting a raid dummy | 116% | 9% |
-| Memory | 2.1 GB | 0.3 GB |
+By default the server only accepts connections from your own machine. That and everything else you can change is in [docs/SETTINGS.md](docs/SETTINGS.md).
 
-100% is one full CPU core. AzerothCore is on its default settings. Test setup, more results and caveats: [BENCHMARKS.md](BENCHMARKS.md).
+## Features
 
-## Agents
+- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas and three battlegrounds.
+- **Mods:** write them in Lua, JSON or Blood. Save a file and the running server picks it up, without a restart. See [docs/MODDING.md](docs/MODDING.md).
+- **AI agents:** programs can play over HTTP and WebSocket, using the same API as [wrath-mcp](https://github.com/Shard/wrath-mcp). See [docs/AGENT-API.md](docs/AGENT-API.md).
+- **Training:** small, fast environments for reinforcement learning, with a Python package. See [training/python](training/python/README.md).
 
-A program can play too, over the protocol of WrathBench's module (HTTP for what it does, a WebSocket for what it sees), so wrath-mcp's SDK and MCP server work on Leyline as they are. `LEYLINE_MODULE_PORT` opens the door and `LEYLINE_MODULE_SECRET`, 32 characters or more, is what they must show. `LEYLINE_MODULE_ACCOUNTS` lists the accounts that may be played, by commas (any, if it isn't set); `LEYLINE_MODULE_RATE` and `LEYLINE_MODULE_BURST` limit what one of them may do in a second, and `LEYLINE_MODULE_LINES` and `LEYLINE_MODULE_LINES_PER_LEASE` how many connections there may be. An agent is a player like any other: it sends the game what a client would, and hears what a client would.
+## What's missing
 
-With `LEYLINE_CLOCK=held` the world stands still until `POST /advance` moves it, so a program that thinks for a minute misses nothing, and one that thinks fast plays hundreds of times faster than life. `LEYLINE_EPOCH` sets the date such a world begins at. `tools/door-try.ts` tries all of it.
+Not there at all:
 
-The holder of the secret may keep a moment of such a world (`POST /moment {name}`) and take it back there (`POST /moment/back {name}`), which takes less than a millisecond: a boss fight again from its start, as often as needed. Whoever then opens a session on an account that was there goes on as its character. Moments are gone when the server stops.
+- The dungeon finder
+- Pet stables
+- Phasing, which about 115 quests need, mostly in Northrend
+- Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp
 
-`POST /place {account, character, place}` puts a character who isn't in the world into a prepared state, for the holder of the secret: level, place, spells, talents, quests half done, things worn and carried. `place` is a scenario as WrathBench writes them (`game/placing.blood` lists what it may say), and the answer names what couldn't be given.
+Only basic boss fights, without their scripted abilities:
 
-## Mods
+- All raids except Molten Core, Onyxia's Lair and Zul'Gurub
+- Old Hillsbrad and the Black Morass
+- All Northrend dungeons except Utgarde Keep, Utgarde Pinnacle, the Nexus and the Oculus
 
-A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.json` files with creatures, items, spells and quests, plugins in Blood that decide rules as they are applied, and code for the players' own clients. Save a file, and the running game has the change a second or two later. **[MODDING.md](MODDING.md)** begins with a first mod and lists all there is; `examples/mods` has four to copy, and `tools/play test` runs their tests without a client.
+Good to know:
 
-## What it can't do yet
+- **Quests:** about 90% of open-world quests can be completed: 99% up to level 20, 95% from 21 to 40, and 78% from 71 up. An automated test checks this. It proves a quest can be finished, not that it plays well.
+- **Clients:** it has only been tested with WrathPlus so far, not with Blizzard's own client.
+- **Memory:** map areas stay loaded once visited. The whole world takes about 3 GB.
+- **Mind control:** creatures and players can't mind-control a player.
+- **Dual spec:** talent spell ranks learned from a trainer count for both specs.
+- **Small things:** no drunkenness, no Scourge invasion, no fishing contest winner, no looting players in battlegrounds, and no Sentry Totem view.
 
-Missing altogether:
+## Contributing
 
-- **The dungeon finder** and the hunters' stable.
-- **Phasing**: places that change for you alone as a story goes on. About 115 quests wait for it, most of them in Northrend.
-- **Battlegrounds**: Alterac Valley, Strand of the Ancients, Isle of Conquest, and Wintergrasp. Warsong Gulch, Arathi Basin, Eye of the Storm and the arenas are here.
-
-There, but only as far as AzerothCore's tables go, without what its scripts add, so bosses there are simpler than they should be:
-
-- **Raids**: all but Molten Core, Onyxia's Lair and Zul'Gurub.
-- **Dungeons**: Old Hillsbrad and the Black Morass, and in Northrend all but Utgarde Keep, Utgarde Pinnacle, the Nexus and the Oculus. The rest of the dungeons, up to Magisters' Terrace, have their scripts.
-
-And to know before you rely on it:
-
-- **Quests**: `tools/sweep` finds a way through 90 of 100 in the open world: 99 of 100 up to level 20, 95 from 21 to 40, 78 from 71 on. For one in ten of those it had to be handed something, such as a rare drop. It proves the quest's logic, not that it plays well.
-- **Classes**: all ten have their spells and talents to level 80. What gear and auras make of a character, a swing or a spell, what sets off which aura, immunities, threat and falls come out as AzerothCore's own functions have them, on the same dice, and so does how surely a companion strikes and what it resists. All 349 glyphs that things hold go in, and what they change of a spell comes out as AzerothCore has it. AzerothCore's scripts for class spells are ported and tested one by one, not compared, but for those of gear and most of the glyphs that answer to something: known to be missing are creatures and players who take a player under their will, and what Sentry Totem shows its shaman.
-- **Talents**: with a second set, the ranks a trainer taught of a talent's spell count for both sets once both have the talent; AzerothCore keeps them apart.
-- **Small things**: what fallen players leave in battlegrounds can't be looted, nobody gets drunk, and the scourge invasion and the winner of the fishing contest never come, so what asks for them is never offered.
-- **Memory**: ground that was loaded stays loaded, about 3 GB for the whole world.
-- **Clients**: all of it was tried with WrathPlus. Blizzard's own 3.3.5a client speaks the same protocol, but nobody has logged in with it yet.
-- **Time**: nobody has run it for weeks with many players yet.
-
-Each ported file says at its top what was left out.
-
-## Working on it
-
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and check it, what lies where, and which tools measure and compare it. [AGENTS.md](AGENTS.md) has the rules the code keeps to, for people and for AI agents.
+See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md).
 
 ## Licence
 

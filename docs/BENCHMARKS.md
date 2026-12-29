@@ -1,5 +1,7 @@
 # Benchmarks
 
+**These numbers are being redone.** AzerothCore had its ships and zeppelins running, which load the map along their routes and use a lot of CPU and memory even on an empty server. A comparison with them turned off will be added here.
+
 Leyline against AzerothCore, measured in December 2026. With 120 active players, Leyline used about 12 times less CPU than AzerothCore on its default settings, and 7 times less memory.
 
 In every table, 100% CPU is one full core.
@@ -46,7 +48,7 @@ To compare the two at the same update rate, we set `MinWorldUpdateTime` and `Map
 - **AzerothCore's database is not counted.** Its CPU and memory would come on top. Leyline's saving is included.
 - **Nothing above 120 players has been tested.**
 - **The machine was also doing other work**, so expect the numbers to vary a little.
-- **Leyline does less.** Some features are [still missing](README.md#what-it-cant-do-yet).
+- **Leyline does less.** Some features are [still missing](../README.md#whats-missing).
 - **Leyline's memory grows** as players explore, up to about 3 GB if they visit the whole world.
 
 ## Run it yourself
@@ -65,4 +67,4 @@ The tests are `idle`, `stand`, `walk`, `hunt` and `raid`. Before `raid`, run `bu
 
 ## Training
 
-For the speed of the training environments, see [python/README.md](python/README.md#speed).
+For the speed of the training environments, see [training/python/README.md](../training/python/README.md#speed).

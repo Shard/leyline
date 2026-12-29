@@ -1,12 +1,24 @@
 # Making mods
 
-A mod is a folder in `mods.d/`. Save a file in it and the running game has the change a second or two later, without a restart or a new login. This page begins with a first mod and ends with lists of everything there is; those are written from the server's own code, so they are right.
+A mod is a folder in `mods.d/`. Save a file in it and the running server picks up the change within a second or two. No restart, no new login.
 
-You need a server that runs and a character on it: see [Playing](README.md#playing). To see mistakes in the game's chat, name your account in `.env` as `LEYLINE_OWNERS=mark`. They are in the server's log in any case. `LEYLINE_COMMANDS=1` there gives you commands such as `.levelup` and `.go`; `.help` lists them.
+You need a running server and a character: see [Getting started](../README.md#getting-started). Two settings in `.env` help while you work:
 
-## A first mod
+- `LEYLINE_OWNERS=yourname` shows mod errors in the game's chat. They are always in the server log too.
+- `LEYLINE_COMMANDS=1` turns on admin commands such as `.levelup` and `.go`. Type `.help` for the list.
 
-With the server running and your character in the world, make `mods.d/hello/main.lua`:
+| To | Use |
+|---|---|
+| React to events and control the world | [Lua](#lua) |
+| Add or change creatures, items, spells and quests | [JSON](#creatures-items-spells-and-quests) |
+| Change a rule while it is applied, such as damage | [A Blood plugin](#blood-plugins) |
+| Run code in the players' game client | [client.lua](#client-code) |
+
+`examples/mods` has a working example of each.
+
+## Your first mod
+
+With the server running and your character in the world, create `mods.d/hello/main.lua`:
 
 ```lua
 on("command", function(player, name)
@@ -17,25 +29,28 @@ on("command", function(player, name)
 end)
 ```
 
-The log says `mod hello: loaded`, and so does the chat if it knows you as the owner. Type `.hello` in the game's chat: you are greeted, and hop.
+The log says `mod hello: loaded`. Type `.hello` in the game's chat: you get a greeting and hop forward.
 
-Now change `8` to `20`, save, and type `.hello` again. That is all there is to it. If you make a mistake, the old code runs on and you are told the file and the line.
+Change `8` to `20`, save, and type `.hello` again to jump higher. If you make a mistake, the old version keeps running and you are told the file and line.
 
 ## Lua
 
-- **`on(event, function)`** listens. **`world.…`** asks and acts. The [lists](#reference) have all of both.
-- Players are numbers and creatures are texts; pass them on as you get them. They may have left by the time you use one: questions then give `nil`, and commands do nothing.
-- What you ask is answered at once. What you order is done when the function ends, so you don't see its effect inside it. `world.spawn` gives the creature's id at once all the same.
-- You hear of things after they happened. To change a rule as it is applied, see [plugins](#plugins-in-blood).
-- `state` is a table that lasts through changes and restarts. It holds numbers, texts, booleans and tables of those. Everything else begins anew with each save, and what the mod had spawned goes. The event `start` is the place to set things up again.
-- `world` functions work inside functions given to `on`, not at a file's top level.
-- It is Lua 5.1, as in the game's addons, without files, `os` (but for `os.time`), `require` and coroutines. All `.lua` files of the folder run, by name, and share their globals. A function that runs too long is stopped.
+- `on(event, function)` runs your function when something happens.
+- `world.…` functions ask about the world or change it. The [reference](#reference) lists all of them.
+- Players are numbers and creatures are strings. If one is gone, questions return `nil` and commands do nothing.
+- Questions are answered right away. Commands run after your function ends, so you won't see their effect inside it. The exception is `world.spawn`, which returns the new creature's id right away.
+- Events arrive after they happened. To change something as it happens, use a [Blood plugin](#blood-plugins).
+- `state` is a table that is saved across reloads and restarts. It can hold numbers, strings, booleans and tables of those. Everything else is reset on each reload, and creatures the mod spawned are removed. Use the `start` event to set things up again.
+- `world` functions only work inside functions passed to `on`, not at the top level of a file.
+- It is Lua 5.1, like the game's addons, without file access, `require`, coroutines or `os` (except `os.time`).
+- All `.lua` files in the folder run in name order and share their globals.
+- A function that runs too long is stopped.
 
-`examples/mods/greeter` is a small one to copy.
+`examples/mods/greeter` is a small example.
 
 ## Tests
 
-A file `hello_test.lua` in the folder tests the mod without a client or a running server:
+Put tests in a file such as `hello_test.lua`. They run without a client or a running server:
 
 ```lua
 test("it greets and pushes", function()
@@ -45,11 +60,16 @@ test("it greets and pushes", function()
 end)
 ```
 
-`tools/play test hello` runs it, `tools/play test` those of all mods. Each test has a new world with the game's own creatures and ground, in which time only passes while you `test.wait`. The mod must do nothing wrong either. An AI that writes a mod can check its work this way.
+```sh
+tools/play test hello   # one mod
+tools/play test         # all mods
+```
 
-## New things
+Each test gets a fresh world with the real creatures and maps. Time only passes when you call `test.wait`. A test also fails if the mod causes an error.
 
-Creatures, items, spells and quests go into `.json` files, by any name but `mod.json`. This is a whole mod, `mods.d/tom/things.json`:
+## Creatures, items, spells and quests
+
+These go into `.json` files, with any name except `mod.json`. This is a complete mod, `mods.d/tom/things.json`:
 
 ```json
 {
@@ -67,22 +87,25 @@ Creatures, items, spells and quests go into `.json` files, by any name but `mod.
 }
 ```
 
-He stands in Northshire Abbey. `.go -8902 -168 82` takes you there, and `.where` tells you where you are, for spawns of your own.
+Tom stands in Northshire Abbey. Type `.go -8902 -168 82` to go there. `.where` shows your own position, for placing other spawns.
 
-- Only write what differs. A field is one of the easier words in the [lists](#reference), or a column of AzerothCore's table by its name; [their wiki](https://www.azerothcore.org/wiki/database-world) explains those. A number must lie within what the game's own things have in that column.
-- Lua and other files use the same names: `world.spawn("tom", place)`. Another mod's is `"tom:tonic"`.
-- Saving such a file doesn't stop the world: the change is worked in beside it, and is there after a second or two. Lua saved together with it waits for it.
-- A file with a mistake changes nothing. You are told the file, the line and the field.
-- When a mod goes, its creatures and auras go. Items, quests and spells that characters have of it sleep, and are back when it is.
-- Things are known by their mod's and their own name. Under another name it is another thing, and nobody has the old one any more.
+- Only write what is different from the thing it is `like`.
+- Fields are either the simple names in the [reference](#reference) or column names from AzerothCore's tables, which [their wiki](https://www.azerothcore.org/wiki/database-world) explains. Numbers must be within the range the game itself uses for that column.
+- Use the same names in Lua: `world.spawn("tom", place)`. For something from another mod, add its folder name: `"tom:tonic"`.
+- The server keeps running while a change is loaded. Lua files saved at the same time wait for it.
+- If a file has a mistake, nothing changes and you are told the file, line and field.
+- If you remove a mod, its creatures and auras disappear. Its items, quests and spells are hidden from characters, and come back if the mod does.
+- Don't rename things or the mod's folder later. A new name counts as a new thing, and characters lose the old one.
 
-**Spells look like one of the game's own.** Clients know spells only from their own files. Yours may do something else, but icon, name, tooltip and effects on the screen are those of its `look`, so the tooltip may say 45 health where yours gives 180. Pick a look that fits, and say what it does elsewhere, such as in the `text` of an item. With another `look` it is another spell. Who knows two spells of one look casts the game's own.
+**Custom spells borrow their looks from an existing spell.** The game client only knows its own spells, so a custom spell shows the icon, name, tooltip and visuals of the spell in `look`. If yours heals 180 and the tooltip says 45, explain it somewhere else, such as an item's `text`. If a player knows two spells with the same look, casting uses the game's own.
 
-`examples/mods/old-tom` has a vendor, a spell in a bottle, and a quest with a bit of Lua at its end.
+`examples/mods/old-tom` has a vendor, a custom spell in a potion, and a quest.
 
-## Plugins in Blood
+## Blood plugins
 
-A plugin decides while something happens: how much a blow takes, whether a spell may be cast, whether someone dies. It is [Blood](https://blood-lang.org) code compiled into the server, with all of `game/` to use. In `mods.d/thick-skin/thick_skin.blood`:
+A plugin can change rules as they are applied: how much damage a hit does, whether a spell can be cast, whether a player dies. Plugins are written in [Blood](https://blood-lang.org) and compiled into the server, and can use everything in `src/game`.
+
+This is `mods.d/thick-skin/thick_skin.blood`:
 
 ```blood
 namespace game
@@ -93,13 +116,22 @@ pub fn thick_skin() -> Plugin { Plugin { hurts: .Some(halves) } }
 priv fn halves(mut _w: World, mut h: Harming, _data: content.Content) { if h.to is .One(_) { h.amount /= 2 } }
 ```
 
-The function has the folder's name, with `_` for `-`. Run `tools/live` beside `tools/play server`: it builds the server now and whenever you save, and puts it in the place of the running one, with everybody still connected. The first build takes minutes, later ones less; the world then stands still for a second or two. Code that doesn't compile never gets there. What plugins put into `w.notes` lasts. `tools/live test` runs their tests (`*_tests.blood`). `examples/mods/second-wind` is one with a test.
+The function must have the folder's name, with `_` instead of `-`.
 
-## In the client
+Run `tools/live` next to `tools/play server`. It rebuilds the server when you save and swaps it in while everyone stays connected. The first build takes minutes, later ones seconds. The world pauses for a second or two during the swap. If the code doesn't compile, the running server isn't touched.
 
-`client.lua` in a mod's folder runs in the players' game, if they have the addon in `client/AddOns/Leyline`. `tools/play` installs it; others copy the folder into their `Interface/AddOns`. It is sent when it changes, and can do what any addon can, so install the addon for servers you trust.
+- To keep data across swaps, put it in `w.notes`.
+- `tools/live test` runs the plugins' tests, in `*_tests.blood`.
 
-The two halves talk. In `mods.d/talk/main.lua`:
+`examples/mods/second-wind` is an example with a test.
+
+## Client code
+
+`client.lua` in a mod's folder runs inside the players' game client. They need the addon in `addon/Leyline`: `tools/play` installs it for you, and others copy that folder into `Interface/AddOns`. The server sends the code to the client, and again whenever it changes.
+
+**The addon runs whatever the server sends, so only use it on servers you trust.**
+
+The two sides can send each other messages. In `mods.d/talk/main.lua`:
 
 ```lua
 on("client", function(player, text)
@@ -107,26 +139,32 @@ on("client", function(player, text)
 end)
 ```
 
-and then in `mods.d/talk/client.lua`:
+In `mods.d/talk/client.lua`:
 
 ```lua
 server.on(function(text) print(text) end)
 server.send("hello")
 ```
 
-Your chat says `Anna says hello`, with your own name, and again each time you save `client.lua`.
+Chat shows `Anna says hello`, with your own name, each time you save `client.lua`.
 
-A message to the server holds 230 letters at most, and players can send whatever they like: check it. Frames made with `CreateFrame` go away when the file changes, but hooks stay. `examples/mods/dodge-roll` has both halves.
+- Messages to the server can be up to 230 characters. Players can send anything, so check what you receive.
+- When the file changes, frames made with `CreateFrame` are removed, but hooks stay.
+
+`examples/mods/dodge-roll` uses both sides.
 
 ## mod.json
 
-It may be left out. All of its fields may be too.
+This file and all its fields are optional.
 
 ```json
-{ "name": "Old Tom", "version": "1.0", "author": "Mark", "about": "A man with a tonic", "api": 1, "needs": ["greeter"] }
+{ "name": "Old Tom", "version": "1.0", "author": "You", "about": "A man with a tonic", "api": 1, "needs": ["greeter"] }
 ```
 
-`api` is the version of these lists that the mod was made for; a server that doesn't know it says so and leaves the mod out. It goes up only when something changes its meaning or goes away. `needs` names the folders of other mods. Mods are read and hear of things in the order of their folders' names, but after those they need, and the last to change a field has it. One that comes while the server runs hears last until the next start.
+- `api`: the version of the [reference](#reference) the mod was made for. The server skips mods made for a version it doesn't know. The number only goes up when something is removed or changes meaning.
+- `needs`: folder names of other mods that must load first.
+
+Otherwise mods load in the order of their folder names. If two mods change the same field, the last one wins.
 
 ## Reference
 
@@ -327,7 +365,7 @@ The parts of a file, and in each the easier words. Any other field is a column b
 In `*_test.lua`, besides all of the above, which there happen at once.
 
 - `test(name, function)`: One test. It passes when nothing in it goes wrong and nothing in the mod does; `assert(what, message)` is Lua's own.
-- `test.player(name, [who])`: Someone comes into the world, with `client/AddOns/Leyline` in their client; gives the player. `who` may have `race`, `class` and `level`, a human warrior of level 1 unless it says so by the game's numbers.
+- `test.player(name, [who])`: Someone comes into the world, with `addon/Leyline` in their client; gives the player. `who` may have `race`, `class` and `level`, a human warrior of level 1 unless it says so by the game's numbers.
 - `test.wait(seconds)`: The world goes on for so long, 600 at most.
 - `test.type(player, text)`: They type it in chat, also `.commands`.
 - `test.heard(player)`: What chat showed them since you last asked, as one text with a line for each.
@@ -341,7 +379,7 @@ In `*_test.lua`, besides all of the above, which there happen at once.
 
 ### Plugins
 
-From `game/rules.blood`.
+From `src/game/rules.blood`.
 
 ```blood
 /// Damage on its way to someone, from a swing, a spell or an aura: after armor, resistance and the
