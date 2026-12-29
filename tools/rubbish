@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Sends rubbish to a server's three doors, before and after logging in: the login, the world's handshake, and the agents'
+HTTP and WebSocket. After each round the server has to be there, let an honest client in, and at the end stop as told.
+
+  tools/rubbish [ROUNDS [SEED]]     (20 rounds from seed 1); the server is its own, on free ports, and gone afterwards"""
+import base64, hashlib, hmac, json, os, pathlib, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, zlib
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+rounds, seed = [int(sys.argv[k]) if len(sys.argv) > k else d for k, d in ((1, 20), (2, 1))]
+env = dict(os.environ)
+if (ROOT / '.env').exists():
+    for line in (ROOT / '.env').read_text().splitlines():
+        if '=' in line and not line.startswith('#'): k, v = line.split('=', 1); env.setdefault(k.removeprefix('export ').strip(), v.strip().strip('"\''))
+if 'LEYLINE_DATA' not in env or not (ROOT / 'out/content/creature.tsv').exists(): print('SKIPPED: rubbish at the doors (no .env, or tools/content has not run)'); sys.exit()
+SECRET, NAME, WORD = 'rubbish-only-0123456789-0123456789', 'HONEST', 'HONEST'
+N, G = 0x894B645E89E1535BBDAD5B8B290650530801B18EBFBF5E8FAB3C82872A3E9BB7, 7
+sha = lambda *b: hashlib.sha1(b''.join(b)).digest()
+num, raw = lambda b: int.from_bytes(b, 'little'), lambda n, size=32: n.to_bytes(size, 'little')
+
+class Cipher:
+    def __init__(self, key):
+        self.s, self.i, self.j = list(range(256)), 0, 0
+        j = 0
+        for i in range(256): j = (j + self.s[i] + key[i % len(key)]) & 255; self.s[i], self.s[j] = self.s[j], self.s[i]
+        self(bytes(1024))
+    def __call__(self, data):
+        o = bytearray()
+        for b in data:
+            self.i = (self.i + 1) & 255; self.j = (self.j + self.s[self.i]) & 255
+            self.s[self.i], self.s[self.j] = self.s[self.j], self.s[self.i]
+            o.append(b ^ self.s[(self.s[self.i] + self.s[self.j]) & 255])
+        return bytes(o)
+
+class Line:
+    """A connection that doesn't mind when the other end hangs up."""
+    def __init__(self, port): self.s = socket.create_connection(('127.0.0.1', port), timeout=5)
+    def put(self, b):
+        try: self.s.sendall(b); return True
+        except OSError: return False
+    def take(self, n):
+        b = b''
+        while len(b) < n:
+            got = self.s.recv(n - len(b))
+            if not got: raise ConnectionError('hung up')
+            b += got
+        return b
+    def close(self):
+        try: self.s.close()
+        except OSError: pass
+
+def challenge(name=NAME.encode(), build=12340, size=None, length=None):
+    body = b'WoW\0' + b'\3\3\5' + struct.pack('<H', build) + b'68x\0niW\0SUne' + bytes(8) + bytes([len(name) & 255 if length is None else length]) + name
+    return b'\0\x08' + struct.pack('<H', len(body) if size is None else size) + body
+def login(port, r):
+    """The key of an honest login, and its line, still open."""
+    l = Line(port); l.put(challenge())
+    if l.take(3) != b'\0\0\0': raise ConnectionError('not let in')
+    B, g, n, salt = l.take(32), l.take(2), l.take(33), l.take(32); l.take(17)
+    a = r.getrandbits(152); A = raw(pow(G, a, N))
+    x, u = num(sha(salt, sha(f'{NAME}:{WORD}'.encode()))), num(sha(A, B))
+    S = raw(pow((num(B) - 3 * pow(G, x, N)) % N, a + u * x, N))
+    while S[0] == 0: S = S[2:]
+    K = bytes(b for pair in zip(sha(S[::2]), sha(S[1::2])) for b in pair)
+    mix = bytes(p ^ q for p, q in zip(sha(raw(N)), sha(bytes([G]))))
+    l.put(b'\1' + A + sha(mix, sha(NAME.encode()), salt, A, B, K) + bytes(22))
+    if l.take(2) != b'\1\0': raise ConnectionError('the proof was refused')
+    l.take(30)
+    return K, l
+class Client:
+    def __init__(self, port, key, r):
+        l = self.l = Line(port); l.take(4); server = l.take(40)[4:8]; mine = r.randbytes(4)
+        proof = sha(NAME.encode(), bytes(4), mine, server, key)
+        addons = zlib.compress(struct.pack('<I', 1) + b'Blizzard_X\0' + bytes(9) + bytes(4))
+        body = struct.pack('<II', 12340, 0) + NAME.encode() + b'\0' + bytes(4) + mine + bytes(20) + proof + struct.pack('<I', 23) + addons
+        self.tx = self.rx = None
+        self.put(0x1ED, body)
+        self.tx = Cipher(hmac.new(bytes.fromhex('C2B3723CC6AED9B5343C53EE2F4367CE'), key, 'sha1').digest())
+        self.rx = Cipher(hmac.new(bytes.fromhex('CC98AE04E897EACA12DDC09342915357'), key, 'sha1').digest())
+        op, b = self.next()
+        if op != 0x1EE or b[0] != 12: raise ConnectionError('the world refused')
+    def head(self, size, op): h = struct.pack('>H', size & 0xFFFF) + struct.pack('<I', op); return self.tx(h) if self.tx else h
+    def put(self, op, body): return self.l.put(self.head(len(body) + 4, op) + body)
+    def next(self):
+        h = self.rx(self.l.take(1))
+        size = (h[0] & 127) << 16 | num(self.rx(self.l.take(2))[::-1]) if h[0] & 128 else h[0] << 8 | self.rx(self.l.take(1))[0]
+        op = num(self.rx(self.l.take(2)))
+        return op, self.l.take(size - 2)
+
+with tempfile.TemporaryDirectory() as d:
+    d = pathlib.Path(d); (d / 'mods.d').mkdir()
+    free = [socket.create_server(('127.0.0.1', 0)) for _ in range(3)]; LOGIN, WORLD, HTTP = ports = [x.getsockname()[1] for x in free]
+    for x in free: x.close()
+    env.update(LEYLINE_LOGIN_PORT=str(LOGIN), LEYLINE_WORLD_PORT=str(WORLD), LEYLINE_MODULE_PORT=str(HTTP), LEYLINE_MODULE_SECRET=SECRET, LEYLINE_CLOCK='', LEYLINE_STATE=str(d / 'state'), LEYLINE_MODS=str(d / 'mods.d'), LEYLINE_PASSWORD=WORD)
+    subprocess.run([ROOT / 'out/leyline', 'account', NAME], env=env, cwd=ROOT, check=True, stderr=subprocess.DEVNULL)
+    log = d / 'log'
+    p = subprocess.Popen([ROOT / 'out/leyline', 'serve'], env=env, cwd=ROOT, stdout=log.open('w'), stderr=subprocess.STDOUT)
+    said = lambda: log.read_text(errors='replace')
+    def honest(r):
+        """Logs in, enters the world's character screen and has a ping answered."""
+        key, l = login(LOGIN, r); l.put(b'\x10' + bytes(4)); l.take(3); l.close()
+        c = Client(WORLD, key, r); c.put(0x1DC, struct.pack('<II', 7, 7))
+        while c.next()[0] != 0x1DD: pass
+        c.l.close()
+    AUTH = f'Authorization: Bearer {SECRET}\r\n'.encode()
+    WS = lambda tok: b'GET /events?token=' + tok + b' HTTP/1.1\r\nHost: a\r\n' + AUTH + b'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+    WAYS = ['/lease', '/session', '/characters', '/character-delete', '/action', '/advance', '/place', '/moment', '/moment/back', '/health', '/events', '/', '/nothing', '/' + 'a' * 9000, '/%zz?token=%00&replay=-1']
+    FIELDS = ['token', 'account', 'character', 'race', 'class', 'action', 'x', 'y', 'z', 'untilMs', 'text', 'type', 'guid', 'spellId', 'target', 'op', 'body', 'allowGm', 'loginsPerHour', 'name', 'map', 'slot', 'bag', 'options', 'level', 'items', 'spell', 'opcode', 'questId', 'menuId', 'optionId', 'o', 'code']
+    LIKELY = dict(x=lambda r: -8949.0 + r.randrange(40), y=lambda r: -132.0 + r.randrange(40), z=lambda r: 83.5, race=lambda r: r.randrange(13), untilMs=lambda r: r.randrange(9), text=lambda r: r.choice(['hello', '.money 5', '']), type=lambda r: r.choice(['say', 'yell', 'whisper']),
+                  guid=lambda r: r.choice(['0x1', '1', hex(r.getrandbits(64)), str(r.getrandbits(40))]), spellId=lambda r: r.choice([78, 133, 6603, 80000]), spell=lambda r: r.choice([78, 133, 6603]), o=lambda r: r.random() * 7, bag=lambda r: r.choice([255, 0, 19]), slot=lambda r: r.randrange(40),
+                  opcode=lambda r: r.randrange(0x520), body=lambda r: r.randbytes(r.randrange(30)).hex(), questId=lambda r: r.randrange(9999), menuId=lambda r: r.randrange(99), optionId=lambda r: r.randrange(6))
+    ACTIONS = ['say', 'move_to', 'stop', 'face', 'jump', 'cast_spell', 'use_item', 'interact', 'gossip_select', 'quest_abandon', 'talent_tree', 'learn_preview_talents', 'raw', 'loot', 'x']
+    TOKEN = 'rubbish-token-0123456789-0123456789'
+    def value(r, deep=0):
+        v = r.choice([0, 1, -1, 7, 1e308, -1e308, 2**31, 2**32, 2**63, 2**64, -2**63, 0.5, None, True, False, '', 'a', 'x' * 5000, '\0', '\u4e2d', TOKEN, '0x10', 'NaN', -8913.2, 'list', 'map'])
+        if v == 'list': return [value(r, deep + 1) for _ in range(r.randrange(4))] if deep < 4 else []
+        if v == 'map': return {r.choice(FIELDS): value(r, deep + 1) for _ in range(r.randrange(4))} if deep < 4 else {}
+        return v
+    def request(r):
+        f = {k: LIKELY.get(k, lambda r: value(r))(r) if r.random() < .6 else value(r) for k in r.sample(FIELDS, r.randrange(14))}
+        way = '/action' if r.random() < .5 else r.choice(WAYS)
+        if r.random() < .85: f['token'] = TOKEN
+        if way == '/action' and r.random() < .9: f['action'] = r.choice(ACTIONS)
+        if way == '/session' and r.random() < .7: f.update(account='RUBBISH', character=r.choice(['Ruba', 'Rubb', 'Rubc']), race=1, **{'class': 1})
+        body = json.dumps(f).encode()
+        if r.random() < .2: body = r.choice([b'{' * 5000, b'[' * 100000, body[:len(body) // 2], b'{"token":"\xff\xfe"}', b'nul', b'"\\ud800"', r.randbytes(200), b''])
+        size = len(body) if r.random() < .85 else r.choice([-1, 0, 1, 10**6, 10**30])
+        more = r.choice([b'', b'', b'', b'Transfer-Encoding: chunked\r\n', b'Content-Length: 3\r\n', b'Expect: 100-continue\r\n', b'X: ' + b'y' * 9000 + b'\r\n', b': \r\n', b'Connection: close\r\n'])
+        return r.choice([b'POST', b'POST', b'POST', b'POST', b'GET', b'DELETE', b'PUT', b'\xff']) + b' ' + way.encode() + b' HTTP/1.1\r\n' + (AUTH if r.random() < .85 else b'') + f'Content-Length: {size}\r\n'.encode() + more + b'\r\n' + body
+    def frame(r):
+        n = r.choice([0, 1, 125, 126, 127, 65535, 65536, 2**62, 2**64 - 1, r.randrange(300)])
+        head = bytes([r.choice([0x81, 0x82, 0x01, 0x00, 0x80, 0x88, 0x89, 0x8A, 0xF1, 0x8F])])
+        mask = r.choice([128, 128, 128, 0])
+        head += bytes([mask | n]) if n < 126 else bytes([mask | 126]) + struct.pack('>H', n) if n < 65536 else bytes([mask | 127]) + struct.pack('>Q', n)
+        return head + (r.randbytes(4) if mask else b'') + r.randbytes(min(n, 70000))
+    def at_login(r):
+        l = Line(LOGIN)
+        good = r.choice([challenge(), challenge(b'NOBODY'), challenge(b'\xff\xfe\0'), challenge(b''), challenge(b'A' * 255), challenge(build=1)])
+        for b in r.choice([[r.randbytes(r.randrange(400))], [b'\0' + r.randbytes(200)], [challenge(size=r.randrange(65536))], [challenge(length=r.randrange(256))], [b'\1' + r.randbytes(74)], [b'\x10' * 50], [good, b'\1' + bytes(74)], [good, b'\1' + raw(N) + r.randbytes(42)],
+                           [good, good, good], [good[:r.randrange(len(good))]], [good, b'\x10' + bytes(4)], [bytes([b]) for b in good], [good * 300], [good, b'\1' + r.randbytes(40), good], [bytes([r.randrange(256)])]]): l.put(b)
+        return l
+    keys = []
+    def at_world(r):
+        if keys and r.random() < .6:
+            try: c = Client(WORLD, keys[-1], r)
+            except (OSError, ConnectionError): return None   # another login took the key's place
+            for _ in range(r.randrange(60)):
+                k = r.random()
+                if k < .55: c.put(r.choice([r.randrange(0x520), r.randrange(0x520), r.getrandbits(32), 0x37, 0x36, 0x3D, 0x20B, 0x1DC]), r.randbytes(r.choice([0, 1, 4, 8, 20, 300, 10236])))
+                elif k < .9: c.put(r.choice([0x3D, 0x37, 0x36, 0x20B]), r.choice([struct.pack('<Q', r.randrange(6)), b'Rub\0\1\1' + bytes(7), r.randbytes(12), struct.pack('<III', r.randrange(9), 1, r.choice([5, 2**32 - 1])) + r.randbytes(9)]))
+                elif k < .95: c.l.put(c.head(r.choice([0, 1, 3, 4, 10240, 10241, 65535]), 0x37) + r.randbytes(r.randrange(20)))
+                else: c.l.put(r.randbytes(r.randrange(30))); break
+            return c.l
+        l = Line(WORLD)
+        auth = lambda name, tail: struct.pack('<II', r.choice([12340, 12340, 1]), 0) + name + b'\0' + bytes(4) + r.randbytes(4) + bytes(20) + r.randbytes(20) + tail
+        put = lambda op, b, size=None: struct.pack('>H', (len(b) + 4 if size is None else size) & 0xFFFF) + struct.pack('<I', op) + b
+        bomb = zlib.compress(bytes(4_000_000))[:9000]
+        for b in r.choice([[r.randbytes(r.randrange(500))], [put(0x1ED, b'')], [put(0x1ED, r.randbytes(200))], [put(0x1ED, auth(NAME.encode(), b''))], [put(0x1ED, auth(b'NOBODY', b'\xff' * 9))], [put(0x1ED, auth(NAME.encode(), struct.pack('<I', 0xFFFFF) + bomb))],
+                           [put(0x37, b'')], [put(0x1ED, b'', 0)], [put(0x1ED, b'', 65535), r.randbytes(20000)], [put(0x1ED, b'a' * 10236)], [b'\0'], []]): l.put(b)
+        return l
+    def at_http(r):
+        l = Line(HTTP); k = r.random()
+        if k < .15: l.put(r.randbytes(r.randrange(3000)))
+        elif k < .35:
+            l.put(WS(r.choice([TOKEN.encode(), b'x', b'%00', b''])))
+            for _ in range(r.randrange(8)): l.put(frame(r))
+        else:
+            for _ in range(r.randrange(1, 12)):
+                b = request(r)
+                if r.random() < .1: b = b[:r.randrange(len(b))]
+                if not l.put(b): break
+        return l
+    try:
+        end = time.time() + 30
+        while 'world on' not in said():
+            if p.poll() is not None or time.time() > end: sys.exit(f'the server never began: {said()[-500:]}')
+            time.sleep(.05)
+        for n in range(rounds):
+            r = random.Random(f'{seed} {n}'); open_ = []
+            try:
+                keys[:] = [login(LOGIN, r)[0]]
+                # Someone for the agents' messages to be about.
+                b = json.dumps(dict(token=TOKEN, account='RUBBISH', character=r.choice(['Ruba', 'Rubb', 'Rubc']), race=1, allowGm=True, **{'class': 1})).encode()
+                l = Line(HTTP); l.put(b'POST /session HTTP/1.1\r\n' + AUTH + b'Content-Type: application/json\r\nContent-Length: %d\r\n\r\n' % len(b) + b); open_.append(l); time.sleep(.05)
+                for _ in range(60):
+                    try: open_.append(r.choice([at_login, at_world, at_http])(r))
+                    except (ConnectionError, TimeoutError): pass   # hung up on, which is an answer too
+                    if len(open_) > 40 and (l := open_.pop(r.randrange(len(open_)))): l.close()
+                time.sleep(.1)
+                honest(r)
+            except (OSError, ConnectionError) as e:
+                time.sleep(.3); sys.exit(f'round {n} of seed {seed}: {f"the server ended with {p.returncode}" if p.poll() is not None else f"an honest client got nowhere ({e})"}\n{said()[-900:]}')
+            for l in open_:
+                if l: l.close()
+        rss = next(int(l.split()[1]) // 1024 for l in open(f'/proc/{p.pid}/status') if l.startswith('VmRSS'))
+        p.send_signal(signal.SIGTERM)
+        try: code = p.wait(20)
+        except subprocess.TimeoutExpired: sys.exit("the server doesn't stop when told")
+        if code: sys.exit(f'the server ended with {code}: {said()[-500:]}')
+        print(f'rubbish: {rounds} rounds of 60 lines at the login, the world and the agents, and an honest client got in after each; {rss} MB')
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait()

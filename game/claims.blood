@@ -1,0 +1,78 @@
+/// Who may have what of fresh loot: some of it asks for a trade, a quest, a side or an aura.
+///
+/// Ported from AzerothCore's `LootMgr.cpp`, `Player.cpp`, `Group.cpp` and `ConditionMgr.cpp`
+/// (GPL-2.0-or-later). What is asked changes nothing about the dice. Everyone who shares is judged once
+/// when the loot is made, and sees from then on what they were found fit for, whoever's turn it is;
+/// who takes something, rolls for it or is handed it is judged again then. As there, what a spell pours
+/// into the bags and what a letter holds isn't judged at all.
+namespace game
+
+/// Whether a player may have an item, now: what its table asks, and what it asks itself.
+pub fn World.may_have(w: World, i: u64, item: u32, asks: u32, data: content.Content) -> bool { w.meets_asks(i, asks, data) && w.suits_item(i, item, data) }
+
+/// An item for one side isn't for the other, a recipe not for those who can't use it or know it, and
+/// one that starts a quest not for those who had that quest, can't have it yet or hold enough of the item.
+pub fn World.suits_item(w: World, i: u64, item: u32, data: content.Content) -> bool {
+    let .Some(p) = data.picky.lookup(item) else { return true }
+    let c = w.players[i].c
+    if p.side != 0 && p.side != (if match c.race { 1 | 3 | 4 | 7 | 11 => false, _ => true } { 1 } else { 2 }) { return false }
+    if p.trade && !c.skills.any({ k => k.id == p.skill && k.value > 0 }) || p.spell != 0 && c.spells.contains(p.spell) { return false }
+    if p.starts == 0 { return true }
+    if c.quests.status_of(p.starts, data.quests) != .None || p.most > 0 && c.count_all(item) >= p.most { return false }
+    if data.quests.all.get_view(p.starts) is .Some(q) { q.prev == 0 || q.prev > 0 && c.quests.status_of(q.prev.to_u32(), data.quests) == .Done } else { true }
+}
+
+/// Whether a player answers what a lot's table asks for, now.
+pub fn World.meets_asks(w: World, i: u64, asks: u32, data: content.Content) -> bool {
+    if asks == 0 { return true }
+    let .Some(needs) = data.asks.get_view(asks) else { return true }
+    let map = w.players[i].c.map
+    w.any_group(needs, { x => w.is_met(.Some(.One(i)), .None, map, x, data) })
+}
+
+/// Goes through fresh loot for those who share it, by their places in the world. What none of them may
+/// have is as good as not there.
+pub fn World.lay_claims(w: World, mut l: Loot, who: Vec<u64>, data: content.Content) {
+    if !l.lots.any({ x => x.asks != 0 || x.each || data.picky.contains(x.item) }) { return }
+    let kept: Vec<Lot> = []
+    for x in l.lots {
+        if x.asks == 0 && !data.picky.contains(x.item) && (!x.each || who.len() < 2 || x.whose != 0) { kept.push(x); continue }
+        let may = [w.players[i].guid for i in who if (x.whose == 0 || x.whose == w.players[i].guid) && w.may_have(i, x.item, x.asks, data)]
+        if may.is_empty() { continue }
+        if who.len() < 2 || x.whose != 0 { kept.push(x); continue }
+        let n = kept.len().to_u8()
+        for g in may { l.claims.push(Claim { lot: n, who: g }) }
+        kept.push(Lot { few: true, ..x })
+    }
+    l.lots = move kept
+}
+
+/// Whether lot `n` is still there for someone.
+pub fn Loot.is_for(l: Loot, n: u64, guid: u64) -> bool {
+    n < l.lots.len() && l.lots[n].is_for(guid) && (!l.lots[n].few || l.claims.any { c => c.lot.to_u64() == n && c.who == guid })
+}
+
+/// Whether something is left that someone may take now; see `Lot.is_open`.
+pub fn Loot.has_for(l: Loot, guid: u64, turn: u64) -> bool {
+    for n in 0..l.lots.len() { if l.is_for(n, guid) && l.lots[n].is_open(guid, turn) { return true } }
+    false
+}
+
+/// Someone takes lot `n`. Of what everyone gets their own, it stays for the others: false when it does.
+pub fn Loot.take(mut l: Loot, n: u64, guid: u64) -> bool {
+    if l.lots[n].few && l.lots[n].each {
+        l.claims.retain { c => c.lot.to_u64() != n || c.who != guid }
+        if l.claims.any({ c => c.lot.to_u64() == n }) { return false }
+    }
+    l.lots[n].taken = true
+    true
+}
+
+/// Rolls a table for one player, and leaves what is theirs to have.
+pub fn World.loot_for(mut w: World, i: u64, t: Vec<content.Drop>, kind: u8, data: content.Content) -> Loot {
+    let s = w.seeker(i, data)
+    let q = w.players[i].c.quests.clone()
+    let l = Loot.of(t, kind, data, { item => q.wants(item, s, data.quests) }, mut w.rng)
+    w.lay_claims(mut l, [i], data)
+    l
+}

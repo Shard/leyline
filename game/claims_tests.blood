@@ -1,0 +1,155 @@
+namespace game
+
+priv const TRADE: u32 = 393
+
+/// The hoard, whose one thing asks for a trade; both share it, by turns.
+priv fn guarded(move needs: Vec<content.Need>) -> content.Content {
+    let c = hoard()
+    c.asks.insert(9, move needs)
+    c.drops.insert(7, [content.Drop { item: 500, table: 0, chance: 100.0, quest: false, group: 0, min: 1, max: 1, asks: 9 }])
+    c
+}
+priv fn need_trade() -> content.Need { content.Need { group: 0, kind: 7, a: TRADE, b: 5, c: 0, not: false, of_npc: false } }
+priv fn learns_trade(mut w: World, i: u64) { w.players[i].c.skills.push(Known { id: TRADE, value: 5, max: 75, step: 1 }) }
+/// The master gives the first thing away.
+priv fn given_to(g: u64, to: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(g); b.push_byte(0); b.push_u64_le(to); b.into_vec() }
+priv fn whole_table(table: u32) -> content.Drop { content.Drop { item: 1, table: table, chance: 100.0, quest: false, group: 0, min: 1, max: 1 } }
+priv fn lots_of(mut w: World, table: u32, c: content.Content) -> u64 { let l = w.loot_for(0, [whole_table(table)], 1, c); l.lots.len() }
+/// Both share by turns, with nothing good enough to be rolled for.
+priv fn by_turns(mut w: World, c: content.Content) { w.receive(c, 1, 0x7A, body([1, 0, 0, 2])) }
+
+test "what asks for a trade is there for the one who has it, whoever's turn it is" {
+    provide { nav.Ways.None } {
+        for skilled in 0..2u64 {
+            let c = guarded([need_trade()])
+            let w = paired(c)
+            by_turns(mut w, c)
+            learns_trade(mut w, skilled)
+            let g = felled(mut w, c)
+            w.creatures[0].loot.money = 0
+            let l = w.creatures[0].loot
+            let (mine, theirs) = (w.players[skilled].guid, w.players[1 - skilled].guid)
+            assert l.lots.len() == 1 && l.is_for(0, mine) && !l.is_for(0, theirs)
+            assert w.creatures[0].has_for(mine) && !w.creatures[0].has_for(theirs)
+            // The other asks for it all the same.
+            let (own, other) = (w.players[skilled].sid, w.players[1 - skilled].sid)
+            w.players[1 - skilled].looting = g
+            w.receive(c, other, CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [0])
+            assert w.players[1 - skilled].c.count(500) == 0
+            w.receive(c, own, CMSG_LOOT.to_u32(), id_of(g))
+            w.receive(c, own, CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [0])
+            assert w.players[skilled].c.count(500) == 1 && w.creatures[0].loot.is_empty()
+        }
+    }
+}
+
+test "what nobody there may have isn't there" {
+    provide { nav.Ways.None } {
+        let c = guarded([need_trade()])
+        let w = paired(c)
+        let _ = felled(mut w, c)
+        assert w.creatures[0].loot.lots.is_empty() && w.creatures[0].loot.claims.is_empty()
+    }
+}
+
+test "who may have it is settled at the kill, and asked again of who takes it" {
+    provide { nav.Ways.None } {
+        let c = guarded([need_trade()])
+        let w = paired(c)
+        by_turns(mut w, c)
+        learns_trade(mut w, 0)
+        let g = felled(mut w, c)
+        // Too late for the second.
+        learns_trade(mut w, 1)
+        assert !w.creatures[0].loot.is_for(0, w.players[1].guid)
+        // The first forgets.
+        w.receive(c, 1, CMSG_LOOT.to_u32(), id_of(g))
+        assert w.players[0].looting == g
+        w.players[0].c.skills.retain { k => k.id != TRADE }
+        w.receive(c, 1, CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [0])
+        assert w.players[0].c.count(500) == 0 && w.players[0].looting == 0 && !w.creatures[0].loot.lots[0].taken
+    }
+}
+
+test "whoever may not have it passes when it is rolled for, and is not handed it" {
+    provide { nav.Ways.None } {
+        let c = guarded([need_trade()])
+        let w = paired(c)
+        learns_trade(mut w, 1)
+        let g = felled(mut w, c)
+        w.receive(c, 2, CMSG_LOOT.to_u32(), id_of(g))
+        assert w.rolls.len() == 1 && times_sent(w, 0x2A1) == 1
+        w.receive(c, 2, 0x2A0, vote_of(w.rolls[0].item, 2))
+        assert w.rolls.is_empty() && w.players[1].c.count(500) == 1
+
+        let w = paired(c)
+        w.receive(c, 1, 0x7A, body([2, 2, 0, 2]))
+        learns_trade(mut w, 1)
+        let g = felled(mut w, c)
+        w.receive(c, 2, CMSG_LOOT.to_u32(), id_of(g))
+        w.receive(c, 2, 0x2A3, given_to(g, 1))
+        assert w.players[0].c.count(500) == 0 && !w.creatures[0].loot.lots[0].taken
+        w.receive(c, 2, 0x2A3, given_to(g, 2))
+        assert w.players[1].c.count(500) == 1
+    }
+}
+
+test "of what is found by each, everyone who may takes their own, and the last one empties it" {
+    provide { nav.Ways.None } {
+        let c = guarded([])
+        let it = content.Item.plain(500, 2)
+        it.flags = 0x800
+        c.items.insert(500, it)
+        c.drops.insert(7, [content.Drop { item: 500, table: 0, chance: 100.0, quest: false, group: 0, min: 1, max: 1 }])
+        let w = paired(c)
+        let g = felled(mut w, c)
+        assert w.creatures[0].loot.lots.len() == 1 && w.creatures[0].loot.lots[0].held == 0
+        w.creatures[0].loot.money = 0
+        for sid in 1..3u64 {
+            assert !w.creatures[0].loot.is_empty()
+            w.receive(c, sid, CMSG_LOOT.to_u32(), id_of(g))
+            w.receive(c, sid, CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [0])
+            w.receive(c, sid, CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [0])
+        }
+        assert w.players[0].c.count(500) == 1 && w.players[1].c.count(500) == 1 && w.creatures[0].loot.is_empty()
+    }
+}
+
+test "groups of conditions, turned ones, and those of a table within a table" {
+    provide { nav.Ways.None } {
+        let trade = need_trade()
+        // The trade and no such spell, or else level 40.
+        let c = guarded([trade, content.Need { kind: 25, a: 77, not: true, ..trade }, content.Need { group: 1, kind: 27, a: 40, b: 3, ..trade }])
+        // Two tables down.
+        let line = c.drops.get_cloned(7) ?? []
+        c.shared_drops.insert(20, line)
+        c.shared_drops.insert(21, [whole_table(20)])
+        let w = entered(c, 5)
+        assert lots_of(mut w, 20, c) == 0 && lots_of(mut w, 21, c) == 0
+        learns_trade(mut w, 0)
+        assert lots_of(mut w, 20, c) == 1 && lots_of(mut w, 21, c) == 1
+        w.players[0].c.spells.push(77)
+        assert lots_of(mut w, 21, c) == 0
+        w.players[0].c.level = 40
+        assert lots_of(mut w, 21, c) == 1
+    }
+}
+
+test "what starts a quest isn't for one who had it, and a group that picks what nobody needs gives nothing" {
+    provide { nav.Ways.None } {
+        let c = guarded([])
+        c.picky.insert(500, content.Picky { side: 0, trade: false, skill: 0, spell: 0, starts: 60, most: 0 })
+        c.quests.all.insert(60, content.Quest { id: 60 })
+        let w = paired(c)
+        w.players[0].c.quests.done.push(60)
+        let _ = felled(mut w, c)
+        let l = w.creatures[0].loot
+        assert !l.is_for(0, w.players[0].guid) && l.is_for(0, w.players[1].guid)
+        // Of two things in one group, half the picks fall on the one that nobody has a quest for.
+        let one = content.Drop { item: 500, table: 0, chance: 0.0, quest: false, group: 1, min: 1, max: 1 }
+        let t: Vec<content.Drop> = [one, content.Drop { item: 501, quest: true, ..one }]
+        let got = 0
+        for _i in 0..400 { got += Loot.of(t, 1, c, { _ => false }, mut w.rng).lots.len().to_i32() }
+        assert got > 150 && got < 250
+    }
+}

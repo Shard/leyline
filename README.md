@@ -76,6 +76,7 @@ A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.js
 | `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
 | `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
 | `wild/` | Makes mods at random and lets a world live with them, to find what a number can break. |
+| `monkey/` | Forty players who send everything a client can, sense and nonsense, and what must hold all the same. `tools/monkey` plays many worlds of it and shortens what went wrong; `tools/rubbish` does the like at a server's sockets. |
 | `trial/` | Plays a scenario and measures it. |
 | `feats/` | Casts every spell and talent of a class with the real tables and says what came of it, and with each glyph and without it what that changed. |
 | `sweep/` | Plays every quest and says which can be done. |
