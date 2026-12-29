@@ -119,5 +119,7 @@ const b = spent(), took = (performance.now() - t) / 1000;
 going = false;
 console.log(JSON.stringify({ load, players: N, seconds: Math.round(took), cpuPercent: +(((b.cpu - a.cpu) / took) * 100).toFixed(2), memoryMB: Math.round(b.mb), swings: swings - before.swings, casts: casts - before.casts, walks: walks - before.walks, kills: kills - before.kills, deaths }));
 await Promise.race([Promise.allSettled(doing), nap(16_000)]);
+// AzerothCore keeps them in the world for a minute more, where they would go on fighting and come back with the rage.
+await Promise.allSettled(players.map((c) => c.attackStop()));
 await Promise.allSettled(players.map((c) => c.logout()));
 process.exit(0);
