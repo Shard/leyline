@@ -2,7 +2,7 @@
 // The same on AzerothCore and on Leyline; swings.py compares. Paths are those of this trial.
 // swings.ts ac|ley ACCOUNT GAME_SECONDS OUT
 const [where, account, secs, out] = process.argv.slice(2) as [string, string, string, string];
-const D = "/w/out/spike/", ac = where === "ac";
+const D = import.meta.dir + "/../out/spike/", ac = where === "ac";
 const S = (await Bun.file(D + (ac ? "ac/secret" : "srv/secret")).text()).trim(), U = `http://127.0.0.1:${ac ? 38292 : 38192}`;
 const post = async (p: string, b: unknown) => (await (await fetch(U + p, { method: "POST", headers: { authorization: `Bearer ${S}`, "content-type": "application/json" }, body: JSON.stringify(b) })).json()) as any;
 const token = "probe-" + crypto.randomUUID(); const l = await post("/lease", { token, account });
