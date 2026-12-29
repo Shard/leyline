@@ -153,14 +153,20 @@ priv struct Asked { dice: engine.Rng, nth: u32, notes: Vec<str> }
 
 priv fn Host.tell(mut h: Host, mut w: game.World, data: content.Content, event: str, args: [script.Value]) needs { script.Lua } {
     let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [] }
-    let r = h.mods.fire(event, args, { what, about => answer(w, data, mut a, what, about) })
-    h.settle(mut w, data, r, a)
+    // One after another, since a name in a question is the asking mod's own; what they want is done when all have heard.
+    let all = script.Fired { replies: [], commands: [], failures: [] }
+    for m in h.mods.names().to_owned() {
+        let r = h.mods.fire_one(m, event, args, { what, about => answer(w, data, mut a, m, what, about) })
+        for c in r.commands { all.commands.push(c.clone()) }
+        for f in r.failures { all.failures.push(f.clone()) }
+    }
+    h.settle(mut w, data, all, a)
 }
 
 /// As `tell`, for one mod alone.
 priv fn Host.tell_one(mut h: Host, mut w: game.World, data: content.Content, name: str, event: str, args: [script.Value]) needs { script.Lua } {
     let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [] }
-    let r = h.mods.fire_one(name, event, args, { what, about => answer(w, data, mut a, what, about) })
+    let r = h.mods.fire_one(name, event, args, { what, about => answer(w, data, mut a, name, what, about) })
     h.settle(mut w, data, r, a)
     // A window closes when a line of it was taken, unless the mod opened another.
     if event == "pick" && !r.commands.any({ c => c.name == "world.menu" }) && who(w, args, 0) is .Some(.One(i)) { let g = w.players[i].guid; w.shuts_window(g) }
@@ -181,6 +187,10 @@ priv fn form(name: str) -> str { for x in deeds() { if x.name() == name { return
 priv fn has(args: [script.Value], i: u64) -> bool { i < args.len() && args[i] != script.Value.Nil }
 priv fn num(args: [script.Value], i: u64) -> Option<f64> { if i < args.len() && args[i] is .Num(n) && n > -1.0e12 && n < 1.0e12 { .Some(n) } else { .None } }
 priv fn whole(args: [script.Value], i: u64) -> Option<u32> { let .Some(n) = num(args, i) else { return .None }; if n < 0.0 || n > 4294967295.0 { .None } else { .Some(n.to_u32()) } }
+/// A creature, item, spell or quest: by its number, or by the name of a mod's own.
+priv fn thing(data: content.Content, by: str, sort: u32, args: [script.Value], i: u64) -> Option<u32> {
+    if i < args.len() && args[i] is .Str(s) { data.own.find(sort, by, s) } else { whole(args, i) }
+}
 priv fn flag(args: [script.Value], i: u64) -> bool { i < args.len() && args[i] == script.Value.Bool(true) }
 priv fn text(args: [script.Value], i: u64) -> str {
     if i >= args.len() { return "" }
@@ -241,7 +251,7 @@ priv fn those_near(w: game.World, at: content.Place, yards: f64, keep: (game.Who
     [x.1 for x in v]
 }
 
-priv fn answer(w: game.World, data: content.Content, mut a: Asked, what: str, args: [script.Value]) -> script.Value {
+priv fn answer(w: game.World, data: content.Content, mut a: Asked, by: str, what: str, args: [script.Value]) -> script.Value {
     match what {
         "world.players" => {
             if !has(args, 0) { return list([p.guid for p in w.players]) }
@@ -250,7 +260,8 @@ priv fn answer(w: game.World, data: content.Content, mut a: Asked, what: str, ar
         }
         "world.creatures" => {
             let .Some(at) = place(w, args, 0) else { return .Nil }
-            let kind = whole(args, 2)
+            let kind = thing(data, by, content.OWN_CREATURE, args, 2)
+            if has(args, 2) && kind.is_none() { return .Nil }
             return list(those_near(w, at, num(args, 1) ?? FAR, { u =>
                 if u is .Beast(k) {
                     let c = w.creatures[k]
@@ -260,7 +271,7 @@ priv fn answer(w: game.World, data: content.Content, mut a: Asked, what: str, ar
             }))
         }
         "world.spawn" => {
-            let entry = whole(args, 0) ?? 0
+            let entry = thing(data, by, content.OWN_CREATURE, args, 0) ?? 0
             if entry == 0 || !data.kinds.contains(entry) { a.notes.push("mods: world.spawn: there is no creature ${text(args, 0)}"); return .Nil }
             if place(w, args, 1).is_none() || has(args, 2) && span(args, 2).is_none() { a.notes.push("mods: ${form("world.spawn")} was given something it can't use"); return .Nil }
             if w.named.len() > MOST_MADE { a.notes.push("mods: world.spawn: there are $MOST_MADE already"); return .Nil }
@@ -272,6 +283,10 @@ priv fn answer(w: game.World, data: content.Content, mut a: Asked, what: str, ar
         }
         "world.find" => { let name = text(args, 0); for p in w.players { if p.c.name == name { return .Num(p.guid.to_f64()) } }; return .Nil }
         "world.clock" => return .Num(w.now_ms.to_f64() / 1000.0)
+        "world.number" => {
+            let sort = match text(args, 0) { "creature" => content.OWN_CREATURE, "item" => content.OWN_ITEM, "spell" => content.OWN_SPELL, "quest" => content.OWN_QUEST, _ => { a.notes.push("mods: ${form("world.number")} was given something it can't use"); return .Nil } }
+            return if thing(data, by, sort, args, 1) is .Some(v) { n(v) } else { .Nil }
+        }
         "os.time" => return .Num(w.clock_s().to_f64())
         "math.random" => {
             // As Lua's own: a fraction, or a whole number from 1 or from the first to the second.
@@ -297,14 +312,14 @@ priv fn answer(w: game.World, data: content.Content, mut a: Asked, what: str, ar
         }
         "world.target" => return as_value(match u { .One(i) => w.players[i].target, .Beast(k) => w.creatures[k].target })
         "world.fights" => return .Bool(w.is_fighting(u))
-        "world.aura" => { let m = w.stacks_on(u, whole(args, 1) ?? 0); return if m == 0 { .Nil } else { n(m) } }
+        "world.aura" => { let m = w.stacks_on(u, thing(data, by, content.OWN_SPELL, args, 1) ?? 0); return if m == 0 { .Nil } else { n(m) } }
         "world.entry" => return if u is .Beast(k) { n(w.creatures[k].entry()) } else { .Nil }
         _ => ()
     }
     let .One(i) = u else { return .Nil }
     match what {
         "world.money" => n(w.players[i].c.money)
-        "world.items" => { if whole(args, 1) is .Some(e) { n(w.players[i].c.count(e)) } else { .Nil } }
+        "world.items" => { if thing(data, by, content.OWN_ITEM, args, 1) is .Some(e) { n(w.players[i].c.count(e)) } else { .Nil } }
         _ => .Nil
     }
 }
@@ -330,7 +345,13 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
             let (.Some(g), .Some(at)) = (id_of(args, 0), place(w, args, 2)) else { return true }
             return w.make_for(c.mod_name, g, at, (span(args, 3) ?? 300_000).to_u64(), data)
         }
-        "world.watch" => { let .Some(g) = id_of(args, 0) else { return false }; w.name(g, c.mod_name); return true }
+        "world.watch" => {
+            let which: Option<u64> = id_of(args, 0)
+            if which.is_none() && thing(data, c.mod_name, content.OWN_CREATURE, args, 0) is .Some(e) { which = .Some(e.to_u64()) }
+            let .Some(g) = which else { return false }
+            w.name(g, c.mod_name)
+            return true
+        }
         _ => ()
     }
     if id_of(args, 0).is_none() { return false }
@@ -350,21 +371,21 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
         }
         "world.spare" => { let .Some(ms) = span(args, 1) else { return false }; let g = w.guid_of(u); w.spare(g, ms.to_u64()); return true }
         "world.cast" => {
-            let .Some(spell) = whole(args, 1) else { return false }
+            let .Some(spell) = thing(data, c.mod_name, content.OWN_SPELL, args, 1) else { return false }
             if data.spells.get(spell).is_none() || has(args, 2) && id_of(args, 2).is_none() { return false }
             let to = if has(args, 2) { if who(w, args, 2) is .Some(v) { w.guid_of(v) } else { return true } } else { w.guid_of(u) }
             let _ = w.has_cast(u, spell, to, flag(args, 3), data)
             return true
         }
         "world.give_aura" => {
-            let .Some(spell) = whole(args, 1) else { return false }
+            let .Some(spell) = thing(data, c.mod_name, content.OWN_SPELL, args, 1) else { return false }
             let ms = if has(args, 2) { span(args, 2) ?? return false } else { 0u32 }
             if !(data.spells.get(spell) is .Some(sp) && sp.has_any_aura()) { return false }
             let by = who(w, args, 3) ?? u
             if w.lives(u) { w.give_aura(u, spell, by, data, ms.to_i32()) }
             return true
         }
-        "world.take_aura" => { let spell = whole(args, 1) ?? 0; if spell == 0 { return false }; w.strip_auras(u, spell, data); return true }
+        "world.take_aura" => { let spell = thing(data, c.mod_name, content.OWN_SPELL, args, 1) ?? 0; if spell == 0 { return false }; w.strip_auras(u, spell, data); return true }
         "world.stun" | "world.root" => {
             let .Some(ms) = span(args, 1) else { return false }
             let spell = if c.name == "world.stun" { game.PLAIN_STUN } else { game.PLAIN_ROOT }
@@ -427,8 +448,11 @@ priv fn to_player(h: Host, mut w: game.World, data: content.Content, i: u64, c: 
         }
         _ => ()
     }
-    let .Some(v) = whole(args, 1) else { return false }
+    let sort = match c.name { "world.give_item" | "world.take_item" => content.OWN_ITEM, "world.learn" | "world.unlearn" => content.OWN_SPELL, _ => 0u32 }
+    let .Some(v) = (if sort == 0 { whole(args, 1) } else { thing(data, c.mod_name, sort, args, 1) }) else { return false }
     match c.name {
+        "world.learn" => { if !data.spells.contains(v) { return false }; w.teach(i, v, data) }
+        "world.unlearn" => w.unteach(i, v, data)
         "world.give_item" => { let _ = w.give_item(i, v, std.num.clamp(whole(args, 2) ?? 1, 1, 1000), .Made, data) }
         "world.take_item" => { if w.players[i].c.take(v, whole(args, 2) ?? 1) { w.show_things(i, data) } }
         "world.give_money" => w.give_money(i, v)

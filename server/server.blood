@@ -97,6 +97,11 @@ priv struct Host {
     /// The files each mod runs with, and what mods kept from before.
     mod_files: Map<str, Vec<(str, str)>>
     mod_states: Map<str, str>
+    /// The game's tables with what mods made of them, that part of each mod when it last was right, and
+    /// the files as they were last seen.
+    tables: content.Tables
+    made_right: Map<str, Vec<(str, str)>>
+    made_seen: Vec<content.MadeBy>
     /// What accounts keep, as it was saved last.
     desks: Vec<store.Row> = []
     mods_at_ms: u64
@@ -119,6 +124,62 @@ priv fn Host.read_accounts(mut h: Host) needs { std.sys.Fs, std.sys.Stdio } {
     let text = std.sys.Fs.read_text("${h.set.state}/accounts.tsv") ?? ""
     let bad = h.accounts.load(text)
     if bad > 0 { say("accounts.tsv: $bad lines could not be read") }
+}
+
+/// What mods say of creatures, items, spells and quests: the `.json` files in each folder but `mod.json`.
+priv fn made_in(dir: str) -> Vec<content.MadeBy> needs { std.sys.Fs } {
+    let v: Vec<content.MadeBy> = []
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return v }
+    for e in entries {
+        let files: Vec<(str, str)> = []
+        let .Ok(inner) = try std.sys.Fs.list("$dir/${e.name}") else { continue }
+        for f in inner {
+            if !f.name.ends_with(".json") || f.name.starts_with(".") || f.name == "mod.json" { continue }
+            let text: Option<str> = try std.sys.Fs.read_text("$dir/${e.name}/${f.name}")
+            if text is .Some(t) { files.push((f.name.clone(), t)) }
+        }
+        files.sort_by_key { f => f.0.clone() }
+        if !files.is_empty() { v.push(content.MadeBy { owner: e.name.clone(), files: files }) }
+    }
+    v.sort_by_key { m => m.owner.clone() }
+    v
+}
+
+/// The game's content with mods' work in it, from a folder of whole tables when there is any.
+priv fn mixed(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>) -> content.Content needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, content.BadContent } {
+    for line in t.make(made, mut right)? { say(line) }
+    if !t.is_changed() { return content.load(set.content, "${set.data}/dbc")? }
+    t.write("${set.state}/content")?
+    let data = content.load("${set.state}/content", "${set.data}/dbc")?
+    data.own = t.own()
+    data
+}
+
+/// The same, or what is wrong with it said and what comes of that.
+priv fn mixed_or_none(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>, so: str) -> Option<content.Content> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Some(mixed(set, mut t, made, mut right)?) } catch {
+        std.sys.IoError { path, kind } => { say("mods: the tables with mods' work in them can't be read, $so: $path: $kind"); .None }
+        content.BadContent.Dbc => { say("mods: the tables with mods' work in them can't be read, $so: a client table is broken"); .None }
+        content.BadContent.NoColumn { name } => { say("mods: the tables with mods' work in them can't be read, $so: there is no column $name"); .None }
+    }
+}
+
+/// Takes up what mods changed in the tables, if they did. The world stands still for as long as reading takes.
+priv fn Host.read_made(mut h: Host) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let now = made_in(h.set.mods)
+    let same = now.len() == h.made_seen.len()
+    for i in 0..now.len() { if same && (now[i].owner != h.made_seen[i].owner || now[i].files != h.made_seen[i].files) { same = false } }
+    if same { return }
+    let began = std.sys.Clock.now()
+    h.made_right.retain { k, _v => now.any({ m => m.owner == k }) }
+    let set = h.set.clone()
+    let new = mixed_or_none(set, mut h.tables, now, mut h.made_right, "they stay as they were")
+    h.made_seen = now
+    let .Some(data) = move new else { return }
+    if data.own.marks == h.data.own.marks { h.data.own = content.Own { names: data.own.names.clone(), marks: data.own.marks.clone() }; return }
+    h.data = move data
+    h.world.take_tables(h.data)
+    say("mods: the tables have ${h.data.own.marks.len()} things of mods now, in ${(std.sys.Clock.now() - began) / 1_000_000} ms")
 }
 
 /// Looks through the mods folder and puts into the world what is new, changed or gone.
@@ -225,7 +286,7 @@ priv fn Host.accept(mut h: Host, mut poll: std.sys.Poller, listener: i32, kind: 
         let .Some(r) = seed else { close(fd); continue }
         if kind == AGENT_DOOR { c.talk = .Agent; if !h.door.open(fd.to_u64()) { close(fd); continue } } else if kind == WORLD_DOOR {
             h.next_sid += 1
-            c.talk = .World { gate: auth.Gate.open(r, mut c.outbox), sid: h.next_sid }
+            c.talk = .World { gate: auth.Gate.open(r, mut c.outbox, h.data.own.version()), sid: h.next_sid }
         } else { h.read_accounts() }
         if watch(mut poll, fd, fd.to_u64() + 1, true, false) && flush(mut poll, fd, mut c) { h.conns.insert(fd, c) } else { close(fd) }
         continue
@@ -422,14 +483,19 @@ priv fn Host.restore(mut h: Host, mut s: store.Store, new: bool) needs { std.sys
 priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
     let began = std.sys.Clock.now()
     std.sys.Fs.make_dir_all(set.state)?
-    let data = content.load(set.content, "${set.data}/dbc")?
+    let tables = content.Tables.new(set.content, "${set.data}/dbc")
+    let made = made_in(set.mods)
+    let right: Map<str, Vec<(str, str)>> = Map.new()
+    // No mod may keep the server from starting.
+    let first = mixed_or_none(set, mut tables, made, mut right, "starting without it")
+    let data = if move first is .Some(d) { d } else { content.load(set.content, "${set.data}/dbc")? }
     let wall = set.epoch ?? (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     let seed = set.seed ?? std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
     let agents = set.agent_port != 0 && door.is_strong(set.agent_secret)
     if set.agent_port != 0 && !agents { say("leyline: LEYLINE_MODULE_SECRET needs 32 characters or more; the door for agents stays shut") }
     let h = Host {
         set: set.clone(), binary: std.sys.Process.self_path()?, data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
-        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0
+        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0, tables: move tables, made_right: move right, made_seen: move made
         door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) }), spent: [0u64; 3]
     }
     h.world.commands = set.commands
@@ -451,6 +517,8 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     let (login, world, agent) = (doors[0], doors[1], doors[2])
     let poll = std.sys.Poll.open()?
     if move before is .Some(b) { Host.take_over(mut h, move b, mut poll) }
+    // A world from before the last build may know other tables.
+    h.world.take_tables(h.data)
     h.read_mods()
     let _ = watch(mut poll, login, LOGIN_DOOR, true, false)
     let _ = watch(mut poll, world, WORLD_DOOR, true, false)
@@ -500,7 +568,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
             if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, LOGIN_DOOR) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, WORLD_DOOR) } else if ev.token.raw == AGENT_DOOR { h.accept(mut poll, agent, AGENT_DOOR) } else { h.event(mut poll, ev) }
         }
         let t = h.now_ms()
-        if t >= h.mods_at_ms { h.mods_at_ms = t + 1000; h.read_mods() }
+        if t >= h.mods_at_ms { h.mods_at_ms = t + 1000; h.read_made(); h.read_mods() }
         // Walks that wait for their ground get it now, whatever the clock does.
         if h.door.waits() { loader.load(mut h.world.ground, h.set.data); h.door.resume(mut h.world, h.data) }
         if set.held {

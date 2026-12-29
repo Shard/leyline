@@ -1,0 +1,549 @@
+/// Reads what mods say about creatures, items, spells, quests and spawns, and puts it over the tables
+/// (`own.blood`). A mod's `.json` files hold one table each with some of these in it:
+///
+///   "creatures" "items" "spells" "quests"   by name for new ones, by number for the game's own
+///   "spawns"                                the game's own spawns, by number
+///   "rows"                                  more rows for some other tables
+///
+/// A field is a column of AzerothCore's table by its own name, or one of the easier words below.
+namespace content
+
+/// Where in whose files one is.
+priv struct MadeAt { owner: str, file: str }
+priv fn MadeAt.no(a: MadeAt, line: u32, field: str, why: str) fails { BadNote } { fail BadNote { file: a.file.clone(), line: line, field: field.clone(), why: why.clone() } }
+
+/// Tables that `like` takes a creature's rows from besides its own, each by the creature's number.
+priv const CREATURE_KIN: [str; 11] = ["creature_template_model", "creature_template_addon", "creature_template_resistance", "creature_template_spell", "creature_template_movement", "creature_equip_template", "creature_text", "creature_default_trainer", "creature_onkill_reputation"
+    "npc_vendor", "smart_scripts"]
+priv const QUEST_KIN: [str; 4] = ["quest_template_addon", "quest_offer_reward", "quest_request_items", "quest_details"]
+/// Tables that "rows" may add to.
+pub const OPEN_TABLES: [str; 19] = ["smart_scripts", "creature_text", "creature_template_addon", "creature_onkill_reputation", "creature_default_trainer", "trainer", "trainer_spell", "gossip_menu", "gossip_menu_option", "conditions"
+    "waypoint_data", "reference_loot_template", "gameobject_loot_template", "item_loot_template", "skinning_loot_template", "pickpocketing_loot_template", "gameobject_queststarter", "gameobject_questender", "spell_target_position"]
+
+/// One mod's files, by name.
+pub struct MadeBy { pub owner: str, pub files: Vec<(str, str)> }
+
+/// Makes the tables anew with all these mods over them, in this order. A mod with a mistake in it gets
+/// what `good` has of it instead, its files as they were when they last were right. Gives what is to be said.
+pub fn Tables.make(mut t: Tables, mods: Vec<MadeBy>, mut good: Map<str, Vec<(str, str)>>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let said: Vec<str> = []
+    t.made = Made { over: Map.new(), names: Map.new(), given: Map.new() }
+    for m in mods {
+        let before = Made { over: t.made.over.clone(), names: t.made.names.clone(), given: t.made.given.clone() }
+        let wrong: Option<str> = .None
+        try { t.take(m.owner, m.files)? } catch {
+            BadNote { file, line, field, why } => { let b = BadNote { file: file, line: line, field: field, why: why }; wrong = .Some(b.text()) }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path: path, kind: kind }
+            BadContent.Dbc => fail BadContent.Dbc
+            BadContent.NoColumn { name } => fail BadContent.NoColumn { name: name }
+        }
+        let .Some(why) = wrong else { good.insert(m.owner.clone(), m.files.clone()); continue }
+        t.made = Made { over: before.over.clone(), names: before.names.clone(), given: before.given.clone() }
+        let old = good.get_cloned(m.owner)
+        said.push("mod ${m.owner}: $why${if old.is_some() { "; what it had before stays" } else { "; none of its tables are used" }}")
+        if old is .Some(files) {
+            let again = try { t.take(m.owner, files)?; true } catch { BadNote { .. } => false, std.sys.IoError { path, kind } => fail std.sys.IoError { path: path, kind: kind }, BadContent.Dbc => fail BadContent.Dbc, BadContent.NoColumn { name } => fail BadContent.NoColumn { name: name } }
+            if !again { t.made = move before; said.push("mod ${m.owner}: what it had before no longer goes with the other mods, so none of it is used") }
+        }
+    }
+    said
+}
+
+/// Puts one mod's things over the tables.
+priv fn Tables.take(mut t: Tables, owner: str, files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let all: Vec<(MadeAt, Vec<NoteField>)> = []
+    for f in files {
+        let n = read_note(f.0, f.1)?
+        let at = MadeAt { owner: owner.clone(), file: f.0.clone() }
+        if n.kind is .Table(v) { all.push((at, v.clone())) } else { at.no(n.line, "", "the file is one table: { \"creatures\": { ... } }")? }
+    }
+    // Names first, so that anything may speak of anything.
+    for x in all {
+        for part in x.1 {
+            let sort = match part.name { "creatures" => OWN_CREATURE, "items" => OWN_ITEM, "quests" => OWN_QUEST, "spells" | "spawns" | "rows" => 0u32, _ => { x.0.no(part.line, part.name, "there are creatures, items, spells, quests, spawns and rows")?; 0u32 } }
+            let v = table_of(x.0, part)?
+            if sort == 0 { continue }
+            t.open(table_for(sort))?
+            for e in v { if number_of(e.name).is_none() { t.new_name(x.0, sort, e, 0)? } }
+        }
+    }
+    // Spells come before what may cast them, and creatures last, who hold, sell and offer the rest.
+    for x in all { for part in x.1 { if part.name == "spells" { t.open_spells()?; for e in table_of(x.0, part)? { t.take_spell(x.0, e)? } } } }
+    for x in all { for part in x.1 { if part.name == "items" { for e in table_of(x.0, part)? { t.take_item(x.0, e)? } } } }
+    for x in all { for part in x.1 { if part.name == "quests" { for e in table_of(x.0, part)? { t.take_quest(x.0, e)? } } } }
+    for x in all { for part in x.1 { if part.name == "creatures" { for e in table_of(x.0, part)? { t.take_creature(x.0, e)? } } } }
+    for x in all { for part in x.1 { if part.name == "spawns" { for e in table_of(x.0, part)? { t.take_spawn(x.0, e)? } } } }
+    for x in all { for part in x.1 { if part.name == "rows" { for e in table_of(x.0, part)? { t.take_rows(x.0, e)? } } } }
+}
+
+priv fn table_for(sort: u32) -> str { match sort { OWN_CREATURE => "creature_template", OWN_ITEM => "item_template", OWN_QUEST => "quest_template", _ => "spell_dbc" } }
+priv fn word_for(sort: u32) -> str { match sort { OWN_CREATURE => "creature", OWN_ITEM => "item", OWN_QUEST => "quest", _ => "spell" } }
+priv fn table_of(a: MadeAt, f: NoteField) -> Vec<NoteField> fails { BadNote } { if f.note.kind is .Table(v) { return v.clone() }; a.no(f.line, f.name, "a table in { } belongs here")?; [] }
+/// Several, or one without its brackets.
+priv fn several(n: Note) -> Vec<Note> { if n.kind is .List(v) { v.clone() } else { [n.clone()] } }
+priv fn number_of(s: str) -> Option<u32> { let n: Option<u64> = try std.num.parse_u64(s); if n is .Some(x) && x > 0 && x <= 0xFFFF_FFFF { .Some(x.to_u32()) } else { .None } }
+priv fn field_of(v: Vec<NoteField>, name: str) -> Option<NoteField> { for f in v { if f.name == name { return .Some(f.clone()) } }; .None }
+
+/// A number between two others.
+priv fn amount(a: MadeAt, field: str, n: Note, least: f64, most: f64) -> f64 fails { BadNote } {
+    if n.kind is .Number(x) && x >= least && x <= most { return x }
+    a.no(n.line, field, "a number from ${figures(least)} to ${figures(most)} belongs here")?
+    0.0
+}
+priv fn count_of(a: MadeAt, field: str, n: Note, most: f64) -> u32 fails { BadNote } { let x = amount(a, field, n, 0.0, most)?; if x != std.f64.floor(x) { a.no(n.line, field, "only whole numbers here")? }; x.to_u32() }
+/// Two numbers, or one for both.
+priv fn from_to_of(a: MadeAt, field: str, n: Note, least: f64, most: f64) -> (f64, f64) fails { BadNote } {
+    if n.kind is .List(v) {
+        if v.len() != 2 { a.no(n.line, field, "[least, most] belongs here")? }
+        let r = (amount(a, field, v[0], least, most)?, amount(a, field, v[1], least, most)?)
+        if r.0 > r.1 { a.no(n.line, field, "the first is more than the second")? }
+        return r
+    }
+    let x = amount(a, field, n, least, most)?
+    (x, x)
+}
+
+priv fn Tables.new_name(mut t: Tables, a: MadeAt, sort: u32, e: NoteField, look: u32) fails { BadNote } {
+    if e.name.is_empty() || e.name.len() > 60 || e.name.contains("/") || e.name.contains(":") { a.no(e.line, e.name, "a name has 1 to 60 letters, without / and :")? }
+    if t.made.names.contains(own_name(sort, a.owner, e.name)) { a.no(e.line, e.name, "there are two of this name")? }
+    let id = t.name_it(sort, a.owner, e.name, look)
+    if id.is_none() || id is .Some(n) && t.exists(sort, n) { a.no(e.line, e.name, "this name happens to give the same number as another; please change it a little")? }
+}
+/// The number of an entry: its own if it is one, or its name's.
+priv fn Tables.number(t: Tables, a: MadeAt, sort: u32, e: NoteField) -> u32 fails { BadNote } {
+    if number_of(e.name) is .Some(n) {
+        if !t.exists(sort, n) || n >= FIRST_OWN { a.no(e.line, e.name, "the game has no ${word_for(sort)} of this number")? }
+        return n
+    }
+    t.made.names.lookup_str(own_name(sort, a.owner, e.name)) ?? 0
+}
+
+/// What another thing is meant by: a number, the name of one of this mod's own, or `mod:name`.
+priv fn Tables.refer(mut t: Tables, a: MadeAt, sort: u32, field: str, n: Note) -> u32 needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    if sort == OWN_SPELL { t.open_spells()? } else { t.open(table_for(sort))? }
+    let word = word_for(sort)
+    let id = match n.kind {
+        .Number(x) => if x >= 1.0 && x <= 4294967295.0 { x.to_u32() } else { 0u32 }
+        .Text(s) => {
+            let own = Own { names: t.made.names.clone() }
+            let found = if own.find(sort, a.owner, s) is .Some(k) { k } else { number_of(s) ?? 0 }
+            if found == 0 { a.no(n.line, field, "there is no $word \"$s\"${if s.contains(":") { "; mods are read in the order of their names" } else { "" }}")? }
+            return found
+        }
+        _ => { a.no(n.line, field, "the number or name of a $word belongs here")?; 0u32 }
+    }
+    if !t.exists(sort, id) { a.no(n.line, field, "there is no $word $id")? }
+    id
+}
+
+/// What a column names, if it is something of which mods have their own.
+priv fn sort_of(column: str) -> u32 {
+    let c = std.text.ascii_lower_str(column)
+    if c.contains("quantity") || c.contains("amount") || c.contains("count") { return 0 }
+    if c.starts_with("spellid") || c.starts_with("effecttriggerspell") || c.starts_with("reqability") { return OWN_SPELL }
+    if c.starts_with("rewarditem") || c.starts_with("rewardchoiceitemid") || c.starts_with("requireditemid") || c.starts_with("itemdrop") || c.starts_with("reagent_") || c.starts_with("effectitemtype") || c.starts_with("itemid") { return OWN_ITEM }
+    if c.starts_with("killcredit") || c.starts_with("requirednpcorgo") { return OWN_CREATURE }
+    match c {
+        "rewardspell" | "rewarddisplayspell" | "sourcespellid" => OWN_SPELL
+        "startitem" | "item" => OWN_ITEM
+        "creatureid" => OWN_CREATURE
+        "startquest" | "rewardnextquest" | "prevquestid" | "nextquestid" | "quest" | "breadcrumbforquestid" => OWN_QUEST
+        _ => 0
+    }
+}
+
+/// Sets a column by its own name. False when the table has none such.
+priv fn Tables.set(mut t: Tables, a: MadeAt, table: str, mut row: Vec<str>, name: str, n: Note) -> bool needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    t.open(table)?
+    let .Some(c) = t.column(table, name) else { return false }
+    if c == 0 { a.no(n.line, name, "this can't be changed")? }
+    let sort = sort_of(name)
+    if sort != 0 {
+        let is_ref = match n.kind { .Text(_) => true, .Number(x) => x >= 1.0, _ => false }
+        if is_ref { row[c] = "${t.refer(a, sort, name, n)?}"; return true }
+    }
+    let .Some(s) = t.sheets.get_view_str(table) else { return false }
+    let l = if table == "spell_dbc" && c < t.raw_limits.len() { t.raw_limits[c] } else { s.limits[c] }
+    match l.fit(n.kind) { .Ok(v) => row[c] = v, .Err(why) => a.no(n.line, name, why)? }
+    true
+}
+/// Says that there is no such field, and which are close to it.
+priv fn Tables.unknown(t: Tables, a: MadeAt, tables: [str], words: [str], f: NoteField) fails { BadNote } {
+    let want = std.text.ascii_lower_str(f.name)
+    let close: Vec<str> = []
+    for w in words { if w.contains(want) || want.contains(w) { close.push(w.clone()) } }
+    for n in tables { if t.sheets.get_view_str(n) is .Some(s) { for k in 0..s.names.len() { let x = s.names[k].clone(); let y = std.text.ascii_lower_str(x); if close.len() < 5 && y.len() > 2 && (y.contains(want) || want.contains(y)) { close.push(x) } } } }
+    a.no(f.line, f.name, "there is no such field${if close.is_empty() { "" } else { "; there is ${std.text.join(close, ", ")}" }}")?
+}
+/// The least must not be more than the most.
+priv fn Tables.in_order(t: Tables, a: MadeAt, table: str, row: Vec<str>, line: u32, low: str, high: str) fails { BadNote } {
+    let (.Some(x), .Some(y)) = (t.column(table, low), t.column(table, high)) else { return }
+    if (std.num.parse_f64(row[x]) ?? 0.0) > (std.num.parse_f64(row[y]) ?? 0.0) { a.no(line, low, "it is more than $high")? }
+}
+/// The row that a new thing begins as: that of the one it is like.
+priv fn Tables.begin(mut t: Tables, a: MadeAt, sort: u32, e: NoteField, v: Vec<NoteField>, id: u32) -> (u32, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let table = table_for(sort)
+    t.open(table)?
+    let like = field_of(v, "like")
+    if number_of(e.name).is_some() {
+        if like is .Some(l) { a.no(l.line, "like", "only for new ones; the game's own are as they are")? }
+        return (id, t.rows(table, id.to_i64())[0].clone())
+    }
+    let .Some(l) = like else {
+        if sort == OWN_QUEST { return (0, Vec.filled(t.width(table), "")) }
+        a.no(e.line, e.name, "a new ${word_for(sort)} needs \"like\": the number of one that it begins as")?
+        return (0, [])
+    }
+    let from = t.refer(a, sort, "like", l.note)?
+    let rows = t.rows(table, from.to_i64())
+    if rows.is_empty() { a.no(l.line, "like", "that one comes later; put it before this")? }
+    let row = rows[0].clone()
+    row[0] = "$id"
+    (from, row)
+}
+
+// ---- Items
+
+priv const ITEM_WORDS: [str; 4] = ["like", "look", "use", "text"]
+priv fn Tables.take_item(mut t: Tables, a: MadeAt, e: NoteField) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let v = table_of(a, e)?
+    let id = t.number(a, OWN_ITEM, e)?
+    let (_, row) = t.begin(a, OWN_ITEM, e, v, id)?
+    let table = "item_template"
+    for f in v {
+        match f.name {
+            "like" => ()
+            // The item whose look it has.
+            "look" => { let k = t.refer(a, OWN_ITEM, "look", f.note)?; let r = t.rows(table, k.to_i64()); if r.is_empty() { a.no(f.line, "look", "that one comes later; put it before this")? }; for c in ["displayid", "Material", "sheath"] { if t.column(table, c) is .Some(n) { row[n] = r[0][n].clone() } } }
+            "text" => { let _ = t.set(a, table, mut row, "description", f.note)? }
+            // What it casts when used, as often as one likes.
+            "use" => { let k = t.refer(a, OWN_SPELL, "use", f.note)?; t.plain(table, mut row, "spellid_1", "$k"); t.plain(table, mut row, "spelltrigger_1", "0"); t.plain(table, mut row, "spellcharges_1", "0"); for c in ["spellcooldown_1", "spellcategorycooldown_1"] { t.plain(table, mut row, c, "-1") }; t.plain(table, mut row, "spellcategory_1", "0") }
+            _ => if !t.set(a, table, mut row, f.name, f.note)? { t.unknown(a, [table.clone()], ITEM_WORDS, f)? }
+        }
+    }
+    for p in [("dmg_min1", "dmg_max1"), ("dmg_min2", "dmg_max2")] { t.in_order(a, table, row, e.line, p.0, p.1)? }
+    t.put(table, id.to_i64(), [row])
+}
+
+// ---- Spells
+
+priv const SPELL_WORDS: [str; 14] = ["like", "look", "lasts", "cast_time", "cooldown", "range", "cost", "amount_1", "amount_2", "amount_3", "radius_1", "radius_2", "radius_3", "every_1"]
+/// The row of one of the client's small tables that has a value, or the values nearest to it.
+priv fn Tables.index_for(t: Tables, table: str, cell: u64, want: f64, whole: bool) -> Result<u32, str> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let d = Dbc.new(std.sys.Fs.read("${t.dbc}/$table.dbc")?)?
+    let under = -1.0f64
+    let over = 1.0e18f64
+    for i in 0..d.rows {
+        let v = if whole { d.u32(i, cell).to_i32().to_f64() / 1000.0 } else { d.f32(i, cell).to_f64() }
+        if v == want { return .Ok(d.u32(i, 0)) }
+        if v >= 0.0 && v < want { under = std.num.max(under, v) }
+        if v > want { over = std.num.min(over, v) }
+    }
+    .Err("there is no such length; the nearest are ${figures(std.num.max(under, 0.0))}${if over < 1.0e17 { " and ${figures(over)}" } else { "" }}")
+}
+priv fn Tables.take_spell(mut t: Tables, a: MadeAt, e: NoteField) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let v = table_of(a, e)?
+    let own = number_of(e.name)
+    let from = 0u32
+    let id = 0u32
+    if own is .Some(n) {
+        if field_of(v, "like") is .Some(l) { a.no(l.line, "like", "only for new ones; the game's own are as they are")? }
+        if !t.exists(OWN_SPELL, n) || n >= FIRST_OWN_SPELL { a.no(e.line, e.name, "the game has no spell of this number")? }
+        from = n
+        id = n
+    } else {
+        let .Some(l) = field_of(v, "like") else { a.no(e.line, e.name, "a new spell needs \"like\": the number of one that it begins as")?; return }
+        from = t.refer(a, OWN_SPELL, "like", l.note)?
+        let look = shown_spell(from)
+        if field_of(v, "look") is .Some(k) { look = shown_spell(t.refer(a, OWN_SPELL, "look", k.note)?) }
+        if !t.raw_at.contains(look) { a.no(e.line, e.name, "clients don't know spell $look; give it the \"look\" of one they know")? }
+        t.new_name(a, OWN_SPELL, e, look)?
+        id = t.made.names.lookup_str(own_name(OWN_SPELL, a.owner, e.name)) ?? 0
+    }
+    let .Some(row) = t.spell_row(from) else { a.no(e.line, e.name, "that spell can't be read")?; return }
+    let table = "spell_dbc"
+    for f in v {
+        let k = if f.name.contains("_") { f.name[f.name.len() - 1..f.name.len()].clone() } else { "" }
+        match f.name {
+            "like" => ()
+            "look" => if own.is_some() { a.no(f.line, "look", "clients show the game's own spells as they are; make a new one for that")? }
+            // From so much to so much; the tables keep one less than the least, and how many sides the die has.
+            "amount_1" | "amount_2" | "amount_3" => {
+                let r = from_to_of(a, f.name, f.note, -1_000_000.0, 1_000_000.0)?
+                t.plain(table, mut row, "EffectBasePoints_$k", figures(std.f64.floor(r.0) - 1.0))
+                t.plain(table, mut row, "EffectDieSides_$k", figures(std.f64.floor(r.1) - std.f64.floor(r.0) + 1.0))
+                for c in ["EffectRealPointsPerLevel_$k", "EffectPointsPerCombo_$k"] { t.plain(table, mut row, c, "0") }
+            }
+            "radius_1" | "radius_2" | "radius_3" => match t.index_for("SpellRadius", 1, amount(a, f.name, f.note, 0.0, 50000.0)?, false)? { .Ok(n) => t.plain(table, mut row, "EffectRadiusIndex_$k", "$n"), .Err(why) => a.no(f.line, f.name, why)? }
+            "every_1" | "every_2" | "every_3" => t.plain(table, mut row, "EffectAuraPeriod_$k", figures(std.f64.floor(amount(a, f.name, f.note, 0.1, 3600.0)? * 1000.0)))
+            "lasts" => match t.index_for("SpellDuration", 1, amount(a, f.name, f.note, 0.0, 1_000_000.0)?, true)? { .Ok(n) => t.plain(table, mut row, "DurationIndex", "$n"), .Err(why) => a.no(f.line, f.name, why)? }
+            "cast_time" => match t.index_for("SpellCastTimes", 1, amount(a, f.name, f.note, 0.0, 600.0)?, true)? { .Ok(n) => t.plain(table, mut row, "CastingTimeIndex", "$n"), .Err(why) => a.no(f.line, f.name, why)? }
+            "range" => match t.index_for("SpellRange", 3, amount(a, f.name, f.note, 0.0, 50000.0)?, false)? { .Ok(n) => t.plain(table, mut row, "RangeIndex", "$n"), .Err(why) => a.no(f.line, f.name, why)? }
+            "cooldown" => { t.plain(table, mut row, "RecoveryTime", figures(std.f64.floor(amount(a, f.name, f.note, 0.0, 1_000_000.0)? * 1000.0))); t.plain(table, mut row, "CategoryRecoveryTime", "0") }
+            "cost" => { t.plain(table, mut row, "ManaCost", "${count_of(a, f.name, f.note, 100000.0)?}"); for c in ["ManaCostPct", "ManaCostPerLevel", "ManaPerSecond"] { t.plain(table, mut row, c, "0") } }
+            _ => if !t.set(a, table, mut row, f.name, f.note)? { t.unknown(a, [table.clone()], SPELL_WORDS, f)? }
+        }
+    }
+    t.put_spell(from, id, move row)
+}
+
+// ---- Quests
+
+priv const QUEST_WORDS: [str; 15] = ["like", "title", "text", "goal", "progress", "reward_text", "done", "level", "kill", "bring", "rewards", "choices", "money", "after", "min_level"]
+/// Things with how many of each: `{ "item": 2589, "count": 5 }`, or one alone by its number or name.
+priv fn Tables.counted(mut t: Tables, a: MadeAt, sort: u32, f: NoteField, most: u64) -> Vec<(u32, u32)> needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let out: Vec<(u32, u32)> = []
+    let all = several(f.note)
+    if all.len() > most { a.no(f.line, f.name, "at most $most")? }
+    for n in all {
+        if n.kind is .Table(v) {
+            let many = 1u32
+            let what: Option<Note> = .None
+            for x in v { if x.name == word_for(sort) { what = .Some(x.note.clone()) } else if x.name == "count" { many = std.num.max(count_of(a, "count", x.note, 200.0)?, 1) } else { a.no(x.line, x.name, "here go \"${word_for(sort)}\" and \"count\"")? } }
+            let .Some(w) = what else { a.no(n.line, f.name, "it doesn't say which ${word_for(sort)}")?; return out }
+            out.push((t.refer(a, sort, f.name, w)?, many))
+        } else { out.push((t.refer(a, sort, f.name, n)?, 1)) }
+    }
+    out
+}
+priv fn Tables.take_quest(mut t: Tables, a: MadeAt, e: NoteField) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let v = table_of(a, e)?
+    let id = t.number(a, OWN_QUEST, e)?
+    let key = id.to_i64()
+    let (from, row) = t.begin(a, OWN_QUEST, e, v, id)?
+    let table = "quest_template"
+    for n in QUEST_KIN { t.open(n)? }
+    if from == 0 {
+        // One of its own begins as an ordinary quest that pays what is usual.
+        row[0] = "$id"
+        for x in [("QuestType", "2"), ("QuestLevel", "1"), ("MinLevel", "1"), ("RewardXPDifficulty", "5"), ("QuestSortID", "0"), ("Flags", "8")] { t.plain(table, mut row, x.0, x.1) }
+    } else if from != id { for n in QUEST_KIN { t.carry(n, from.to_i64(), key)? } }
+    // Rows beside its own are only made when something goes into them.
+    let side: Vec<Vec<str>> = []
+    let used = [false, false, false, false]
+    for n in QUEST_KIN { let r = t.rows(n, key); if r.is_empty() { let blank: Vec<str> = Vec.filled(t.width(n), ""); blank[0] = "$id"; side.push(blank) } else { side.push(r[0].clone()) } }
+    for f in v {
+        let word = match f.name { "title" => "LogTitle", "text" => "QuestDescription", "goal" => "LogDescription", "done" => "QuestCompletionLog", "level" => "QuestLevel", "min_level" => "MinLevel", _ => f.name }
+        match f.name {
+            "like" => ()
+            "progress" => { let _ = t.set(a, QUEST_KIN[2], mut side[2], "CompletionText", f.note)?; used[2] = true }
+            "reward_text" => { let _ = t.set(a, QUEST_KIN[1], mut side[1], "RewardText", f.note)?; used[1] = true }
+            "after" => { let k = t.refer(a, OWN_QUEST, "after", f.note)?; t.plain(QUEST_KIN[0], mut side[0], "PrevQuestID", "$k"); used[0] = true }
+            // Sets the experience too, by which the client says what it pays.
+            "money" => t.plain(table, mut row, "RewardMoney", "${count_of(a, f.name, f.note, 100_000_000.0)?}")
+            "kill" | "bring" | "rewards" | "choices" => {
+                let (sort, most, what, many) = match f.name { "kill" => (OWN_CREATURE, 4u64, "RequiredNpcOrGo", "RequiredNpcOrGoCount"), "bring" => (OWN_ITEM, 6u64, "RequiredItemId", "RequiredItemCount"), "rewards" => (OWN_ITEM, 4u64, "RewardItem", "RewardAmount"), _ => (OWN_ITEM, 6u64, "RewardChoiceItemID", "RewardChoiceItemQuantity") }
+                let list = t.counted(a, sort, f, most)?
+                for n in 0..most { let x = if n < list.len() { list[n] } else { (0u32, 0u32) }; t.plain(table, mut row, "$what${n + 1}", "${x.0}"); t.plain(table, mut row, "$many${n + 1}", "${x.1}") }
+            }
+            _ => if !t.set(a, table, mut row, word, f.note)? {
+                let put = false
+                for n in 0..QUEST_KIN.len() { if !put && t.set(a, QUEST_KIN[n], mut side[n], word, f.note)? { put = true; used[n] = true } }
+                if !put { t.unknown(a, [table.clone(), "quest_template_addon"], QUEST_WORDS, f)? }
+            }
+        }
+    }
+    t.put(table, key, [row])
+    for n in 0..QUEST_KIN.len() { if used[n] { t.put(QUEST_KIN[n], key, [side[n].clone()]) } }
+}
+
+// ---- Creatures
+
+priv const CREATURE_WORDS: [str; 16] = ["like", "title", "level", "look", "display", "size", "gold", "holds", "loot", "also_drops", "sells", "also_sells", "gives", "takes", "spawns", "name"]
+priv const VENDOR: i64 = 0x80
+priv const GIVER: i64 = 2
+
+priv fn Tables.take_creature(mut t: Tables, a: MadeAt, e: NoteField) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let v = table_of(a, e)?
+    let id = t.number(a, OWN_CREATURE, e)?
+    let key = id.to_i64()
+    let (from, row) = t.begin(a, OWN_CREATURE, e, v, id)?
+    let table = "creature_template"
+    if from != id {
+        for n in CREATURE_KIN { t.carry(n, from.to_i64(), key)? }
+        // It is itself in heroic dungeons too.
+        for n in 1..4u32 { t.plain(table, mut row, "difficulty_entry_$n", "0") }
+    }
+    let models = "creature_template_model"
+    t.open(models)?
+    for f in v {
+        match f.name {
+            "like" => ()
+            "title" => { let _ = t.set(a, table, mut row, "subname", f.note)? }
+            "level" => { let r = from_to_of(a, f.name, f.note, 1.0, 83.0)?; t.plain(table, mut row, "minlevel", figures(std.f64.floor(r.0))); t.plain(table, mut row, "maxlevel", figures(std.f64.floor(r.1))) }
+            "gold" => { let r = from_to_of(a, f.name, f.note, 0.0, 100_000_000.0)?; t.plain(table, mut row, "mingold", figures(std.f64.floor(r.0))); t.plain(table, mut row, "maxgold", figures(std.f64.floor(r.1))) }
+            // The creature whose look it has, or pictures by their number.
+            "look" => { let k = t.refer(a, OWN_CREATURE, "look", f.note)?; let r = t.rows(models, k.to_i64()); if r.is_empty() { a.no(f.line, "look", "that one has none to give")? }; for x in mut r { x[0] = "$id" }; t.put(models, key, r) }
+            "display" => {
+                let rows: Vec<Vec<str>> = []
+                t.open("creature_model_info")?
+                for n in several(f.note) {
+                    let k = count_of(a, f.name, n, 1_000_000.0)?
+                    if !t.has("creature_model_info", k.to_i64()) { a.no(n.line, f.name, "there is no display $k")? }
+                    let r: Vec<str> = Vec.filled(t.width(models), "0")
+                    r[0] = "$id"
+                    t.plain(models, mut r, "Idx", "${rows.len()}"); t.plain(models, mut r, "CreatureDisplayID", "$k"); t.plain(models, mut r, "DisplayScale", "1"); t.plain(models, mut r, "Probability", "1")
+                    rows.push(r)
+                }
+                if rows.is_empty() || rows.len() > 4 { a.no(f.line, f.name, "one to four")? }
+                t.put(models, key, rows)
+            }
+            "holds" => {
+                let list = several(f.note)
+                if list.len() > 3 { a.no(f.line, f.name, "a weapon, what is in the other hand, and what it shoots with")? }
+                let r: Vec<str> = Vec.filled(t.width("creature_equip_template"), "0")
+                r[0] = "$id"
+                r[1] = "1"
+                for n in 0..list.len() { let none = if list[n].kind is .Number(x) { x == 0.0 } else { false }; if !none { let k = t.refer(a, OWN_ITEM, f.name, list[n])?; t.plain("creature_equip_template", mut r, "ItemID${n + 1}", "$k") } }
+                t.put("creature_equip_template", key, [r])
+            }
+            // These come once the rest is known.
+            "size" | "loot" | "also_drops" | "sells" | "also_sells" | "gives" | "takes" | "spawns" => ()
+            _ => if !t.set(a, table, mut row, f.name, f.note)? { t.unknown(a, [table.clone()], CREATURE_WORDS, f)? }
+        }
+    }
+    let roles = t.seen(table, row, "npcflag")
+    for f in v {
+        match f.name {
+            "size" => { let x = amount(a, f.name, f.note, 0.05, 20.0)?; let r = t.rows(models, key); for m in mut r { t.plain(models, mut m, "DisplayScale", figures(x)) }; t.put(models, key, r) }
+            "loot" | "also_drops" => { let old = t.seen(table, row, "lootid"); let k = t.loot(a, f, old, key)?; t.plain(table, mut row, "lootid", "$k") }
+            "sells" | "also_sells" => { t.sells(a, f, key)?; roles |= VENDOR }
+            "gives" | "takes" => {
+                let side = if f.name == "gives" { "creature_queststarter" } else { "creature_questender" }
+                t.open(side)?
+                let r = t.rows(side, key)
+                for n in several(f.note) { let q = t.refer(a, OWN_QUEST, f.name, n)?; if !r.any({ x => x[1] == "$q" }) { r.push(["$id", "$q"]) } }
+                t.put(side, key, r)
+                roles |= GIVER
+            }
+            "spawns" => { let list = several(f.note); for n in 0..list.len() { t.new_spawn(a, e, list[n], id, n)? } }
+            _ => ()
+        }
+    }
+    t.plain(table, mut row, "npcflag", "$roles")
+    for p in [("minlevel", "maxlevel"), ("mingold", "maxgold")] { t.in_order(a, table, row, e.line, p.0, p.1)? }
+    t.put(table, key, [row])
+}
+
+/// What it leaves: a list of its own, which others that share its old one don't have.
+priv fn Tables.loot(mut t: Tables, a: MadeAt, f: NoteField, old: i64, entry: i64) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let table = "creature_loot_template"
+    t.open(table)?
+    let key = FIRST_OWN.to_i64() + (keep.key("loot/$entry") % FIRST_OWN).to_i64()
+    let rows: Vec<Vec<str>> = if f.name == "also_drops" { t.rows(table, old) } else { [] }
+    for r in mut rows { r[0] = "$key" }
+    for n in several(f.note) {
+        let r: Vec<str> = Vec.filled(t.width(table), "")
+        r[0] = "$key"
+        for x in [("Chance", "100"), ("LootMode", "1"), ("MinCount", "1"), ("MaxCount", "1")] { t.plain(table, mut r, x.0, x.1) }
+        if n.kind is .Table(v) {
+            for x in v {
+                match x.name {
+                    "item" => { let k = t.refer(a, OWN_ITEM, x.name, x.note)?; t.plain(table, mut r, "Item", "$k") }
+                    "chance" => t.plain(table, mut r, "Chance", figures(amount(a, x.name, x.note, 0.0, 100.0)?))
+                    "count" => { let c = from_to_of(a, x.name, x.note, 1.0, 200.0)?; t.plain(table, mut r, "MinCount", figures(std.f64.floor(c.0))); t.plain(table, mut r, "MaxCount", figures(std.f64.floor(c.1))) }
+                    // Only for those whose quest asks for it.
+                    "quest" => t.plain(table, mut r, "QuestRequired", if x.note.kind is .Yes(true) { "1" } else { "0" })
+                    // One of those in a group drops, by their chances.
+                    "group" => t.plain(table, mut r, "GroupId", "${count_of(a, x.name, x.note, 20.0)?}")
+                    _ => a.no(x.line, x.name, "here go item, chance, count, quest and group")?
+                }
+            }
+            if t.seen(table, r, "Item") == 0 { a.no(n.line, f.name, "it doesn't say which item")? }
+        } else { let k = t.refer(a, OWN_ITEM, f.name, n)?; t.plain(table, mut r, "Item", "$k") }
+        rows.push(r)
+    }
+    t.put(table, key, rows)
+    key
+}
+
+priv fn Tables.sells(mut t: Tables, a: MadeAt, f: NoteField, key: i64) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let table = "npc_vendor"
+    t.open(table)?
+    let rows: Vec<Vec<str>> = if f.name == "also_sells" { t.rows(table, key) } else { [] }
+    for n in several(f.note) {
+        let r: Vec<str> = Vec.filled(t.width(table), "0")
+        r[0] = "$key"
+        t.plain(table, mut r, "slot", "${rows.len()}")
+        if n.kind is .Table(v) {
+            for x in v {
+                match x.name {
+                    "item" => { let k = t.refer(a, OWN_ITEM, x.name, x.note)?; t.plain(table, mut r, "item", "$k") }
+                    // So many at most, and after how many seconds there are more.
+                    "most" => { t.plain(table, mut r, "maxcount", "${count_of(a, x.name, x.note, 200.0)?}"); if t.seen(table, r, "incrtime") == 0 { t.plain(table, mut r, "incrtime", "3600") } }
+                    "every" => t.plain(table, mut r, "incrtime", "${std.num.max(count_of(a, x.name, x.note, 604800.0)?, 1)}")
+                    _ => if !t.set(a, table, mut r, x.name, x.note)? { a.no(x.line, x.name, "here go item, most, every and ExtendedCost")? }
+                }
+            }
+            if t.seen(table, r, "item") == 0 { a.no(n.line, f.name, "it doesn't say which item")? }
+        } else { let k = t.refer(a, OWN_ITEM, f.name, n)?; t.plain(table, mut r, "item", "$k") }
+        rows.push(r)
+    }
+    if rows.len() > 150 { a.no(f.line, f.name, "a window shows 150 at most")? }
+    t.put(table, key, rows)
+}
+
+// ---- Spawns
+
+/// Fields of a spawn that say who it is, or whether it is there at all: the world counts on these.
+priv const FIXED: [str; 4] = ["guid", "id", "spawnmask", "phasemask"]
+priv const SPAWN_WORDS: [str; 7] = ["map", "x", "y", "z", "o", "respawn", "wander"]
+priv fn Tables.place_spawn(mut t: Tables, a: MadeAt, mut row: Vec<str>, v: Vec<NoteField>) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let table = "creature"
+    for f in v {
+        if FIXED.any({ x => x == std.text.ascii_lower_str(f.name) }) { a.no(f.line, f.name, "this can't be changed")? }
+        match f.name {
+            "x" | "y" => t.plain(table, mut row, "position_${f.name}", figures(amount(a, f.name, f.note, -17000.0, 17000.0)?))
+            "z" => t.plain(table, mut row, "position_z", figures(amount(a, f.name, f.note, -5000.0, 10000.0)?))
+            "o" => t.plain(table, mut row, "orientation", figures(amount(a, f.name, f.note, -7.0, 7.0)?))
+            "map" => t.plain(table, mut row, "map", "${count_of(a, f.name, f.note, 1000.0)?}")
+            "respawn" => t.plain(table, mut row, "spawntimesecs", "${std.num.max(count_of(a, f.name, f.note, 10_000_000.0)?, 1)}")
+            "wander" => { let y = amount(a, f.name, f.note, 0.0, 100.0)?; t.plain(table, mut row, "wander_distance", figures(y)); t.plain(table, mut row, "MovementType", if y > 0.0 { "1" } else { "0" }) }
+            _ => if !t.set(a, table, mut row, f.name, f.note)? { t.unknown(a, [table.clone()], SPAWN_WORDS, f)? }
+        }
+    }
+}
+/// The `nth` spawn that a creature's own entry lists.
+priv fn Tables.new_spawn(mut t: Tables, a: MadeAt, e: NoteField, n: Note, kind: u32, nth: u64) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let table = "creature"
+    t.open(table)?
+    let .Table(v) = n.kind else { a.no(n.line, "spawns", "each is a table: { \"map\": 0, \"x\": 1, \"y\": 2, \"z\": 3 }")?; return }
+    for w in ["map", "x", "y", "z"] { if field_of(v, w).is_none() { a.no(n.line, "spawns", "it doesn't say \"$w\"")? } }
+    let row: Vec<str> = Vec.filled(t.width(table), "0")
+    let .Some(id) = t.name_it(OWN_SPAWN, a.owner, "${e.name}/$nth") else { a.no(n.line, "spawns", "this place happens to give the same number as another; put it elsewhere in the list")?; return }
+    row[0] = "$id"
+    for x in [("id", "$kind"), ("spawnMask", "15"), ("phaseMask", "1"), ("equipment_id", "1"), ("spawntimesecs", "120"), ("curhealth", "1")] { t.plain(table, mut row, x.0, x.1) }
+    t.place_spawn(a, mut row, v)?
+    t.put(table, id.to_i64(), [row])
+}
+/// Changes one of the game's own.
+priv fn Tables.take_spawn(mut t: Tables, a: MadeAt, e: NoteField) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    let v = table_of(a, e)?
+    t.open("creature")?
+    let id = (number_of(e.name) ?? 0).to_i64()
+    if id == 0 || id >= FIRST_OWN_SPAWN.to_i64() || !t.has("creature", id) { a.no(e.line, e.name, "the game has no spawn of this number; new ones go in a creature's \"spawns\"")? }
+    let row = t.rows("creature", id)[0].clone()
+    t.place_spawn(a, mut row, v)?
+    t.put("creature", id, [row])
+}
+
+// ---- Other rows
+
+priv fn Tables.take_rows(mut t: Tables, a: MadeAt, e: NoteField) needs { std.sys.Fs } fails { std.sys.IoError, BadContent, BadNote } {
+    if !OPEN_TABLES.any({ x => x == e.name }) { a.no(e.line, e.name, "rows go into ${std.text.join(OPEN_TABLES.to_vec(), ", ")}")? }
+    t.open(e.name)?
+    let first = if t.sheets.get_view_str(e.name) is .Some(s) { s.names[0].clone() } else { "" }
+    for n in several(e.note) {
+        let .Table(v) = n.kind else { a.no(n.line, e.name, "each row is a table: { \"$first\": 1 }")?; return }
+        let row: Vec<str> = Vec.filled(t.width(e.name), "")
+        let .Some(k) = field_of(v, first) else { a.no(n.line, e.name, "a row needs \"$first\"")?; return }
+        // The first column of these says whose row it is.
+        let sort = match std.text.ascii_lower_str(first) { "entryorguid" | "creatureid" | "creature_id" => OWN_CREATURE, "entry" => if e.name.starts_with("creature_") { OWN_CREATURE } else if e.name == "item_loot_template" { OWN_ITEM } else { 0u32 }, _ => 0u32 }
+        let key = if sort != 0 && k.note.kind is .Text(_) { t.refer(a, sort, first, k.note)?.to_i64() } else { amount(a, first, k.note, -100_000_000.0, 100_000_000.0)?.to_i64() }
+        row[0] = "$key"
+        for f in v { if f.name != first && !t.set(a, e.name, mut row, f.name, f.note)? { t.unknown(a, [e.name.clone()], [], f)? } }
+        let all = t.rows(e.name, key)
+        all.push(row)
+        t.put(e.name, key, all)
+    }
+}
