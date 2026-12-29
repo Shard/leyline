@@ -181,7 +181,7 @@ pub fn Play.enter(mut p: Play, c: content.Content, q: content.Quest, race: u32, 
     if q.money < 0 { p.say(c, ".money ${0 - q.money.to_i64()}") }
 }
 /// Standing with a faction as a quest wants it.
-priv fn Play.stand(mut p: Play, c: content.Content, faction: u32, to: i32) {
+pub fn Play.stand(mut p: Play, c: content.Content, faction: u32, to: i32) {
     let has = p.w.seeker(p.me(), c).stands(faction)
     if has != to && (has < to || to < 0 || has > to) { p.say(c, ".standing $faction ${to - has}") }
 }
@@ -204,6 +204,69 @@ pub fn Play.befriend(mut p: Play, c: content.Content, guid: u64) {
     let has = p.w.seeker(p.me(), c).stands(f.faction)
     if c.reputations.any({ r => r.faction == f.faction }) && has < 0 && has > -6000 { p.stand(c, f.faction, 0); p.mark("standing") }
 }
+
+/// Some deal only with one of their own, or who looks the part: gets what makes one look it, and puts that
+/// on. Where nothing in the tables does, nothing happens.
+priv fn Play.disguise(mut p: Play, c: content.Content, a: Atlas, guid: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(k) = p.w.by_guid.lookup(guid) else { return }
+    if p.w.regard(p.me(), p.w.creatures[k].faction, c) > game.UNFRIENDLY {
+        // In disguise one may still have been seen at something else.
+        if p.marks.any({ m => m.starts_with("disguise") }) { let kind = p.w.creatures[k].kind; p.aside(c, kind); let _ = p.find(c, a, kind) }
+        return
+    }
+    let .Some(f) = c.factions.lookup(p.w.creatures[k].faction) else { return }
+    let theirs = f.faction
+    let kind = p.w.creatures[k].kind
+    // What an earlier quest leaves on one in these places.
+    let s = p.w.whereabouts(.Beast(k), c)
+    for t in c.lands.ties {
+        if !t.comes || t.quest == 0 || t.quest == p.q || t.area != s.area && t.area != s.zone { continue }
+        // It may bring another that does.
+        if !swings(c, t.spell, theirs) && !(c.spells.linked.get_view(t.spell.to_i32()) is .Some(l) && l.any({ x => x.0 > 0 && swings(c, x.0.to_u32(), theirs) })) { continue }
+        let me = p.me()
+        // It comes by itself, a moment after one does.
+        let quest = t.quest
+        if p.w.players[me].c.quests.done.contains(quest) || p.w.players[me].c.quests.taken.any({ x => x.id == quest }) { p.run(c, 1000); if p.w.regard(me, p.w.creatures[k].faction, c) > game.UNFRIENDLY { p.aside(c, kind); let _ = p.find(c, a, kind); return }; continue }
+        if t.quest_in & REWARDED != 0 { if !p.w.players[me].c.quests.done.contains(t.quest) { p.w.players[me].c.quests.done.push(t.quest); p.w.players[me].c.quests.done.sort() }; p.w.quest_turned(me, t.quest, c) } else { p.say(c, ".quest ${t.quest}") }
+        p.run(c, 1000)
+        if p.w.regard(me, p.w.creatures[k].faction, c) > game.UNFRIENDLY { p.mark("disguise:quest ${t.quest}"); p.aside(c, kind); let _ = p.find(c, a, kind); return }
+    }
+    let ways: Vec<(u32, Plan)> = told_looks(p.q)
+    for x in a.guises { if swings(c, x.1, theirs) { for y in wearing(x.0, kind, c) { ways.push((x.0, y.clone())) } } }
+    ways.sort_by_key { x => x.0 }
+    let m = p.save()
+    for x in ways {
+        if p.follow(c, a, x.1) && p.find(c, a, kind) is .Some(n) && p.w.regard(p.me(), p.w.creatures[n].faction, c) > game.UNFRIENDLY {
+            p.mark("disguise:${x.0}")
+            return
+        }
+        p.tell("no good:${said(x.1.acts)}")
+        p.back(m)
+    }
+}
+/// Whoever saw one without it goes on fighting: leaves them until they forget, and stays near by.
+priv fn Play.aside(mut p: Play, c: content.Content, kind: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(k) = p.near_one(kind, 90.0) else { return }
+    if p.w.creatures[k].mode == .Rest { return }
+    let guid = p.w.creatures[k].guid
+    let from = p.w.creatures[k].home
+    for n in 0..8 {
+        let turn = n.to_f32() * 0.785398
+        let at = engine.Vec3 { x: from.x + 110.0 * std.f32.cos(turn), y: from.y + 110.0 * std.f32.sin(turn), z: from.z }
+        p.w.ground.ask(p.map(), at.x, at.y, 100.0)
+        p.load()
+        let .Some(h) = p.w.ground.height(p.map(), at.x, at.y) else { continue }
+        if h - from.z > 60.0 || from.z - h > 60.0 { continue }
+        at.z = h
+        p.go(c, spot(p.map(), at))
+        for _t in 0..60 { p.run(c, 1000); if p.w.by_guid.lookup(guid) is .Some(m) && p.w.creatures[m].mode == .Rest { return } }
+    }
+}
+/// AzerothCore's bit for a quest that is done and paid.
+priv const REWARDED: u32 = 64
+/// Whether a spell has a faction take one for a friend.
+priv fn swings(c: content.Content, spell: u32, faction: u32) -> bool { c.spells.get(spell) is .Some(sp) && sp.effects.any({ e => e.aura == FORCED_REGARD && e.misc.to_u32() == faction && e.base >= 2 }) }
+pub const FORCED_REGARD: u32 = 139
 
 /// Someone who doesn't deal with the quest yet: they may be busy or under way, or not until something is done for them. Their id, once they do.
 priv fn Play.woken(mut p: Play, c: content.Content, a: Atlas, who: u64, folk: Vec<u32>, quest: u32, mut plans: Planner) -> Option<u64> needs { nav.Ways, nav.Detour, std.sys.Fs } {
@@ -304,7 +367,7 @@ priv fn attempt(mut p: Play, c: content.Content, a: Atlas, q: content.Quest, rac
     // 1. Somebody offers it.
     let giver = 0u64
     let met: Result<u64, str> = p.meet(c, a, folk, things, mut plans)
-    if met is .Ok(g) { p.befriend(c, g) }
+    if met is .Ok(g) { p.befriend(c, g); p.disguise(c, a, g) }
     let shown = false
     if met is .Ok(g) {
         giver = g
@@ -382,6 +445,7 @@ priv fn attempt(mut p: Play, c: content.Content, a: Atlas, q: content.Quest, rac
     let to = 0u64
     match p.meet(c, a, list_of(a.takers, q.id), list_of(a.thing_takers, q.id), mut last) { .Ok(g) => to = g, .Err(s) => return fell(4, blame(last, "ender: $s", p), p) }
     p.befriend(c, to)
+    p.disguise(c, a, to)
     p.subdue(c, to)
     p.fend(c)
     let had: Vec<(u32, u32)> = []

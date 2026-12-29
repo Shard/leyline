@@ -12,6 +12,18 @@ clang++ -std=c++20 -O2 -march=x86-64-v3 -ffp-contract=off -Ioracle/stubs -Iout/o
 # The reward formulas alone, cut out of their file, so that the rest of the server isn't needed.
 awk '/^uint32 Quest::(XPValue|GetRewMoneyMaxLevel|CalculateHonorGain)\(/,/^}/' $game/Quests/QuestDef.cpp > out/oracle-src/quest_xp.inc
 clang++ -std=c++20 -O2 -march=x86-64-v3 -ffp-contract=off -Iout/oracle-src oracle/quest_xp.cpp -o out/oracle-quest & quest=$!
+# What loot asks of who takes it: how lines and conditions come together, and how those are judged, with the kinds that loot has.
+{
+  awk '/^enum (ConditionTypes|InstanceInfo)$/, /^};/; /^    MAX_CONDITION_TARGETS/ { print "enum {" $0 "};" }' $game/Conditions/ConditionMgr.h; awk '/^enum QuestStatus /, /^};/' $game/Quests/QuestDef.h
+  awk '/^enum GOState/, /^};/' $game/Entities/GameObject/GameObjectData.h; awk '/^enum EncounterState : uint8$/, /^};/' $game/Instances/InstanceScript.h
+} > out/oracle-src/claims_types.inc
+{
+  awk '/^bool ConditionMgr::IsObjectMeetToCondition(List|s)\(ConditionSourceInfo&/, /^}/' $game/Conditions/ConditionMgr.cpp
+  awk -v kinds=' NONE AURA ITEM ITEM_EQUIPPED REPUTATION_RANK TEAM SKILL QUESTREWARDED QUESTTAKEN ACTIVE_EVENT INSTANCE_INFO QUEST_NONE CLASS SPAWNMASK MAPID SPELL QUEST_COMPLETE NEAR_GAMEOBJECT QUESTSTATE PLAYER_QUEUED_RANDOM_DUNGEON ' '
+    /^bool Condition::Meets/ { p = 1; keep = 1 } p && /^    case CONDITION_/ { n = $2; sub(/^CONDITION_/, "", n); sub(/:.*/, "", n); keep = index(kinds, " " n " ") } p && /^    default:/ { keep = 1 } p && keep { print } p && /^}/ { p = 0 }' $game/Conditions/ConditionMgr.cpp
+  awk '/^void LootTemplate::(LootGroup::)?AddEntry\(|^bool LootTemplate::addConditionItem\(/, /^}/' $game/Loot/LootMgr.cpp
+} > out/oracle-src/claims.inc
+clang++ -std=c++20 -O2 -march=x86-64-v3 -w -Iout/oracle-src oracle/claims.cpp -o out/oracle-claims & claims=$!
 # The days holidays begin on; of the header it wants, the numbers of the holidays are enough.
 h=out/oracle-holidays-src; mkdir -p $h
 { printf '#pragma once\n#include <cstdint>\n'; sed -n '/^enum HolidayIds/,/^};/p' /ac/src/server/shared/SharedDefines.h; } > $h/SharedDefines.h
@@ -139,6 +151,28 @@ for h in "${handlers[@]}"; do echo "    void $h(AuraApplication const*, uint8, b
   pick $e/Unit/StatSystem.cpp Creature:: "${virtual[@]}"; pick $game/Spells/Auras/SpellAuraEffects.cpp AuraEffect:: IsAffectedOnSpell
   pick $game/Spells/Auras/SpellAuraEffects.cpp AuraEffect:: "${handlers[@]}"
 } > $s/sheet_picked.inc
+# What companions take from whoever they serve: which auras each kind gets, and what their scripts make of
+# hitting, expertise, resistances and penetration.
+{
+  grep '^constexpr auto MAX_PET_STABLES' $e/Pet/PetDefines.h; awk '/^enum /, /^};/' $e/Pet/PetDefines.h
+  scripts=/ac/src/server/scripts/Spells
+  sed -nE 's/^ *(SPELL_HUNTER_PET_LEGGINGS_OF_BEAST_MASTERY|SPELL_WARLOCK_PET_VOID_STAR_TALISMAN) *= *([0-9]+),.*/static uint32 const \1 = \2;/p' $scripts/spell_{hunter,warlock}.cpp
+  makers=
+  for one in generic:spell_pet_hit_expertise_scalling generic:spell_pet_spellhit_expertise_spellpen_scaling hunter:spell_hun_generic_scaling warlock:spell_warl_generic_scaling warlock:spell_warl_infernal_scaling mage:spell_mage_pet_scaling \
+    priest:spell_pri_shadowfiend_scaling shaman:spell_sha_feral_spirit_scaling shaman:spell_sha_fire_elemental_scaling druid:spell_dru_treant_scaling; do
+    c=${one#*:}
+    awk -v c="$c" '
+      index($0, "class " c " ") == 1 { p = 1; print "struct " c " : AuraScript {" } !p { next }
+      /^    [a-z0-9]+ Calculate(Percent|ResistanceAmount|HitAmount|SpellHitAmount|ExpertiseAmount|SpellPenAmount)\(/ { f = 1 } f { print; n++ } /^    }/ { f = 0 }
+      /DoEffectCalcAmount.*::Calculate(Resistance|Hit|SpellHit|Expertise|SpellPen)Amount/ { r = r $0 "\n" }
+      /^};/ { print "    void Register() override {\n" r "    }\n};"; exit } END { exit !(n && r) }' $scripts/spell_${one%:*}.cpp || { echo "no $c" >&2; exit 1; }
+    makers+=$(sed -nE "s/^\(-?([0-9]+),'$c'\).*/if (id == \1) return std::make_unique<$c>();/p" /ac/data/sql/base/db_world/spell_script_names.sql)$'\n'
+  done
+  echo 'static std::unique_ptr<AuraScript> scriptOf(uint32 id) {'; echo "$makers"; echo 'return nullptr; }'
+} > $s/sheet_scaling.inc
+sed -n '/^bool Guardian::InitStatsForLevel/,/^}/p' $e/Pet/Pet.cpp | sed -n '/^    switch (petType)$/,/OnInitStatsForLevel/p' | sed '$d' > $s/sheet_pets.inc
+awk '/^    for \(SkillLineAbilityEntry const\* skillLine : sSkillLineAbilityStore\)$/ { p = 1 } p { print } p && /^    }$/ { exit }' $game/DataStores/DBCStores.cpp > $s/sheet_passives.inc
+[[ -s $s/sheet_pets.inc && -s $s/sheet_passives.inc ]]
 clang++ -std=c++20 -O1 -march=x86-64-v3 -ffp-contract=off -w -ferror-limit=0 -I$s -Ioracle oracle/sheet.cpp -o out/oracle-sheet
 # What sets auras off.
 awk '/^enum (ProcFlagsSpellType|ProcFlagsSpellPhase|ProcAttributes)$/, /^};/; /^struct SpellProcEntry$/, /^};/; /^typedef .*SpellProcMap;/' $game/Spells/SpellMgr.h > $s/procs_types.inc
@@ -211,6 +245,6 @@ cp $game/Guilds/Guild.h $v/
     _LogBankEvent _GetItem _RemoveItem _MoveItems _DoItemsMove _ModifyBankMoney SwapItems SwapItemsWithInventory HandleMemberDepositMoney HandleMemberWithdrawMoney
 } > $v/vault_picked.inc
 clang++ -std=c++20 -O1 -w -I$v oracle/vault.cpp -o out/oracle-vault
-for p in $terrain $quest $sight $holidays; do wait "$p"; done
+for p in $terrain $quest $sight $holidays $claims; do wait "$p"; done
 # For content/spells.blood.
 fixes

@@ -74,7 +74,7 @@ public:
 };
 struct CalcDamageInfo; struct SpellNonMeleeDamage;
 #include "sheet_blow.inc"
-struct Kind { uint32 type = 7, type_flags = 0, flags_extra = 0, school = 0; float BaseVariance = 1, RangeVariance = 1, DamageModifier = 1; std::array<int32, 7> resistance = {}; uint32 immuneSchools = 0, rank = 0, type_ = 0; };
+struct Kind { uint32 family = 0, type = 7, type_flags = 0, flags_extra = 0, school = 0; float BaseVariance = 1, RangeVariance = 1, DamageModifier = 1; std::array<int32, 7> resistance = {}; uint32 immuneSchools = 0, rank = 0, type_ = 0; };
 struct Mind { void OnCalculateMeleeDamageReceived(uint32&, Unit*) {} void OnCalculateSpellDamageReceived(int32&, Unit*) {} };
 class Unit {
 public:
@@ -296,8 +296,57 @@ struct Beast { uint32 entry, level, least, most, power, armor, ms, pet; std::vec
 static std::map<uint32, Kind> kinds;
 static void loadKinds() {
     std::map<uint32, uint32> wards; auto q = WorldDatabase.Query("SELECT ID, SchoolMask FROM creature_immunities"); do { auto f = q->Fetch(); wards[f[0].Get<uint32>()] = f[1].Get<uint32>() & 127; } while (q->NextRow());
-    q = WorldDatabase.Query("SELECT entry, type, type_flags, flags_extra, dmgschool, BaseVariance, DamageModifier, CreatureImmunitiesId FROM creature_template"); do { auto f = q->Fetch(); Kind k; k.type = f[1].Get<uint32>(); k.type_flags = f[2].Get<uint32>(); k.flags_extra = f[3].Get<uint32>(); k.school = f[4].Get<uint32>(); k.BaseVariance = f[5].Get<float>(); k.DamageModifier = f[6].Get<float>(); k.immuneSchools = wards[f[7].Get<uint32>()]; kinds[f[0].Get<uint32>()] = k; } while (q->NextRow());
+    q = WorldDatabase.Query("SELECT entry, type, type_flags, flags_extra, dmgschool, BaseVariance, DamageModifier, CreatureImmunitiesId, family FROM creature_template"); do { auto f = q->Fetch(); Kind k; k.type = f[1].Get<uint32>(); k.type_flags = f[2].Get<uint32>(); k.flags_extra = f[3].Get<uint32>(); k.school = f[4].Get<uint32>(); k.BaseVariance = f[5].Get<float>(); k.DamageModifier = f[6].Get<float>(); k.immuneSchools = wards[f[7].Get<uint32>()]; k.family = f[8].Get<uint32>(); kinds[f[0].Get<uint32>()] = k; } while (q->NextRow());
     q = WorldDatabase.Query("SELECT CreatureID, School, Resistance FROM creature_template_resistance"); do { auto f = q->Fetch(); auto k = kinds.find(f[0].Get<uint32>()); if (k != kinds.end()) k->second.resistance[f[1].Get<uint32>()] = f[2].Get<int32>(); } while (q->NextRow());
+}
+
+// What a player's companions take from them. The auras are those that `Guardian::InitStatsForLevel` puts on
+// their kind and the passive ones of a pet's family; what they are worth is up to their scripts. Only what
+// they do for hitting, expertise, resistances and penetration is looked at: health, armor and power are in
+// the question. Raise Ally's ghoul and the rune weapon, which get theirs elsewhere, are left out.
+struct AuraScript {
+    struct Hook { std::function<void(AuraEffect const*, int32&, bool&)> f; uint32 i, type; }; std::vector<Hook> DoEffectCalcAmountList; struct { std::vector<Hook>* list; void operator+=(Hook h) { list->push_back(h); } } DoEffectCalcAmount{&DoEffectCalcAmountList};
+    Creature* on = nullptr; Creature* GetUnitOwner() const { return on; } virtual void Register() = 0; virtual ~AuraScript() {}
+};
+#define AuraEffectCalcAmountFn(F, I, T) Hook{[this](AuraEffect const* e, int32& n, bool& b) { this->F(e, n, b); }, uint32(I), uint32(T)}
+#include "sheet_scaling.inc"
+#undef AuraEffectCalcAmountFn
+typedef std::map<uint32, std::set<uint32>> PetFamilySpellsStore; static PetFamilySpellsStore sPetFamilySpellsStore; static Store<CreatureFamilyEntry> sCreatureFamilyStore;
+static void loadFamilies() {
+    sCreatureFamilyStore.Load("CreatureFamily.dbc", CreatureFamilyfmt);
+#include "sheet_passives.inc"
+}
+struct PetLevelInfo { uint32 min_dmg, max_dmg; };
+static bool tameable(Kind const& k) { return k.type == CREATURE_TYPE_BEAST && k.family && (k.type_flags & CREATURE_TYPE_FLAG_TAMEABLE); }
+// One that has just come: it only writes down what it is given.
+struct Follower {
+    struct Aura { struct Effect { void SetAmount(int32) {} }; Effect* GetEffect(uint8) { return nullptr; } };
+    uint32 entry; Player* owner; PetType petType; std::vector<uint32> given; uint32 GetEntry() const { return entry; } bool IsPet() const { return petType != MAX_PET_TYPE; } Aura* AddAura(uint32 id, Follower*) { given.push_back(id); return nullptr; }
+    void SetBaseWeaponDamage(...) {} void SetUInt32Value(...) {} void SetCreateHealth(uint32) {} void SetCreateMana(uint32) {} void SetReactState(uint32) {} void SetDisplayId(uint32) {} void SetPower(...) {} uint32 GetMaxPower(Powers) const { return 0; } void CastSpell(...) {}
+    void init(uint8 petlevel) {
+        PetLevelInfo const* pInfo = nullptr; struct { uint32 GetXPForLevel(uint8) { return 0; } } xp, *sObjectMgr = &xp; struct { float getRate(uint32) { return 1; } } world, *sWorld = &world; enum { RATE_XP_PET_NEXT_LEVEL, REACT_DEFENSIVE };
+        struct Master { Player* p; uint32 getRace() const { return p->race; } uint32 GetDisplayId() const { return 0; } uint64 GetGUID() const { return p->guid; } float GetTotalAttackPowerValue(WeaponAttackType t) const { return p->GetTotalAttackPowerValue(t); } AuraEffect* GetAuraEffect(AuraType, SpellFamilyNames, uint32, uint8) const { return nullptr; } } master{this->owner}, *owner = &master;
+#include "sheet_pets.inc"
+    }
+};
+static void lend(Creature& c, uint32 level) {
+    static std::set<uint32> const summoned = {416, 417, 1860, 1863, 17252, NPC_RISEN_GHOUL, NPC_WATER_ELEMENTAL_PERM};
+    Follower f{c.entry, c.owner, c.owner->cls == CLASS_HUNTER && tameable(c.kind) ? HUNTER_PET : summoned.count(c.entry) ? SUMMON_PET : MAX_PET_TYPE, {}}; f.init(uint8(level));
+    if (f.IsPet()) for (uint32 id : sPetFamilySpellsStore[c.kind.family]) f.given.push_back(id);
+    for (uint32 id : f.given) {
+        SpellInfo const* s = manager.GetSpellInfo(id); if (!s) continue; auto script = scriptOf(id); if (script) { script->on = &c; script->Register(); }
+        c.held.push_back(Aura{s, c.guid, {}}); Aura* h = &c.held.back(); h->on = &c;
+        for (uint8 i = 0; i < 3; ++i) {
+            uint32 t = s->Effects[i].ApplyAuraName; if (!s->Effects[i].IsAura() || !(t == SPELL_AURA_MOD_HIT_CHANCE || t == SPELL_AURA_MOD_SPELL_HIT_CHANCE || t == SPELL_AURA_MOD_EXPERTISE || t == SPELL_AURA_MOD_TARGET_RESISTANCE || t == SPELL_AURA_MOD_RESISTANCE && s->Effects[i].MiscValue != SPELL_SCHOOL_MASK_NORMAL)) continue;
+            AuraEffect e{s, i, s->Effects[i].BasePoints + s->Effects[i].DieSides, h}; bool again = true; if (script) for (auto& k : script->DoEffectCalcAmountList) if ((k.i == EFFECT_ALL || k.i == i) && k.type == t) k.f(&e, e.amount, again); c.mine.push_back(e); h->e[i] = &c.mine.back();
+        }
+    }
+}
+// Those whom each class has at its side; a hunter's are tamed.
+static uint32 companion(uint32 cls, uint32 n, uint32 entry) {
+    static std::map<uint32, std::vector<uint32>> const all = {{CLASS_PRIEST, {19668}}, {CLASS_DEATH_KNIGHT, {26125, 27829, 24207, 28017}}, {CLASS_SHAMAN, {29264, 15438, 15352}}, {CLASS_MAGE, {510, 37994, 31216}}, {CLASS_WARLOCK, {416, 1860, 1863, 417, 17252, 89, 11859}}, {CLASS_DRUID, {1964}}};
+    static std::vector<uint32> tame; if (tame.empty()) for (auto& k : kinds) if (tameable(k.second)) tame.push_back(k.first);
+    if (n % 4 == 0) return entry; auto i = all.find(cls); return cls == CLASS_HUNTER ? tame[n % tame.size()] : i == all.end() ? entry : i->second[n / 4 % i->second.size()];
 }
 
 static Creature& hatch(Beast& q, uint64 guid, uint64 other, Player* owner, uint32 healthPct) {
@@ -306,7 +355,7 @@ static Creature& hatch(Beast& q, uint64 guid, uint64 other, Player* owner, uint3
     for (int i = 0; i < UNIT_MOD_END; ++i) { c.m_auraFlatModifiersGroup[i][BASE_VALUE] = 0; c.m_auraFlatModifiersGroup[i][TOTAL_VALUE] = 0; c.m_auraPctModifiersGroup[i][BASE_PCT] = 1; c.m_auraPctModifiersGroup[i][TOTAL_PCT] = 1; }
     for (int i = 0; i < 3; ++i) { c.SetFloatValue(UNIT_FIELD_BASEATTACKTIME + i, float(q.ms)); c.SetBaseWeaponDamage(WeaponAttackType(i), MINDAMAGE, float(q.least)); c.SetBaseWeaponDamage(WeaponAttackType(i), MAXDAMAGE, float(q.most)); } c.SetFloatValue(UNIT_MOD_CAST_SPEED, 1.0f);
     c.m_auraFlatModifiersGroup[UNIT_MOD_ARMOR][BASE_VALUE] = float(q.armor); for (int i = 1; i < 7; ++i) c.m_auraFlatModifiersGroup[UNIT_MOD_RESISTANCE_START + i][BASE_VALUE] = float(c.kind.resistance[i]); c.m_auraFlatModifiersGroup[UNIT_MOD_ATTACK_POWER][BASE_VALUE] = float(q.power); c.m_auraFlatModifiersGroup[UNIT_MOD_ATTACK_POWER_RANGED][BASE_VALUE] = float(q.power); c.kind.RangeVariance = c.kind.BaseVariance; c.m_auraFlatModifiersGroup[UNIT_MOD_HEALTH][BASE_VALUE] = 100;
-    c.m_baseSpellCritChance = 5; c.bear(q.auras, other); for (auto& e : c.mine) c.byType[e.GetAuraType()].push_back(&e);
+    c.m_baseSpellCritChance = 5; c.bear(q.auras, other); if (q.pet) lend(c, q.level); for (auto& e : c.mine) c.byType[e.GetAuraType()].push_back(&e);
     for (int i = 0; i < 7; ++i) if (c.kind.immuneSchools & (1 << i)) c.m_spellImmune[IMMUNITY_SCHOOL].insert({1u << i, 0});
     AuraApplication on{&c}; c.m_canModifyStats = true; for (auto& e : c.mine) { auto t = e.GetAuraType(); if (Handler h = handler(t)) (e.*h)(&on, AURA_EFFECT_HANDLE_REAL | AURA_EFFECT_HANDLE_STAT, true); } c.UpdateAllStats();
     return c;
@@ -386,7 +435,7 @@ static void run(uint32 count, char const* path, std::string what) {
             fprintf(f, "%lu %u %u#", (unsigned long)seed, flags, hits); write(f, q); uint64 on = dice; answerGear(q, seed, flags, hits); dice = on;
         }
     } else {
-        loadKinds(); bool casts = what == "spells"; std::vector<uint32> beasts; for (auto& k : kinds) if (k.second.DamageModifier > 0 && k.first != 27893) beasts.push_back(k.first); std::vector<uint32> bosses; for (auto& k : kinds) if ((k.second.type_flags & 4) && k.second.DamageModifier > 0) bosses.push_back(k.first);
+        loadKinds(); loadFamilies(); bool casts = what == "spells"; std::vector<uint32> beasts; for (auto& k : kinds) if (k.second.DamageModifier > 0 && k.first != 27893) beasts.push_back(k.first); std::vector<uint32> bosses; for (auto& k : kinds) if ((k.second.type_flags & 4) && k.second.DamageModifier > 0) bosses.push_back(k.first);
         // What a sheet doesn't show and a fight does.
         auto all = shows;
         for (uint32 t : {5, 12, 39, 54, 55, 59, 87, 102, 114, 115, 118, 123, 125, 126, 127, 131, 163, 165, 168, 169, 179, 180, 184, 185, 186, 187, 188, 197, 203, 204, 240, 248, 249, 251, 253, 255, 269, 271, 280, 283, 286, 288, 303, 308}) all.insert(t);
@@ -411,7 +460,7 @@ static void run(uint32 count, char const* path, std::string what) {
                     if (bad) continue; Cast c{t, {}, pick(3) == 0}; for (int j = 0; j < 3; ++j) c.amount[j] = t->Effects[j].ApplyAuraName == SPELL_AURA_SCHOOL_HEAL_ABSORB ? 1 + pick(3000) : t->Effects[j].BasePoints + t->Effects[j].DieSides; auras.push_back(c);
                 }
             }
-            if (pet) { x.owned = true; x.owner = make(spells, wear, works, gems, darts, n * 2 + 1); } else for (auto& w : x.side) w.b.pet = 0;
+            if (pet) { x.owned = true; x.owner = make(spells, wear, works, gems, darts, n * 2 + 1); if (x.owner.cls == CLASS_WARLOCK && n % 3 == 0) { auto t = manager.GetSpellInfo(SPELL_WARLOCK_PET_VOID_STAR_TALISMAN); x.owner.auras.push_back(Cast{t, {t->Effects[0].BasePoints + t->Effects[0].DieSides, t->Effects[1].BasePoints + t->Effects[1].DieSides, 0}}); } for (auto& w : x.side) if (w.beast && w.b.pet) w.b.entry = companion(x.owner.cls, n, w.b.entry); } else for (auto& w : x.side) w.b.pet = 0;
             // Only a weapon in the other hand strikes with it.
             if (x.side[0].beast) x.flags &= ~1u; else { bool left = false; for (auto& i : x.side[0].q.items) left |= i.slot == 16 && i.proto->Class == ITEM_CLASS_WEAPON && !i.broken; for (auto& c : x.side[0].q.auras) if (c.s->Effects[0].ApplyAuraName == SPELL_AURA_MOD_SHAPESHIFT) left = false; if (!left) x.flags &= ~1u; }
             write(f, x); answer(x, casts);
