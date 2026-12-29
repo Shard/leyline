@@ -46,6 +46,7 @@ uint32_t ley_nav_add(uint64_t m, const uint8_t* d, size_t n) {
     for (int i = 0; t && i < t->header->polyCount; i++) t->polys[i].setArea((unsigned char)(FLAT + (int)std::lround(steep(t, &t->polys[i]) * STEPS)));
     return 1; }
   dtFree(c); return 0; }
+void ley_nav_mesh_free(uint64_t m) { dtFreeNavMesh((dtNavMesh*)m); }
 uint64_t ley_nav_query(uint64_t m, int32_t nodes) {
   dtNavMeshQuery* q = dtAllocNavMeshQuery(); if (dtStatusFailed(q->init((const dtNavMesh*)m, nodes))) { dtFreeNavMeshQuery(q); return 0; } return (uint64_t)q; }
 void ley_nav_query_free(uint64_t q) { dtFreeNavMeshQuery((dtNavMeshQuery*)q); }
