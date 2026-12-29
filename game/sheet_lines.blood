@@ -1,4 +1,4 @@
-/// Character sheets as lines, to compare with those of `out/oracle-sheet`.
+/// Character sheets and swings as lines, to compare with those of `out/oracle-sheet`.
 ///
 /// A question is `race class level ammo flags|skill:value ...|slot:entry:broken:random:points:seven
 /// enchantments ...|spell:amounts ...`, as `write` in `oracle/sheet.cpp` prints it; flags are 1 for who can
@@ -9,12 +9,20 @@ namespace game
 priv fn many(s: str, at: str) -> Vec<i64> { [std.num.parse_i64(x) ?? 0 for x in s.split(at) if !x.is_empty()] }
 
 pub fn sheet_line(question: str, data: content.Content) -> Option<str> {
+    let .Some(p) = asked_for(1, question, 0, data) else { return .None }
+    if p.talking != 0 { return .Some("${p.talking} didn't get on with the others") }
+    p.show_level(data)
+    .Some(p.sheet())
+}
+
+/// The player a question describes. When an aura of theirs wouldn't stay with the others, it is in `talking`.
+priv fn asked_for(id: u32, question: str, other: u64, data: content.Content) -> Option<Player> {
     let q = [x.clone() for x in question.split("|")]
     if q.len() < 4 { return .None }
     let who = many(q[0], " ")
     if who.len() < 5 { return .None }
     let next: u32 = 1
-    let .Some(c) = Character.create(1, "a", Making { name: "Sheet", race: who[0].to_u32(), class: who[1].to_u32(), gender: 0, looks: [0u8; 5] }, data, mut next) else { return .None }
+    let .Some(c) = Character.create(id, "a", Making { name: "Sheet", race: who[0].to_u32(), class: who[1].to_u32(), gender: 0, looks: [0u8; 5] }, data, mut next) else { return .None }
     c.level = who[2].to_u32(); c.ammo = who[3].to_u32()
     c.skills = []; c.items = []; c.auras = []; c.talents = []
     c.spells.retain { s => s != 107 && s != 3127 }
@@ -29,20 +37,129 @@ pub fn sheet_line(question: str, data: content.Content) -> Option<str> {
         for k in 0..7u64 { if v[5 + k] != 0 { h.works.push(Work { at: k.to_u32(), id: v[5 + k].to_u32() }) } }
         c.items.push(h)
     }
-    let p = Player.enter(1, move c, data, 0)
-    for s in q[3].split(" ") {
+    let p = Player.enter(id.to_u64(), move c, data, 0)
+    if let_on(mut p.magic.auras, q[3], p.guid, if other != 0 { other } else { p.guid }, p.c.level, data) is .Some(id) { p.talking = id }
+    p.show_level(data)
+    .Some(p)
+}
+
+/// Puts auras on, each `spell:three amounts`, and with a fifth number the caster's: 0 for `me`, else for `other`.
+/// Gives back the spell that wouldn't stay with the others.
+priv fn let_on(mut a: Auras, list: str, me: u64, other: u64, level: u32, data: content.Content) -> Option<u64> {
+    for s in list.split(" ") {
         let v = many(s, ":")
-        if v.len() != 4 { continue }
-        let .Some(sp) = data.spells.get(v[0].to_u32()) else { return .None }
+        if v.len() < 4 { continue }
+        let .Some(sp) = data.spells.get(v[0].to_u32()) else { return .Some(v[0].to_u64()) }
         let effects = 0u32
         for n in 0..3u64 { if sp.effects[n].is_aura() { effects |= 1u32 << n.to_u32() } }
-        let plan = AuraPlan { amounts: [v[1].to_i32(), v[2].to_i32(), v[3].to_i32()], effects: effects, max_ms: -1, charges: 0, haste: 1.0, caster: p.guid, caster_level: p.c.level, item: 0, by_friend: false }
-        let done = p.magic.auras.apply(data.spells, sp, plan, 0)
-        if done.landing is .Refused || !done.gone.is_empty() { return .Some("${sp.id} didn't get on with the others") }
+        let plan = AuraPlan { amounts: [v[1].to_i32(), v[2].to_i32(), v[3].to_i32()], effects: effects, max_ms: -1, charges: 0, haste: 1.0, caster: if v.len() > 4 && v[4] != 0 { other } else { me }, caster_level: level, item: 0, by_friend: false }
+        let done = a.apply(data.spells, sp, plan, 0)
+        if done.landing is .Refused || !done.gone.is_empty() { return .Some(v[0].to_u64()) }
     }
-    p.show_level(data)
-    .Some(p.sheet())
+    .None
 }
+
+/// Two who fight, set up as `write` in `oracle/sheet.cpp` prints them: `seed flags spell amount effect health
+/// health#attacker#victim#owner`, where health is in percent and a
+/// fighter is a question as above or `C entry level least most power armor swing_ms pet|auras`. Flags are 1 for the
+/// other hand, 2 for a blow from behind, 4 for a victim who casts, 8 for one who sits, 16 when the next swing is
+/// to be an ability and 32 when a spell strikes critically. The answer to a swing is where in ten thousand each way
+/// for it to go ends, and what one roll of the dice comes to; to a spell, what each rule makes of `amount`.
+/// `sway` is what a weapon's least and most are multiplied by, to see what their last digit does to the dice.
+pub fn fight_line(question: str, sway: (f32, f32), data: content.Content) -> Option<str> {
+    let q = [x.clone() for x in question.split("#")]
+    if q.len() < 4 { return .None }
+    let head = many(q[0], " ")
+    let seed = head[0].to_u64()
+    let flags = head[1]
+    let w = World.new(seed, 1_000_000_000, "")
+    let sides: Vec<Who> = []
+    for n in [3u64, 1, 2] {
+        if q[n].is_empty() { continue }
+        let one = q[n].clone()
+        if one.starts_with("C ") {
+            let parts = [x.clone() for x in one.split("|")]
+            let v = many(parts[0][2..parts[0].len()].clone(), " ")
+            let place = content.Place { map: 0, x: 0.0, y: 0.0, z: 0.0, o: 0.0 }
+            let .Some(c) = Creature.of(content.Spawn { id: n.to_u32(), kind: v[0].to_u32(), place: place, ..content.Spawn.none() }, 0, data, mut w.rng, 0) else { return .None }
+            c.level = v[1].to_u32(); c.power = v[4].to_i32(); c.armor = v[5].to_u32(); c.attack_ms = v[6].to_u32()
+            let pace = c.attack_ms.to_f32() / 1000.0
+            let .Some(kind) = data.kinds.get_view(c.kind) else { return .None }
+            let grown = if v[7] != 0 { (1.0f32, 1.0f32) } else { (kind.variance, kind.damage) }
+            c.min = (v[2].to_f32() + c.power.to_f32() / 14.0 * grown.0) * grown.1 * pace; c.max = (v[3].to_f32() + c.power.to_f32() / 14.0 * grown.0) * grown.1 * pace
+            if v[7] != 0 && w.players.len() > 0 { c.keep.sort = PET; c.stay.by = w.players[0].guid }
+            if let_on(mut c.magic.auras, parts[1], c.guid, if n == 2 { w.guid_of(sides[0]) } else { 999999 }, c.level, data) is .Some(id) { return .Some("$id didn't get on with the others") }
+            sides.push(.Beast(w.creatures.len()))
+            w.creatures.push(move c)
+        } else {
+            let .Some(p) = asked_for(n.to_u32(), one, if n == 2 { w.guid_of(sides[0]) } else { 999999 }, data) else { return .None }
+            if p.talking != 0 { return .Some("${p.talking} didn't get on with the others") }
+            if n != 3 { sides.push(.One(w.players.len())) }
+            w.players.push(move p)
+            w.seats.insert(n, w.players.len() - 1)
+        }
+    }
+    // Who is struck stands three yards ahead and looks back at the attacker, or away.
+    let v = sides[1]
+    let turn: f32 = if flags & 2 != 0 { 0.0 } else { 3.1415927 }
+    match v {
+        .One(i) => { w.players[i].move_.x = 3.0; w.players[i].move_.o = turn; if flags & 8 != 0 { w.players[i].fields[U_BYTES_1] = 1 }; if flags & 4 != 0 { w.players[i].magic.cast = .Some(Cast.of(133, 0, Targets.none())) } }
+        .Beast(k) => { w.creatures[k].x = 3.0; w.creatures[k].o = turn; if flags & 4 != 0 { w.creatures[k].magic.cast = .Some(Cast.of(133, 0, Targets.none())) } }
+    }
+    if sides[0] is .One(i) { w.players[i].move_.x = 0.0; w.players[i].move_.y = 0.0 }
+    if v is .One(i) { w.players[i].move_.y = 0.0 }
+    if flags & 16 != 0 && sides[0] is .One(i) { w.players[i].magic.next = .Some(Cast.of(78, 0, Targets.none())) }
+    let off = flags & 1 != 0
+    let c = w.actor(sides[0], data)
+    c.main.min *= sway.0; c.main.max *= sway.1; c.off.min *= sway.0; c.off.max *= sway.1
+    for k in 0..2u64 { let by = if k == 0 { sway.0 } else { sway.1 }; c.main.one[k] *= by; c.off.one[k] *= by }
+    let t = w.actor(v, data)
+    c.max_health = 100; c.health = head[5].to_u32(); t.max_health = 100; t.health = head[6].to_u32()
+    let ca = w.auras_of(sides[0])
+    let va = w.auras_of(v)
+    if head[2] != 0 { return touch_line(data.spells, head, c, w.minds_of(sides[0]), t, va) }
+    let arm = if off { c.off } else { c.main }
+    let line = ""
+    let from = 0i64
+    for n in 0..7u32 {
+        // The first roll that goes further than this.
+        let low = from
+        let high = 10001i64
+        while low < high { let mid = (low + high) / 2; if order(outcome(arm, off, c, ca, t, va, mid)) > n { high = mid } else { low = mid + 1 } }
+        from = low
+        line = "$line$low "
+    }
+    w.rng = engine.Rng.new(seed)
+    let b = swing(c, ca, t, va, off, mut w.rng)
+    .Some("$line${order(b.outcome)} ${b.hurts[0].damage} ${b.hurts[0].resisted} ${b.hurts[1].damage} ${b.hurts[1].resisted} ${b.blocked}")
+}
+priv fn touch_line(spells: content.Spells, head: Vec<i64>, c: Actor, ca: Auras, v: Actor, va: Auras) -> Option<str> {
+    let .Some(sp) = spells.get(head[2].to_u32()) else { return .None }
+    let n = head[3].to_u32()
+    let i = head[4].to_u64()
+    let crit = head[1] & 32 != 0
+    let w = weapon_of(sp, c)
+    let evened = sp.has_effect(content.EFFECT_NORMALIZED_WEAPON_DMG)
+    let line = "${cast_time(sp, c, ca)} ${damage_done(spells, sp, i, n, c, ca, v, va, .Blow)} ${damage_done(spells, sp, i, n, c, ca, v, va, .Tick)} ${damage_taken(spells, sp, n, c, ca, v, va, .Blow, 1)} ${damage_taken(spells, sp, n, c, ca, v, va, .Tick, 1)}"
+    line = "$line ${if n == 0 { 0 } else { melee_done(spells, sp, n, w, evened, c, ca, v, va) }} ${melee_taken(sp, n, c, ca, v, va)} ${healing_done(spells, sp, i, n, c, ca, v, va, .Blow)} ${healing_done(spells, sp, i, n, c, ca, v, va, .Tick)} ${healing_taken(spells, sp, n, c, v, va, .Blow, 1)} ${healing_taken(spells, sp, n, c, v, va, .Tick, 1)} ${std.num.clamp(crit_chance(spells, sp, c, ca, v, va), 0.0, 100.0)}"
+    let from = 0i32
+    for k in 0..6u32 {
+        let low = from
+        let high = 10001i32
+        while low < high {
+            let mid = (low + high) / 2
+            let r = if sp.defense == 2 || sp.defense == 3 { strike_reach(sp, c, ca, v, va, mid) } else { magic_reach(sp, c, ca, v, va, std.num.max(mid, 1)) }
+            let at = match r { .Miss => 0u32, .Resist => 1, .Deflect => 2, .Dodge => 3, .Parry => 4, .Block => 5, _ => 6 }
+            if at > k { high = mid } else { low = mid + 1 }
+        }
+        from = low
+        line = "$line $low"
+    }
+    let rng = engine.Rng.new((head[0]).to_u64())
+    let h = suffer(sp, 3, n, c, ca, v, va, .Blow, crit, mut rng)
+    .Some("$line ${h.damage} ${h.blocked} ${h.resisted} ${if crit { crit_healing(sp, n, ca, v) } else { 0 }}")
+}
+priv fn order(o: Outcome) -> u32 { match o { .Miss => 0, .Dodge => 1, .Parry => 2, .Block => 3, .Glance => 4, .Crush => 5, .Crit => 6, .Hit => 7, .Immune => 8 } }
 
 priv fn Player.whole_field(p: Player, n: u64) -> i64 { let x = p.fields[n].to_i64(); if x > 0x7FFF_FFFF { x - 0x1_0000_0000 } else { x } }
 
@@ -71,4 +188,36 @@ priv fn Player.sheet(p: Player) -> str {
     let line = v[0].clone()
     for i in 1..v.len() { line = "$line ${v[i]}" }
     line
+}
+
+/// What someone's gear keeps up and sets off, for the question `seed flags hits#character`: flags are 1 and 2 for a
+/// hand ready to swing, 4 for Shiv, 8 when the blow did harm and 16 when it was an ability. Each spell is
+/// told with its item's slot, counted from one, or nought for a set's.
+pub fn gear_line(question: str, data: content.Content) -> Option<str> {
+    let q = [x.clone() for x in question.split("#")]
+    if q.len() < 2 { return .None }
+    let head = many(q[0], " ")
+    let .Some(p) = asked_for(1, q[1], 0, data) else { return .None }
+    if p.talking != 0 { return .Some("${p.talking} didn't get on with the others") }
+    let kept = [(k.spell, (k.item & 0xFFFF).to_u32(), k.points) for k in p.c.kept_up(p.magic.auras.control().form, data)]
+    kept.sort()
+    let line = ""
+    for k in kept { line = "$line${k.0}:${k.1}:${k.2} " }
+    let rng = engine.Rng.new(head[0].to_u64())
+    let all = p.c.bites(data)
+    for hand in 0..3u64 {
+        let x = Bitten { hand: hand, hits: head[2].to_u32(), hurt: head[1] & 8 != 0, spell: head[1] & 16 != 0, pace: p.stats.own_ms, ready: [head[1] & 1 != 0, head[1] & 2 != 0 && p.stats.off_ms > 0], sure: head[1] & 4 != 0 }
+        let asked = ""
+        let done = ""
+        if !p.magic.auras.keeps_from_biting(hand) && (hand != 1 || p.stats.off_ms > 0) { for b in all {
+            let .Some(sp) = data.spells.get(b.spell) else { continue }
+            let mine = b.place != NO_WORK && sp.is_positive()
+            if b.is_there_already(mine && p.magic.auras.find(b.spell, p.guid).is_some()) { continue }
+            let .Some(c) = b.chance_of(x, sp, p.magic.auras) else { continue }
+            asked = "$asked${c.to_bits()} "
+            if rng.happens(c) { done = "$done${b.spell}:${b.item & 0xFFFF}:${if mine { "1" } else { "0" }} " }
+        } }
+        line = "$line| $asked> $done"
+    }
+    .Some(line)
 }

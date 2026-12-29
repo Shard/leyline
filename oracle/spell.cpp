@@ -54,11 +54,14 @@ class SpellInfo;
 static bool leastRoll = true;
 static uint64 dice = 0;
 static uint64 nextDie() { dice += 0x9E3779B97F4A7C15ull; uint64 z = dice; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return z ^ (z >> 31); }
-static int32 irand(int32 a, int32 b) { return leastRoll ? a : a + int32(nextDie() % uint64(int64(b) - a + 1)); }
-static uint32 urand(uint32 a, uint32 b) { return leastRoll ? a : a + uint32(nextDie() % uint64(b - a + 1)); }
+// One roll for all that ask in ten thousand, to look for where the chances lie.
+static int32 forced = -1;
+static int32 irand(int32 a, int32 b) { if (forced >= 0 && b == 10000) return std::max(a, forced); return leastRoll ? a : a + int32(nextDie() % uint64(int64(b) - a + 1)); }
+static uint32 urand(uint32 a, uint32 b) { if (forced >= 0 && b == 10000) return uint32(forced); if (a == b) return a; return leastRoll ? a : a + uint32(nextDie() % uint64(b - a + 1)); }
 static double rand_norm() { return leastRoll ? 0.0 : double(nextDie() >> 40) / 16777216.0; }
 static bool roll_chance_i(int c) { return c > irand(0, 99); }
-static bool roll_chance_f(float c) { return c > float(rand_norm()) * 100.0f; }
+static std::vector<float> rolled;
+static bool roll_chance_f(float c) { rolled.push_back(c); if (rolled.size() > 4096) rolled.clear(); return c > float(rand_norm()) * 100.0f; }
 constexpr auto IN_MILLISECONDS = 1000; constexpr float SPEED_CHARGE = 42.0f;
 static uint32 getMSTime() { return 0; }
 static uint32 GetMSTimeDiffToNow(uint32) { return 0; }
@@ -143,7 +146,7 @@ public:
     SpellGroupSpellMapBounds GetSpellGroupSpellMapBounds(SpellGroup g) const { return mSpellGroupSpell.equal_range(g); }
     bool HasSpellCooldownOverride(uint32 id) const { return mSpellCooldownOverrideMap.count(id); }
     SpellCooldownOverride GetSpellCooldownOverride(uint32 id) const { return mSpellCooldownOverrideMap.at(id); }
-    bool IsSpellMemberOfSpellGroup(uint32, SpellGroup) const; void GetSetOfSpellsInSpellGroup(SpellGroup, std::set<uint32>&) const; void GetSetOfSpellsInSpellGroup(SpellGroup, std::set<uint32>&, std::set<SpellGroup>&) const;
+    uint32 GetNextSpellInChain(uint32 id) const { auto i = mSpellChains.find(id); return i == mSpellChains.end() || !i->second.next ? 0 : i->second.next->Id; } bool IsSpellMemberOfSpellGroup(uint32, SpellGroup) const; void GetSetOfSpellsInSpellGroup(SpellGroup, std::set<uint32>&) const; void GetSetOfSpellsInSpellGroup(SpellGroup, std::set<uint32>&, std::set<SpellGroup>&) const;
     SpellGroupStackRule CheckSpellGroupStackRules(SpellInfo const*, SpellInfo const*) const; SpellBonusEntry const* GetSpellBonusData(uint32) const;
     void LoadSpellCooldownOverrides(); void LoadSpellInfoCorrections(); void LoadSpellTalentRanks(); void LoadSpellRanks(); void LoadSpellSpecificAndAuraState(); void LoadSkillLineAbilityMap(); void LoadSpellInfoCustomAttributes();
     void LoadSpellGroups(); void LoadSpellGroupStackRules(); void LoadSpellBonuses(); void LoadSpellAreas();
@@ -162,7 +165,7 @@ struct CreatureBaseStats { float BaseDamage[3]; };
 struct { CreatureBaseStats s; CreatureBaseStats const* GetCreatureBaseStats(uint8 level, uint8) { for (auto& d : s.BaseDamage) d = 10.0f + level; return &s; } bool GetQuestTemplate(uint32 id) { static std::set<uint32> all; if (all.empty()) for (auto r = WorldDatabase.Query("SELECT ID FROM quest_template"); r;) { all.insert(r->Fetch()[0].Get<uint32>()); if (!r->NextRow()) break; } return all.count(id); } } static objects, *sObjectMgr = &objects;
 struct { bool getBoolConfig(int) { return true; } int32 getRate(int r) { return r == 1 ? 7 : 11; } uint32 getIntConfig(int c) { return c == 101 ? 73822 : c == 102 ? 73828 : 1; } } static world, *sWorld = &world;
 enum { CONFIG_ICC_BUFF_HORDE = 101, CONFIG_ICC_BUFF_ALLIANCE, CONFIG_WINTERGRASP_ENABLE, CONFIG_WINTERGRASP_ESSENCE_BOTH_FACTIONS };
-enum { CONFIG_MISS_CHANCE_MULTIPLIER_ONLY_FOR_PLAYERS, RATE_MISS_CHANCE_MULTIPLIER_TARGET_PLAYER, RATE_MISS_CHANCE_MULTIPLIER_TARGET_CREATURE, CREATURE_FLAG_EXTRA_NO_DODGE = 1, CREATURE_FLAG_EXTRA_NO_PARRY = 4, CREATURE_FLAG_EXTRA_NO_BLOCK = 16, UNIT_MOD_CAST_SPEED = 0, UNIT_FIELD_POWER_COST_MODIFIER = 100, UNIT_FIELD_POWER_COST_MULTIPLIER = 200, WORLD_TRIGGER = 12999, CR_HIT_TAKEN_SPELL = 0, CR_ARMOR_PENETRATION = 1 };
+enum { CONFIG_MISS_CHANCE_MULTIPLIER_ONLY_FOR_PLAYERS, RATE_MISS_CHANCE_MULTIPLIER_TARGET_PLAYER, RATE_MISS_CHANCE_MULTIPLIER_TARGET_CREATURE, CREATURE_FLAG_EXTRA_NO_DODGE = 0x800000, CREATURE_FLAG_EXTRA_NO_CRUSHING_BLOWS = 0x20, CREATURE_FLAG_EXTRA_NO_CRIT = 0x20000, CREATURE_FLAG_EXTRA_NO_PARRY = 4, CREATURE_FLAG_EXTRA_NO_BLOCK = 16, UNIT_MOD_CAST_SPEED = 0, UNIT_FIELD_POWER_COST_MODIFIER = 100, UNIT_FIELD_POWER_COST_MULTIPLIER = 200, WORLD_TRIGGER = 12999, CR_HIT_TAKEN_SPELL = 0, CR_ARMOR_PENETRATION = 1 };
 struct AuraBase { bool IsUsingCharges() const { return false; } };
 class AuraEffect { public: int32 GetAmount() const { return 0; } int32 GetMiscValue() const { return 0; } bool IsAffectedOnSpell(SpellInfo const*) const { return false; } uint32 GetId() const { return 0; } SpellInfo const* GetSpellInfo() const { return nullptr; } bool HasSpellClassMask() const { return false; } AuraBase* GetBase() const { return nullptr; } };
 class Unit {

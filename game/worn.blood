@@ -1,50 +1,203 @@
-/// What worn things do by themselves: spells that last while something is worn, and those of several
-/// pieces of one set.
+/// What worn things do by themselves: spells that last while something is worn, those of several pieces
+/// of one set, and those that go off as a blow lands.
 ///
-/// Ported from AzerothCore's `Player::ApplyItemEquipSpell` and `AddItemsSetItem` in `Item.cpp`
-/// (GPL-2.0-or-later), and from what Titan's Grip takes in `SpellAuraEffects.cpp`. Not ported: sets that ask for a skill. Enchantments are in `works.blood`, and
-/// spells that a hit sets off in `kits.blood`.
+/// Ported from AzerothCore's `Player::ApplyItemEquipSpell`, `ApplyEquipSpell`, `UpdateEquipSpellsAtFormChange`
+/// and `CastItemCombatSpell`, from `AddItemsSetItem` in `Item.cpp` and the spells of `ApplyEnchantment`
+/// (GPL-2.0-or-later), and from what Titan's Grip takes in `SpellAuraEffects.cpp`. Theirs loses both when two sets
+/// give the same and one goes; ours keeps the other's. What single spells of gear do besides is in `gear_rules.blood`.
 namespace game
 
-/// Puts on and takes off auras after what is worn has changed.
-pub fn World.wear_gear(mut w: World, i: u64, data: content.Content) {
-    let want: Vec<(u32, u64)> = []
+/// A spell that something worn keeps up: of which thing, none for a set's, and what it is worth where a suffix says so.
+@derive(Copy, Eq)
+pub struct Kept { pub spell: u32, pub item: u64, pub points: i32 }
+
+/// Something worn that may go off with a blow: in which slot, as which enchantment (`NO_WORK` for its own), how often a
+/// minute or else out of a hundred (neither when it goes by the weapon alone), how the blow has to fare, and marks.
+@derive(Copy, Eq)
+pub struct Bite { pub spell: u32, pub item: u64, pub slot: u32, pub weapon: bool, pub place: u32, pub rate: f32, pub chance: f32, pub hits: u32, pub how: u32 }
+
+/// Marks of `spell_enchant_proc_data`: not while its aura is there, and only by a plain swing.
+priv const NOT_TWICE: u32 = 1
+priv const PLAIN_SWING: u32 = 2
+pub const NO_WORK: u32 = 99
+
+/// What is worn keeps these up in a shape. Those of a set count broken pieces too.
+pub fn Character.kept_up(ch: Character, form: u32, data: content.Content) -> Vec<Kept> {
+    let v: Vec<Kept> = []
     let sets: Vec<(u32, u32)> = []
-    for h in w.players[i].c.items {
-        if h.slot > 18 || w.players[i].c.is_broken(h, data) { continue }
+    let colors: Option<[u32; 4]> = .None
+    for h in ch.items {
+        if h.slot > 18 { continue }
         let .Some(it) = data.items.lookup(h.entry) else { continue }
-        let guid = ITEM_ID | h.id.to_u64()
-        for u in data.uses(it) { if u.trigger == 1 { want.push((u.spell, guid)) } }
         if it.set != 0 { if sets.find_index({ s => s.0 == it.set }) is .Some(n) { sets[n] = (it.set, sets[n].1 + 1) } else { sets.push((it.set, 1)) } }
+        if ch.is_broken(h, data) { continue }
+        let guid = ITEM_ID | h.id.to_u64()
+        for u in data.uses(it) { if u.trigger == 1 && data.spells.get(u.spell) is .Some(sp) && form_allows(data.spells, sp, form).is_none() { v.push(Kept { spell: u.spell, item: guid, points: 0 }) } }
+        if h.works.is_empty() && h.random == 0 { continue }
+        for x in h.at_work(data) {
+            let .Some(e) = data.trades.works.lookup(x.1) else { continue }
+            if !e.boons.any({ b => b.kind == 3 && b.with != 0 }) || !ch.may_work(h, x.0, e, data.item_row(it), data, mut colors) { continue }
+            for b in e.boons { if b.kind == 3 && data.spells.contains(b.with) { v.push(Kept { spell: b.with, item: guid, points: x.2.to_i32() }) } }
+        }
     }
-    for s in sets { if data.kits.sets.get_view(s.0) is .Some(v) { for x in v { if s.1 >= x.0 { want.push((x.1, 0)) } } } }
+    for s in sets {
+        if data.kits.set_skills.lookup(s.0) is .Some(k) && ch.skill_of(k.0) < k.1 { continue }
+        let .Some(gifts) = data.kits.sets.get_view(s.0) else { continue }
+        let given: Vec<u32> = []
+        for x in gifts {
+            if s.1 < x.0 || given.contains(x.1) { continue }
+            given.push(x.1)
+            if data.spells.get(x.1) is .Some(sp) && form_allows(data.spells, sp, form).is_none() { v.push(Kept { spell: x.1, item: 0, points: 0 }) }
+        }
+    }
+    v
+}
+
+/// What is worn that a blow may set off, in the order the dice are asked.
+pub fn Character.bites(ch: Character, data: content.Content) -> Vec<Bite> {
+    let v: Vec<Bite> = []
+    for slot in 0..19u32 {
+        let .Some(n) = ch.item_at(slot) else { continue }
+        let h = ch.items[n]
+        if ch.is_broken(h, data) { continue }
+        let .Some(it) = data.items.lookup(h.entry) else { continue }
+        let one = Bite { spell: 0, item: ITEM_ID | h.id.to_u64(), slot: slot, weapon: it.class == 2, place: NO_WORK, rate: 0.0, chance: 0.0, hits: 0, how: 0 }
+        for u in data.uses(it) {
+            if u.trigger != 2 { continue }
+            let .Some(sp) = data.spells.get(u.spell) else { continue }
+            v.push(Bite { spell: u.spell, rate: u.rate, chance: if sp.proc_chance > 100 { 0.0 } else if sp.proc_chance == 0 { -1.0 } else { sp.proc_chance.to_f32() }, ..one })
+        }
+        if h.works.is_empty() && h.random == 0 { continue }
+        for x in h.at_work(data) {
+            let .Some(e) = data.trades.works.lookup(x.1) else { continue }
+            for b in e.boons {
+                if b.kind != 1 || !data.spells.contains(b.with) { continue }
+                let r = data.kits.enchant_procs.lookup(x.1) ?? content.EnchantProc { chance: 0, rate: 0.0, hits: 0, how: 0 }
+                v.push(Bite { spell: b.with, place: x.0, rate: r.rate, chance: if r.chance != 0 { r.chance.to_f32() } else { b.amount.to_f32() }, hits: r.hits, how: r.how, ..one })
+            }
+        }
+    }
+    v
+}
+
+/// A blow that may set such things off.
+@derive(Copy)
+pub struct Bitten {
+    /// 0 the right hand's, 1 the left's, 2 a shot.
+    pub hand: u64
+    /// How it fared, as `Event.hits`, and whether it did harm.
+    pub hits: u32
+    pub hurt: bool
+    /// An ability and no plain swing.
+    pub spell: bool
+    /// How slow each hand's weapon is before haste, and which of them would be ready to swing now.
+    pub pace: [u32; 3]
+    pub ready: [bool; 2]
+    /// Shiv never fails to leave its poison.
+    pub sure: bool
+}
+
+/// Some won't go off again while they last.
+pub fn Bite.is_there_already(b: Bite, there: bool) -> bool { there && b.how & NOT_TWICE != 0 }
+/// Nothing goes off with a hand that was disarmed, or a wolf's teeth.
+pub fn Auras.keeps_from_biting(a: Auras, hand: u64) -> bool { a.has(match hand { 0 => content.AURA_MOD_DISARM, 1 => AURA_DISARM_LEFT, _ => AURA_DISARM_SHOT }) || a.control().form == GHOST_WOLF }
+
+/// A plain swing as it came out.
+pub fn Player.by_swing(p: Player, b: Blow, off: bool) -> Bitten { Bitten { hand: if off { 1 } else { 0 }, hits: blow_hits(b), hurt: b.damage() > 0, spell: false, pace: p.stats.own_ms, ready: [!off, off], sure: false } }
+/// A strike or shot that got there: that counts as harm, whatever it did.
+pub fn Player.by_spell(p: Player, sp: content.Spell, hits: u32, now_ms: u64) -> Bitten {
+    Bitten {
+        hand: if weapon_is_ranged(sp) { 2 } else if sp.has(content.ATTR3_REQUIRES_OFF_HAND_WEAPON) { 1 } else { 0 }, hits: hits, hurt: true, spell: true, pace: p.stats.own_ms
+        ready: [sp.is_next_swing() || now_ms >= p.swing_ms, p.stats.off_ms > 0 && now_ms >= p.off_ms], sure: sp.id == SHIV_BLOW
+    }
+}
+priv const SHIV_BLOW: u32 = 5940
+
+/// Whether a blow asks this of the dice at all, and with which chance.
+pub fn Bite.chance_of(b: Bite, x: Bitten, sp: content.Spell, ca: Auras) -> Option<f32> {
+    if b.weapon && b.slot != 15 + x.hand.to_u32() { return .None }
+    if b.hits != 0 { if b.hits & x.hits == 0 { return .None } } else if !x.hurt { return .None }
+    if b.how & PLAIN_SWING != 0 && x.spell { return .None }
+    let c = b.chance
+    if b.rate > 0.0 { c = x.pace[x.hand].to_f32() * ca.tuned(sp, content.SPELLMOD_PROC_PER_MINUTE, b.rate) / 600.0 }
+    else if c == 0.0 { c = if x.ready[0] { x.pace[0].to_f32() * 1.8 / 1000.0 } else if x.ready[1] { x.pace[1].to_f32() * 1.6 / 1000.0 } else { 0.0 } }
+    if b.place != NO_WORK { c = ca.tuned(sp, content.SPELLMOD_CHANCE_OF_SUCCESS, c); if x.sure && b.place == WORK_PASSING { c = 100.0 } }
+    .Some(c)
+}
+
+/// A blow landed: whatever is worn may go off.
+pub fn World.weapon_bites(mut w: World, i: u64, v: Who, x: Bitten, data: content.Content) {
+    if w.players[i].bites.is_empty() || !w.lives(v) || v == Who.One(i) { return }
+    if w.players[i].magic.auras.keeps_from_biting(x.hand) { return }
+    let me = w.players[i].guid
+    let to = w.guid_of(v)
+    for b in w.players[i].bites.clone() {
+        let .Some(sp) = data.spells.get(b.spell) else { continue }
+        let on = if sp.is_positive() { me } else { to }
+        if b.is_there_already(w.bears(if sp.is_positive() { .One(i) } else { v }, b.spell, me)) { continue }
+        let .Some(chance) = b.chance_of(x, sp, w.players[i].magic.auras) else { continue }
+        if !w.rng.happens(chance) { continue }
+        if b.place != NO_WORK { w.spend_work(i, b, data) }
+        if w.players[i].magic.waits.left(sp, w.now_ms) > 0 { continue }
+        if w.set_off_by(.One(i), b.spell, on, b.item, data) { w.rest_after(i, b, sp, data) }
+    }
+}
+
+/// One use of an enchantment that has only so many.
+priv fn World.spend_work(mut w: World, i: u64, b: Bite, data: content.Content) {
+    let .Some(m) = w.players[i].c.find_held(b.item) else { return }
+    let .Some(z) = w.players[i].c.items[m].works.find_index { y => y.at == b.place && y.charges > 0 } else { return }
+    w.players[i].c.items[m].works[z].charges -= 1
+    if w.players[i].c.items[m].works[z].charges == 0 { w.put_work(i, m, b.place, 0, 0, 0, data) } else { w.show_things(i, data) }
+}
+
+/// What went off waits as long as its item says, or else as long as the spell does.
+priv fn World.rest_after(mut w: World, i: u64, b: Bite, sp: content.Spell, data: content.Content) {
+    let ms = sp.cooldown_ms
+    if w.players[i].c.find_held(b.item) is .Some(n) && data.items.lookup(w.players[i].c.items[n].entry) is .Some(it) { for u in data.uses(it) { if u.spell == b.spell { ms = std.num.max(u.wait_ms, u.shared_ms); break } } }
+    if ms > 0 { w.players[i].magic.waits.list.push(Wait { spell: b.spell, category: 0, family: 0, ends_ms: w.now_ms + ms.to_u64() }) }
+}
+
+/// Puts on and takes off auras after what is worn, or the shape it is worn in, has changed.
+pub fn World.wear_gear(mut w: World, i: u64, data: content.Content) {
+    w.players[i].worn_as = (w.players[i].gear.key, w.players[i].magic.auras.control().form)
+    let want = w.players[i].c.kept_up(w.players[i].worn_as.1, data)
+    w.players[i].bites = w.players[i].c.bites(data)
     w.tend_grip(i, data)
     if want == w.players[i].worn { return }
     let had = std.mem.replace(mut w.players[i].worn, want.clone())
     let u: Who = .One(i)
     let me = w.players[i].guid
-    for x in had {
-        if want.contains(x) { continue }
+    // What stays is left alone; of what two sets give, as many as there should be.
+    let fresh: Vec<Kept> = []
+    for x in want { let n = times_kept(had, x); let m = times_kept(want, x); if n != m && (n < m && !fresh.contains(x) || n > m) || n == 0 { fresh.push(x) } }
+    let gone: Vec<Kept> = []
+    for x in had { if times_kept(had, x) > times_kept(want, x) && !gone.contains(x) { gone.push(x) } }
+    for x in gone {
         let a = w.lift_auras(u)
-        let gone = a.take { y => y.spell == x.0 && y.item == x.1 && y.caster == me }
+        let off = a.take { y => y.spell == x.spell && y.item == x.item && y.caster == me }
         w.put_auras(u, a)
-        w.lost_auras(u, gone, data)
+        w.lost_auras(u, off, data)
     }
-    for x in want {
-        if had.contains(x) { continue }
-        let .Some(sp) = data.spells.get(x.0) else { continue }
-        // One with an effect of its own, such as a summons, is cast.
+    for x in fresh {
+        let .Some(sp) = data.spells.get(x.spell) else { continue }
+        // Those without an aura do nothing for who wears them.
         if !sp.has_any_aura() { continue }
         let mine = w.actor(u, data)
         let ca = w.auras_of(u)
         let effects = 0u32
         for n in 0..3u64 { if sp.effects[n].is_aura() { effects |= 1u32 << n.to_u32() } }
-        let p = aura_plan(data.spells, sp, effects, mine, ca, mine, ca, false, x.1, mut w.rng)
+        let p = aura_plan(data.spells, sp, effects, mine, ca, mine, ca, false, x.item, mut w.rng)
+        if x.points != 0 { for n in 0..3u64 { if sp.effects[n].is_aura() { p.amounts[n] = x.points } } }
         // Worn, it lasts.
         if sp.duration_ms[0] <= 0 { p.max_ms = -1 }
         w.put_aura(u, sp, p, data)
     }
 }
+priv fn times_kept(v: Vec<Kept>, x: Kept) -> u64 { let n = 0u64; for y in v { if y == x { n += 1 } }; n }
+
+/// The same when it is only looked over whether any of that changed.
+pub fn World.mind_gear(mut w: World, i: u64, data: content.Content) { if w.players[i].worn_as != (w.players[i].gear.key, w.players[i].magic.auras.control().form) { w.wear_gear(i, data) } }
 
 /// Two hands' weapons, one in each: all that a warrior strikes with is weaker then.
 priv fn World.tend_grip(mut w: World, i: u64, data: content.Content) {
