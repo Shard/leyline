@@ -40,6 +40,28 @@ pub fn copper(w: game.World) -> u64 {
 
 priv fn by_kind(a: Wealth) -> Map<u32, u64> { let m: Map<u32, u64> = Map.new(); for x in a.things { m.insert(x.0, (m.lookup(x.0) ?? 0) + x.1.to_u64()) }; m }
 
+/// What goes with a character that is deleted: all it has but what others are to be paid for, if they are there.
+pub fn wealth_of(w: game.World, c: content.Content, id: u32) -> Wealth {
+    let a = nothing()
+    let .Some(x) = w.characters.get_view(id) else { return a }
+    a.copper += x.money.to_u64()
+    for h in x.items { count(mut a, h, c) }
+    for l in x.mail {
+        a.copper += l.money.to_u64()
+        if l.price > 0 && l.kind == 0 && l.from != id && w.characters.contains(l.from) { continue }
+        for h in l.items { count(mut a, h, c) }
+    }
+    a
+}
+/// Whether all is as it was but for what had to go.
+@overflow(wrap)
+pub fn not_the_same(was: Wealth, less: Wealth, now: Wealth, gone: bool) -> Option<str> {
+    let (copper, sum, n) = if gone { (less.copper, less.sum, less.things.len()) } else { (0u64, 0u64, 0u64) }
+    if now.copper + copper != was.copper { return .Some("of ${was.copper} copper $copper should go, and ${now.copper} are left") }
+    if now.sum + sum != was.sum || now.things.len() + n != was.things.len() { return .Some("of ${was.things.len()} things $n should go, and ${now.things.len()} are left") }
+    .None
+}
+
 /// What there is more of than before.
 pub fn richer(was: Wealth, now: Wealth, op: u16) -> Option<str> {
     // What was paid for in honor or in tokens, which no vendor takes back, may well be worth money.
@@ -60,6 +82,8 @@ priv fn own_all(mut seen: Map<u32, str>, mut bad: Vec<str>, w: game.World, who: 
         if h.count == 0 { bad.push("$who has none of item ${h.id} (kind ${h.entry})") }
     }
 }
+
+priv fn there(w: game.World, guid: u64) -> bool { guid <= 0xFFFF_FFFF && w.characters.contains(guid.to_u32()) }
 
 /// Everything that is wrong with the world now.
 pub fn wrongs(w: game.World, c: content.Content) -> Vec<str> {
@@ -92,6 +116,23 @@ pub fn wrongs(w: game.World, c: content.Content) -> Vec<str> {
         if p.fields[game.PF_COINAGE] != p.c.money { bad.push("$who is shown ${p.fields[game.PF_COINAGE]} copper, and has ${p.c.money}") }
         if p.c.level == 0 || p.c.level > 80 { bad.push("$who is of level ${p.c.level}") }
         if p.offer.with != 0 && p.offer.open { if w.player(p.offer.with) is .Some(k) { if w.players[k].offer.with != p.guid { bad.push("$who trades with one who doesn't") } } else { bad.push("$who trades with nobody") } }
+        // Neither set has more in it than there are points, and what only the resting one gives is not there.
+        if p.c.other.len() > 1 || p.c.in_use >= p.c.sets() { bad.push("$who has ${p.c.other.len() + 1} sets of talents, and uses number ${p.c.in_use}") }
+        let sets: Vec<Vec<game.Chosen>> = [p.c.talents.clone()]
+        for o in p.c.other { sets.push(o.talents.clone()); if o.glyphs.len() > 6 { bad.push("$who has ${o.glyphs.len()} glyphs in a set") } }
+        for v in sets {
+            let spent = 0u32
+            for t in v { spent += t.rank + 1 }
+            if spent > p.c.talent_points() { bad.push("$who spent $spent of ${p.c.talent_points()} points") }
+            for n in 0..v.len() { if v[0..n].any({ x => x.id == v[n].id }) { bad.push("$who has talent ${v[n].id} twice in a set") } }
+        }
+        if !p.c.other.is_empty() {
+            let now = p.c.talent_ranks(c)
+            for t in p.c.other[0].talents { if c.kits.talents.get_view(t.id) is .Some(x) {
+                let s = x.ranks[std.num.min(t.rank, 4).to_u64()]
+                if !now.contains(s) && c.spells.get(s) is .Some(sp) && sp.is_passive() && p.magic.auras.has_spell(s) { bad.push("$who bears talent $s of the set that rests") }
+            } }
+        }
         let g = w.guild_of(p.c.id)
         let shown = p.fields[game.P_GUILD]
         if g is .Some(n) { if w.guilds[n].id != shown { bad.push("$who is shown in guild $shown, and is in ${w.guilds[n].id}") } } else if shown != 0 { bad.push("$who is shown in guild $shown, and is in none") }
@@ -116,6 +157,12 @@ pub fn wrongs(w: game.World, c: content.Content) -> Vec<str> {
         if !g.members.is_empty() && !g.members.any({ m => m.guid == g.leader }) { bad.push("group ${g.id} is led by ${g.leader}, who isn't in it") }
         if g.members.len() > 40 || !g.raid && g.members.len() > 5 { bad.push("group ${g.id} has ${g.members.len()} members") }
     }
+    // Whoever was deleted is in nothing any more.
+    for g in w.groups { for x in g.members { if !there(w, x.guid) { bad.push("${x.name}, who isn't there any more, is in group ${g.id}") } } }
+    for t in w.war.teams { for x in t.members { if !there(w, x.guid) { bad.push("${x.guid}, who isn't there any more, is in team ${t.name}") } }; if !t.members.any({ x => x.guid == t.captain }) { bad.push("team ${t.name} is led by one who isn't in it") } }
+    for p in w.guildhall.charters { if !there(w, p.owner.to_u64()) { bad.push("a charter belongs to ${p.owner}, who isn't there any more") }; for x in p.signers { if !there(w, x.id.to_u64()) { bad.push("a charter is signed by ${x.id}, who isn't there any more") } } }
+    for h in w.holds { if w.player(h.by).is_none() { bad.push("creature ${h.guid} is held by ${h.by}, who isn't here") } }
+    for r in w.rides { for g in r.riders { if g != 0 && g < 0x1_0000_0000 && w.player(g).is_none() { bad.push("$g sits in ${r.guid}, and isn't here") } } }
     for k in 0..w.creatures.len() {
         let x = w.creatures[k]
         // The spirits of things that act are of no kind, and found by the thing.

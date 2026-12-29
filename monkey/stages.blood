@@ -1,0 +1,663 @@
+/// What several have to bring about together, or in a certain order, before there is anything to say to it: a
+/// call by a ritual, a quest asked along to, a boss's lock, a guild's bank. The others go on meanwhile.
+namespace monkey
+
+/// Where such things can be had.
+pub struct Places {
+    /// Quests that ask the party along: where, who gives it, and which.
+    pub shared: Vec<(content.Place, u32, u32)> = []
+    /// Flights: from where to where, by place and by number.
+    pub flights: Vec<(content.Place, content.Place, u32, u32)> = []
+    /// Kinds of vehicles with more than one seat that one can change. Hardly any stands about; most come of a spell.
+    pub carts: Vec<u32> = []
+    /// Beasts to tame and folk to rule, with their level.
+    pub beasts: Vec<(content.Place, u32)> = []
+    pub folk: Vec<(content.Place, u32)> = []
+    /// Who teaches a class, and which.
+    pub masters: Vec<(content.Place, u32)> = []
+    /// Bosses of raids one is saved to.
+    pub lords: Vec<(content.Place, u32)> = []
+}
+
+pub fn places_of(c: content.Content) -> Places {
+    let o = Places {}
+    let masters: Vec<content.Place> = []
+    for n in 1..c.spawns.len() {
+        let s = c.spawns[n]
+        let .Some(kind) = c.kinds.get_view(s.kind) else { continue }
+        if c.quests.starts.get_view(s.kind) is .Some(v) { for q in v { if c.quests.all.get_view(q) is .Some(x) { if x.flags & 2 != 0 { o.shared.push((s.place, s.kind, q)) } } } }
+        if c.npcs.trainer_of.lookup(s.kind) is .Some(t) { if c.npcs.trainers.get_view(t) is .Some(x) { if x.kind == 0 && x.wants != 0 && kind.npc_flags & 1 != 0 { o.masters.push((s.place, x.wants)) } } }
+        if (kind.npc_flags | s.npc_flags) & 0x2000 != 0 { masters.push(s.place) }
+        if s.place.map < 2 && n % 9 == 0 && kind.rank == 0 {
+            if kind.kind == 1 && kind.family != 0 && kind.type_flags & 0x1_0001 == 1 { o.beasts.push((s.place, kind.max_level)) }
+            if kind.kind == 7 && kind.npc_flags == 0 { o.folk.push((s.place, kind.max_level)) }
+        }
+        if s.kind is 12118 | 10184 | 14517 | 14507 { o.lords.push((s.place, s.kind)) }
+    }
+    for kind in c.rides.of_kind.keys() {
+        let .Some(r) = c.rides.of_kind.lookup(kind) else { continue }
+        let seats = 0u64
+        let moves = false
+        for k in 0..8u64 { if c.rides.seat(r, k) is .Some(q) { if q.is_usable() { seats += 1 }; if q.switches() { moves = true } } }
+        if seats > 1 && moves && c.kinds.contains(kind) { o.carts.push(kind) }
+    }
+    o.carts.sort()
+    for a in masters { for b in c.roads.perches {
+        if !b.listed || b.place.map != a.map || !game.near(a.x, a.y, b.place.x, b.place.y, 60.0) { continue }
+        for d in masters { if d.map != a.map { continue }; for e in c.roads.perches { if e.listed && e.place.map == d.map && game.near(d.x, d.y, e.place.x, e.place.y, 60.0) && c.roads.paths.contains(content.road(b.id, e.id)) { o.flights.push((a, d, b.id, e.id)) } } }
+    } }
+    o
+}
+
+/// Notes how far a stage came that led to nothing, for the end of the run.
+priv fn miss(mut m: Monkey, at: str) -> bool { m.missed.insert(at.clone(), (m.missed.lookup(at) ?? 0) + 1); false }
+
+priv fn pick<T: std.Copy>(mut m: Monkey, v: [T]) -> Option<T> { if v.len() == 0 { return .None }; .Some(v[m.r.next() % v.len()]) }
+priv fn ids(parts: [u32]) -> Vec<u8> { let b = std.bytes.Bytes.new(); for x in parts { b.push_u32_le(x) }; b.into_vec() }
+priv fn to_whom(guid: u64, parts: [u32]) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(guid); for x in parts { b.push_u32_le(x) }; b.into_vec() }
+priv fn guid_of(w: game.World, sid: u64) -> u64 { if w.player_of(sid) is .Some(i) { w.players[i].guid } else { 0 } }
+
+/// Up to `n` of one side who aren't at war or on their way, the first of them of a class if one is asked for.
+priv fn kin(mut m: Monkey, w: game.World, c: content.Content, n: u64, class: u32) -> Vec<u64> {
+    let free = [i for i in 0..w.players.len() if !w.players[i].away && w.players[i].ride.is_none() && w.match_of(w.players[i].guid).is_none()]
+    let first: Vec<u64> = [i for i in free if class == 0 || w.players[i].c.class == class]
+    let .Some(a) = pick(mut m, first.view_of()) else { return [] }
+    let v: Vec<u64> = [w.players[a].sid]
+    let from = m.r.next() % free.len()
+    for k in 0..free.len() { let i = free[(from + k) % free.len()]; if v.len() < n && i != a && game.team_of(w.players[i], c) == game.team_of(w.players[a], c) { v.push(w.players[i].sid) } }
+    v
+}
+/// Brings them to a place, alive.
+priv fn gather(mut m: Monkey, mut w: game.World, c: content.Content, who: Vec<u64>, to: content.Place) needs { std.sys.Stdio } {
+    for k in 0..who.len() {
+        order(mut m, mut w, c, who[k], ".revive")
+        order(mut m, mut w, c, who[k], ".go ${to.x + k.to_f32()} ${to.y + 1.0} ${to.z} ${to.map}")
+        // Their client says when it has loaded the other land.
+        if w.player_of(who[k]) is .Some(i) { if w.players[i].away { send(mut m, mut w, c, who[k], 0x0DC, []) } }
+    }
+}
+/// All of them leave what party they are in, and make one.
+priv fn party_up(mut m: Monkey, mut w: game.World, c: content.Content, who: Vec<u64>) needs { std.sys.Stdio } {
+    // Neither a party nor an invitation of before.
+    for s in who { send(mut m, mut w, c, s, 0x073, []); send(mut m, mut w, c, s, 0x07B, []) }
+    for s in who[1..who.len()] {
+        let .Some(i) = w.player_of(s) else { continue }
+        let b = text_body(w.players[i].c.name)
+        b.push_u32_le(0)
+        send(mut m, mut w, c, who[0], 0x06E, b.into_vec())
+        send(mut m, mut w, c, s, 0x072, [0, 0, 0, 0])
+    }
+}
+/// They keep still for a while, and the world goes on.
+priv fn wait(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str, who: Vec<u64>, ms: u64) needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let to = w.now_ms + ms
+    for x in mut m.seats { if who.contains(x.sid) { x.calm_ms = to } }
+    play(mut m, mut w, c, l, data, ms)
+}
+priv fn keep_still(mut m: Monkey, mut w: game.World, c: content.Content, sid: u64) needs { std.sys.Stdio } { let .Some(i) = w.player_of(sid) else { return }; let at = w.players[i].at(); stand(mut m, mut w, c, sid, at) }
+/// The nearest creature of a kind.
+priv fn one_of(w: game.World, sid: u64, kind: u32) -> Option<u64> {
+    let .Some(i) = w.player_of(sid) else { return .None }
+    for x in w.nearby(w.players[i].c.map, w.players[i].at(), 60.0) { if x is .Beast(k) { if w.creatures[k].kind == kind && w.creatures[k].health > 0 { return .Some(w.creatures[k].guid) } } }
+    .None
+}
+priv fn choose_it(mut m: Monkey, mut w: game.World, c: content.Content, sid: u64, guid: u64) needs { std.sys.Stdio } { m.npc = guid; approach(mut m, mut w, c, sid); keep_still(mut m, mut w, c, sid); send(mut m, mut w, c, sid, 0x13D, hands.guid_body(guid)) }
+/// Whoever is in the list loses the connection.
+priv fn cut_one(mut m: Monkey, mut w: game.World, c: content.Content, who: Vec<u64>) needs { std.sys.Stdio } {
+    let .Some(sid) = pick(mut m, who.view_of()) else { return }
+    for k in 0..m.seats.len() { if m.seats[k].sid == sid { cut_off(mut m, mut w, c, k); return } }
+}
+
+pub fn stage(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let n = m.r.next() % 17
+    let done = match n {
+        0 => calls_over(mut m, mut w, c, l, data)
+        1 => asks_along(mut m, mut w, c, l, data)
+        2 => shoots(mut m, mut w, c, l, data)
+        3 => whets(mut m, mut w, c, l, data)
+        4 => watches(mut m, mut w, c)
+        5 => locks(mut m, mut w, c, l, data)
+        6 => mirrors(mut m, mut w, c, l, data)
+        7 => rides_along(mut m, mut w, c, l, data)
+        8 | 12 => shelves(mut m, mut w, c, l, data)
+        9 => flies(mut m, mut w, c, l, data)
+        10 => rules(mut m, mut w, c, l, data)
+        11 => tames(mut m, mut w, c, l, data)
+        13 => inscribes(mut m, mut w, c, l, data)
+        14 | 15 | 16 => changes(mut m, mut w, c, l, data)
+        _ => false
+    }
+    if done { m.stages[std.num.min(n, 14)] += 1 }
+    if m.r.next() % 3 == 0 { deals(mut m, mut w, c, l, data) }
+}
+
+/// Goes to a thing of a kind that is about, and clicks it.
+priv fn clicks_near(mut m: Monkey, mut w: game.World, c: content.Content, sid: u64, kind: u32) needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let .Some(i) = w.player_of(sid) else { return }
+    for t in w.things_near(w.players[i].c.map, w.players[i].at(), 40.0, 0, c) {
+        if t.kind != kind { continue }
+        m.npc = game.thing_guid(t)
+        approach(mut m, mut w, c, sid); keep_still(mut m, mut w, c, sid)
+        send(mut m, mut w, c, sid, 0x0B1, hands.guid_body(m.npc))
+        return
+    }
+}
+/// A warlock and two more bring somebody over from wherever they are.
+priv fn calls_over(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 4, 9)
+    if who.len() < 4 { return miss(mut m, "calls_over 1") }
+    party_up(mut m, mut w, c, who)
+    // In some town, where nobody strikes them.
+    let land = l.posts[POSTS.len() + 1]
+    gather(mut m, mut w, c, who[0..3].to_vec(), land[m.r.next() % land.len()])
+    order(mut m, mut w, c, who[0], ".learn 698"); order(mut m, mut w, c, who[0], ".additem 6265 2"); order(mut m, mut w, c, who[0], ".cool"); order(mut m, mut w, c, who[0], ".max")
+    wait(mut m, mut w, c, l, data, who, 1500)
+    let to = guid_of(w, who[3])
+    send(mut m, mut w, c, who[0], 0x13D, hands.guid_body(to))
+    keep_still(mut m, mut w, c, who[0])
+    order(mut m, mut w, c, who[0], ".heal")
+    let b = std.bytes.Bytes.new(); b.push_byte(1); b.push_u32_le(698); b.push_byte(0); b.push_u32_le(0)
+    send(mut m, mut w, c, who[0], 0x12E, b.into_vec())
+    wait(mut m, mut w, c, l, data, who, 6000)
+    let me = guid_of(w, who[0])
+    let gate = [game.thing_guid(r.thing) for r in w.rites if r.users.contains(me)]
+    if gate.is_empty() { return miss(mut m, "calls_over 2") }
+    for s in who[1..3] { m.npc = gate[0]; approach(mut m, mut w, c, s); keep_still(mut m, mut w, c, s); send(mut m, mut w, c, s, 0x0B1, hands.guid_body(gate[0])) }
+    if m.r.next() % 6 == 0 { cut_one(mut m, mut w, c, who) }
+    wait(mut m, mut w, c, l, data, who, 7000)
+    // That only puts up a stone: one clicks it, and the others help at the door that comes of it.
+    for _n in 0..4 {
+        send(mut m, mut w, c, who[0], 0x13D, hands.guid_body(to))
+        clicks_near(mut m, mut w, c, who[0], 194097)
+        wait(mut m, mut w, c, l, data, who, 6000)
+        for s in who[1..3] { clicks_near(mut m, mut w, c, s, 179944) }
+        wait(mut m, mut w, c, l, data, who, 7000)
+        let .Some(i) = w.player_of(who[3]) else { return miss(mut m, "calls_over 4") }
+        if w.players[i].beckon is .Some(x) {
+            if m.r.next() % 5 == 0 { cut_one(mut m, mut w, c, [who[0], who[3]]); return true }
+            let b = std.bytes.Bytes.new(); b.push_u64_le(x.0); b.push_byte(if m.r.next() % 5 == 0 { 0 } else { 1 })
+            send(mut m, mut w, c, who[3], 0x2AC, b.into_vec())
+            return true
+        }
+    }
+    miss(mut m, "calls_over 5")
+}
+
+/// One takes a quest for all of them, and the others are asked along.
+priv fn asks_along(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 4, 0)
+    if who.len() < 2 { return miss(mut m, "asks_along 1") }
+    let .Some(i) = w.player_of(who[0]) else { return miss(mut m, "asks_along 2") }
+    let s = w.seeker(i, c)
+    let v = [x for x in l.places.shared if (if c.quests.all.get_view(x.2) is .Some(q) { game.can_take(q, w.players[i].c.quests, s, c.quests) } else { false })]
+    let .Some(x) = pick(mut m, v.view_of()) else { return miss(mut m, "asks_along 3") }
+    party_up(mut m, mut w, c, who)
+    gather(mut m, mut w, c, who, x.0)
+    wait(mut m, mut w, c, l, data, who, 1500)
+    let .Some(npc) = one_of(w, who[0], x.1) else { return miss(mut m, "asks_along 4") }
+    choose_it(mut m, mut w, c, who[0], npc)
+    for s in who[1..who.len()] { m.npc = npc; approach(mut m, mut w, c, s) }
+    send(mut m, mut w, c, who[0], 0x189, to_whom(npc, [x.2, 0]))
+    if m.r.next() % 6 == 0 { cut_one(mut m, mut w, c, who) }
+    let any = false
+    for s in who { if w.player_of(s) is .Some(k) { if w.players[k].shared.1 == x.2 { any = true; send(mut m, mut w, c, s, 0x19B, ids([x.2])) } } }
+    any || miss(mut m, "asks_along 5")
+}
+
+/// The words for using a thing they carry, up to what it is used on. Nothing when they have none.
+priv fn used(w: game.World, l: Lore, sid: u64, entry: u32, glyph: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let .Some(i) = w.player_of(sid) else { return b }
+    let .Some(n) = w.players[i].c.items.find_index({ h => h.entry == entry }) else { return b }
+    let h = w.players[i].c.items[n]
+    b.push_byte(if h.slot > 255 { (h.slot >> 8 & 255).to_u8() } else { 255 }); b.push_byte((h.slot & 255).to_u8())
+    b.push_byte(1); b.push_u32_le(l.uses.lookup(entry) ?? 0); b.push_u64_le(game.ITEM_ID | h.id.to_u64()); b.push_u32_le(glyph); b.push_byte(0)
+    b
+}
+/// Uses a thing they carry on another.
+priv fn use_on(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, sid: u64, entry: u32, at: u64) needs { std.sys.Stdio } {
+    let b = used(w, l, sid, entry, 0)
+    if b.is_empty() { return }
+    b.push_u32_le(0x10); wire.push_packed(mut b, at)
+    send(mut m, mut w, c, sid, 0x0AB, b.into_vec())
+}
+pub fn puts_on(mut m: Monkey, mut w: game.World, c: content.Content, sid: u64, entry: u32) needs { std.sys.Stdio } {
+    let .Some(i) = w.player_of(sid) else { return }
+    if w.players[i].c.items.find_index({ h => h.entry == entry && h.slot >= 23 }) is .Some(n) { let s = w.players[i].c.items[n].slot; send(mut m, mut w, c, sid, 0x10A, [if s > 255 { (s >> 8 & 255).to_u8() } else { 255u8 }, (s & 255).to_u8()]) }
+}
+
+/// Shoots over and over, and calls it off.
+priv fn shoots(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let class = [3u32, 5, 8, 9][m.r.next() % 4]
+    let who = kin(mut m, w, c, 1, class)
+    if who.is_empty() { return miss(mut m, "shoots 1") }
+    let sid = who[0]
+    let .Some(i) = w.player_of(sid) else { return miss(mut m, "shoots 2") }
+    let level = w.players[i].c.level
+    for id in if class == 3 { [2504u32, 2512] } else { [5069u32, 5069] } { order(mut m, mut w, c, sid, ".additem $id ${if id == 2512 { 100u32 } else { 1 }}") }
+    puts_on(mut m, mut w, c, sid, if class == 3 { 2504 } else { 5069 })
+    if class == 3 { send(mut m, mut w, c, sid, 0x268, ids([2512])) }
+    let v = [x for x in l.places.beasts if x.1 <= level + 3]
+    let .Some(x) = pick(mut m, v.view_of()) else { return miss(mut m, "shoots 3") }
+    gather(mut m, mut w, c, who, content.Place { map: x.0.map, x: x.0.x + 12.0, y: x.0.y, z: x.0.z, o: 3.14 })
+    wait(mut m, mut w, c, l, data, who, 1200)
+    let .Some(i) = w.player_of(sid) else { return miss(mut m, "shoots 4") }
+    let prey = some_beast(mut m, w, c, i)
+    let .Some(k) = w.by_guid.lookup(prey) else { return miss(mut m, "shoots 5") }
+    let to = w.creatures[k].at()
+    if w.creatures[k].home.map != w.players[i].c.map { return miss(mut m, "shoots 6") }
+    to.x += 12.0
+    stand(mut m, mut w, c, sid, to)
+    send(mut m, mut w, c, sid, 0x13D, hands.guid_body(prey))
+    let b = cast_body(if class == 3 { 75 } else { 5019 }, prey)
+    send(mut m, mut w, c, sid, 0x12E, b)
+    if m.r.next() % 2 == 0 { wait(mut m, mut w, c, l, data, who, 2500) }
+    let on = if w.player_of(sid) is .Some(i) { w.players[i].magic.shooting.is_some() } else { false }
+    send(mut m, mut w, c, sid, 0x26D, [])
+    on || miss(mut m, "shoots 7")
+}
+
+/// Oils or whets a weapon, and wipes it off.
+priv fn whets(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 1, 0)
+    if who.is_empty() { return miss(mut m, "whets 1") }
+    let sid = who[0]
+    order(mut m, mut w, c, sid, ".revive"); order(mut m, mut w, c, sid, ".additem 25"); puts_on(mut m, mut w, c, sid, 25)
+    for id in [2862u32, 3239, 20744] {
+        order(mut m, mut w, c, sid, ".additem $id")
+        let .Some(i) = w.player_of(sid) else { return miss(mut m, "whets 2") }
+        let .Some(n) = w.players[i].c.item_at(15) else { return miss(mut m, "whets 3") }
+        let arm = game.ITEM_ID | w.players[i].c.items[n].id.to_u64()
+        keep_still(mut m, mut w, c, sid)
+        use_on(mut m, mut w, c, l, sid, id, arm)
+        wait(mut m, mut w, c, l, data, who, 3500)
+        let .Some(i) = w.player_of(sid) else { return miss(mut m, "whets 4") }
+        if w.players[i].c.item_at(15) is .Some(n) { if w.players[i].c.items[n].bears(1) != 0 { send(mut m, mut w, c, sid, 0x379, ids([15])); return true } }
+    }
+    miss(mut m, "whets 5")
+}
+
+/// Has a channel's comings and goings told, and no longer.
+priv fn watches(mut m: Monkey, mut w: game.World, c: content.Content) -> bool needs { std.sys.Stdio } {
+    let who = kin(mut m, w, c, 2, 0)
+    if who.len() < 2 { return miss(mut m, "watches 1") }
+    for s in who { let b = std.bytes.Bytes.new(); b.push_u32_le(0); b.push_u16_le(0); b.push_str("apes"); b.push_byte(0); b.push_byte(0); send(mut m, mut w, c, s, 0x097, b.into_vec()) }
+    for op in [0x3EFu16, 0x3F3] { let b = text_body("apes"); send(mut m, mut w, c, who[0], op, b.into_vec()) }
+    true
+}
+
+/// Some kill a raid's boss, share out what it had, and one who comes later is asked whether to be saved with them.
+priv fn locks(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 4, 0)
+    let .Some(x) = pick(mut m, l.places.lords.view_of()) else { return miss(mut m, "locks 1") }
+    if who.len() < 4 { return miss(mut m, "locks 2") }
+    party_up(mut m, mut w, c, who)
+    send(mut m, mut w, c, who[0], 0x28E, [])
+    send(mut m, mut w, c, who[0], 0x07A, { let b = std.bytes.Bytes.new(); b.push_u32_le([3u32, 4, 2][m.r.next() % 3]); b.push_u64_le(guid_of(w, who[0])); b.push_u32_le(2); b.into_vec() })
+    let first = who[0..3].to_vec()
+    gather(mut m, mut w, c, first, x.0)
+    wait(mut m, mut w, c, l, data, who, 1500)
+    let .Some(lord) = one_of(w, who[0], x.1) else { return miss(mut m, "locks 3") }
+    choose_it(mut m, mut w, c, who[0], lord)
+    // Two have a hand in it, so that there is somebody to share with.
+    send(mut m, mut w, c, who[0], 0x141, hands.guid_body(lord))
+    order(mut m, mut w, c, who[0], ".kill")
+    for s in first { m.npc = lord; approach(mut m, mut w, c, s); send(mut m, mut w, c, s, 0x15D, hands.guid_body(lord)) }
+    if m.r.next() % 3 == 0 { cut_one(mut m, mut w, c, first) }
+    for q in w.rolls.clone() { for s in first { if m.r.next() % 4 != 0 { let b = to_whom(q.item, [q.slot.to_u32()]); b.push((m.r.next() % 4).to_u8()); send(mut m, mut w, c, s, 0x2A0, b) } } }
+    wait(mut m, mut w, c, l, data, who, 1000)
+    gather(mut m, mut w, c, [who[3]], x.0)
+    wait(mut m, mut w, c, l, data, who, 4000)
+    let .Some(i) = w.player_of(who[3]) else { return miss(mut m, "locks 4") }
+    let asked = w.players[i].ask_ms != 0
+    if m.r.next() % 5 == 0 { cut_one(mut m, mut w, c, [who[3]]) } else { send(mut m, mut w, c, who[3], 0x13F, [if m.r.next() % 2 == 0 { 1u8 } else { 0 }]) }
+    asked || miss(mut m, "locks 5")
+}
+
+/// A mage's images, and who asks what they look like.
+priv fn mirrors(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 2, 8)
+    if who.is_empty() { return miss(mut m, "mirrors 1") }
+    order(mut m, mut w, c, who[0], ".revive"); order(mut m, mut w, c, who[0], ".learn 55342"); order(mut m, mut w, c, who[0], ".cool"); order(mut m, mut w, c, who[0], ".max")
+    keep_still(mut m, mut w, c, who[0])
+    order(mut m, mut w, c, who[0], ".cast 55342")
+    wait(mut m, mut w, c, l, data, who, 1500)
+    let .Some(i) = w.player_of(who[0]) else { return miss(mut m, "mirrors 2") }
+    let some: Vec<u64> = []
+    for x in w.nearby(w.players[i].c.map, w.players[i].at(), 60.0) { if x is .Beast(k) { if w.double_of(x).is_some() { some.push(w.creatures[k].guid) } } }
+    for g in some { for s in who { send(mut m, mut w, c, s, 0x401, hands.guid_body(g)) } }
+    if m.r.next() % 3 == 0 { cut_one(mut m, mut w, c, [who[0]]) }
+    !some.is_empty() || miss(mut m, "mirrors 3")
+}
+
+/// Several get into a vehicle and change places.
+priv fn rides_along(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 3, 0)
+    let .Some(x) = pick(mut m, l.places.carts.view_of()) else { return miss(mut m, "rides_along 1") }
+    if who.is_empty() { return miss(mut m, "rides_along 2") }
+    party_up(mut m, mut w, c, who)
+    let land = l.lands[m.r.next() % l.lands.len()].1
+    gather(mut m, mut w, c, who, land[m.r.next() % land.len()])
+    wait(mut m, mut w, c, l, data, who, 1500)
+    let .Some(cart) = bring(mut m, mut w, c, who[0], x) else { return miss(mut m, "rides_along 3") }
+    // What it asks of those who would get in is a story of its own; whoever it refuses is put there.
+    for s in who {
+        m.npc = cart
+        approach(mut m, mut w, c, s)
+        send(mut m, mut w, c, s, 0x3F8, hands.guid_body(cart))
+        if w.seat_of(guid_of(w, s)).is_none() { seat_in(mut m, mut w, c, s, cart) }
+    }
+    let any = false
+    for _n in 0..6 {
+        for s in who {
+            let .Some(at) = w.seat_of(guid_of(w, s)) else { continue }
+            any = true
+            let host = w.rides[at.0].guid
+            match m.r.next() % 4 {
+                0 => send(mut m, mut w, c, s, 0x477, [])
+                1 => send(mut m, mut w, c, s, 0x478, [])
+                2 => { let b = std.bytes.Bytes.new(); wire.push_packed(mut b, host); b.push_byte((m.r.next() % 9).to_u8()); send(mut m, mut w, c, s, 0x479, b.into_vec()) }
+                _ => ()
+            }
+        }
+        wait(mut m, mut w, c, l, data, who, 400)
+    }
+    if m.r.next() % 2 == 0 { cut_one(mut m, mut w, c, who) }
+    any || miss(mut m, "rides_along 4")
+}
+
+/// A guild fits out its bank, and all of it carry things to and fro.
+priv fn shelves(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    // Whoever leads one already, or else somebody without.
+    let head = [p.sid for p in w.players if !p.away && p.ride.is_none() && w.match_of(p.guid).is_none() && (if w.guild_of(p.c.id) is .Some(n) { w.guilds[n].leader() == p.c.id } else { false })]
+    let who: Vec<u64> = []
+    if m.r.next() % 5 != 0 && pick(mut m, head.view_of()) is .Some(s) { who.push(s) } else {
+        let free = [p.sid for p in w.players if !p.away && p.ride.is_none() && w.guild_of(p.c.id).is_none() && w.match_of(p.guid).is_none()]
+        let .Some(s) = pick(mut m, free.view_of()) else { return miss(mut m, "shelves 1") }
+        who.push(s)
+        order(mut m, mut w, c, s, ".guild create Band${letter(s)}")
+    }
+    let .Some(i) = w.player_of(who[0]) else { return miss(mut m, "shelves 2") }
+    let .Some(n) = w.guild_of(w.players[i].c.id) else { return miss(mut m, "shelves 3") }
+    let id = w.guilds[n].id
+    let side = game.team_of(w.players[i], c)
+    order(mut m, mut w, c, who[0], ".money 20000000")
+    for p in w.players.clone() {
+        if who.len() > 6 || p.away || p.sid == who[0] || p.ride.is_some() || game.team_of(p, c) != side || w.match_of(p.guid).is_some() { continue }
+        if w.guild_of(p.c.id).is_none() && w.guilds.any({ g => g.id == id && g.mates.len() < 12 }) { let b = text_body(p.c.name); send(mut m, mut w, c, who[0], 0x082, b.into_vec()); send(mut m, mut w, c, p.sid, 0x084, []) }
+        if w.guild_of(p.c.id) is .Some(k) { if w.guilds[k].id == id { who.push(p.sid) } }
+    }
+    let halls = l.posts[POSTS.len() + 2]
+    gather(mut m, mut w, c, who, halls[m.r.next() % halls.len()])
+    for s in who { for t in [2589u64, 2592, 2840, 118] { order(mut m, mut w, c, s, ".additem $t ${1 + m.r.next() % 10}") } }
+    wait(mut m, mut w, c, l, data, who, 1000)
+    let .Some(i) = w.player_of(who[0]) else { return miss(mut m, "shelves 4") }
+    let vault = 0u64
+    for t in w.things_near(w.players[i].c.map, w.players[i].at(), 20.0, 0, c) { if c.things.kinds.get_view(t.kind) is .Some(k) { if k.kind == 34 { vault = game.thing_guid(t) } } }
+    if vault == 0 { return miss(mut m, "shelves 5") }
+    for s in who { m.npc = vault; approach(mut m, mut w, c, s) }
+    send(mut m, mut w, c, who[0], 0x3EC, to_whom(vault, [10_000]))
+    let has = w.tabs_of(id)
+    if has < 3 || m.r.next() % 6 == 0 { let b = to_whom(vault, []); b.push(has.to_u8()); send(mut m, mut w, c, who[0], 0x3EA, b) }
+    // What each rank may do: nearly always all, for some stacks a day.
+    for rank in 1..5u32 {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(rank); b.push_u32_le(0x1F_F1FF); b.push_str("Ape"); b.push_byte(0); b.push_u32_le(500)
+        for _t in 0..6 { b.push_u32_le(if m.r.next() % 6 == 0 { less(mut m.r, 256) } else { 0xFF }); b.push_u32_le([5u32, 50, 1000, 0xFFFF_FFFF][m.r.next() % 4]) }
+        send(mut m, mut w, c, who[0], 0x231, b.into_vec())
+    }
+    for _r in 0..6 {
+        for _k in 0..12 {
+            let .Some(s) = pick(mut m, who.view_of()) else { break }
+            let .Some(i) = w.player_of(s) else { continue }
+            let op = if m.r.next() % 4 == 0 { AT_VAULT[m.r.next() % AT_VAULT.len()] } else { 0x3E9 }
+            if op == 0x3EA { continue }
+            let b = fill(mut m, w, c, l, i, l.shapes.get_cloned(op) ?? "").into_vec()
+            if m.r.next() % 10 == 0 { spoil(mut m, w, mut b) }
+            send(mut m, mut w, c, s, op, b)
+        }
+        wait(mut m, mut w, c, l, data, who, 300)
+        if m.r.next() % 20 == 0 { cut_one(mut m, mut w, c, who) }
+    }
+    true
+}
+
+/// A flight, and the end of the line in the air.
+priv fn flies(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 1, 0)
+    let .Some(x) = pick(mut m, l.places.flights.view_of()) else { return miss(mut m, "flies 1") }
+    if who.is_empty() { return miss(mut m, "flies 2") }
+    order(mut m, mut w, c, who[0], ".money 100000")
+    let npc = 0u64
+    // Each point has to be seen once before anybody flies there.
+    for at in [x.1, x.0] {
+        gather(mut m, mut w, c, who, at)
+        wait(mut m, mut w, c, l, data, who, 1200)
+        let .Some(i) = w.player_of(who[0]) else { return miss(mut m, "flies 3") }
+        npc = 0
+        for v in w.nearby(at.map, w.players[i].at(), 30.0) { if v is .Beast(k) { if w.creatures[k].roles & 0x2000 != 0 { npc = w.creatures[k].guid } } }
+        if npc == 0 { return miss(mut m, "flies 4") }
+        choose_it(mut m, mut w, c, who[0], npc)
+        send(mut m, mut w, c, who[0], 0x1AC, hands.guid_body(npc))
+    }
+    send(mut m, mut w, c, who[0], 0x1AD, to_whom(npc, [x.2, x.3]))
+    let up = if w.player_of(who[0]) is .Some(i) { w.players[i].ride.is_some() } else { false }
+    wait(mut m, mut w, c, l, data, who, 1000 + m.r.next() % 6000)
+    if up && m.r.next() % 3 != 0 { cut_one(mut m, mut w, c, who) }
+    up || miss(mut m, "flies 5")
+}
+
+/// A priest takes somebody's will, and may be gone before they let go.
+priv fn rules(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 1, 5)
+    if who.is_empty() { return miss(mut m, "rules 1") }
+    let .Some(i) = w.player_of(who[0]) else { return miss(mut m, "rules 2") }
+    let level = w.players[i].c.level
+    let v = [x for x in l.places.folk if x.1 <= level]
+    let .Some(x) = pick(mut m, v.view_of()) else { return miss(mut m, "rules 3") }
+    gather(mut m, mut w, c, who, x.0)
+    order(mut m, mut w, c, who[0], ".learn 605"); order(mut m, mut w, c, who[0], ".cool"); order(mut m, mut w, c, who[0], ".heal")
+    wait(mut m, mut w, c, l, data, who, 1200)
+    let .Some(i) = w.player_of(who[0]) else { return miss(mut m, "rules 4") }
+    let prey = 0u64
+    for q in w.nearby(w.players[i].c.map, w.players[i].at(), 30.0) { if q is .Beast(k) { if c.kinds.get_view(w.creatures[k].kind) is .Some(kind) { if kind.kind == 7 && w.creatures[k].level <= level && w.creatures[k].health > 0 { prey = w.creatures[k].guid } } } }
+    if prey == 0 { return miss(mut m, "rules 5") }
+    choose_it(mut m, mut w, c, who[0], prey)
+    order(mut m, mut w, c, who[0], ".cast 605")
+    wait(mut m, mut w, c, l, data, who, 3500)
+    let has = w.held_by(guid_of(w, who[0])).is_some()
+    if has && m.r.next() % 2 == 0 { cut_one(mut m, mut w, c, who) }
+    has || miss(mut m, "rules 6")
+}
+
+/// A hunter makes a beast theirs and gives it a name.
+priv fn tames(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 1, 3)
+    if who.is_empty() { return miss(mut m, "tames 1") }
+    let sid = who[0]
+    let .Some(i) = w.player_of(sid) else { return miss(mut m, "tames 2") }
+    let level = w.players[i].c.level
+    let v = [x for x in l.places.beasts if x.1 <= level]
+    let .Some(x) = pick(mut m, v.view_of()) else { return miss(mut m, "tames 3") }
+    // The one there is has to go first.
+    if w.pet(i) is .Some(k) { let g = w.creatures[k].guid; send(mut m, mut w, c, sid, 0x176, hands.guid_body(g)) }
+    gather(mut m, mut w, c, who, x.0)
+    order(mut m, mut w, c, sid, ".learn 1515"); order(mut m, mut w, c, sid, ".cool"); order(mut m, mut w, c, sid, ".heal")
+    wait(mut m, mut w, c, l, data, who, 1200)
+    let .Some(i) = w.player_of(sid) else { return miss(mut m, "tames 4") }
+    let prey = 0u64
+    for q in w.nearby(w.players[i].c.map, w.players[i].at(), 60.0) { if q is .Beast(k) { if w.creatures[k].health > 0 && w.untamable(i, .Some(q), c).is_none() { prey = w.creatures[k].guid } } }
+    if prey == 0 { return miss(mut m, "tames 5") }
+    choose_it(mut m, mut w, c, sid, prey)
+    order(mut m, mut w, c, sid, ".cast 1515")
+    for _n in 0..7 { wait(mut m, mut w, c, l, data, who, 3000); let .Some(i) = w.player_of(sid) else { return miss(mut m, "tames 6") }; if w.players[i].is_alive() { order(mut m, mut w, c, sid, ".heal") } }
+    let .Some(i) = w.player_of(sid) else { return miss(mut m, "tames 7") }
+    let .Some(k) = w.pet(i) else { return miss(mut m, "tames 8") }
+    let g = w.creatures[k].guid
+    for name in ["x1", "Bananas", "Again"] { let b = std.bytes.Bytes.new(); b.push_u64_le(g); b.push_str(name); b.push_byte(0); b.push_byte(0); send(mut m, mut w, c, sid, 0x177, b.into_vec()) }
+    true
+}
+
+/// Glyphs into every place there is and isn't, over one another, and out again.
+priv fn inscribes(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 1, 0)
+    if who.is_empty() { return miss(mut m, "inscribes 1") }
+    let sid = who[0]
+    let .Some(i) = w.player_of(sid) else { return miss(mut m, "inscribes 2") }
+    let v = [x.0 for x in l.glyphs if x.1 == w.players[i].c.class]
+    if v.is_empty() { return miss(mut m, "inscribes 3") }
+    order(mut m, mut w, c, sid, ".revive")
+    let any = false
+    for _n in 0..5 {
+        let id = v[m.r.next() % v.len()]
+        order(mut m, mut w, c, sid, ".additem $id")
+        keep_still(mut m, mut w, c, sid)
+        let at = if m.r.next() % 10 == 0 { less(mut m.r, 9) } else { less(mut m.r, 6) }
+        let b = used(w, l, sid, id, at)
+        if b.is_empty() { return miss(mut m, "inscribes 4") }
+        b.push_u32_le(2); wire.push_packed(mut b, guid_of(w, sid))
+        send(mut m, mut w, c, sid, 0x0AB, b.into_vec())
+        // One is made by a cast of its own length, which something may come between.
+        wait(mut m, mut w, c, l, data, who, [500u64, 5500, 5500][m.r.next() % 3])
+        let .Some(i) = w.player_of(sid) else { return miss(mut m, "inscribes 5") }
+        if w.players[i].c.glyphs.any({ g => g != 0 }) { any = true }
+        if m.r.next() % 3 == 0 { send(mut m, mut w, c, sid, 0x48A, ids([less(mut m.r, 7)])) }
+    }
+    any || miss(mut m, "inscribes 6")
+}
+
+/// What people are in the middle of when they change from one set of talents to the other, by class where it hangs on that.
+priv fn shape_of(class: u32) -> u32 { match class { 1 => 2458, 4 => 1784, 5 => 15473, 6 => 48263, 7 => 2645, 11 => 768, _ => 0 } }
+/// Those they can call, a guardian or a companion.
+priv fn company_of(class: u32) -> [u32; 2] { match class { 9 => [688, 691], 6 => [46584, 46584], 7 => [2894, 3599], 8 => [55342, 31687], 11 => [33831, 33831], 5 => [34433, 34433], _ => [0, 0] } }
+/// Learns a second set, fills both, and changes between them in whatever state somebody can be in.
+priv fn changes(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 1, 0)
+    if who.is_empty() { return miss(mut m, "changes 1") }
+    let sid = who[0]
+    order(mut m, mut w, c, sid, ".revive")
+    let .Some(i) = w.player_of(sid) else { return miss(mut m, "changes 2") }
+    let class = w.players[i].c.class
+    if w.players[i].c.level < 40 { order(mut m, mut w, c, sid, ".levelup ${40 - w.players[i].c.level.to_u64() + m.r.next() % 40}"); order(mut m, mut w, c, sid, ".learnall") }
+    if w.players[i].c.sets() == 1 {
+        // From whoever teaches their class, which costs a thousand gold, or by the owner's word.
+        let v = [x.0 for x in l.places.masters if x.1 == class]
+        if m.r.next() % 2 == 0 && pick(mut m, v.view_of()) is .Some(at) {
+            order(mut m, mut w, c, sid, ".money 10000000")
+            gather(mut m, mut w, c, who, at)
+            wait(mut m, mut w, c, l, data, who, 1200)
+            let .Some(i) = w.player_of(sid) else { return miss(mut m, "changes 3") }
+            let master = 0u64
+            for x in w.nearby(at.map, w.players[i].at(), 20.0) { if x is .Beast(k) { if master == 0 && c.npcs.trainer_of.contains(w.creatures[k].kind) { master = w.creatures[k].guid } } }
+            if master != 0 {
+                choose_it(mut m, mut w, c, sid, master)
+                // The line for it is one of the first; it opens a window of its own, which asks again.
+                for _n in 0..2 { for line in 0..5u32 {
+                    send(mut m, mut w, c, sid, 0x17B, hands.guid_body(master))
+                    let .Some(i) = w.player_of(sid) else { return miss(mut m, "changes 4") }
+                    if w.players[i].c.sets() == 1 {
+                        send(mut m, mut w, c, sid, 0x17C, to_whom(master, [w.players[i].menu, line]))
+                        if w.players[i].c.sets() == 1 { for more in 0..2u32 { send(mut m, mut w, c, sid, 0x17C, to_whom(master, [w.players[i].menu, more])) } }
+                    }
+                } }
+            }
+        }
+        let .Some(i) = w.player_of(sid) else { return miss(mut m, "changes 5") }
+        if w.players[i].c.sets() == 1 { let _ = miss(mut m, "changes: by the owner's word"); for id in [63680u32, 63624] { send(mut m, mut w, c, sid, 0x375, []); order(mut m, mut w, c, sid, ".learn $id"); keep_still(mut m, mut w, c, sid); order(mut m, mut w, c, sid, ".cool"); order(mut m, mut w, c, sid, ".cast $id"); wait(mut m, mut w, c, l, data, who, 500) } }
+    }
+    let any = false
+    // Mostly in some town, where nobody strikes them.
+    if m.r.next() % 4 != 0 { let v = l.posts[POSTS.len() + 1]; gather(mut m, mut w, c, who, v[m.r.next() % v.len()]); wait(mut m, mut w, c, l, data, who, 1000) }
+    for _n in 0..4 {
+        send(mut m, mut w, c, sid, 0x375, [])
+        spend(mut m, mut w, c, l, sid)
+        order(mut m, mut w, c, sid, ".revive"); order(mut m, mut w, c, sid, ".cool"); order(mut m, mut w, c, sid, ".max")
+        let state = m.r.next() % 10
+        let at = 1000u64
+        let .Some(i) = w.player_of(sid) else { return miss(mut m, "changes 6") }
+        match state {
+            0 => order(mut m, mut w, c, sid, ".die")
+            1 => { let prey = some_creature(mut m, w, i, false); choose_it(mut m, mut w, c, sid, prey); send(mut m, mut w, c, sid, 0x141, hands.guid_body(prey)) }
+            2 => if shape_of(class) != 0 { order(mut m, mut w, c, sid, ".learn ${shape_of(class)}"); order(mut m, mut w, c, sid, ".cast ${shape_of(class)}") }
+            3 => { order(mut m, mut w, c, sid, ".learn 458"); order(mut m, mut w, c, sid, ".cast 458"); at = 3500 }
+            4 => for id in company_of(class) { if id != 0 { order(mut m, mut w, c, sid, ".additem 6265"); order(mut m, mut w, c, sid, ".learn $id"); order(mut m, mut w, c, sid, ".cast $id"); at = 11_000 } }
+            5 => { let b = cast_body(8690, guid_of(w, sid)); send(mut m, mut w, c, sid, 0x12E, b) }
+            // A totem, a trap or a ward of the class; whatever holds one target.
+            6 => for _k in 0..6 { let .Some(i) = w.player_of(sid) else { break }; let v = w.players[i].c.spells; if let_pick(mut m, v) is .Some(id) { let b = cast_body(id, guid_of(w, sid)); send(mut m, mut w, c, sid, 0x12E, b) } }
+            _ => at = 0
+        }
+        if at > 0 && state != 5 { wait(mut m, mut w, c, l, data, who, at) }
+        let .Some(i) = w.player_of(sid) else { return miss(mut m, "changes 7") }
+        let used = w.players[i].c.in_use
+        keep_still(mut m, mut w, c, sid)
+        let to = if m.r.next() % 8 == 0 { used } else { 1 - std.num.min(used, 1) }
+        let b = cast_body(if to == 0 { 63645 } else { 63644 }, guid_of(w, sid))
+        send(mut m, mut w, c, sid, 0x12E, b)
+        // Something may come between, up to the end of the line.
+        match m.r.next() % 9 {
+            0 => { wait(mut m, mut w, c, l, data, who, m.r.next() % 5000); order(mut m, mut w, c, sid, ".die") }
+            1 => { wait(mut m, mut w, c, l, data, who, 4900); cut_one(mut m, mut w, c, who); return any || miss(mut m, "changes 8") }
+            2 => { wait(mut m, mut w, c, l, data, who, 2000); spend(mut m, mut w, c, l, sid) }
+            _ => ()
+        }
+        wait(mut m, mut w, c, l, data, who, 5300)
+        let .Some(i) = w.player_of(sid) else { return miss(mut m, "changes 9") }
+        if w.players[i].c.in_use != used { any = true; let _ = miss(mut m, "changed in state $state") }
+        if m.r.next() % 4 == 0 { for _k in 0..3 { let b = std.bytes.Bytes.new(); b.push_byte(less(mut m.r, 144).to_u8()); b.push_u32_le(less(mut m.r, 60000)); send(mut m, mut w, c, sid, 0x128, b.into_vec()) } }
+    }
+    any || miss(mut m, "changes 10")
+}
+priv fn let_pick(mut m: Monkey, v: Vec<u32>) -> Option<u32> { if v.is_empty() { .None } else { .Some(v[m.r.next() % v.len()]) } }
+
+/// Two trade, and one is gone at some point of it; or somebody is deleted who has ties to others.
+priv fn deals(mut m: Monkey, mut w: game.World, c: content.Content, l: Lore, data: str) needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } {
+    let who = kin(mut m, w, c, 2, 0)
+    if who.len() < 2 { return }
+    let boxes = l.posts[POSTS.len() + 1]
+    gather(mut m, mut w, c, who, boxes[m.r.next() % boxes.len()])
+    for s in who { order(mut m, mut w, c, s, ".additem 2589 5"); order(mut m, mut w, c, s, ".money 5000") }
+    wait(mut m, mut w, c, l, data, who, 800)
+    let b = hands.guid_body(guid_of(w, who[1]))
+    send(mut m, mut w, c, who[0], 0x116, b)
+    send(mut m, mut w, c, who[1], 0x117, [])
+    for s in who {
+        let .Some(i) = w.player_of(s) else { return }
+        if w.players[i].c.items.find_index({ h => h.entry == 2589 && h.slot < 255 }) is .Some(n) { let slot = w.players[i].c.items[n].slot.to_u8(); send(mut m, mut w, c, s, 0x11D, [0, 255, slot]) }
+        send(mut m, mut w, c, s, 0x11F, ids([less(mut m.r, 4000)]))
+    }
+    if m.r.next() % 2 == 0 { send(mut m, mut w, c, who[0], 0x11A, ids([0])) }
+    if m.r.next() % 2 == 0 { cut_one(mut m, mut w, c, who) } else { for s in who { send(mut m, mut w, c, s, 0x11A, ids([0])) } }
+    // Two letters, one of them to be paid for, and then whoever they are for goes for good.
+    let .Some(i) = w.player_of(who[0]) else { return }
+    let .Some(k) = w.player_of(who[1]) else { return }
+    let to = w.players[k].c.name.clone()
+    let box_ = 0u64
+    for t in w.things_near(w.players[i].c.map, w.players[i].at(), 20.0, 0, c) { if c.things.kinds.get_view(t.kind) is .Some(q) { if q.kind == 19 { box_ = game.thing_guid(t) } } }
+    m.npc = box_
+    approach(mut m, mut w, c, who[0])
+    order(mut m, mut w, c, who[0], ".additem 2592 7")
+    for paid in [true, false] {
+        let .Some(i) = w.player_of(who[0]) else { return }
+        let thing = if w.players[i].c.items.find_index({ h => h.entry == (if paid { 2592 } else { 2589 }) }) is .Some(n) { game.ITEM_ID | w.players[i].c.items[n].id.to_u64() } else { 0 }
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(box_)
+        for t in [to.clone(), "bananas", "for you"] { b.push_str(t); b.push_byte(0) }
+        b.push_u32_le(0); b.push_u32_le(0); b.push_byte(if thing != 0 { 1 } else { 0 })
+        if thing != 0 { b.push_byte(0); b.push_u64_le(thing) }
+        b.push_u32_le(if paid { 0 } else { 77 }); b.push_u32_le(if paid { 500 } else { 0 }); b.push_u64_le(0); b.push_byte(0)
+        send(mut m, mut w, c, who[0], 0x238, b.into_vec())
+    }
+    if m.r.next() % 3 != 0 { return }
+    if m.r.next() % 2 == 0 { party_up(mut m, mut w, c, who) }
+    let at = m.seats.find_index({ x => x.sid == who[1] }) ?? return
+    let guid = guid_of(w, who[1])
+    drop(mut m, mut w, who[1])
+    m.next_sid += 1
+    m.seats[at].sid = m.next_sid
+    let a = m.seats[at].account.clone()
+    join(mut m, mut w, m.next_sid, a)
+    // Somebody else asks for it first.
+    let other = m.r.next() % m.seats.len()
+    if m.seats[other].here && w.player_of(m.seats[other].sid).is_none() && other != at { strike_off(mut m, mut w, c, m.seats[other].sid, guid) }
+    strike_off(mut m, mut w, c, m.next_sid, guid)
+}
