@@ -55,6 +55,7 @@ frame:RegisterEvent("CHAT_MSG_ADDON")
 frame:SetScript("OnEvent", function(_, event, prefix, text)
   if event == "PLAYER_ENTERING_WORLD" then return tell("hello 1") end
   if prefix ~= PREFIX then return end
+  if text == "?" then return tell("hello 1") end
   -- Code comes in pieces: which mod, which piece of how many.
   local name, i, n, piece = text:match("^c([^\1]+)\1(%d+)/(%d+)\1(.*)$")
   if name then

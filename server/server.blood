@@ -105,11 +105,10 @@ priv struct Host {
     mod_states: Map<str, str>
     /// The mods that have a part in clients.
     with_client: Vec<str> = []
-    /// The game's tables with what mods made of them, that part of each mod when it last was right, and
-    /// the files as they were last seen.
-    tables: content.Tables
-    made_right: Map<str, Vec<(str, str)>>
+    /// What mods had to say about the tables when it was last looked at, and whether that is still being
+    /// worked into them; see `mix`.
     made_seen: Vec<content.MadeBy>
+    mixing: bool = false
     /// What accounts keep, as it was saved last.
     desks: Vec<store.Row> = []
     mods_at_ms: u64
@@ -134,13 +133,18 @@ priv fn Host.read_accounts(mut h: Host) needs { std.sys.Fs, std.sys.Stdio } {
     if bad > 0 { say("accounts.tsv: $bad lines could not be read") }
 }
 
-/// For the log, and for owners who are playing; the same thing twice in half a minute only for the log.
-priv fn Host.note(mut h: Host, text: str) needs { std.sys.Stdio } {
-    say(text)
+/// What goes wrong in a mod that runs, perhaps many times a second: the log has it each time, owners
+/// every half minute.
+priv fn Host.note_again(mut h: Host, text: str) needs { std.sys.Stdio } {
     let now = h.world.now_ms
-    if h.noted.lookup_str(text) is .Some(at) && now < at + 30_000 { return }
+    if h.noted.lookup_str(text) is .Some(at) && now < at + 30_000 { say(text); return }
     if h.noted.len() > 200 { h.noted.clear() }
     h.noted.insert(text.clone(), now)
+    h.note(text)
+}
+/// For the log, and for owners who are playing.
+priv fn Host.note(mut h: Host, text: str) needs { std.sys.Stdio } {
+    say(text)
     let to: Vec<u64> = []
     for x in h.world.sessions { if h.set.owners.contains(x.account) || h.set.owners.is_empty() && h.set.commands { to.push(x.sid) } }
     let end = std.num.min(text.len(), 250)
@@ -175,6 +179,30 @@ priv fn Host.look(mut h: Host) -> Vec<mods.Folder> needs { std.sys.Fs, std.sys.S
 /// The part of them about creatures, items, spells and quests.
 priv fn made_by(all: Vec<mods.Folder>) -> Vec<content.MadeBy> { [content.MadeBy { owner: f.name.clone(), files: f.tables.clone() } for f in all if !f.tables.is_empty()] }
 
+/// What `mix` is asked for: the tables with this over them, or to be rid of old ones, which takes a while too.
+priv enum Order { Mix(Vec<content.MadeBy>), Drop(content.Content) }
+/// The tables, when they can be read, and what there is to say about them.
+priv struct Mixed { data: Option<content.Content>, said: Vec<str>, ms: u64 }
+
+/// Works what mods say into the game's tables, on a thread beside the world's, which goes on meanwhile.
+priv fn mix(set: Settings, orders: std.sync.Channel<Order>, done: std.sync.Channel<Mixed>) needs { std.sys.Fs, std.sys.Clock } {
+    let tables = content.Tables.new(set.content, "${set.data}/dbc")
+    // The files of each mod when they last were right.
+    let right: Map<str, Vec<(str, str)>> = Map.new()
+    loop {
+        let .Ok(order) = try orders.recv() else { return }
+        let .Mix(made) = move order else { continue }
+        let began = std.sys.Clock.now()
+        right.retain { k, _v => made.any({ m => m.owner == k }) }
+        let said: Vec<str> = []
+        let data: Option<content.Content> = try { .Some(mixed(set, mut tables, made, mut right, mut said)?) } catch {
+            std.sys.IoError { path, kind } => { said.push("mods: the tables can't be read with what mods made of them: $path: $kind"); .None }
+            content.BadContent.Dbc => { said.push("mods: the tables can't be read with what mods made of them: a client table is broken"); .None }
+            content.BadContent.NoColumn { name } => { said.push("mods: the tables can't be read with what mods made of them: there is no column $name"); .None }
+        }
+        let _ = done.try_send(Mixed { data: move data, said: move said, ms: (std.sys.Clock.now() - began) / 1_000_000 })
+    }
+}
 /// The game's content with mods' work in it, from a folder of whole tables when there is any.
 priv fn mixed(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>, mut said: Vec<str>) -> content.Content needs { std.sys.Fs } fails { std.sys.IoError, content.BadContent } {
     for x in t.make(made, mut right)? { said.push(x.clone()) }
@@ -185,33 +213,26 @@ priv fn mixed(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, m
     data
 }
 
-/// The same, or nothing. What is wrong goes to `said`, with what comes of that.
-priv fn mixed_or_none(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>, so: str, mut said: Vec<str>) -> Option<content.Content> needs { std.sys.Fs } {
-    try { .Some(mixed(set, mut t, made, mut right, mut said)?) } catch {
-        std.sys.IoError { path, kind } => { said.push("mods: the tables with mods' work in them can't be read, $so: $path: $kind"); .None }
-        content.BadContent.Dbc => { said.push("mods: the tables with mods' work in them can't be read, $so: a client table is broken"); .None }
-        content.BadContent.NoColumn { name } => { said.push("mods: the tables with mods' work in them can't be read, $so: there is no column $name"); .None }
-    }
+/// Changes over to the tables that `mix` has finished, if it has.
+priv fn Host.change_over(mut h: Host, orders: std.sync.Channel<Order>, done: std.sync.Channel<Mixed>) needs { std.sys.Stdio, std.sys.Clock } {
+    let .Ok(m) = done.try_recv() else { return }
+    h.mixing = false
+    for line in m.said { h.note(line) }
+    let .Some(data) = move m.data else { return }
+    let began = std.sys.Clock.now()
+    let old = std.mem.replace(mut h.data, move data)
+    h.world.take_tables(h.data)
+    let _ = orders.try_send(.Drop(move old))
+    say("mods: the tables have ${h.data.own.marks.len()} things of mods now; made in ${m.ms} ms beside the world, which stood still for ${(std.sys.Clock.now() - began) / 1_000_000}")
 }
-
-/// Takes up what mods changed in the tables, if they did. The world stands still for as long as reading takes.
-priv fn Host.read_made(mut h: Host, all: Vec<mods.Folder>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+/// Has what mods changed in the tables worked into them.
+priv fn Host.read_made(mut h: Host, all: Vec<mods.Folder>, orders: std.sync.Channel<Order>) {
     let now = made_by(all)
     let same = now.len() == h.made_seen.len()
     for i in 0..now.len() { if same && (now[i].owner != h.made_seen[i].owner || now[i].files != h.made_seen[i].files) { same = false } }
     if same { return }
-    let began = std.sys.Clock.now()
-    h.made_right.retain { k, _v => now.any({ m => m.owner == k }) }
-    let set = h.set.clone()
-    let said: Vec<str> = []
-    let new = mixed_or_none(set, mut h.tables, now, mut h.made_right, "they stay as they were", mut said)
-    for x in said { h.note(x) }
-    h.made_seen = now
-    let .Some(data) = move new else { return }
-    if data.own.marks == h.data.own.marks { h.data.own = content.Own { names: data.own.names.clone(), marks: data.own.marks.clone() }; return }
-    h.data = move data
-    h.world.take_tables(h.data)
-    say("mods: the tables have ${h.data.own.marks.len()} things of mods now, in ${(std.sys.Clock.now() - began) / 1_000_000} ms")
+    h.made_seen = now.clone()
+    h.mixing = orders.try_send(.Mix(move now)).is_ok()
 }
 
 /// Puts into the world what is new, changed or gone among the mods' code.
@@ -224,6 +245,8 @@ priv fn Host.read_mods(mut h: Host, all: Vec<mods.Folder>) needs { std.sys.Stdio
         if f.lua.is_empty() || h.mod_files.get_view_str(f.name) is .Some(was) && was == f.lua { continue }
         let state = h.mod_states.get_cloned(f.name) ?? ""
         let how = h.mods.put(f.name, f.lua, state)
+        // Whoever changed something wants to know whether it still goes wrong.
+        h.noted.clear()
         h.note(how)
         h.mod_files.insert(f.name.clone(), f.lua.clone())
     }
@@ -498,16 +521,35 @@ priv fn Host.restore(mut h: Host, mut s: store.Store, new: bool) needs { std.sys
     h.world.restore_parties(move parties)
 }
 
-priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
+priv fn serve(set: Settings) needs { std.tasks.Tasks, script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
+    let orders: std.sync.Channel<Order> = std.sync.Channel.new(0)
+    defer { std.sync.Channel.release(move orders) }
+    let done: std.sync.Channel<Mixed> = std.sync.Channel.new(0)
+    defer { std.sync.Channel.release(move done) }
+    // Told to stop, it keeps everyone's characters first. A thread takes over which signals are held from
+    // the one that begins it: one begun before this would die of them, and all the server with it.
+    let stop = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer { std.sys.Signals.close(move stop) ?? () }
+    scope {
+        let worker = fork { mix(set, orders, done) }
+        // Without orders to come it ends, and only then can this.
+        defer { std.sync.Channel.close(orders); std.tasks.Task.join_ok(move worker) }
+        serve_with(set, orders, done, stop)?
+    }
+}
+
+priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.sync.Channel<Mixed>, stop: std.sys.SignalWatcher) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
     let began = std.sys.Clock.now()
     std.sys.Fs.make_dir_all(set.state)?
-    let tables = content.Tables.new(set.content, "${set.data}/dbc")
     let folders: Map<str, mods.Folder> = Map.new()
     let (found, amiss) = mods.in_order(folders_in(set.mods), mut folders)
     let made = made_by(found)
-    let right: Map<str, Vec<(str, str)>> = Map.new()
     // No mod may keep the server from starting.
-    let first = mixed_or_none(set, mut tables, made, mut right, "starting without it", mut amiss)
+    let first: Option<content.Content> = .None
+    if !made.is_empty() {
+        let _ = orders.try_send(.Mix(made.clone()))
+        if (try done.recv()) is .Ok(m) { for line in m.said { amiss.push(line.clone()) }; first = move m.data }
+    }
     for x in amiss { say(x) }
     let data = if move first is .Some(d) { d } else { content.load(set.content, "${set.data}/dbc")? }
     let wall = set.epoch ?? (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
@@ -516,7 +558,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     if set.agent_port != 0 && !agents { say("leyline: LEYLINE_MODULE_SECRET needs 32 characters or more; the door for agents stays shut") }
     let h = Host {
         set: set.clone(), binary: std.sys.Process.self_path()?, data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
-        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0, tables: move tables, made_right: move right, made_seen: move made, folders: move folders, amiss: amiss.clone()
+        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0, made_seen: move made, folders: move folders, amiss: amiss.clone()
         door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) }), spent: [0u64; 3]
     }
     h.world.commands = set.commands
@@ -544,9 +586,6 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     let _ = watch(mut poll, login, LOGIN_DOOR, true, false)
     let _ = watch(mut poll, world, WORLD_DOOR, true, false)
     if agent >= 0 { let _ = watch(mut poll, agent, AGENT_DOOR, true, false) }
-    // Told to stop, it keeps everyone's characters first.
-    let stop = std.sys.Signals.open([.Int, .Term, .Hup])?
-    defer { std.sys.Signals.close(move stop) ?? () }
     if std.sys.Signals.poll_fd(stop) is .Some(fd) { let _ = std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: STOP }, std.sys.Interest.of(.Readable)) ?? () }
     let took = (std.sys.Clock.now() - began) / 1_000_000
     say("leyline: ${h.data.spawns.len()} spawns, ${h.accounts.all.len()} accounts, ${h.world.characters.len()} characters, ready in $took ms")
@@ -569,6 +608,8 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         h.door.real_ms = now
         if h.door.watch() is .Some(at) { let ns = (std.num.max(at, now + 20) - now) * 1_000_000; wait = .Some(std.num.min(wait ?? ns, ns)) }
         if !h.door.ending.is_empty() { wait = .Some(0) }
+        // Mods are looked at with nobody there too, so that mistakes are told; a held clock is left alone.
+        if !set.held && !(wait is .Some(ns) && ns < 1_000_000_000) { wait = .Some(if h.mixing { 50_000_000 } else { 1_000_000_000 }) }
         let _ = std.sys.Poll.wait(mut poll, mut ready, wait)?
         h.door.real_ms = h.now_ms()
         for i in 0..ready.len() {
@@ -589,7 +630,13 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
             if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, LOGIN_DOOR) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, WORLD_DOOR) } else if ev.token.raw == AGENT_DOOR { h.accept(mut poll, agent, AGENT_DOOR) } else { h.event(mut poll, ev) }
         }
         let t = h.now_ms()
-        if t >= h.mods_at_ms { h.mods_at_ms = t + 1000; let all = h.look(); h.read_made(all); h.read_mods(all) }
+        if t >= h.mods_at_ms {
+            h.mods_at_ms = t + 1000
+            if h.mixing { h.change_over(orders, done) }
+            if !h.mixing { let all = h.look(); h.read_made(all, orders); if !h.mixing { h.read_mods(all) } }
+            // A mod's code waits for its things, which it may ask for as it begins.
+            if h.mixing { h.mods_at_ms = t }
+        }
         // Walks that wait for their ground get it now, whatever the clock does.
         if h.door.waits() { loader.load(mut h.world.ground, h.set.data); h.door.resume(mut h.world, h.data) }
         if set.held {
@@ -601,7 +648,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         }
         h.door.retell(mut h.world, h.data)
         h.door.drain(mut h.world, h.data)
-        for x in h.mods.said() { if x.wrong { h.note(x.text) } else { say(x.text) } }
+        for x in h.mods.said() { if x.wrong { h.note_again(x.text) } else { say(x.text) } }
         h.deliver(mut poll)
         // What a player would miss, such as a new character, waits a second at most.
         if h.world.unsaved { h.save_at_ms = std.num.min(h.save_at_ms, t + 1000) }
@@ -671,7 +718,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Cloc
     let set = Settings.read()
     let what = if args.len() > 0 { args[0].clone() } else { "" }
     try {
-        if what == "check" { provide { nav.Detour, nav.Ways.Mesh } { check(set)? }; 0 } else if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua, Exec } { serve(set)? }; 0 } else if what == "test" {
+        if what == "check" { provide { nav.Detour, nav.Ways.Mesh } { check(set)? }; 0 } else if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua, Exec, std.tasks.PoolTasks } { serve(set)? }; 0 } else if what == "test" {
             let good = false
             provide { nav.Detour, nav.Ways.Mesh, script.Lua } { good = test_mods(set, args[1..args.len()].to_vec())? }
             if good { 0 } else { 1 }
