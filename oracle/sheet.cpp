@@ -50,7 +50,7 @@ static std::map<uint32, SpellEnchantProcEntry> strikes; SpellEnchantProcEntry co
 class Unit; typedef uint64 ObjectGuid; enum { NOBODY = 0 };
 // An aura with its effects, as one spell left it.
 struct Cast { SpellInfo const* s; int32 amount[3]; uint32 by = 0; };
-struct Aura { SpellInfo const* s; uint64 caster; AuraEffect* e[3]; bool IsUsingCharges() const { return false; } int GetCharges() const { return 0; } uint8 GetStackAmount() const { return 1; } uint64 GetCasterGUID() const { return caster; } uint64 GetCastItemGUID() const { return 0; } AuraEffect* GetEffect(uint8 i) const { return e[i]; } SpellInfo const* GetSpellInfo() const { return s; } };
+struct Aura { SpellInfo const* s; uint64 caster; AuraEffect* e[3]; Unit* on = nullptr; void Remove(AuraRemoveMode); bool IsUsingCharges() const { return false; } int GetCharges() const { return 0; } uint8 GetStackAmount() const { return 1; } uint64 GetCasterGUID() const { return caster; } uint64 GetCastItemGUID() const { return 0; } AuraEffect* GetEffect(uint8 i) const { return e[i]; } SpellInfo const* GetSpellInfo() const { return s; } };
 struct AuraApplication { Unit* target; Aura const* base = nullptr; Unit* GetTarget() const { return target; } Aura const* GetBase() const { return base; } bool HasEffect(uint8 i) const { return base->e[i]; } };
 struct Spell { std::set<Aura const*> m_appliedMods; bool IsNextMeleeSwingSpell() const { return true; } };
 struct SpellModifier : ::SpellModifier { SpellModType type; int32 value; Aura* ownerAura = nullptr; };
@@ -58,7 +58,7 @@ struct Worn { uint32 at, id; };
 class AuraEffect {
 public:
     SpellInfo const* s; uint8 i; int32 amount; Aura* base = nullptr; Aura* GetBase() const { return base; } uint64 GetCasterGUID() const { return base->caster; } bool HasSpellClassMask() const { return bool(s->Effects[i].SpellClassMask); } uint8 m_effIndex = i; bool IsAffectedOnSpell(SpellInfo const*) const;
-    int32 GetAmount() const { return amount; } int32 GetMiscValue() const { return s->Effects[i].MiscValue; } int32 GetMiscValueB() const { return s->Effects[i].MiscValueB; } SpellInfo const* GetSpellInfo() const { return s; } uint8 GetEffIndex() const { return i; }
+    int32 GetAmount() const { return amount; } void SetAmount(int32 n) { amount = n; } int32 GetMiscValue() const { return s->Effects[i].MiscValue; } int32 GetMiscValueB() const { return s->Effects[i].MiscValueB; } SpellInfo const* GetSpellInfo() const { return s; } uint8 GetEffIndex() const { return i; }
     AuraType GetAuraType() const { return AuraType(s->Effects[i].ApplyAuraName); } uint32 GetId() const { return s->Id; }
     SpellInfo const* m_spellInfo = s;
 #include "sheet_handlers_decl.inc"
@@ -113,6 +113,7 @@ public:
     uint32 GetAttackTime(WeaponAttackType att) const { return (uint32)(GetFloatValue(UNIT_FIELD_BASEATTACKTIME + att) / m_modAttackSpeedPct[att] + 0.01f); } void SetAttackTime(WeaponAttackType att, uint32 v) { SetFloatValue(UNIT_FIELD_BASEATTACKTIME + att, v * m_modAttackSpeedPct[att]); }
     void SetBaseWeaponDamage(WeaponAttackType t, WeaponDamageRange r, float v, uint8 i = 0) { m_weaponDamage[t][r][i] = v; }
     AuraEffectList const& GetAuraEffectsByType(AuraType t) const { return byType[t]; } bool HasAuraType(AuraType t) const { return !byType[t].empty(); } bool HasAuraTypeWithMiscvalue(AuraType t, int32 m) const { for (auto e : byType[t]) if (e->GetMiscValue() == m) return true; return false; }
+    uint32 m_removedAurasCount = 0, angered = 0; void ModifyPower(Powers, int32 n) { angered = uint32(n); }
     void CastSpell(...) {} void CastCustomSpell(...) {} void RemoveAurasDueToItemSpell(...) {} void RemoveAurasDueToSpell(...) {} bool ready[3] = {}; bool isAttackReady(WeaponAttackType t) const { return ready[t]; }
     template <class F> void each(F) {}
 #include "sheet_unit_decl.inc"
@@ -148,7 +149,11 @@ Unit* Unit::GetOwner() const { return owner; } ObjectGuid Unit::GetOwnerGUID() c
 uint8 Unit::getLevelForTarget(Unit const* t) const { return !human && ToCreature()->isWorldBoss() ? uint8(std::min(t->GetLevel() + 3, 255)) : GetLevel(); }
 static uint32 GetItemEnchantMod(int32) { return 0; } static int32 CalculateSpellDamage(Unit const*, SpellInfo const* s, uint8 i) { return s->Effects[i].BasePoints + s->Effects[i].DieSides; }
 
+enum { RATE_POWER_RAGE_INCOME = 99 }; struct { float getRate(int r) { return r == RATE_POWER_RAGE_INCOME ? 1.0f : float(world.getRate(r)); } bool getBoolConfig(int c) { return world.getBoolConfig(c); } } static fury;
+void Aura::Remove(AuraRemoveMode) { ++on->m_removedAurasCount; for (auto x : e) if (x) on->byType[x->GetAuraType()].remove(x); }
+#define sWorld (&fury)
 #include "sheet_picked.inc"
+#undef sWorld
 
 typedef void (AuraEffect::*Handler)(AuraApplication const*, uint8, bool) const;
 #include "sheet_table.inc"
@@ -241,7 +246,7 @@ static void write(FILE* f, Question const& q, char const* end = "\n") {
 // Puts auras on: one's own, or `other`'s.
 void Unit::bear(std::vector<Cast> const& all, uint64 other) {
     for (auto& a : all) {
-        held.push_back(Aura{a.s, a.by ? other : guid, {}}); Aura* h = &held.back(); apps.push_back(AuraApplication{this, h}); m_appliedAuras.insert({a.s->Id, &apps.back()});
+        held.push_back(Aura{a.s, a.by ? other : guid, {}}); Aura* h = &held.back(); h->on = this; apps.push_back(AuraApplication{this, h}); m_appliedAuras.insert({a.s->Id, &apps.back()});
         for (uint8 i = 0; i < 3; ++i) if (a.s->Effects[i].IsAura()) { mine.push_back(AuraEffect{a.s, i, a.amount[i], h}); h->e[i] = &mine.back(); }
         if (AuraStateType t = a.s->GetAuraState()) { SetUInt32Value(UNIT_FIELD_AURASTATE, GetUInt32Value(UNIT_FIELD_AURASTATE) | 1u << (t - 1)); if ((1u << (t - 1)) & PER_CASTER_AURA_STATE_MASK) m_auraStateAuras.insert({t, &apps.back()}); }
     }
@@ -325,6 +330,7 @@ static void answer(Fight& x, bool spells) {
     Unit &a = *u[0], &v = *u[1]; v.x = 3; v.o = x.flags & 2 ? 0 : M_PI; v.casting = x.flags & 4; v.sitting = (x.flags & 8) && v.human; static Spell next; if (x.flags & 16) a.m_currentSpells[CURRENT_MELEE_SPELL] = &next;
     // Schools shut by auras, which their handler would do.
     for (Unit* w : u) for (auto e : w->byType[SPELL_AURA_SCHOOL_IMMUNITY]) w->m_spellImmune[IMMUNITY_SCHOOL].insert({uint32(e->GetMiscValue()), e->GetId()});
+    for (Unit* w : u) for (auto e : w->byType[SPELL_AURA_DAMAGE_IMMUNITY]) w->m_spellImmune[IMMUNITY_DAMAGE].insert({uint32(e->GetMiscValue()), e->GetId()});
     if (!spells) {
         WeaponAttackType hand = x.flags & 1 ? OFF_ATTACK : BASE_ATTACK; static int const order[] = {9, 0, 1, 3, 2, 4, 6, 5, 7};
         ends(7, [&] { return order[a.RollMeleeOutcomeAgainst(&v, hand)]; });
@@ -339,7 +345,10 @@ static void answer(Fight& x, bool spells) {
     float crit = v.SpellTakenCritChance(&a, s, school, a.SpellDoneCritChance(&v, s, school, att, false), att, false); printf("%.9gf ", std::clamp(crit, 0.0f, 100.0f));
     if (s->DmgClass == SPELL_DAMAGE_CLASS_MELEE || s->DmgClass == SPELL_DAMAGE_CLASS_RANGED) ends(6, [&] { switch (a.MeleeSpellHitResult(&v, s)) { case SPELL_MISS_MISS: return 0; case SPELL_MISS_RESIST: return 1; case SPELL_MISS_DEFLECT: return 2; case SPELL_MISS_DODGE: return 3; case SPELL_MISS_PARRY: return 4; case SPELL_MISS_BLOCK: return 5; default: return 6; } });
     else ends(6, [&] { switch (a.MagicSpellHitResult(&v, s)) { case SPELL_MISS_MISS: return 0; case SPELL_MISS_RESIST: return 1; case SPELL_MISS_DEFLECT: return 2; default: return 6; } });
-    dice = x.seed; SpellNonMeleeDamage i(&a, &v, s, school); a.CalculateSpellDamageTaken(&i, int32(x.amount), s, att, x.flags & 32); printf("%uh %uh %uh %uh\n", i.damage, i.blocked, i.resist, x.flags & 32 ? Unit::SpellCriticalHealingBonus(&a, s, x.amount, &v) : 0);
+    dice = x.seed; SpellNonMeleeDamage i(&a, &v, s, school); a.CalculateSpellDamageTaken(&i, int32(x.amount), s, att, x.flags & 32); printf("%uh %uh %uh %uh", i.damage, i.blocked, i.resist, x.flags & 32 ? Unit::SpellCriticalHealingBonus(&a, s, x.amount, &v) : 0);
+    // What a whole area makes of it, how much of a shield it goes through, the rage it gives and takes, and what is left of so much healing.
+    printf(" %uh %.9gf", uint32(v.CalculateAOEDamageReduction(int32(x.amount), s->SchoolMask, !a.IsControlledByPlayer() || s->HasAttribute(SPELL_ATTR7_TREAT_AS_NPC_AOE))), piercing(&a, s, school)); a.RewardRage(x.amount, x.effect * 5, true); v.RewardRage(x.amount, 0, false); printf(" %uh %uh", a.angered, v.angered);
+    HealInfo h(&a, &v, x.amount, s, school); Unit::CalcHealAbsorb(h); printf(" %uh %d\n", h.GetHeal(), [&] { int t = 0; for (auto e : v.byType[SPELL_AURA_SCHOOL_HEAL_ABSORB]) t += e->amount; return t; }());
 }
 
 // What is worn keeps up, by the slot it is in after nought for a set's, and what a blow with each hand sets off: with which chance each is asked, and which come of it.
@@ -381,9 +390,11 @@ static void run(uint32 count, char const* path, std::string what) {
         // What a sheet doesn't show and a fight does.
         auto all = shows;
         for (uint32 t : {5, 12, 39, 54, 55, 59, 87, 102, 114, 115, 118, 123, 125, 126, 127, 131, 163, 165, 168, 169, 179, 180, 184, 185, 186, 187, 188, 197, 203, 204, 240, 248, 249, 251, 253, 255, 269, 271, 280, 283, 286, 288, 303, 308}) all.insert(t);
-        if (casts) for (uint32 t : {107, 108, 112, 3, 8, 117, 136, 142, 202, 216}) all.insert(t);
+        if (casts) for (uint32 t : {107, 108, 112, 3, 8, 117, 136, 142, 202, 216, 194, 195, 213, 229, 301, 310}) all.insert(t);
+        // Those that few spells have come up more often, and so does one that nothing but its number tells.
+        std::vector<SpellInfo const*> scarce; std::set<uint32> const few = {194, 195, 213, 229, 301, 310};
         auto fierce = choices(all); std::vector<SpellInfo const*> fit; for (auto s : fierce) { bool bad = false; for (auto& e : s->Effects) bad |= e.Effect && (e.ApplyAuraName == SPELL_AURA_MOD_DISARM || e.ApplyAuraName == SPELL_AURA_MOD_DISARM_OFFHAND || e.ApplyAuraName == SPELL_AURA_MOD_DISARM_RANGED); if (!bad) fit.push_back(s); }
-        std::vector<SpellInfo const*> doers; std::map<uint32, std::vector<SpellInfo const*>> kin; for (auto s : fit) kin[s->SpellFamilyName].push_back(s);
+        for (auto s : fit) for (auto& e : s->Effects) if (e.Effect && few.count(uint32(e.ApplyAuraName))) { scarce.push_back(s); break; } if (casts) { scarce.push_back(manager.GetSpellInfo(18499)); for (auto s : manager.mSpellInfoMap) if (s) for (auto& e : s->Effects) if (e.Effect && e.ApplyAuraName == SPELL_AURA_SCHOOL_HEAL_ABSORB) { scarce.push_back(s); break; } } std::vector<SpellInfo const*> doers; std::map<uint32, std::vector<SpellInfo const*>> kin; for (auto s : fit) kin[s->SpellFamilyName].push_back(s);
         for (auto s : manager.mSpellInfoMap) if (s) for (auto& e : s->Effects) if (e.Effect == SPELL_EFFECT_SCHOOL_DAMAGE || e.Effect == SPELL_EFFECT_HEAL || e.Effect == SPELL_EFFECT_HEALTH_LEECH || e.Effect == SPELL_EFFECT_WEAPON_DAMAGE || e.Effect == SPELL_EFFECT_WEAPON_PERCENT_DAMAGE || e.Effect == SPELL_EFFECT_NORMALIZED_WEAPON_DMG || e.ApplyAuraName == SPELL_AURA_PERIODIC_DAMAGE || e.ApplyAuraName == SPELL_AURA_PERIODIC_HEAL) { for (int k = 0; k < (s->SpellFamilyName ? 12 : 1); ++k) doers.push_back(s); break; }
         fprintf(stderr, "%zu auras for fights, %zu spells to cast, %zu creatures\n", fit.size(), doers.size(), beasts.size());
         for (uint32 n = 0; n < count; ++n) {
@@ -395,9 +406,9 @@ static void run(uint32 count, char const* path, std::string what) {
                 else { do w.q = make(spells, wear, works, gems, darts, n * 2 + 1); while (w.q.level + 9 < level && pick(20)); if (i == 0) level = w.q.level; w.q.auras.resize(std::min<size_t>(w.q.auras.size(), 2 + pick(3))); std::vector<Cast> kept; for (auto& c : w.q.auras) { bool bad = false; for (auto& e : c.s->Effects) bad |= e.Effect && (e.ApplyAuraName == SPELL_AURA_MOD_DISARM || e.ApplyAuraName == SPELL_AURA_MOD_DISARM_OFFHAND || e.ApplyAuraName == SPELL_AURA_MOD_DISARM_RANGED); if (!bad) kept.push_back(c); } w.q.auras = kept; }
                 uint32 many = pick(3) ? pick(7) : 0;
                 for (uint32 k = 0; k < many; ++k) {
-                    auto& list = s && s->SpellFamilyName && kin.count(s->SpellFamilyName) && pick(3) ? kin[s->SpellFamilyName] : fit; SpellInfo const* t = list[pick(uint32(list.size()))]; bool bad = false;
+                    auto& list = !scarce.empty() && pick(6) == 0 ? scarce : s && s->SpellFamilyName && kin.count(s->SpellFamilyName) && pick(3) ? kin[s->SpellFamilyName] : fit; SpellInfo const* t = list[pick(uint32(list.size()))]; bool bad = false;
                     for (auto& c : auras) bad |= c.s->GetFirstRankSpell() == t->GetFirstRankSpell() || (c.s->GetSpellSpecific() == t->GetSpellSpecific() && t->GetSpellSpecific() != SPELL_SPECIFIC_NORMAL) || (c.s->SpellFamilyName == t->SpellFamilyName && c.s->SpellIconID == t->SpellIconID) || manager.CheckSpellGroupStackRules(c.s, t) != SPELL_GROUP_STACK_RULE_DEFAULT;
-                    if (bad) continue; Cast c{t, {}, pick(3) == 0}; for (int j = 0; j < 3; ++j) c.amount[j] = t->Effects[j].BasePoints + t->Effects[j].DieSides; auras.push_back(c);
+                    if (bad) continue; Cast c{t, {}, pick(3) == 0}; for (int j = 0; j < 3; ++j) c.amount[j] = t->Effects[j].ApplyAuraName == SPELL_AURA_SCHOOL_HEAL_ABSORB ? 1 + pick(3000) : t->Effects[j].BasePoints + t->Effects[j].DieSides; auras.push_back(c);
                 }
             }
             if (pet) { x.owned = true; x.owner = make(spells, wear, works, gems, darts, n * 2 + 1); } else for (auto& w : x.side) w.b.pet = 0;

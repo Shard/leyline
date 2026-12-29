@@ -1,0 +1,302 @@
+/// Kinds of aura that few spells have, each asked about in one place: points kept back for a finishing blow, casts
+/// that spare a warrior's rhythm or a hunter's quiver, foes a creature would rather not strike, and what jumps from
+/// one to another in a raid; and those that are all looks, or nearly.
+///
+/// Ported from AzerothCore's `Spell::_cast`, `Spell::HandleLaunchPhase`, `Unit::ClearComboPoints`,
+/// `ThreatReference::ShouldBeSuppressed`, `ThreatManager::ReselectVictim`, `AuraEffect::HandleRaidProcFromChargeAuraProc`,
+/// the handlers of `SpellAuraEffects.cpp`, `Unit::Kill` and `WorldSession::HandleMirrorImageDataRequest`
+/// (GPL-2.0-or-later). Not ported: wear on a throwing weapon that isn't used up, seeing farther than others, and whom
+/// a player fights who is on another side for a while: only how that player looks.
+namespace game
+
+const KEEPS_RHYTHM: u32 = 272
+const SPARES_AMMO: u32 = 274
+const KEEPS_POINTS: u32 = 148
+const DETAUNTED: u32 = 221
+const STANDS_FAST: u32 = 92
+const SEES_THROUGH_STEALTH: u32 = 228
+
+/// A spell that was cast, and not in an instant by some favor, starts its caster's swings and shots over.
+pub fn World.breaks_rhythm(mut w: World, u: Who, sp: content.Spell, ms: u64, data: content.Content) {
+    if sp.interrupts & content.INTERRUPT_INTERRUPT == 0 || sp.is_auto_repeat() || sp.has(content.ATTR2_DO_NOT_RESET_COMBAT_TIMERS) { return }
+    if ms == 0 && (sp.has(content.ATTR6_KEEPS_SWING_IF_INSTANT) || (sp.cast_ms ?? 0) > 0) { return }
+    if w.auras_of(u).any_part(KEEPS_RHYTHM, { x, p => x.touches(p, sp) }) { return }
+    match u {
+        .One(i) => {
+            let s = w.players[i].stats
+            w.players[i].swing_ms = w.now_ms + s.swing_ms.to_u64()
+            if s.off_ms > 0 { w.players[i].off_ms = w.now_ms + s.off_ms.to_u64() }
+            w.players[i].magic.shot_ms = w.now_ms + s.ranged_ms.to_u64()
+        }
+        .Beast(k) => if data.kinds.get_view(w.creatures[k].kind) is .Some(kind) { let ms = w.creatures[k].arm(kind).swing_ms.to_u64(); w.creatures[k].swing_ms = w.now_ms + ms }
+    }
+}
+
+/// How many arrows, bullets or knives a cast at so many takes: one for each it harms.
+pub fn ammo_for(sp: content.Spell, ca: Auras, triggered: bool, struck: Vec<(u64, u32, u32, bool)>, missed: u32) -> u32 {
+    if !weapon_is_ranged(sp) || !sp.is_custom(content.CUSTOM_DIRECT_DAMAGE) || sp.has(content.ATTR6_DO_NOT_CONSUME_RESOURCES) { return 0 }
+    if triggered && sp.family == content.FAMILY_HUNTER && sp.effects.any({ e => e.is_area() }) || ca.any_part(SPARES_AMMO, { x, p => x.touches(p, sp) }) { return 0 }
+    let harms = 0u32
+    for i in 0..3u64 { match sp.effects[i].kind { content.EFFECT_SCHOOL_DAMAGE | content.EFFECT_WEAPON_DAMAGE | content.EFFECT_WEAPON_DAMAGE_NOSCHOOL | content.EFFECT_NORMALIZED_WEAPON_DMG | content.EFFECT_WEAPON_PERCENT_DAMAGE => harms |= 1u32 << i.to_u32(), _ => () } }
+    if harms == 0 { return 0 }
+    let n = missed
+    for s in struck { if s.1 & harms != 0 && !s.3 { n += 1 } }
+    n
+}
+
+/// Points for a finishing blow are spent or lost, and with them what kept some back.
+pub fn World.clear_combo(mut w: World, i: u64, data: content.Content) {
+    if w.players[i].magic.auras.has(KEEPS_POINTS) { w.shed_kind(.One(i), KEEPS_POINTS, data) }
+    w.set_combo(i, 0, 0)
+}
+/// Points from a spell; those that another kept back are safe now.
+pub fn World.add_combo(mut w: World, i: u64, on: u64, n: u32, sp: content.Spell, data: content.Content) {
+    if w.players[i].magic.auras.has(KEEPS_POINTS) && !sp.has_aura(KEEPS_POINTS) { w.shed_kind(.One(i), KEEPS_POINTS, data) }
+    let had = if w.players[i].magic.combo_on == on { w.players[i].magic.combo } else { 0 }
+    w.set_combo(i, on, std.num.min(had + n, 5))
+}
+/// An aura has run out: points it kept back are lost if nobody used them.
+pub fn World.points_lapse(mut w: World, v: Who, x: Aura) {
+    let .One(i) = v else { return }
+    for p in x.parts { if p.kind == KEEPS_POINTS && w.players[i].magic.combo > 0 { let on = w.players[i].magic.combo_on; w.set_combo(i, on, w.players[i].magic.combo - std.num.min(std.num.max(p.amount, 0).to_u32(), w.players[i].magic.combo)) } }
+}
+
+// ---- Whom a creature strikes
+
+/// How a foe ranks whatever its threat: below others when nothing would come of striking it, and last among those when the
+/// creature itself is told to leave it alone.
+pub fn Auras.standing(a: Auras, me: u64, school: u32) -> u32 {
+    let helpless = a.has(content.AURA_MOD_CONFUSE) || (a.has(content.AURA_SCHOOL_IMMUNITY) || a.has(HARMLESS_SCHOOLS)) && a.shield(school) || a.has(content.AURA_MOD_STUN) && a.any_part(content.AURA_MOD_STUN, { x, _ => x.interrupts & BY_DAMAGE != 0 })
+    let ignored = a.has(DETAUNTED) && a.any_part(DETAUNTED, { x, _ => x.caster == me })
+    (if helpless { 0 } else { 2 }) + if ignored { 0 } else { 1 }
+}
+/// The foe a creature turns to, or zero without any.
+pub fn World.best_foe(w: World, k: u64, data: content.Content) -> u64 {
+    if w.creatures[k].foes.len() == 1 { let one = w.creatures[k].foes[0].guid; return if w.who(one) is .Some(v) && w.under(v, LEFT_ALONE) { 0 } else { one } }
+    let school = if data.kinds.get_view(w.creatures[k].kind) is .Some(o) { o.school } else { 1 }
+    let me = w.creatures[k].guid
+    let all: Vec<Rival> = []
+    for f in w.creatures[k].foes {
+        // Whoever nobody may touch is passed over, and not forgotten.
+        match w.who(f.guid) {
+            .None => all.push(Rival { guid: f.guid, rank: 0, threat: f.threat })
+            .Some(v) => match v {
+                .One(i) => { let a = w.players[i].magic.auras; if !a.has(LEFT_ALONE) { all.push(Rival { guid: f.guid, rank: a.standing(me, school), threat: a.felt(f.threat) }) } }
+                .Beast(n) => { let a = w.creatures[n].magic.auras; if !a.has(LEFT_ALONE) { all.push(Rival { guid: f.guid, rank: a.standing(me, school), threat: f.threat }) } }
+            }
+        }
+    }
+    choose(all, w.creatures[k].target, { guid => w.in_reach(k, guid) })
+}
+pub struct Rival { pub guid: u64, pub rank: u32, pub threat: f32 }
+/// It stays with the one it has unless another is a tenth ahead, or three tenths when that one is out of its reach.
+pub fn choose(all: Vec<Rival>, now: u64, near: (u64) -> bool) -> u64 {
+    let best = 0u64
+    let held: Option<u64> = .None
+    for n in 0..all.len() {
+        if n > 0 && ahead(all[n], all[best], 1.0) { best = n }
+        if all[n].guid == now { held = .Some(n) }
+    }
+    if all.is_empty() { return 0 }
+    let .Some(h) = held else { return all[best].guid }
+    if best == h || !ahead(all[best], all[h], 1.1) { return now }
+    if ahead(all[best], all[h], 1.3) || near(all[best].guid) { return all[best].guid }
+    // One nearer by may be ahead by enough.
+    let other: Option<u64> = .None
+    for n in 0..all.len() { if ahead(all[n], all[h], 1.1) && (if other is .Some(m) { ahead(all[n], all[m], 1.0) } else { true }) && near(all[n].guid) { other = .Some(n) } }
+    if other is .Some(n) { all[n].guid } else { now }
+}
+priv fn ahead(a: Rival, b: Rival, by: f32) -> bool { if a.rank != b.rank { a.rank > b.rank } else { a.threat > b.threat * by } }
+priv fn World.in_reach(w: World, k: u64, guid: u64) -> bool { if w.who(guid) is .Some(u) { ground.apart(w.place_of(.Beast(k)).1, w.place_of(u).1) < melee_of(w.reach_of(.Beast(k)), w.reach_of(u)) } else { false } }
+
+/// A swing that falls due while a creature is stunned is lost, as with players.
+pub fn World.lets_pass(mut w: World, k: u64, v: Who, kind: content.Kind) {
+    if w.now_ms < w.creatures[k].swing_ms || !w.in_reach(k, w.guid_of(v)) { return }
+    let ms = w.creatures[k].arm(kind).swing_ms.to_u64()
+    w.creatures[k].swing_ms = w.now_ms + ms
+}
+
+// ---- What jumps through a raid
+
+pub fn rare_answers(x: Aura) -> bool { match x.spell { 43593 | 57949 | 59978 => true, _ => false } }
+/// A shiver strikes its bearer, and goes on to any of its raid near by as often as it has uses left.
+pub fn World.hops_on(mut w: World, v: Who, x: Aura, data: content.Content) {
+    let left = std.num.max(x.charges.to_u32(), 1) - 1
+    let to = w.guid_of(v)
+    let by = w.who(x.caster) ?? v
+    w.take_aura(v, x.spell, x.caster, data)
+    if left > 0 && data.spells.get(x.spell) is .Some(sp) && w.master_of(v) is .One(_) {
+        let at = w.place_of(v)
+        let near = [t for t in w.nearby(at.0, at.1, sp.effects[0].radius.max) if t != v && w.lives(t) && w.together(v, t)]
+        if near.len() > 0 {
+            let t = near[w.rng.next() % near.len()]
+            let _ = w.set_off(by, x.spell, w.guid_of(t), .None, data)
+            w.recharge(t, x.spell, x.caster, left)
+        }
+    }
+    let _ = w.set_off(by, match x.spell { 57949 => 57952, 59978 => 59979, _ => 43594 }, to, .None, data)
+}
+
+// ---- What others see of an aura
+
+const BIGGER: u32 = 61
+const BIGGER_TOO: u32 = 239
+pub const LEFT_ALONE: u32 = 93
+const UNTRACKABLE: u32 = 120
+const KNOWN_WELL: u32 = 121
+const SEES_HIDDEN: u32 = 151
+const SEES_LOVE: u32 = 170
+const SPIRIT: u32 = 176
+const GETS_READY: u32 = 215
+const DRIVEN_ON: u32 = 241
+const TAKES_SIDE: u32 = 243
+const KNOWS_TONGUE: u32 = 244
+const SPEAKS_TONGUE: u32 = 75
+const DOUBLE: u32 = 247
+const NEEDS_NOTHING: u32 = 256
+const ONLY_FIGHTS: u32 = 263
+const TIPSY: u32 = 304
+
+/// By how much auras make one grow.
+priv fn Auras.growth(a: Auras) -> f32 { if a.has(BIGGER) || a.has(BIGGER_TOO) { (a.total(BIGGER) + a.total(BIGGER_TOO)).to_f32() / 100.0 } else { 0.0 } }
+/// The second set of unit flags that auras give: understanding what is said, being an image, being driven on.
+priv fn Auras.more_flags(a: Auras) -> u32 { if a.has(KNOWS_TONGUE) { 0x8 } else { 0 } | if a.has(DOUBLE) { 0x10 } else { 0 } | if a.has(DRIVEN_ON) { 0x40 } else { 0 } }
+/// Whose likeness one bears.
+pub fn World.double_of(w: World, v: Who) -> Option<Who> {
+    if !w.under(v, DOUBLE) { return .None }
+    for x in w.auras_of(v).list { if x.parts.any({ p => p.kind == DOUBLE }) { let u = w.who(x.caster); return if u == Option.Some(v) { .None } else { u } } }
+    .None
+}
+pub fn World.display_of(w: World, v: Who) -> u32 { match v { .One(i) => w.players[i].fields[U_DISPLAYID], .Beast(k) => w.creatures[k].shown } }
+
+pub fn Creature.bytes_1(c: Creature) -> u32 { c.bytes1 | if c.magic.auras.has(UNTRACKABLE) { 0x4_0000 } else { 0 } }
+pub fn Creature.flags_2(c: Creature) -> u32 { c.flags2 | c.magic.auras.more_flags() }
+/// How a creature's auras change what is seen of it: size, side, and who may touch or track it.
+pub fn World.show_odd(mut w: World, k: u64, data: content.Content) {
+    let a = w.creatures[k].magic.auras
+    let odd = 0u32
+    for x in [(LEFT_ALONE, 1u32), (UNTRACKABLE, 2), (DRIVEN_ON, 4), (KNOWS_TONGUE, 8), (DOUBLE, 16)] { if a.has(x.0) { odd |= x.1 } }
+    let grown = a.growth()
+    let side = 0u32
+    if a.has(TAKES_SIDE) { for x in a.list { for p in x.parts { if p.kind == TAKES_SIDE && p.misc > 0 { side = p.misc.to_u32() } } } }
+    if odd != w.creatures[k].odd {
+        w.creatures[k].odd = odd
+        let c = w.creatures[k]
+        let show = [(U_FLAGS_2, c.flags_2()), (U_BYTES_1, c.bytes_1())]
+        w.show(k, show)
+        w.show_state(k, data)
+    }
+    if grown != w.creatures[k].grown {
+        if w.creatures[k].grown == 0.0 { w.creatures[k].own_size = w.creatures[k].size }
+        w.creatures[k].grown = grown
+        w.resizes(k, w.creatures[k].own_size)
+    }
+    if side != w.creatures[k].taken_side {
+        if w.creatures[k].taken_side == 0 { w.creatures[k].own_side = w.creatures[k].faction }
+        w.creatures[k].taken_side = side
+        let f = if side == 0 { w.creatures[k].own_side } else { side }
+        w.take_side(k, f, data)
+    }
+}
+/// Gives a creature a size of its own, on top of which its auras come.
+pub fn World.resizes(mut w: World, k: u64, own: f32) {
+    w.creatures[k].own_size = own
+    let size = if w.creatures[k].grown == 0.0 { own } else { std.num.max(own + w.creatures[k].grown, 0.01) }
+    w.creatures[k].size = size
+    let c = w.creatures[k]
+    w.show(k, [(O_SCALE_X, size.to_bits()), (U_BOUNDINGRADIUS, (c.radius * size).to_bits()), (U_COMBATREACH, (c.reach * size).to_bits())])
+}
+
+/// And a player's.
+pub fn World.show_rare(mut w: World, i: u64, data: content.Content) {
+    let a = w.players[i].magic.auras
+    let love = 0u32
+    let drunk = 0i32
+    let spares = [0u32, 0, 0]
+    let side = if data.races.lookup(w.players[i].c.race) is .Some(r) { r.faction } else { w.players[i].fields[U_FACTIONTEMPLATE] }
+    let own = side
+    if a.has(SEES_LOVE) || a.has(TIPSY) || a.has(NEEDS_NOTHING) || a.has(TAKES_SIDE) { for x in a.list { for p in x.parts { match p.kind {
+        SEES_LOVE => if p.misc > 0 && p.misc < 9 { love |= 1u32 << (23 + p.misc.to_u32()) }
+        TIPSY => drunk += p.amount
+        NEEDS_NOTHING => for n in 0..3u64 { spares[n] |= p.mask[n] }
+        TAKES_SIDE => if p.misc > 0 { side = p.misc.to_u32() }
+        _ => ()
+    } } } }
+    let flags = w.players[i].fields[U_FLAGS] & ~0x2Au32 | if a.has(LEFT_ALONE) { 0x2 } else { 0 } | if a.has(GETS_READY) { 0x20 } else { 0 } | if side == own { 0x8 } else { 0 }
+    let more = w.players[i].fields[U_FLAGS_2] & ~0x58u32 | a.more_flags()
+    let hidden = w.players[i].fields[U_BYTES_1] & ~0x4_0000u32 | if a.has(UNTRACKABLE) { 0x4_0000 } else { 0 }
+    let sees = w.players[i].fields[PF_BYTES] & ~0x2u32 | if a.has(SEES_HIDDEN) { 2 } else { 0 }
+    let fights = w.players[i].fields[P_FLAGS] & ~0x80_0000u32 | if a.has(ONLY_FIGHTS) { 0x80_0000 } else { 0 }
+    let size = std.num.max(1.0 + a.growth(), 0.1)
+    w.players[i].set(U_FLAGS, flags); w.players[i].set(U_FLAGS_2, more); w.players[i].set(U_BYTES_1, hidden)
+    w.players[i].set(PF_BYTES, sees); w.players[i].set(P_FLAGS, fights); w.players[i].set(PF_BYTES_2, w.players[i].fields[PF_BYTES_2] & 0xFF_FFFF | love)
+    w.players[i].set(P_FAKE_INEBRIATION, std.num.max(drunk, 0).to_u32()); for n in 0..3u64 { w.players[i].set(P_NO_REAGENT_COST_1 + n, spares[n]) }
+    w.players[i].set(U_FACTIONTEMPLATE, side)
+    w.players[i].set_f(O_SCALE_X, size)
+    if w.double_of(.One(i)) is .Some(u) { let look = w.display_of(u); w.players[i].set(U_DISPLAYID, look) }
+}
+/// Whether a cast needs no reagents, by a glyph or because an arena is about to open.
+pub fn Player.spares_reagents(p: Player, sp: content.Spell) -> bool {
+    if sp.has(content.ATTR5_NO_REAGENT_COST_WITH_AURA) && p.magic.auras.has(GETS_READY) { return true }
+    p.magic.auras.any_part(NEEDS_NOTHING, { _, q => q.mask[0] & sp.family_flags[0] | q.mask[1] & sp.family_flags[1] | q.mask[2] & sp.family_flags[2] != 0 })
+}
+/// One in a storm of blades does nothing else.
+pub fn Player.is_busy_fighting(p: Player, sp: content.Spell) -> bool { p.magic.auras.has(ONLY_FIGHTS) && !sp.is_passive() && !sp.is_next_swing() }
+
+/// The tongue one's words come out in: a curse chooses it for what is said aloud.
+pub fn Player.tongue_for(p: Player, kind: u32, language: u32) -> u32 {
+    if kind != SAYS && kind != YELLS || !p.magic.auras.has(SPEAKS_TONGUE) { return language }
+    for x in p.magic.auras.list { for q in x.parts { if q.kind == SPEAKS_TONGUE { return std.num.max(q.misc, 0).to_u32() } } }
+    language
+}
+const SAYS: u32 = 1
+const YELLS: u32 = 6
+pub fn Player.understands(p: Player, language: u32) -> bool { p.magic.auras.any_part(KNOWS_TONGUE, { _, q => q.misc.to_u32() == language }) }
+
+/// What an image looks like, down to what is worn: the client asks.
+pub fn World.tell_image(mut w: World, i: u64, guid: u64, data: content.Content) {
+    let .Some(v) = w.who(guid) else { return }
+    let .Some(u) = w.double_of(v) else { return }
+    let sid = w.players[i].sid
+    let p = wire.Packet.new(0x402)
+    p.u64(guid); p.u32(w.display_of(u))
+    match u {
+        .One(n) => {
+            let c = w.players[n].c
+            let f = w.players[n].fields[P_FLAGS]
+            p.u8(c.race.to_u8()); p.u8(c.gender.to_u8()); p.u8(c.class.to_u8())
+            p.u32(w.players[n].fields[P_BYTES]); p.u8((w.players[n].fields[P_BYTES_2] & 255).to_u8()); p.u32(w.guild_id(c.id))
+            for slot in [0u32, 2, 3, 4, 5, 6, 7, 8, 9, 14, 18] {
+                let gone = slot == 0 && f & 0x400 != 0 || slot == 14 && f & 0x800 != 0
+                p.u32(if !gone && c.item_at(slot) is .Some(m) && data.items.lookup(c.items[m].entry) is .Some(it) { it.display } else { 0 })
+            }
+        }
+        .Beast(k) => { let b = w.creatures[k].fields(data)[U_BYTES_0]; p.u8((b & 255).to_u8()); p.u8((b >> 16 & 255).to_u8()); p.u8((b >> 8 & 255).to_u8()); p.zeros(53) }
+    }
+    w.send(sid, p)
+}
+
+// ---- A priest's last while as a spirit
+
+/// Whether death makes a spirit of a player first, and not for the second time.
+pub fn Player.turns_spirit(p: Player) -> bool { p.c.class == 5 && p.magic.auras.has_spell(20711) && !p.magic.auras.has(SPIRIT) && !p.magic.auras.has_spell(SPIRIT_SHAPE) }
+const SPIRIT_SHAPE: u32 = 27827
+const SPIRIT_GUARD: u32 = 62371
+pub fn World.turn_spirit(mut w: World, i: u64, data: content.Content) {
+    w.break_cast(.One(i), INTERRUPTED, data)
+    w.die_auras(.One(i), data)
+    w.slip_away(i)
+    w.stand(i, 0)
+    let me = w.players[i].guid
+    if !w.set_off(.One(i), SPIRIT_SHAPE, me, .None, data) || !w.players[i].magic.auras.has(SPIRIT) { w.players[i].set(U_HEALTH, 0); w.die(i); return }
+    w.players[i].set(U_HEALTH, 1)
+    let _ = w.set_off(.One(i), SPIRIT_GUARD, me, .None, data)
+}
+/// The while is over.
+pub fn World.spirit_ends(mut w: World, v: Who, x: Aura, data: content.Content) {
+    let .One(i) = v else { return }
+    if !x.parts.any({ p => p.kind == SPIRIT }) || w.players[i].magic.auras.has(SPIRIT) { return }
+    w.take_aura(v, SPIRIT_GUARD, 0, data)
+    if w.players[i].is_alive() { w.players[i].set(U_HEALTH, 0); w.die(i) }
+}
+pub fn World.is_spirit(w: World, v: Who) -> bool { w.under(v, SPIRIT) }
