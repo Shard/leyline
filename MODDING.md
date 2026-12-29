@@ -82,28 +82,39 @@ He stands in Northshire Abbey. `.go -8902 -168 82` takes you there, and `.where`
 
 ## Plugins in Blood
 
-A plugin decides while something happens: how much a blow takes, whether a spell may be cast, whether someone dies. It is [Blood](https://blood-lang.org) code compiled into the server, with all of `game/` to use. In `mods.d/soft-landing/soft_landing.blood`:
+A plugin decides while something happens: how much a blow takes, whether a spell may be cast, whether someone dies. It is [Blood](https://blood-lang.org) code compiled into the server, with all of `game/` to use. In `mods.d/thick-skin/thick_skin.blood`:
 
 ```blood
 namespace game
 
-pub fn soft_landing() -> Plugin { Plugin { hurts: .Some(halves) } }
+pub fn thick_skin() -> Plugin { Plugin { hurts: .Some(halves) } }
 
-/// Players take half of all damage.
+/// Blows and spells take half as much from players. Falls and `world.hurt` don't come by here.
 priv fn halves(mut _w: World, mut h: Harming, _data: content.Content) { if h.to is .One(_) { h.amount /= 2 } }
 ```
 
-The function has the folder's name, with `_` for `-`. `tools/live test` runs the plugins' tests (`*_tests.blood`). `tools/live mods.d BINARY PIDFILE` builds the server each time you save and puts it in the place of the running one, with everybody still connected; code that doesn't compile never gets there. The world stands still for a few seconds at most, and what plugins put into `w.notes` lasts. `examples/mods/second-wind` is one with a test.
+The function has the folder's name, with `_` for `-`. Run `tools/live` beside `tools/play server`: it builds the server now and whenever you save, and puts it in the place of the running one, with everybody still connected. The first build takes minutes, later ones less; the world then stands still for a second or two. Code that doesn't compile never gets there. What plugins put into `w.notes` lasts. `tools/live test` runs their tests (`*_tests.blood`). `examples/mods/second-wind` is one with a test.
 
 ## In the client
 
 `client.lua` in a mod's folder runs in the players' game, if they have the addon in `client/AddOns/Leyline`. `tools/play` installs it; others copy the folder into their `Interface/AddOns`. It is sent when it changes, and can do what any addon can, so install the addon for servers you trust.
 
+The two halves talk. In `mods.d/talk/main.lua`:
+
 ```lua
--- client.lua                                      -- main.lua
-server.send("left")                                -- on("client", function(player, text) ... end)
-server.on(function(text) print(text) end)          -- world.send(player, "hello")
+on("client", function(player, text)
+  world.send(player, world.name(player) .. " says " .. text)
+end)
 ```
+
+and then in `mods.d/talk/client.lua`:
+
+```lua
+server.on(function(text) print(text) end)
+server.send("hello")
+```
+
+Your chat says `Anna says hello`, with your own name, and again each time you save `client.lua`.
 
 A message to the server holds 230 letters at most, and players can send whatever they like: check it. Frames made with `CreateFrame` go away when the file changes, but hooks stay. `examples/mods/dodge-roll` has both halves.
 
