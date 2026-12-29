@@ -27,23 +27,16 @@ Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that
 
 ## Performance
 
-The same players did the same things on both servers at the same moment (`tools/versus.ts`), three times 45 seconds each; the figures are the means, in percent of one processor core. AzerothCore stands there twice: as it comes, when it goes round its loop every millisecond and its maps every ten whether anyone plays or not, and slowed to Leyline's pace of 50 ms (`MinWorldUpdateTime` and `MapUpdateInterval` at 50).
+| | AzerothCore | Leyline |
+|---|---:|---:|
+| CPU, empty server | 86% | 0% |
+| CPU, 120 players standing around | 95% | 2% |
+| CPU, 120 players walking | 124% | 10% |
+| CPU, 120 players killing mobs | 118% | 9% |
+| CPU, 120 players hitting a raid dummy | 116% | 9% |
+| Memory | 2.1 GB | 0.3 GB |
 
-| | Leyline | AzerothCore at the same pace | AzerothCore as it comes |
-|---|---|---|---|
-| nobody there | 0 | 14 | 86 |
-| 120 players standing in one place | 2 | 19 | 95 |
-| 120 walking about | 9 to 10 | 82 | 124 |
-| 120 hunting wolves | 9 | 74 | 118 |
-| 120 of level 80 round a raid's training dummy | 9 to 10 | 67 | 116 |
-| memory | 0.3 GB | 2.1 GB | 2.1 GB |
-
-So where players do something it takes between a seventh and a tenth of what AzerothCore takes at the same pace. Both fought alike: 12,568 blows against 12,497 in the last load at the same pace. To know before you quote it:
-
-- The players come through WrathBench's module in AzerothCore and through Leyline's own door, not through game clients. The module also writes an audit log of what passes, which is in AzerothCore's figure.
-- AzerothCore's database isn't in its figure. Leyline saves into a file by itself, and that is.
-- It was one machine (Ryzen 7 5800X) that had other work to do, one kind of raid fight with two classes, and at most 120 players. What a thousand would take, nobody has measured.
-- Leyline's memory grows with the ground that was walked on, up to about 3 GB for the whole world.
+100% is one full CPU core. AzerothCore is on its default settings. Test setup, more results and caveats: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Agents
 

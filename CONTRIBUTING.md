@@ -36,7 +36,7 @@ Run `tools/check` before a commit. Without game data it says what it skipped. Th
 
 ## Against WrathBench and AzerothCore
 
-`tools/wrathbench/run` plays WrathBench's own live test scripts against a Leyline it starts for that, from a clean copy, and says which pass. `tools/versus.ts` puts the same players on Leyline and on AzerothCore and measures what each server spends on them. `tools/soak HOURS` keeps one server up for days with players who come and go, and ends badly when it stops.
+`tools/wrathbench/run` plays WrathBench's own live test scripts against a Leyline it starts for that, from a clean copy, and says which pass. `tools/versus.ts` measures Leyline against AzerothCore: see [BENCHMARKS.md](BENCHMARKS.md). `tools/soak HOURS` keeps one server up for days with players who come and go, and ends badly when it stops.
 
 ## Scenarios, and making them fast
 
