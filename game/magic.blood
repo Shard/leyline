@@ -2,8 +2,8 @@
 ///
 /// The rules themselves are in `spell.blood` and its neighbours and only say what happens; here it
 /// happens. Ported from AzerothCore's `Spell.cpp`, `SpellAuras.cpp`, `SpellHandler.cpp` and
-/// `Unit.cpp` (GPL-2.0-or-later). Not ported: rituals, soulstones,
-/// and most dummy effects beyond level 20.
+/// `Unit.cpp` (GPL-2.0-or-later). Not ported: most dummy effects
+/// beyond level 20.
 namespace game
 
 priv const CMSG_CANCEL_AUTO_REPEAT: u16 = 0x26D
@@ -61,7 +61,10 @@ pub struct Cast {
     /// Set off by another spell: free, and at once.
     pub triggered: bool
     pub value: Option<i32>
+    /// A thing has them cast it, whether they know it or not.
+    pub lent: bool = false
 }
+pub fn Cast.lent_to(spell: u32, move targets: Targets) -> Cast { let c = Cast.of(spell, 0, move targets); c.lent = true; c }
 pub fn Cast.of(spell: u32, count: u8, move targets: Targets) -> Cast { Cast { spell: spell, count: count, targets: move targets, item: 0, began_ms: 0, ends_ms: 0, hits: 0, channel: false, triggered: false, value: .None } }
 
 /// All of a unit's magic.
@@ -261,7 +264,7 @@ priv fn World.attempt(w: World, u: Who, sp: content.Spell, c: Cast, v: Option<Wh
     if u is .One(i) {
         let p = w.players[i]
         // Anyone can ask for a duel.
-        t.known = p.fields[SELF_RES_FIELD] == sp.id || c.item != 0 || p.c.spells.contains(sp.id) || sp.effects[0].kind == EFFECT_DUEL
+        t.known = c.lent || p.fields[SELF_RES_FIELD] == sp.id || c.item != 0 || p.c.spells.contains(sp.id) || sp.effects[0].kind == EFFECT_DUEL
         t.has_reagents = p.lacks(sp).is_none()
         // What a craft works on is looked at in `hindrance`.
         if sp.item_class >= 0 && c.targets.mask & AT_ITEM == 0 { t.has_weapon = p.c.items.any { h => h.slot < 19 && if data.items.lookup(h.entry) is .Some(it) { item_fits(sp, it.class.to_u32(), it.subclass.to_u32(), it.slot.to_u32()) } else { false } } }
@@ -521,12 +524,8 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
 
     if sp.is_channeled() {
         let ms = lasting(sp, me, ca, xa, 7)
-        if ms > 0 {
-            w.around(guid, channel_start(guid, sp.id, ms.to_u32()), true)
-            w.show_channel(u, if v.is_some() { x.guid } else { 0 }, sp.id)
-            let ch = Cast { spell: c.spell, count: c.count, targets: c.targets.clone(), item: 0, began_ms: w.now_ms, ends_ms: w.now_ms + ms.to_u64(), hits: 0, channel: true, triggered: false, value: .None }
-            match u { .One(i) => w.players[i].magic.cast = .Some(move ch), .Beast(k) => w.creatures[k].magic.cast = .Some(move ch) }
-        }
+        // Creatures' beams that last for good are only for show here, and keep them from nothing.
+        if ms > 0 || ms == -1 && u is .One(_) { w.channels(u, sp, c, if v.is_some() { x.guid } else { 0 }, ms) }
     }
     if laid != 0 { w.lay_area(u, sp, here.0, spot ?? aim ?? here.1, data) }
     if u is .One(i) && sp.has_effect(FAR_SIGHT) { w.sees_afar(i, sp, spot ?? aim ?? here.1, data) }
@@ -552,6 +551,25 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     }
     w.answer_cast(u, sp, 4, c.triggered, 0, data)
     w.kit_cast(u, v, sp, c, data)
+}
+
+priv fn World.channels(mut w: World, u: Who, sp: content.Spell, c: Cast, at: u64, ms: i32) {
+    let guid = w.guid_of(u)
+    w.around(guid, channel_start(guid, sp.id, if ms < 0 { 0xFFFF_FFFF } else { ms.to_u32() }), true)
+    w.show_channel(u, at, sp.id)
+    let ch = Cast { spell: c.spell, count: c.count, targets: c.targets.clone(), item: 0, began_ms: w.now_ms, ends_ms: if ms < 0 { NEVER_MS } else { w.now_ms + ms.to_u64() }, hits: 0, channel: true, triggered: false, value: .None }
+    match u { .One(i) => w.players[i].magic.cast = .Some(move ch), .Beast(k) => w.creatures[k].magic.cast = .Some(move ch) }
+}
+/// A player channels a spell of someone else's along with them: it does nothing of its own.
+pub fn World.channels_only(mut w: World, i: u64, sp: content.Spell, data: content.Content) {
+    let ms = lasting(sp, w.actor(.One(i), data), w.minds_of(.One(i)), Auras.new(), 7)
+    if ms == 0 { return }
+    let guid = w.players[i].guid
+    let c = Cast.of(sp.id, 0, Targets.none())
+    let note = CastNote.of(guid, 0)
+    note.triggered = true
+    w.around(guid, spell_go(sp, note, (w.now_ms & 0xFFFF_FFFF).to_u32(), [], [], .Hit, c.targets), true)
+    w.channels(.One(i), sp, c, 0, ms)
 }
 
 /// Leaves as many of those in an area as a spell reaches at most, by chance; whom it was aimed at feels the rest of it.
@@ -720,7 +738,7 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
         .Trigger(spell, value) => if u is .Some(x) && w.lets(sp.id, spell, data) { let c = Cast.of(spell, 0, Targets.unit(to)); c.triggered = true; c.value = value; if tick.is_some() && x == v && w.channels_at(x, sp.id) is .Some(g) { c.targets = Targets.unit(g) }; if w.rained_on(x, sp.id) is .Some(s) { c.targets = Targets { mask: AT_GROUND, thing: 0, ground: s, ..Targets.none() } }; if w.depth < 4 { w.depth += 1; let _ = w.begin_cast(x, move c, data); w.depth -= 1 } }
         .Teleport(p) => if v is .One(i) { w.move_to(i, p, data) }
         .Create(item, n) => if v is .One(i) { w.make(i, sp, item, n, data) }
-        .Summon(what, sort) => if u is .Some(.Beast(k)) && !w.is_totem_of_player(k) { if what > 0 && w.lets(sp.id, 0, data) { w.call_up(k, v, sp, what.to_u32(), sort, data) } } else if u is .Some(.One(i)) && what > 0 && w.call_vehicle(i, v, sp, what.to_u32(), sort, .None, data) { () } else if u is .Some(x) { for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_SUMMON && sp.effects[n].misc == what { w.summon_for(x, sp, n, data); break } } }
+        .Summon(what, sort) => if u is .Some(.Beast(k)) && !w.is_totem_of_player(k) { if what > 0 && w.lets(sp.id, 0, data) { w.call_up(k, v, sp, what.to_u32(), sort, data) } } else if u is .Some(.One(i)) && what > 0 && w.call_vehicle(i, v, sp, what.to_u32(), sort, .None, data) { () } else if u is .Some(x) { for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_SUMMON && sp.effects[n].misc == what { w.summon_for(x, sp, n, data, .Some(v)); break } } }
         // A tick may be its aura's last, so it brings along what it is worth.
         .Other(kind, n) => if tick is .Some(t) && kind == content.EFFECT_APPLY_AURA { let g = f; g.value = .Some(t.0.parts[t.1].amount); w.named_deed(u, v, sp, kind, n, g, data) } else { w.named_deed(u, v, sp, kind, n, f, data) }
     }
@@ -786,7 +804,7 @@ pub fn World.shaken(mut w: World, v: Who, damage: u32, by: u32, direct: bool, da
     let ca = w.auras_of(v)
     if c.channel {
         // Only some channels are cut short by it; taming isn't.
-        if sp.channel_interrupts & CHANNEL_DELAYS == 0 { return }
+        if sp.channel_interrupts & CHANNEL_DELAYS == 0 || c.ends_ms == NEVER_MS { return }
         let left = (std.num.max(c.ends_ms, w.now_ms) - w.now_ms).to_u32()
         let by_ms = channel_pushback(sp, ca, left, (c.ends_ms - c.began_ms).to_u32(), c.hits)
         if by_ms == 0 { return }
@@ -1356,7 +1374,6 @@ pub fn World.handle_magic(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
 /// Effects that no general rule covers.
 priv const KILL_CREDIT: u32 = 90
 priv const KILL_CREDIT_ALL: u32 = 134
-priv const SUMMON_PLAYER: u32 = 85
 priv const REPUTATION: u32 = 103
 priv fn World.named_deed(mut w: World, u: Option<Who>, v: Who, sp: content.Spell, kind: u32, n: u64, f: Flight, data: content.Content) {
     match kind {
@@ -1371,7 +1388,6 @@ priv fn World.named_deed(mut w: World, u: Option<Who>, v: Who, sp: content.Spell
         EFFECT_HONOR => if v is .One(i) { w.spell_honor(i, sp.effects[n].least(), f.item != 0) }
         EFFECT_DUEL => if u is .Some(.One(i)) && v is .One(k) { for e in sp.effects { if e.kind == EFFECT_DUEL { w.challenge(i, k, std.num.max(e.misc, 0).to_u32(), data) } } }
         REPUTATION => if v is .One(i) { w.earn(i, sp.effects[n].misc.to_u32(), sp.effects[n].least().to_f32(), .Spell, .None, data) }
-        SUMMON_PLAYER => if v is .One(i) && u is .Some(.One(k)) && i != k { let c = w.players[k].c; let m = w.players[k].move_; let by = w.players[k].guid; let zone = c.zone; w.summon_to(by, i, content.Place { map: c.map, x: m.x, y: m.y, z: m.z, o: m.o }, zone) }
         // What classes do is in `kits.blood`.
         _ => { w.kit_deed(u, v, sp, kind, n, f, data); w.script_deed(u, v, sp, kind, n, f.value, data) }
     }

@@ -19,13 +19,18 @@ pub const TILL_DISMISSED: u32 = 8
 pub const TIMED_AT_REST_ALIVE: u32 = 10
 
 /// `kind` is zero for a creature with a spawn row, which comes back by itself. One that is `bound`
-/// goes when its maker does.
+/// dies when its maker does, one that is `owned` goes with its maker's body. `root` is who called
+/// the first of a line of those that call others.
 @derive(Copy, keep.Keep)
-pub struct Stay { pub kind: u32, pub ms: u64, pub until_ms: u64, pub by: u64, pub bound: bool }
+pub struct Stay { pub kind: u32, pub ms: u64, pub until_ms: u64, pub by: u64, pub bound: bool, pub owned: bool = false, pub root: u64 = 0 }
 pub fn Stay.none() -> Stay { Stay { kind: 0, ms: 0, until_ms: 0, by: 0, bound: false } }
 
 /// Whether its time runs out though nobody is near.
 pub fn Stay.is_timed(s: Stay) -> bool { s.kind != 0 && s.kind != UNTIL_DEAD && s.kind != TILL_DISMISSED && s.kind != UNTIL_CORPSE }
+
+/// How many a caller and those it called may have in the world at once. AzerothCore has no such bound: what
+/// is called with no time to live stays until something kills it. Nothing in its tables comes near this.
+priv const MOST_CALLED: u32 = 500
 
 /// Low ids for them, above any spawn's.
 priv const FIRST_MADE: u32 = 0xC0_0000
@@ -61,9 +66,12 @@ pub fn World.id_for(w: World, kind: u32, mut nth: u32) -> u64 {
 /// The same as `summon_as` with an id that is known already, which says what kind it is.
 pub fn World.bring_in(mut w: World, guid: u64, place: content.Place, by: u64, stay: u32, ms: u64, sort: u8, data: content.Content) -> Option<u64> {
     if w.creatures.len() > 4_000_000 { return .None }
+    let root = if w.soul(by) is .Some(m) && w.creatures[m].stay.root != 0 { w.creatures[m].stay.root } else { by }
+    if root != 0 && (w.called.lookup(root) ?? 0) >= MOST_CALLED { return .None }
     let s = content.Spawn { id: (guid & 0xFF_FFFF).to_u32(), kind: (guid >> 24 & 0xFF_FFFF).to_u32(), place: place, ..content.Spawn.none() }
     let .Some(c) = Creature.of(s, 0, data, mut w.rng, w.now_ms) else { return .None }
-    c.stay = Stay { kind: std.num.max(stay, 1), ms: ms, until_ms: w.now_ms + ms, by: by, bound: false }
+    c.stay = Stay { kind: std.num.max(stay, 1), ms: ms, until_ms: w.now_ms + ms, by: by, bound: false, root: root }
+    if root != 0 { w.called.insert(root, (w.called.lookup(root) ?? 0) + 1) }
     // It needs no time to find its feet, as one that respawned does.
     c.born_ms = 0
     c.keep.sort = sort
@@ -87,7 +95,7 @@ pub fn World.bring_in(mut w: World, guid: u64, place: content.Place, by: u64, st
 }
 
 /// Kinds of summoning that call as many as the spell's amount says; all others call one.
-priv const BY_NUMBER: [i32; 15] = [61, 64, 66, 181, 629, 648, 713, 715, 833, 1061, 1101, 1161, 1261, 1562, 2301]
+pub const BY_NUMBER: [i32; 15] = [61, 64, 66, 181, 629, 648, 713, 715, 833, 1061, 1101, 1161, 1261, 1562, 2301]
 
 priv const SMALL_PET: i32 = 41
 
@@ -108,7 +116,9 @@ pub fn World.call_up(mut w: World, k: u64, v: Who, sp: content.Spell, kind: u32,
         let o = m.to_f32() * 2.1 + turn
         let place = content.Place { map: at.0, x: at.1.x + std.f32.cos(o) * 2.0, y: at.1.y + std.f32.sin(o) * 2.0, z: at.1.z, o: turn }
         let .Some(b) = w.summon(kind, place, from, if lasts > 0 { TIMED } else { UNTIL_DEAD }, lasts, data) else { return }
-        w.creatures[b].stay.bound = bound
+        let ties = if data.kits.summonings.lookup(std.num.max(sort, 0).to_u32()) is .Some(s) { s.goes_with() } else { (false, false) }
+        w.creatures[b].stay.bound = bound || ties.0
+        w.creatures[b].stay.owned = ties.1
         if sort == 0 || sort == SMALL_PET { w.creatures[b].mind.order = .Follow(from, 2.0, 1.5707964) }
         if w.creatures[b].mind.react != PASSIVE && w.who(foe) is .Some(x) { w.provoke(b, x, 0.0, data) }
     }
@@ -130,7 +140,7 @@ pub fn World.dismiss(mut w: World, k: u64, back_s: u32, data: content.Content) {
     w.creatures[k].target = 0
     w.creatures[k].mode = .Gone
     if w.creatures[k].stay.kind != 0 { w.stir(k) }
-    w.free_bound(k, 0, data)
+    w.free_owned(k, data)
     for i in 0..w.players.len() { if w.players[i].attacking == guid { w.stop_attack(i, guid) }; if w.players[i].seen.contains(guid) { w.players[i].look_at_ms = 0 } }
     if w.creatures[k].stay.kind == 0 {
         let s = data.spawns[w.creatures[k].spawn.to_u64()]
@@ -145,6 +155,12 @@ pub fn World.dismiss(mut w: World, k: u64, back_s: u32, data: content.Content) {
 pub fn World.free_bound(mut w: World, k: u64, kind: u32, data: content.Content) {
     if w.creatures[k].mind.summons.is_empty() { return }
     for g in w.creatures[k].mind.summons.clone() { if w.by_guid.lookup(g) is .Some(n) { let c = w.creatures[n]; if c.stay.bound && (kind == 0 || c.kind == kind) { w.dismiss(n, 0, data) } } }
+}
+
+/// Dismisses all that were a creature's own.
+pub fn World.free_owned(mut w: World, k: u64, data: content.Content) {
+    if w.creatures[k].mind.summons.is_empty() { return }
+    for g in w.creatures[k].mind.summons.clone() { if w.by_guid.lookup(g) is .Some(n) { let s = w.creatures[n].stay; if s.bound || s.owned { w.dismiss(n, 0, data) } } }
 }
 
 /// Whether the time of a summoned creature is up.
@@ -173,6 +189,8 @@ pub fn World.forget(mut w: World, k: u64) {
     let guid = w.creatures[k].guid
     let cell = w.creatures[k].cell
     let _ = w.by_guid.remove(guid)
+    let root = w.creatures[k].stay.root
+    if root != 0 { let left = std.num.max(w.called.lookup(root) ?? 1, 1) - 1; if left == 0 { let _ = w.called.remove(root) } else { w.called.insert(root, left) } }
     if !w.named.is_empty() { w.unname(guid) }
     if w.copy_at(w.creatures[k].home.map) is .Some(n) { w.copies[n].memory.made.retain { g => g != guid } }
     if w.grid.index_of_opt(cell) is .Some(i) { w.grid.with_value_mut(i) { v => v.retain { e => e.to_u64() != k } } }
