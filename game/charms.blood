@@ -1,0 +1,344 @@
+/// Those whom a player has under their will for a while: driven by hand, or at their side under orders.
+///
+/// Ported from AzerothCore's `Unit.cpp` (`SetCharmedBy`, `RemoveCharmedBy`), `SpellAuraEffects.cpp`,
+/// `Spell.cpp`, `CharmInfo.cpp`, `TemporarySummon.cpp` (`Puppet`), `PetHandler.cpp` and `spell_dk.cpp`
+/// (`spell_dk_raise_ally`), GPL-2.0-or-later. Not ported: players under another's will, and creatures
+/// that charm anyone.
+///
+/// Mind Control and Eyes of the Beast give the reins of a creature, as a vehicle does, and so do spells
+/// that call something to look through, such as Eye of Kilrogg. An enslaved demon is a companion that
+/// keeps what it was by nature.
+namespace game
+
+/// Auras by which someone is held.
+priv const POSSESSED_PET: u32 = 128
+priv const HELD_BY: [u32; 4] = [content.AURA_MOD_POSSESS, content.AURA_MOD_CHARM, content.AURA_AOE_CHARM, POSSESSED_PET]
+priv const HAVE_CHARM: u8 = 6
+priv const HAVE_SUMMON: u8 = 7
+priv const BAD_IMPLICIT: u8 = 11
+priv const NOT_CHARMED: u8 = 13
+priv const IS_CHARMED: u8 = 24
+priv const NOT_YOURS: u8 = 118
+pub const PUPPET: u32 = 3
+/// Unit flag: can't move.
+priv const TIED: u32 = 0x4
+const ALLY: u32 = 30230
+priv const GHOUL_FRENZY: u32 = 62218
+
+/// Someone held, by whom and by which spell, and what they were before.
+@derive(keep.Keep)
+pub struct Hold { pub guid: u64, pub by: u64, pub spell: u32, pub faction: u32, pub foes: Vec<Foe>, pub stay: Stay, pub home: content.Place, pub made: bool }
+
+/// The creature that a player has under their will.
+pub fn World.held_by(w: World, guid: u64) -> Option<u64> {
+    if w.holds.is_empty() { return .None }
+    for h in w.holds { if h.by == guid { return w.by_guid.lookup(h.guid) } }
+    .None
+}
+pub fn World.is_held(w: World, guid: u64) -> bool { w.holds.any { h => h.guid == guid } }
+
+/// Why a player can't have the will of what they aim at.
+pub fn World.charm_refuses(w: World, i: u64, sp: content.Spell, c: Cast, data: content.Content) -> Option<u8> {
+    let me = w.players[i].guid
+    let first = sp.attributes[1] & 1 != 0
+    for n in 0..3u64 {
+        let e = sp.effects[n]
+        if e.kind == content.EFFECT_SUMMON && !first && data.kits.summonings.lookup(e.misc_b.to_u32()) is .Some(s) && s.control == PUPPET && w.held_by(me).is_some() { return .Some(HAVE_CHARM) }
+        if !e.is_aura() || !HELD_BY.any({ k => k == e.aura }) { continue }
+        if e.aura == POSSESSED_PET {
+            let .Some(k) = w.pet(i) else { return .Some(NO_PET) }
+            if w.creatures[k].driver != 0 { return .Some(IS_CHARMED) }
+            continue
+        }
+        if e.aura == content.AURA_MOD_CHARM && !first { if w.pet(i).is_some() { return .Some(HAVE_SUMMON) }; if w.held_by(me).is_some() { return .Some(HAVE_CHARM) } }
+        if e.aura == content.AURA_MOD_POSSESS && w.held_by(me).is_some() { return .Some(HAVE_CHARM) }
+        let .Some(v) = w.who(c.targets.thing) else { continue }
+        if v is .Beast(k) {
+            let t = w.creatures[k]
+            if t.ride != 0 { return .Some(BAD_IMPLICIT) }
+            if t.driver != 0 || w.is_held(t.guid) { return .Some(IS_CHARMED) }
+            if t.master() != 0 { return .Some(NOT_YOURS) }
+        } else if v is .One(p) && e.aura != content.AURA_MOD_POSSESS && w.players[p].magic.auras.has(content.AURA_MOUNTED) { return .Some(NOT_CHARMED) }
+        let dice = w.rng.clone()
+        let worth = effect_value(data.spells, sp, n, w.actor(.One(i), data), w.auras_of(.One(i)), mut dice)
+        if worth > 0 && w.actor(v, data).level.to_i32() > worth { return .Some(content.FAIL_HIGHLEVEL) }
+    }
+    .None
+}
+
+/// An aura that gives someone's will came.
+pub fn World.charm_on(mut w: World, v: Who, by: Who, sp: content.Spell, data: content.Content) {
+    let g = w.guid_of(by)
+    w.shares_sight(v, g, sp, true)
+    let .Beast(k) = v else { return }
+    let .One(i) = by else { return }
+    for e in sp.effects {
+        if !e.is_aura() || !HELD_BY.any({ x => x == e.aura }) { continue }
+        if e.aura == POSSESSED_PET && w.pet(i) != Option.Some(k) { return }
+        // Whoever has a companion can't have an enslaved one too.
+        if sp.attributes[1] & 1 != 0 { w.put_pet_by(i, false) }
+        w.takes_hold(i, k, sp.id, e.aura == content.AURA_MOD_CHARM || e.aura == content.AURA_AOE_CHARM, false, data)
+        return
+    }
+}
+/// And one went: with it the hold, or what was called to look through.
+pub fn World.charm_off(mut w: World, v: Who, x: Aura, data: content.Content) {
+    if x.parts.any({ p => p.kind == content.AURA_BIND_SIGHT }) && data.spells.get(x.spell) is .Some(sp) { w.shares_sight(v, x.caster, sp, false) }
+    if w.holds.is_empty() { return }
+    let on = w.guid_of(v)
+    let gone = [h.guid for h in w.holds if h.spell == x.spell && h.by == x.caster && (h.guid == on || h.made && h.by == on)]
+    for g in gone { w.frees(g, data) }
+}
+
+/// Whoever is meant heeds a player from now on: `leads` when they go along under orders, else by hand.
+pub fn World.takes_hold(mut w: World, i: u64, k: u64, spell: u32, leads: bool, made: bool, data: content.Content) {
+    let me = w.players[i].guid
+    let c = w.creatures[k]
+    if c.driver != 0 || w.is_held(c.guid) || !w.lives(.Beast(k)) { return }
+    w.holds.push(Hold { guid: c.guid, by: me, spell: spell, faction: c.faction, foes: c.foes.clone(), stay: c.stay, home: c.home, made: made })
+    if !leads { w.takes_reins(i, k, data); w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | TIED); w.show_hold_bar(i, k, data); return }
+    w.halt(k)
+    w.break_cast(.Beast(k), INTERRUPTED, data)
+    let guid = w.creatures[k].guid
+    w.creatures[k].faction = w.players[i].fields[U_FACTIONTEMPLATE]
+    w.creatures[k].flags |= HAS_MASTER
+    w.creatures[k].mode = .Rest
+    w.creatures[k].foes.clear()
+    w.creatures[k].target = 0
+    w.creatures[k].mind.order = .None
+    w.creatures[k].mind.walk = .None
+    w.creatures[k].stay = Stay { by: me, ..Stay.none() }
+    let bar: Vec<u32> = [7u32 << 24 | 2, 7u32 << 24 | 1, 7u32 << 24, 0, 0, 0, 0, 6u32 << 24 | 2, 6u32 << 24 | 1, 6u32 << 24]
+    let book: Vec<u32> = []
+    let eager: Vec<u32> = []
+    let own = data.rides.bars.lookup(w.creatures[k].kind) ?? [0u32; 8]
+    let at = 3u64
+    for n in 0..4u64 {
+        let s = own[n]
+        let .Some(sp) = data.spells.get(s) else { continue }
+        book.push(s)
+        if sp.is_passive() { let _ = w.set_off(.Beast(k), s, guid, .None, data); continue }
+        let by_itself = casts_itself(sp) && sp.effects.any({ e => content.target_kind(e.target_a).object == 3 && content.target_kind(e.target_a).from == 2 })
+        if by_itself { eager.push(s) }
+        bar[at] = s | (if by_itself { 0xC1u32 } else if casts_itself(sp) { 0x81 } else { 1 }) << 24
+        at += 1
+    }
+    w.creatures[k].keep = Keep { sort: CHARMED, react: 0, bar: move bar, book: move book, eager: move eager, ..Keep.none() }
+    w.kept.push(k.to_u32())
+    w.show_reins(k, data)
+    w.players[i].set_id(U_CHARM, guid)
+    w.show_bar(i, k, data)
+}
+/// Unit flag: a player says what it does.
+priv const HAS_MASTER: u32 = 0x8
+
+/// The bar of someone driven by hand: what they can cast, and nothing else.
+priv fn World.show_hold_bar(mut w: World, i: u64, k: u64, data: content.Content) {
+    let c = w.creatures[k]
+    let p = wire.Packet.new(SMSG_PET_SPELLS)
+    p.u64(c.guid); p.u16(0); p.u32(0); p.u32(0)
+    let own = data.rides.bars.lookup(c.kind) ?? [0u32; 8]
+    let passive: Vec<u32> = []
+    for n in 0..10u64 {
+        if c.keep.sort == PET { p.u32(if n < c.keep.bar.len() { c.keep.bar[n] } else { 0 }); continue }
+        let s = if n < 8 { own[n] } else { 0 }
+        let known = data.spells.get(s)
+        if known is .Some(sp) { if sp.is_passive() { passive.push(s) } }
+        p.u32(if known.is_some() { s | 1u32 << 24 } else { 1u32 << 24 })
+    }
+    p.u8(0); p.u8(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    let guid = w.creatures[k].guid
+    for s in passive { let _ = w.set_off(.Beast(k), s, guid, .None, data) }
+}
+
+/// Undoes a hold, and nothing of what follows from it.
+pub fn World.loosens(mut w: World, guid: u64) -> Option<Hold> {
+    if w.holds.is_empty() { return .None }
+    let .Some(n) = w.holds.find_index { h => h.guid == guid } else { return .None }
+    let h = w.holds[n].clone()
+    w.holds.retain { x => x.guid != guid }
+    let .Some(k) = w.by_guid.lookup(guid) else { return .None }
+    w.creatures[k].faction = h.faction
+    w.creatures[k].target = 0
+    if w.player(h.by) is .Some(i) { w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] & ~TIED) }
+    if w.creatures[k].keep.sort != CHARMED { w.drops_reins(h.by, k) } else {
+        w.halt(k)
+        w.kept.retain { x => x.to_u64() != k }
+        w.creatures[k].keep = Keep.none()
+        w.creatures[k].stay = h.stay
+        w.creatures[k].home = h.home
+        w.creatures[k].flags &= ~HAS_MASTER
+        w.show_loose_reins(k)
+        if w.player(h.by) is .Some(i) {
+            w.players[i].set_id(U_CHARM, 0)
+            let p = wire.Packet.new(SMSG_PET_SPELLS)
+            p.u64(0)
+            let sid = w.players[i].sid
+            w.send(sid, p)
+        }
+    }
+    // Nobody is held by an aura that holds nothing.
+    let gone = w.creatures[k].magic.auras.take { a => a.spell == h.spell && a.caster == h.by }
+    for a in gone { if a.slot != NO_SLOT { w.around(guid, aura_gone(guid, a.slot), true) } }
+    .Some(h)
+}
+
+/// Someone has their own will again, and turns on whoever had it.
+pub fn World.frees(mut w: World, guid: u64, data: content.Content) {
+    if !w.is_held(guid) { return }
+    if w.by_guid.lookup(guid) is .Some(k) { w.break_cast(.Beast(k), INTERRUPTED, data) }
+    let .Some(h) = w.loosens(guid) else { return }
+    let .Some(k) = w.by_guid.lookup(guid) else { return }
+    w.reckon(.Beast(k), data)
+    if h.made {
+        // Whoever fell in the shape of a ghoul is only dead again.
+        if w.creatures[k].kind == ALLY && w.who(h.by) is .Some(u) { w.take_aura(u, h.spell, h.by, data); w.strip_auras(u, GHOUL_FRENZY, data) }
+        w.dismiss(k, 0, data)
+        return
+    }
+    if w.creatures[k].keep.sort == PET {
+        let .Some(i) = w.player(h.by) else { return }
+        // One that strayed too far doesn't find back.
+        if ground.apart(w.creatures[k].at(), w.players[i].at()) > SIGHT { w.put_pet_by(i, false) } else { w.show_bar(i, k, data) }
+        return
+    }
+    if !w.lives(.Beast(k)) { return }
+    if w.who(h.by) is .Some(u) { if w.lives(u) && w.place_of(u).0 == w.creatures[k].home.map && !w.is_friend(.Beast(k), u, data) { w.provoke(k, u, 0.0, data) } }
+    for f in h.foes { if w.who(f.guid) is .Some(u) { if w.lives(u) && !w.is_friend(.Beast(k), u, data) { w.provoke(k, u, f.threat, data) } } }
+}
+
+/// Everyone a player holds is free, because that player goes.
+pub fn World.lets_all_go(mut w: World, by: u64) {
+    if w.holds.is_empty() { return }
+    for g in [h.guid for h in w.holds if h.by == by] {
+        let .Some(h) = w.loosens(g) else { continue }
+        if h.made && w.by_guid.lookup(g) is .Some(k) { w.creatures[k].stay.kind = TIMED; w.creatures[k].stay.until_ms = w.now_ms }
+    }
+}
+
+/// The turn of one driven by hand that was told to fight: it strikes whom it reaches, and goes nowhere.
+pub fn World.held_turn(mut w: World, k: u64, data: content.Content) {
+    let t = w.creatures[k].target
+    if t == 0 || w.creatures[k].magic.flags != 0 || w.creatures[k].magic.cast.is_some() || w.now_ms < w.creatures[k].swing_ms { return }
+    let good = if w.who(t) is .Some(v) { w.lives(v) && w.place_of(v).0 == w.creatures[k].home.map && w.feelings(.Beast(k), v, data).0 } else { false }
+    if !good { w.held_stops(k); return }
+    let .Some(v) = w.who(t) else { return }
+    let me = w.creatures[k].at()
+    let it = w.place_of(v).1
+    if ground.apart(me, it) >= melee_of(w.reach_of(.Beast(k)), w.reach_of(v)) { return }
+    // It strikes only what is before it.
+    if std.f32.cos(facing(me.x, me.y, it.x, it.y) - w.creatures[k].o) < -0.5 { return }
+    w.blow(k, v, data)
+}
+priv fn World.held_stops(mut w: World, k: u64) {
+    let was = w.creatures[k].target
+    if was == 0 { return }
+    let guid = w.creatures[k].guid
+    w.creatures[k].target = 0
+    let p = wire.Packet.new(SMSG_ATTACKSTOP)
+    p.packed(guid); p.packed(was); p.u32(0)
+    w.around(guid, p, true)
+}
+/// What a player tells one they drive.
+pub fn World.told_by_hand(mut w: World, i: u64, k: u64, what: u32, at: u64, data: content.Content) {
+    let s = what & 0xFF_FFFF
+    let guid = w.creatures[k].guid
+    if !w.lives(.Beast(k)) { return }
+    if what >> 24 == 7 {
+        match s {
+            0 => { w.held_stops(k); if w.creatures[k].keep.sort == PET { w.creatures[k].keep.order = 0; let p = w.creatures[k].at(); w.creatures[k].keep.post = p } }
+            1 => { w.held_stops(k); w.creatures[k].keep.order = 1 }
+            2 => if w.who(at) is .Some(v) && w.lives(v) && w.feelings(.One(i), v, data).0 && w.creatures[k].target != at {
+                w.creatures[k].target = at
+                let p = wire.Packet.new(SMSG_ATTACKSTART)
+                p.u64(guid); p.u64(at)
+                w.around(guid, p, true)
+            }
+            3 => w.frees(guid, data)
+            _ => ()
+        }
+        return
+    }
+    if what >> 24 == 6 { return }
+    if data.spells.get(s) is .Some(sp) && (at != 0 || sp.is_positive()) { w.casts_by_hand(k, Cast.of(s, 0, Targets.unit(if at != 0 { at } else { guid })), data) }
+}
+/// One driven by hand casts what is on its bar.
+pub fn World.casts_by_hand(mut w: World, k: u64, move x: Cast, data: content.Content) {
+    let .Some(sp) = data.spells.get(x.spell) else { return }
+    let own = data.rides.bars.lookup(w.creatures[k].kind) ?? [0u32; 8]
+    if !w.lives(.Beast(k)) || sp.is_passive() || !(w.creatures[k].keep.book.contains(sp.id) || own.any({ s => s == sp.id })) { return }
+    let _ = w.begin_cast(.Beast(k), move x, data)
+}
+
+/// A spell calls something for its caster to see through and steer: where they stand, or where the spell says.
+pub fn World.sends_puppet(mut w: World, i: u64, kind: u32, sp: content.Spell, n: u64, ms: i32, data: content.Content) {
+    let me = w.players[i].guid
+    if w.held_by(me).is_some() { return }
+    let at = w.at_side(i, 0.0, 2.0)
+    if data.spells.places.lookup(sp.id << 2 | n.to_u32()) is .Some(p) && p.map == (at.map & 0xFFFF) { at = content.Place { map: at.map, ..p } }
+    let .Some(k) = w.summon(kind, at, me, if ms > 0 { TIMED } else { TILL_DISMISSED }, std.num.max(ms, 0).to_u64(), data) else { return }
+    w.creatures[k].level = w.players[i].c.level
+    w.creatures[k].mind.react = PASSIVE
+    w.takes_hold(i, k, sp.id, false, true, data)
+    // Its script may have begun by holding it where it is.
+    if w.creatures[k].mind.rooted { w.tells_driver(k, SMSG_FORCE_MOVE_ROOT) }
+}
+
+/// Whoever is dead gets up as a ghoul that they steer themselves, with strength from the death knight who raised them.
+pub fn World.raise_ally(mut w: World, i: u64, v: Who, spell: u32, data: content.Content) {
+    let .One(t) = v else { return }
+    let them = w.players[t].guid
+    let _ = w.set_off(v, spell, them, .None, data)
+    let .Some(k) = w.held_by(them) else { return }
+    if w.creatures[k].kind != ALLY { return }
+    w.creatures[k].attack_ms = (2000.0 * w.players[i].magic.auras.swing_time(false)).to_u32()
+    let _ = w.fit_ghoul(k, i, data)
+    let full = w.creatures[k].max_health
+    w.creatures[k].health = full
+    w.creatures[k].mana = 100
+    w.show(k, [(U_HEALTH, full), (U_POWER1 + 3, 100)])
+}
+
+/// Tells whoever steers a creature by hand how it may move from now on.
+pub fn World.tells_driver(mut w: World, k: u64, op: u16) {
+    let .Some(i) = w.player(w.creatures[k].driver) else { return }
+    let p = wire.Packet.new(op)
+    p.packed(w.creatures[k].guid); p.u32(w.players[i].orders)
+    w.players[i].orders += 1
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+/// Whether a creature flies: by its kind, or by an aura.
+pub fn World.takes_wing(mut w: World, k: u64, data: content.Content) {
+    let on = data.rides.flies.contains(w.creatures[k].entry()) || w.creatures[k].magic.auras.has(content.AURA_FLY)
+    if on == w.creatures[k].wings { return }
+    w.creatures[k].wings = on
+    if w.player(w.creatures[k].driver).is_some() { w.tells_driver(k, if on { 0x343 } else { 0x344 }); return }
+    let guid = w.creatures[k].guid
+    let p = wire.Packet.new(if on { 0x422 } else { 0x423 })
+    p.packed(guid)
+    w.around(guid, p, false)
+}
+
+// ---- Seeing from elsewhere
+
+/// From where a player sees: their own eyes, those of someone they look through, or a spot far off.
+pub fn World.viewpoint(w: World, i: u64) -> engine.Vec3 {
+    let p = w.players[i]
+    let g = p.fields[P_FARSIGHT].to_u64() | p.fields[P_FARSIGHT + 1].to_u64() << 32
+    if g == 0 { return p.at() }
+    if w.who(g) is .Some(u) { let at = w.place_of(u); return if at.0 == p.c.map { at.1 } else { p.at() } }
+    if w.spot_seen(g) is .Some(a) && a.0 == p.c.map { a.1 } else { p.at() }
+}
+/// A player looks from somewhere else from now on, or with their own eyes when that is zero.
+pub fn World.looks_through(mut w: World, i: u64, guid: u64) { w.players[i].set_id(P_FARSIGHT, guid); w.players[i].look_at_ms = 0 }
+/// Mind Vision and its like.
+priv fn World.shares_sight(mut w: World, v: Who, by: u64, sp: content.Spell, on: bool) {
+    if !sp.has_aura(content.AURA_BIND_SIGHT) { return }
+    let .Some(i) = w.player(by) else { return }
+    let g = w.guid_of(v)
+    if g == by { return }
+    if on { w.looks_through(i, g) } else if w.players[i].fields[P_FARSIGHT] == (g & 0xFFFF_FFFF).to_u32() { w.looks_through(i, 0) }
+}

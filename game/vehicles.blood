@@ -24,9 +24,9 @@ priv const SMSG_EXPECTED_RIDE_OVER: u16 = 0x49D
 
 priv const PLAIN_RIDE: u32 = 46598
 priv const PARACHUTE: u32 = 45472
-priv const U_CHARM: u64 = 6
+pub const U_CHARM: u64 = 6
 priv const U_CHARMED_BY: u64 = 12
-priv const P_FARSIGHT: u64 = 624
+pub const P_FARSIGHT: u64 = 624
 /// Unit flags: a player holds its reins, and cannot be picked as a target.
 priv const REINED: u32 = 0x100_0008
 priv const UNPICKABLE: u32 = 0x200_0000
@@ -62,7 +62,10 @@ pub fn World.seat_of(w: World, guid: u64) -> Option<(u64, u64)> {
 /// The creature that a player rides in, or nothing.
 pub fn World.ridden_by(w: World, guid: u64) -> Option<u64> { if w.rides.is_empty() { return .None }; if w.seat_of(guid) is .Some(x) { w.by_guid.lookup(w.rides[x.0].guid) } else { .None } }
 /// The vehicle that a player drives.
-pub fn World.driven_by(w: World, guid: u64) -> Option<u64> { if w.ridden_by(guid) is .Some(k) && w.creatures[k].driver == guid { .Some(k) } else { .None } }
+pub fn World.driven_by(w: World, guid: u64) -> Option<u64> {
+    if w.ridden_by(guid) is .Some(k) && w.creatures[k].driver == guid { return .Some(k) }
+    if w.held_by(guid) is .Some(k) && w.creatures[k].driver == guid { .Some(k) } else { .None }
+}
 /// Whether a player's hands are bound to their seat.
 pub fn World.hands_full(w: World, i: u64) -> bool {
     if w.rides.is_empty() { return false }
@@ -192,12 +195,17 @@ pub fn World.take_seat(mut w: World, guid: u64, k: u64, want: Option<u64>, data:
 
 /// A player's hands on the reins: it is of their side, goes where they steer it, and casts what they say.
 priv fn World.take_reins(mut w: World, i: u64, k: u64, n: u64, data: content.Content) {
+    w.rides[n].faction = w.creatures[k].faction
+    w.takes_reins(i, k, data)
+    w.show_vehicle_bar(i, k, data)
+}
+/// The same for whatever else is steered by hand; see `charms.blood`.
+pub fn World.takes_reins(mut w: World, i: u64, k: u64, data: content.Content) {
     let me = w.players[i].guid
     let guid = w.creatures[k].guid
     let sid = w.players[i].sid
     w.halt(k)
     w.break_cast(.Beast(k), INTERRUPTED, data)
-    w.rides[n].faction = w.creatures[k].faction
     w.creatures[k].driver = me
     w.creatures[k].faction = w.players[i].fields[U_FACTIONTEMPLATE]
     w.creatures[k].flags |= REINED
@@ -214,18 +222,17 @@ priv fn World.take_reins(mut w: World, i: u64, k: u64, n: u64, data: content.Con
     p.packed(guid); p.u8(1)
     w.send(sid, p)
     if w.creatures[k].wings { let q = wire.Packet.new(SMSG_MAY_FLY); q.packed(guid); q.u32(w.players[i].orders); w.players[i].orders += 1; w.send(sid, q) }
-    w.show_vehicle_bar(i, k, data)
 }
 priv const SMSG_REINS: u16 = 0x159
 priv const SMSG_MAY_FLY: u16 = 0x343
 /// The part of taking and leaving the reins that others see.
-priv fn World.show_reins(mut w: World, k: u64, data: content.Content) {
+pub fn World.show_reins(mut w: World, k: u64, data: content.Content) {
     w.show_state(k, data)
     w.show_loose_reins(k)
 }
-priv fn World.show_loose_reins(mut w: World, k: u64) {
+pub fn World.show_loose_reins(mut w: World, k: u64) {
     let c = w.creatures[k]
-    let who = c.driver
+    let who = c.charmer()
     let faction = c.faction
     w.show(k, [(U_CHARMED_BY, (who & 0xFFFF_FFFF).to_u32()), (U_CHARMED_BY + 1, (who >> 32).to_u32()), (U_FACTIONTEMPLATE, faction), (U_FLAGS, if c.mode == .Fight { c.flags | IN_COMBAT } else { c.flags & ~IN_COMBAT } | c.magic.flags)])
 }
@@ -256,9 +263,14 @@ priv fn World.give_up_reins(mut w: World, guid: u64, k: u64) {
     if w.creatures[k].driver != guid { return }
     let host = w.creatures[k].guid
     if w.carriage(host) is .Some(n) { w.creatures[k].faction = w.rides[n].faction }
+    w.creatures[k].home = content.Place { map: w.creatures[k].home.map, x: w.creatures[k].x, y: w.creatures[k].y, z: w.creatures[k].z, o: w.creatures[k].o }
+    w.drops_reins(guid, k)
+}
+/// A creature goes where it wants again, and its driver has their own feet and eyes back.
+pub fn World.drops_reins(mut w: World, guid: u64, k: u64) {
+    let host = w.creatures[k].guid
     w.creatures[k].driver = 0
     w.creatures[k].flags &= ~REINED
-    w.creatures[k].home = content.Place { map: w.creatures[k].home.map, x: w.creatures[k].x, y: w.creatures[k].y, z: w.creatures[k].z, o: w.creatures[k].o }
     w.next_path += 1
     let c = w.creatures[k]
     w.around(host, stop_packet(host, c.at(), w.next_path), true)
@@ -266,7 +278,7 @@ priv fn World.give_up_reins(mut w: World, guid: u64, k: u64) {
     let .Some(i) = w.player(guid) else { return }
     let sid = w.players[i].sid
     w.players[i].set_id(U_CHARM, 0)
-    w.players[i].set_id(P_FARSIGHT, 0)
+    w.looks_through(i, 0)
     for x in [(host, 0u8), (guid, 1)] { let p = wire.Packet.new(SMSG_REINS); p.packed(x.0); p.u8(x.1); w.send(sid, p) }
     let p = wire.Packet.new(SMSG_VEHICLE_BAR)
     p.u64(0)
@@ -386,7 +398,8 @@ pub fn World.carry(mut w: World, k: u64) {
 
 /// A driver's client says where the vehicle went.
 pub fn World.drive(mut w: World, i: u64, k: u64, op: u16, m: Movement) {
-    if !m.is_sane() { return }
+    // While its script leads it, nobody else does.
+    if !m.is_sane() || w.creatures[k].mind.walk.is_some() || w.creatures[k].mind.rooted && w.is_held(w.creatures[k].guid) { return }
     let me = w.players[i].guid
     let guid = w.creatures[k].guid
     let m = Movement { on: 0, flags: m.flags & ~ON_TRANSPORT, time: (w.now_ms & 0xFFFF_FFFF).to_u32(), ..m }
@@ -531,6 +544,7 @@ pub fn World.handle_vehicles(mut w: World, i: u64, op: u16, mut r: wire.Reader, 
             let what = r.u32()?
             let at = r.u64()?
             if guid != w.creatures[k].guid { return true }
+            if w.is_held(guid) { w.told_by_hand(i, k, what, at, data); return true }
             let c = Cast.of(what & 0xFF_FFFF, 0, if at != 0 { Targets.unit(at) } else { Targets.none() })
             w.vehicle_casts(k, move c, data)
         }
@@ -538,7 +552,7 @@ pub fn World.handle_vehicles(mut w: World, i: u64, op: u16, mut r: wire.Reader, 
             let .Some(k) = w.driven_by(me) else { return false }
             let guid = r.u64()?
             let q = read_cast(mut r)?
-            if guid == w.creatures[k].guid { w.vehicle_casts(k, Cast.of(q.spell, q.count, q.targets), data) }
+            if guid == w.creatures[k].guid && w.is_held(guid) { w.casts_by_hand(k, Cast.of(q.spell, q.count, q.targets), data) } else if guid == w.creatures[k].guid { w.vehicle_casts(k, Cast.of(q.spell, q.count, q.targets), data) }
         }
         CMSG_DISMISS_CONTROLLED_VEHICLE => {
             if w.driven_by(me) is .Some(k) {
