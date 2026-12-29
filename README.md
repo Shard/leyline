@@ -51,38 +51,7 @@ All rows take some things for granted: the character is put next to whoever it n
 
 ## Mods
 
-Every folder in `mods.d/` with `.lua` or `.json` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has some to copy, `script/README.md` explains the language's limits, and `mods/api.blood` lists what mods may ask and do.
-
-Mods make creatures and rule them: `world.spawn` one, have it walk, talk, fight and cast, change its health, size and side, open a window at it with lines to pick from, and hear when its fight starts and ends. `examples/mods/champion` is one who fights whoever asks him to. What a mod made goes when its code changes, and its `start` makes it anew.
-
-A mod brings its own content in `.json` files (any name but `mod.json`): creatures, items, spells, quests, and changes to the game's own, with only the fields that differ. `examples/mods/old-tom` has a man who sells a tonic and wants kobolds gone.
-
-```
-{
-  "creatures": {
-    "tom": { "like": 250, "name": "Old Tom", "level": 20, "sells": ["tonic"], "spawns": [{ "map": 0, "x": -8902.6, "y": -162.6, "z": 81.9 }] },
-    "6": { "HealthModifier": 1.5 },
-  },
-  "items": { "tonic": { "like": 118, "name": "Tom's Tonic" } },
-}
-```
-
-- A name makes something new, which begins as what it is `like`; a number changes one of the game's own. Fields are the columns of AzerothCore's tables, or the easier words that `content/made.blood` lists. `//` begins a remark.
-- Other files and Lua (`world.spawn("tom", place)`) use the same names; `other-mod:name` is another mod's. Mods are read in the order of their folders' names, so a mod can use what those before it made, and the last to change a field has it.
-- The numbers behind names come from the names alone. They stay the same over an edit, a restart or another server, and change when a folder or a thing gets another name: then it is another thing.
-- Saving puts it into the running world. The world stands still for that long, a second or so. A file with a mistake changes nothing: the server names the file, the line and the field.
-- A number must lie within what the game's own things have in that column.
-- When a mod is gone, so are its creatures and auras. What characters have of it (items, quests, spells) sleeps and is back when the mod is.
-- Clients know spells only from their own files. A mod's spell does what it likes, but looks, sounds and reads like the one that is its `look` (what it is `like`, if it doesn't say). Its number holds the look, so another look makes it another spell. Someone who knows two spells of one look casts the game's own.
-
-A mod may also reach into the game client. Put a `client.lua` beside its other files, and install the addon in `client/AddOns/Leyline` (`tools/play` does that for you). The server sends that file to everyone who has the addon, and again whenever it changes, so an edit shows in every client within seconds. The two halves talk with `world.send(player, text)` and `server.send(text)`. `examples/mods/kill-race` shows a window with everyone's kills. The addon runs whatever Lua the server sends, with the powers of any other addon: install it for servers you trust.
-
-A mod may decide things too, not only hear of them. Two ways:
-
-- **From Lua**, by rules the world keeps by itself: `world.spare(player, seconds)` lets nothing hurt someone, `world.push(player, "left", speed, up)` sends them flying, `world.set_rate` changes what kills and quests give. `examples/mods/dodge-roll` is a dodge roll in thirty lines, client and server.
-- **In Blood**, as a plugin: put `.blood` files in the mod's folder, of the namespace `game`, and give what you want to be asked before it happens (damage, a cast, a player's death, every step) as `pub fn <folder>() -> Plugin`. All of `game/` is there to use. `examples/mods/second-wind` is one, with its tests.
-
-Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` builds one with them each time you save, tries it, and puts it into the running server: the world, everyone's connections and what plugins noted in `w.notes` carry over, with a pause of about a second. Code that doesn't compile or doesn't start never gets there. On its own, `kill -HUP` makes a running server become whatever build now lies in its place.
+A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.json` files with creatures, items, spells and quests, plugins in Blood that decide rules as they are applied, and code for the players' own clients. Save a file, and the running game has the change a second or two later. **[MODDING.md](MODDING.md)** begins with a first mod and lists all there is; `examples/mods` has four to copy, and `tools/play test` runs their tests without a client.
 
 ## The parts
 
@@ -96,6 +65,7 @@ Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` bui
 | `ground/`, `terrain/`, `nav/`, `sight/`, `loader/` | Heights, routes over AzerothCore's navmesh through Detour, line of sight and floors; and the loading of all that. |
 | `wire/`, `auth/` | Packets, ciphers and the login server. |
 | `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
+| `modtest/` | Runs mods' own tests in worlds without a client. |
 | `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
 | `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
 | `wild/` | Makes mods at random and lets a world live with them, to find what a number can break. |

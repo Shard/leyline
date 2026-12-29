@@ -18,7 +18,7 @@ priv const AGENT_DOOR: u64 = 1 << 43
 /// The most that one request may move a held clock.
 priv const ADVANCE_MOST: u64 = 3_600_000
 
-priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, pvp: bool, mods: str, seasons: bool, field_min: u64, field_ready: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32 }
+priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, owners: Vec<str>, pvp: bool, mods: str, seasons: bool, field_min: u64, field_ready: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32 }
 
 priv fn setting(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? other.clone() }
 priv fn number(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -41,6 +41,8 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         name: setting("LEYLINE_NAME", "Leyline"), motd: setting("LEYLINE_MOTD", "Welcome to Leyline.")
         // Lets anyone type commands such as .levelup into chat; for a server of one's own.
         commands: setting("LEYLINE_COMMANDS", "") == "1"
+        // Accounts that are told in the game what goes wrong with mods; with commands for all and nobody named, all are.
+        owners: [std.text.ascii_upper_str(a.trim()) for a in setting("LEYLINE_OWNERS", "").split(",") if !a.trim().is_empty()]
         // Whether the other side's land and nobody's puts players in the war.
         pvp: setting("LEYLINE_PVP", "") == "1"
         // A folder of mods, each a folder of .lua files. Changes are picked up as they are saved.
@@ -94,9 +96,15 @@ priv struct Host {
     started_ns: u64
     save_at_ms: u64
     mods: mods.Host
+    /// Each mod's folder when it last was right, what was wrong with any the last time, and when owners were told what.
+    folders: Map<str, mods.Folder> = Map.new()
+    amiss: Vec<str> = []
+    noted: Map<str, u64> = Map.new()
     /// The files each mod runs with, and what mods kept from before.
     mod_files: Map<str, Vec<(str, str)>>
     mod_states: Map<str, str>
+    /// The mods that have a part in clients.
+    with_client: Vec<str> = []
     /// The game's tables with what mods made of them, that part of each mod when it last was right, and
     /// the files as they were last seen.
     tables: content.Tables
@@ -126,28 +134,50 @@ priv fn Host.read_accounts(mut h: Host) needs { std.sys.Fs, std.sys.Stdio } {
     if bad > 0 { say("accounts.tsv: $bad lines could not be read") }
 }
 
-/// What mods say of creatures, items, spells and quests: the `.json` files in each folder but `mod.json`.
-priv fn made_in(dir: str) -> Vec<content.MadeBy> needs { std.sys.Fs } {
-    let v: Vec<content.MadeBy> = []
-    let .Ok(entries) = try std.sys.Fs.list(dir) else { return v }
-    for e in entries {
-        let files: Vec<(str, str)> = []
-        let .Ok(inner) = try std.sys.Fs.list("$dir/${e.name}") else { continue }
-        for f in inner {
-            if !f.name.ends_with(".json") || f.name.starts_with(".") || f.name == "mod.json" { continue }
-            let text: Option<str> = try std.sys.Fs.read_text("$dir/${e.name}/${f.name}")
-            if text is .Some(t) { files.push((f.name.clone(), t)) }
-        }
-        files.sort_by_key { f => f.0.clone() }
-        if !files.is_empty() { v.push(content.MadeBy { owner: e.name.clone(), files: files }) }
-    }
-    v.sort_by_key { m => m.owner.clone() }
-    v
+/// For the log, and for owners who are playing; the same thing twice in half a minute only for the log.
+priv fn Host.note(mut h: Host, text: str) needs { std.sys.Stdio } {
+    say(text)
+    let now = h.world.now_ms
+    if h.noted.lookup_str(text) is .Some(at) && now < at + 30_000 { return }
+    if h.noted.len() > 200 { h.noted.clear() }
+    h.noted.insert(text.clone(), now)
+    let to: Vec<u64> = []
+    for x in h.world.sessions { if h.set.owners.contains(x.account) || h.set.owners.is_empty() && h.set.commands { to.push(x.sid) } }
+    let end = std.num.min(text.len(), 250)
+    while !text.is_char_boundary(end) { end -= 1 }
+    // Red, unless all is well.
+    let short = text[0..end].clone()
+    for sid in to { h.world.tell(sid, if short.ends_with("loaded") { short } else { "|cffff6060$short|r" }) }
 }
 
+/// What lies in the mods folder.
+priv fn folders_in(dir: str) -> Vec<mods.Folder> needs { std.sys.Fs } {
+    let v: Vec<mods.Folder> = []
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return v }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let f = mods.Folder { name: e.name.clone() }
+        let .Ok(inner) = try std.sys.Fs.list("$dir/${e.name}") else { continue }
+        let names = [x.name.clone() for x in inner if mods.is_part(x.name)]
+        names.sort()
+        for n in names { let text: Option<str> = try std.sys.Fs.read_text("$dir/${e.name}/$n"); if text is .Some(t) { f.take(n, t) } }
+        if !names.is_empty() { v.push(move f) }
+    }
+    v
+}
+/// The mods that can run, in their order; says what is wrong with others when that is news.
+priv fn Host.look(mut h: Host) -> Vec<mods.Folder> needs { std.sys.Fs, std.sys.Stdio } {
+    let (all, amiss) = mods.in_order(folders_in(h.set.mods), mut h.folders)
+    for x in amiss { if !h.amiss.contains(x) { h.note(x) } }
+    h.amiss = amiss
+    all
+}
+/// The part of them about creatures, items, spells and quests.
+priv fn made_by(all: Vec<mods.Folder>) -> Vec<content.MadeBy> { [content.MadeBy { owner: f.name.clone(), files: f.tables.clone() } for f in all if !f.tables.is_empty()] }
+
 /// The game's content with mods' work in it, from a folder of whole tables when there is any.
-priv fn mixed(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>) -> content.Content needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, content.BadContent } {
-    for line in t.make(made, mut right)? { say(line) }
+priv fn mixed(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>, mut said: Vec<str>) -> content.Content needs { std.sys.Fs } fails { std.sys.IoError, content.BadContent } {
+    for x in t.make(made, mut right)? { said.push(x.clone()) }
     if !t.is_changed() { return content.load(set.content, "${set.data}/dbc")? }
     t.write("${set.state}/content")?
     let data = content.load("${set.state}/content", "${set.data}/dbc")?
@@ -155,25 +185,27 @@ priv fn mixed(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, m
     data
 }
 
-/// The same, or what is wrong with it said and what comes of that.
-priv fn mixed_or_none(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>, so: str) -> Option<content.Content> needs { std.sys.Fs, std.sys.Stdio } {
-    try { .Some(mixed(set, mut t, made, mut right)?) } catch {
-        std.sys.IoError { path, kind } => { say("mods: the tables with mods' work in them can't be read, $so: $path: $kind"); .None }
-        content.BadContent.Dbc => { say("mods: the tables with mods' work in them can't be read, $so: a client table is broken"); .None }
-        content.BadContent.NoColumn { name } => { say("mods: the tables with mods' work in them can't be read, $so: there is no column $name"); .None }
+/// The same, or nothing. What is wrong goes to `said`, with what comes of that.
+priv fn mixed_or_none(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>, so: str, mut said: Vec<str>) -> Option<content.Content> needs { std.sys.Fs } {
+    try { .Some(mixed(set, mut t, made, mut right, mut said)?) } catch {
+        std.sys.IoError { path, kind } => { said.push("mods: the tables with mods' work in them can't be read, $so: $path: $kind"); .None }
+        content.BadContent.Dbc => { said.push("mods: the tables with mods' work in them can't be read, $so: a client table is broken"); .None }
+        content.BadContent.NoColumn { name } => { said.push("mods: the tables with mods' work in them can't be read, $so: there is no column $name"); .None }
     }
 }
 
 /// Takes up what mods changed in the tables, if they did. The world stands still for as long as reading takes.
-priv fn Host.read_made(mut h: Host) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let now = made_in(h.set.mods)
+priv fn Host.read_made(mut h: Host, all: Vec<mods.Folder>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let now = made_by(all)
     let same = now.len() == h.made_seen.len()
     for i in 0..now.len() { if same && (now[i].owner != h.made_seen[i].owner || now[i].files != h.made_seen[i].files) { same = false } }
     if same { return }
     let began = std.sys.Clock.now()
     h.made_right.retain { k, _v => now.any({ m => m.owner == k }) }
     let set = h.set.clone()
-    let new = mixed_or_none(set, mut h.tables, now, mut h.made_right, "they stay as they were")
+    let said: Vec<str> = []
+    let new = mixed_or_none(set, mut h.tables, now, mut h.made_right, "they stay as they were", mut said)
+    for x in said { h.note(x) }
     h.made_seen = now
     let .Some(data) = move new else { return }
     if data.own.marks == h.data.own.marks { h.data.own = content.Own { names: data.own.names.clone(), marks: data.own.marks.clone() }; return }
@@ -182,36 +214,18 @@ priv fn Host.read_made(mut h: Host) needs { std.sys.Fs, std.sys.Stdio, std.sys.C
     say("mods: the tables have ${h.data.own.marks.len()} things of mods now, in ${(std.sys.Clock.now() - began) / 1_000_000} ms")
 }
 
-/// Looks through the mods folder and puts into the world what is new, changed or gone.
-priv fn Host.read_mods(mut h: Host) needs { std.sys.Fs, std.sys.Stdio, script.Lua } {
-    let dir = h.set.mods
-    let found: Vec<(str, Vec<(str, str)>)> = []
-    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
-        for e in entries {
-            let files: Vec<(str, str)> = []
-            if (try std.sys.Fs.list("$dir/${e.name}")) is .Ok(inner) {
-                for f in inner { 
-                    if !f.name.ends_with(".lua") || f.name.starts_with(".") { continue }
-                    let text: Option<str> = try std.sys.Fs.read_text("$dir/${e.name}/${f.name}")
-                    if text is .Some(t) { files.push((f.name.clone(), t)) }
-                }
-            }
-            files.sort_by_key { f => f.0.clone() }
-            // One file is for the players' clients.
-            let mine = files.find_index { f => f.0 == "client.lua" }
-            let code = if mine is .Some(k) { files[k].1.clone() } else { "" }
-            files.retain { f => f.0 != "client.lua" }
-            h.mods.put_client(e.name, code)
-            if !files.is_empty() { found.push((e.name.clone(), files)) }
-        }
-    }
-    found.sort_by_key { f => f.0.clone() }
-    for old in h.mods.names() { if !found.any({ f => f.0 == old }) { let _ = h.mod_files.remove(old); h.mods.put_client(old, ""); say(h.mods.drop(old)) } }
-    for f in found {
-        if h.mod_files.get_view_str(f.0) is .Some(was) && was == f.1 { continue }
-        let state = h.mod_states.get_cloned(f.0) ?? ""
-        say(h.mods.put(f.0, f.1, state))
-        h.mod_files.insert(f.0.clone(), f.1.clone())
+/// Puts into the world what is new, changed or gone among the mods' code.
+priv fn Host.read_mods(mut h: Host, all: Vec<mods.Folder>) needs { std.sys.Stdio, script.Lua } {
+    for old in h.mods.names() { if !all.any({ f => f.name == old && !f.lua.is_empty() }) { let _ = h.mod_files.remove(old); say(h.mods.drop(old)) } }
+    for old in h.with_client.clone() { if !all.any({ f => f.name == old }) { h.mods.put_client(old, "") } }
+    h.with_client = [f.name.clone() for f in all if !f.client.is_empty()]
+    for f in all {
+        h.mods.put_client(f.name, f.client)
+        if f.lua.is_empty() || h.mod_files.get_view_str(f.name) is .Some(was) && was == f.lua { continue }
+        let state = h.mod_states.get_cloned(f.name) ?? ""
+        let how = h.mods.put(f.name, f.lua, state)
+        h.note(how)
+        h.mod_files.insert(f.name.clone(), f.lua.clone())
     }
 }
 
@@ -484,10 +498,13 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     let began = std.sys.Clock.now()
     std.sys.Fs.make_dir_all(set.state)?
     let tables = content.Tables.new(set.content, "${set.data}/dbc")
-    let made = made_in(set.mods)
+    let folders: Map<str, mods.Folder> = Map.new()
+    let (found, amiss) = mods.in_order(folders_in(set.mods), mut folders)
+    let made = made_by(found)
     let right: Map<str, Vec<(str, str)>> = Map.new()
     // No mod may keep the server from starting.
-    let first = mixed_or_none(set, mut tables, made, mut right, "starting without it")
+    let first = mixed_or_none(set, mut tables, made, mut right, "starting without it", mut amiss)
+    for x in amiss { say(x) }
     let data = if move first is .Some(d) { d } else { content.load(set.content, "${set.data}/dbc")? }
     let wall = set.epoch ?? (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     let seed = set.seed ?? std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
@@ -495,7 +512,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     if set.agent_port != 0 && !agents { say("leyline: LEYLINE_MODULE_SECRET needs 32 characters or more; the door for agents stays shut") }
     let h = Host {
         set: set.clone(), binary: std.sys.Process.self_path()?, data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
-        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0, tables: move tables, made_right: move right, made_seen: move made
+        next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0, tables: move tables, made_right: move right, made_seen: move made, folders: move folders, amiss: amiss.clone()
         door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) }), spent: [0u64; 3]
     }
     h.world.commands = set.commands
@@ -519,7 +536,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     if move before is .Some(b) { Host.take_over(mut h, move b, mut poll) }
     // A world from before the last build may know other tables.
     h.world.take_tables(h.data)
-    h.read_mods()
+    h.read_mods(found)
     let _ = watch(mut poll, login, LOGIN_DOOR, true, false)
     let _ = watch(mut poll, world, WORLD_DOOR, true, false)
     if agent >= 0 { let _ = watch(mut poll, agent, AGENT_DOOR, true, false) }
@@ -568,7 +585,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
             if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, LOGIN_DOOR) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, WORLD_DOOR) } else if ev.token.raw == AGENT_DOOR { h.accept(mut poll, agent, AGENT_DOOR) } else { h.event(mut poll, ev) }
         }
         let t = h.now_ms()
-        if t >= h.mods_at_ms { h.mods_at_ms = t + 1000; h.read_made(); h.read_mods() }
+        if t >= h.mods_at_ms { h.mods_at_ms = t + 1000; let all = h.look(); h.read_made(all); h.read_mods(all) }
         // Walks that wait for their ground get it now, whatever the clock does.
         if h.door.waits() { loader.load(mut h.world.ground, h.set.data); h.door.resume(mut h.world, h.data) }
         if set.held {
@@ -580,7 +597,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         }
         h.door.retell(mut h.world, h.data)
         h.door.drain(mut h.world, h.data)
-        for line in h.mods.said() { say(line) }
+        for x in h.mods.said() { if x.wrong { h.note(x.text) } else { say(x.text) } }
         h.deliver(mut poll)
         // What a player would miss, such as a new character, waits a second at most.
         if h.world.unsaved { h.save_at_ms = std.num.min(h.save_at_ms, t + 1000) }
@@ -598,6 +615,31 @@ priv fn check(set: Settings) needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.S
     let again = game.World.unpack(w.pack().view_of(), mut r)?
     if again.now_ms != w.now_ms { fail std.Malformed { at: 0 } }
     say("leyline: this build runs")
+}
+
+/// The tests of all mods, or of those named, each in worlds of its own (`modtest`). Whether all passed.
+priv fn test_mods(set: Settings, which: Vec<str>) -> bool needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, content.BadContent } {
+    let none: Map<str, mods.Folder> = Map.new()
+    let (all, wrong) = mods.in_order(folders_in(set.mods), mut none)
+    for x in which { if !all.any({ f => f.name == x }) { wrong.push("there is no mod $x in ${set.mods}, or it can't run") } }
+    let t = content.Tables.new(set.content, "${set.data}/dbc")
+    let good: Map<str, Vec<(str, str)>> = Map.new()
+    for x in t.make(made_by(all), mut good)? { wrong.push(x.clone()) }
+    for x in wrong { say(x) }
+    let from = set.content.clone()
+    if t.is_changed() { std.sys.Fs.make_dir_all(set.state)?; from = "${set.state}/content-test"; t.write(from)? }
+    let data = content.load(from, "${set.data}/dbc")?
+    data.own = t.own()
+    let (passed, failed) = (0u64, 0u64)
+    for f in all {
+        if !which.is_empty() && !which.contains(f.name) { continue }
+        if f.tests.is_empty() { if !which.is_empty() { say("${f.name}: it has no *_test.lua") }; continue }
+        for x in modtest.run(all, f.name, data, set.data) {
+            if x.wrong.is_empty() { passed += 1; say("ok     ${x.mod_name}: ${x.title}") } else { failed += 1; say("FAILED ${x.mod_name}: ${x.title}"); for y in x.wrong { say("       $y") } }
+        }
+    }
+    say("$passed passed, $failed failed")
+    failed == 0 && wrong.is_empty()
 }
 
 priv fn make_account(set: Settings, name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
@@ -625,8 +667,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Cloc
     let set = Settings.read()
     let what = if args.len() > 0 { args[0].clone() } else { "" }
     try {
-        if what == "check" { provide { nav.Detour, nav.Ways.Mesh } { check(set)? }; 0 } else if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua, Exec } { serve(set)? }; 0 } else if what == "account" && args.len() == 2 { if make_account(set, args[1])? { 0 } else { 1 } } else {
-            say("usage: leyline serve | leyline check | leyline account NAME")
+        if what == "check" { provide { nav.Detour, nav.Ways.Mesh } { check(set)? }; 0 } else if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua, Exec } { serve(set)? }; 0 } else if what == "test" {
+            let good = false
+            provide { nav.Detour, nav.Ways.Mesh, script.Lua } { good = test_mods(set, args[1..args.len()].to_vec())? }
+            if good { 0 } else { 1 }
+        } else if what == "guide" { std.sys.Stdio.write_out(modtest.reference())?; 0 } else if what == "account" && args.len() == 2 { if make_account(set, args[1])? { 0 } else { 1 } } else {
+            say("usage: leyline serve | leyline check | leyline test [MOD...] | leyline guide | leyline account NAME")
             2
         }
     } catch {
