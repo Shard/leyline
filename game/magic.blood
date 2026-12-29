@@ -31,7 +31,7 @@ pub const BY_STRIKING: u32 = 0x1000
 pub const BY_MAP: u32 = 0x8_0000
 pub const BY_STANDING: u32 = 0x4_0000
 
-priv const UNIT_TARGET: u32 = 0x11_018E
+pub const UNIT_TARGET: u32 = 0x11_018E
 priv const HELPS: u32 = 0x10C
 priv const STUNNED: u32 = 0x4_0000
 /// Among what an event is: a spell that something else set off.
@@ -60,6 +60,8 @@ pub struct Cast {
     /// Set off by another spell: free, and at once.
     pub triggered: bool
     pub value: Option<i32>
+    /// A script has them cast it, who needn't know it.
+    pub bidden: bool = false
 }
 pub fn Cast.of(spell: u32, count: u8, move targets: Targets) -> Cast { Cast { spell: spell, count: count, targets: move targets, item: 0, began_ms: 0, ends_ms: 0, hits: 0, channel: false, triggered: false, value: .None } }
 
@@ -248,7 +250,7 @@ priv fn World.attempt(w: World, u: Who, sp: content.Spell, c: Cast, v: Option<Wh
     if u is .One(i) {
         let p = w.players[i]
         // Anyone can ask for a duel.
-        t.known = p.fields[SELF_RES_FIELD] == sp.id || c.item != 0 || p.c.spells.contains(sp.id) || sp.effects[0].kind == EFFECT_DUEL
+        t.known = p.fields[SELF_RES_FIELD] == sp.id || c.item != 0 || c.bidden || p.c.spells.contains(sp.id) || sp.effects[0].kind == EFFECT_DUEL
         t.has_reagents = p.lacks(sp).is_none()
         // What a craft works on is looked at in `hindrance`.
         if sp.item_class >= 0 && c.targets.mask & AT_ITEM == 0 { t.has_weapon = p.c.items.any { h => h.slot < 19 && if data.items.lookup(h.entry) is .Some(it) { item_fits(sp, it.class.to_u32(), it.subclass.to_u32(), it.slot.to_u32()) } else { false } } }
@@ -421,7 +423,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     // One's companion, for what is meant for it.
     let side: Option<u64> = if u is .One(i) { w.pet(i) } else { .None }
     if side is .Some(k) { if !some.contains(.Beast(k)) && sp.effects.any({ e => e.target_a == 5 || e.target_b == 5 }) { some.push(.Beast(k)) } }
-    let head: Option<Who> = if sp.effects.any({ e => e.target_a == 27 }) && w.master_of(u) != u { .Some(w.master_of(u)) } else { .None }
+    let head: Option<Who> = if sp.effects.any({ e => e.target_a == 27 }) { w.heeds(u) } else { .None }
     if head is .Some(m) { if !some.contains(m) { some.push(m) } }
     if sp.is_area() && spot.is_some() && !some.contains(u) { some.push(u) }
     if sp.is_area() && v.is_some() && !some.contains(other) { some.push(other) }
@@ -438,6 +440,8 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     for t in some {
         let a = w.actor(t, data)
         let f = w.feelings(u, t, data)
+        // Some are meant for the dead, who were foes.
+        if t == other && !f.0 && sp.has(content.ATTR2_ALLOW_DEAD_TARGET) { f.0 = w.was_foe(u, t, data) }
         // What strikes a whole area spares players, unless its caster is out for them.
         if f.0 && t != other && u is .One(i) && t is .One(k) && !w.is_flagged(i) && !w.dueling(w.players[i].guid, w.players[k].guid) { f.0 = false }
         let seen = Seen { hostile: f.0, friendly: f.1, party: t == u || w.beside(u, t), raid: t == u || w.together(u, t), aimed: v.is_some() && t == other, pet: side is .Some(k) && t == Who.Beast(k) || head == Option.Some(t) }
@@ -506,7 +510,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     if u is .One(i) { w.players[i].aimed = if c.targets.mask & AT_ITEM != 0 { c.targets.item } else { 0 }; w.work(i, sp, c, key, data) }
     for s in struck {
         let far = if w.who(s.0) is .Some(t) { ground.apart(here.1, w.place_of(t).1) } else { 0.0 }
-        let fl = Flight { lands_ms: w.now_ms + if sp.speed > 0.0 && s.0 != guid { (std.num.max(far, 5.0) / sp.speed * 1000.0).to_u64() } else { 0 }, caster: guid, target: s.0, spell: sp.id, effects: s.1, jump: s.2, item: c.item, reflected: s.3, triggered: c.triggered, value: c.value, spot: spot }
+        let fl = Flight { lands_ms: w.now_ms + if sp.speed > 0.0 && s.0 != guid && !sp.is_channeled() { (std.num.max(far, 5.0) / sp.speed * 1000.0).to_u64() } else { 0 }, caster: guid, target: s.0, spell: sp.id, effects: s.1, jump: s.2, item: c.item, reflected: s.3, triggered: c.triggered, value: c.value, spot: spot }
         if fl.lands_ms <= w.now_ms { w.land(fl, data) } else { w.flights.push(fl) }
     }
     // Points count for what they were spent on, and stay when it missed.
@@ -660,7 +664,8 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
         .Kill => match v { .One(i) => w.hurt_player_by(i, from, w.players[i].fields[U_HEALTH], data), .Beast(k) => if u is .Some(.One(i)) { let n = w.creatures[k].health; w.hurt_creature(k, i, n, data) } else { w.end_life(k, data) } }
         .Raise(health, mana) => if v is .One(i) { w.offer_life(u, i, health, mana, sp) }
         .Learn(spell) => if v is .One(i) { w.teach(i, spell, data) }
-        .Trigger(spell, value) => if u is .Some(x) && w.lets(sp.id, spell, data) { let c = Cast.of(spell, 0, Targets.unit(to)); c.triggered = true; c.value = value; if tick.is_some() && x == v && w.channels_at(x, sp.id) is .Some(g) { c.targets = Targets.unit(g) }; if w.rained_on(x, sp.id) is .Some(s) { c.targets = Targets { mask: AT_GROUND, thing: 0, ground: s, ..Targets.none() } }; if w.depth < 4 { w.depth += 1; let _ = w.begin_cast(x, move c, data); w.depth -= 1 } }
+        .Force(spell, value) => if w.lets(sp.id, spell, data) && w.depth < 4 { let c = Cast.of(spell, 0, Targets.unit(from)); c.triggered = true; c.value = value; w.depth += 1; let _ = w.begin_cast(v, move c, data); w.depth -= 1 }
+        .Trigger(spell, value) => if (if tick is .Some(t) && !needs_its_caster(data.spells, spell, sp, t.1) { Option.Some(v) } else { u }) is .Some(x) && w.lets(sp.id, spell, data) { let c = Cast.of(spell, 0, Targets.unit(to)); c.triggered = true; c.value = value; if tick.is_some() && x == v && w.channels_at(x, sp.id) is .Some(g) { c.targets = Targets.unit(g) }; if w.rained_on(x, sp.id) is .Some(s) { c.targets = Targets { mask: AT_GROUND, thing: 0, ground: s, ..Targets.none() } }; if w.depth < 4 { w.depth += 1; let _ = w.begin_cast(x, move c, data); w.depth -= 1 } }
         .Teleport(p) => if v is .One(i) { w.move_to(i, p, data) }
         .Create(item, n) => if v is .One(i) { w.make(i, sp, item, n, data) }
         .Summon(what, sort) => if u is .Some(.Beast(k)) && !w.is_totem_of_player(k) { if what > 0 && w.lets(sp.id, 0, data) { w.call_up(k, v, sp, what.to_u32(), sort, data) } } else if u is .Some(.One(i)) && what > 0 && w.call_vehicle(i, v, sp, what.to_u32(), sort, .None, data) { () } else if u is .Some(x) { for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_SUMMON && sp.effects[n].misc == what { let own = if x is .One(i) { !w.call_wild(i, v, sp, n, f.spot, data) } else { true }; if own { w.summon_for(x, sp, n, data) }; break } } }
@@ -968,10 +973,12 @@ priv fn data_run(w: World, k: u64) -> Option<f32> { if w.creatures[k].run > 0.0 
 
 /// Ticks, ends, casts whose time is up and shots, for one unit.
 pub fn World.tend_magic(mut w: World, u: Who, data: content.Content) {
-    let due = match u { .One(i) => w.players[i].magic.auras.due_ms, .Beast(k) => w.creatures[k].magic.auras.due_ms }
-    if due <= w.now_ms { w.tick_auras(u, data) }
+    if w.due_auras(u) { w.tick_auras(u, data) }
     let over = match u { .One(i) => if w.players[i].magic.cast is .Some(c) { c.ends_ms <= w.now_ms } else { false }, .Beast(k) => if w.creatures[k].magic.cast is .Some(c) { c.ends_ms <= w.now_ms } else { false } }
     if over {
+        // What a channel's target bears has its last tick while the channel still holds it.
+        let held = match u { .One(i) => if w.players[i].magic.cast is .Some(c) && c.channel { c.targets.thing } else { 0 }, .Beast(k) => if w.creatures[k].magic.cast is .Some(c) && c.channel { c.targets.thing } else { 0 } }
+        if held != 0 && w.who(held) is .Some(v) && v != u && w.due_auras(v) { w.tick_auras(v, data) }
         let was = match u { .One(i) => std.mem.replace(mut w.players[i].magic.cast, .None), .Beast(k) => std.mem.replace(mut w.creatures[k].magic.cast, .None) }
         if was is .Some(c) {
             if c.channel { if data.spells.get(c.spell) is .Some(sp) { w.end_channel(u, c, sp, data) } } else { w.finish_cast(u, c.clone(), data) }
@@ -980,6 +987,7 @@ pub fn World.tend_magic(mut w: World, u: Who, data: content.Content) {
     if u is .One(i) { w.shoot(i, data) }
 }
 
+priv fn World.due_auras(w: World, u: Who) -> bool { (match u { .One(i) => w.players[i].magic.auras.due_ms, .Beast(k) => w.creatures[k].magic.auras.due_ms }) <= w.now_ms }
 priv fn World.tick_auras(mut w: World, u: Who, data: content.Content) {
     let a = w.lift_auras(u)
     let list = a.step(w.now_ms)
@@ -990,7 +998,8 @@ priv fn World.tick_auras(mut w: World, u: Who, data: content.Content) {
         match e {
             .Ended(x) => ended.push(x)
             .Tick(x, k) => {
-                if !w.lives(u) || w.who(to) != Option.Some(u) { continue }
+                // The dead neither hurt nor heal; but what casts goes on doing so.
+                if !w.lives(u) && !(w.lies_dead(u) && casts(x.parts[k].kind)) || w.who(to) != Option.Some(u) { continue }
                 // Something before it in the list may have taken it off.
                 if x.max_ms > 0 && x.ends_ms > w.now_ms && !w.bears(u, x.spell, x.caster) { continue }
                 let by = w.who(x.caster)
