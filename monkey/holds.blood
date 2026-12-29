@@ -1,0 +1,132 @@
+/// What must always hold, whatever anybody sent.
+namespace monkey
+
+/// All the money there is, and all the things, wherever they lie: with players, in letters, at auction and in guilds' banks.
+pub struct Wealth { pub copper: u64, pub worth: u64, pub things: Vec<(u32, u32)>, pub sum: u64, pub priced: bool, pub tokens: u64 }
+
+@overflow(wrap)
+priv fn count(mut a: Wealth, h: game.Held, c: content.Content) {
+    a.things.push((h.entry, h.count))
+    a.sum += h.count.to_u64() * ((h.entry.to_u64() + 1) * 0x9E37_79B9_7F4A_7C15)
+    if a.priced { if c.items.lookup(h.entry) is .Some(it) { a.worth += it.sell.to_u64() * h.count.to_u64(); if it.sell == 0 { a.tokens += h.count.to_u64() } } }
+}
+/// Everyone there is: those in the world as they are now, the rest as they were kept.
+priv fn count_one(mut a: Wealth, x: game.Character, c: content.Content) {
+    a.copper += x.money.to_u64()
+    a.tokens += x.honor.points.to_u64() + x.honor.arena.to_u64()
+    for h in x.items { count(mut a, h, c) }
+    for l in x.mail { a.copper += l.money.to_u64(); for h in l.items { count(mut a, h, c) } }
+}
+/// What a vendor bought is the vendor's, though it can be had back. `priced` adds up what all of it would sell for as well.
+pub fn wealth(w: game.World, c: content.Content, priced: bool) -> Wealth {
+    let a = Wealth { copper: 0, worth: 0, things: [], sum: 0, priced: priced, tokens: 0 }
+    for p in w.players { count_one(mut a, p.c, c) }
+    for x in w.characters.values_view() { if w.player(x.id.to_u64()).is_none() { count_one(mut a, x, c) } }
+    for x in w.auctions { a.copper += x.deposit.to_u64() + x.bid.to_u64(); count(mut a, x.item, c) }
+    for v in w.guildhall.vaults { a.copper += v.purse.money; for s in v.shelves { a.copper += s.money; for h in s.items { count(mut a, h, c) } } }
+    a.worth += a.copper
+    a
+}
+
+pub fn nothing() -> Wealth { Wealth { copper: 0, worth: 0, things: [], sum: 0, priced: false, tokens: 0 } }
+pub fn copper(w: game.World) -> u64 {
+    let n = 0u64
+    for p in w.players { n += p.c.money.to_u64(); for l in p.c.mail { n += l.money.to_u64() } }
+    for x in w.characters.values_view() { if w.player(x.id.to_u64()).is_none() { n += x.money.to_u64(); for l in x.mail { n += l.money.to_u64() } } }
+    for x in w.auctions { n += x.deposit.to_u64() + x.bid.to_u64() }
+    for v in w.guildhall.vaults { n += v.purse.money; for s in v.shelves { n += s.money } }
+    n
+}
+
+priv fn by_kind(a: Wealth) -> Map<u32, u64> { let m: Map<u32, u64> = Map.new(); for x in a.things { m.insert(x.0, (m.lookup(x.0) ?? 0) + x.1.to_u64()) }; m }
+
+/// What there is more of than before.
+pub fn richer(was: Wealth, now: Wealth, op: u16) -> Option<str> {
+    // What was paid for in honor or in tokens, which no vendor takes back, may well be worth money.
+    if is_market(op) { return if now.worth > was.worth && now.tokens >= was.tokens { .Some("trading made ${now.worth - was.worth} copper's worth") } else { .None } }
+    if now.copper > was.copper { return .Some("${now.copper - was.copper} copper came from nowhere") }
+    if now.sum == was.sum { return .None }
+    let new = by_kind(now)
+    let old = by_kind(was)
+    for k in new.keys_view() { let n = new.lookup(k) ?? 0; let o = old.lookup(k) ?? 0; if n > o { return .Some("${n - o} of item $k came from nowhere") } }
+    .None
+}
+
+priv fn own_all(mut seen: Map<u32, str>, mut bad: Vec<str>, w: game.World, who: str, items: Vec<game.Held>) {
+    for h in items {
+        if seen.get_view(h.id) is .Some(o) { bad.push("item ${h.id} (kind ${h.entry}) belongs to $o and to $who") }
+        seen.insert(h.id, who.clone())
+        if h.id > w.next_item { bad.push("item ${h.id} of $who has a number that wasn't given out") }
+        if h.count == 0 { bad.push("$who has none of item ${h.id} (kind ${h.entry})") }
+    }
+}
+
+/// Everything that is wrong with the world now.
+pub fn wrongs(w: game.World, c: content.Content) -> Vec<str> {
+    let bad: Vec<str> = []
+    let seen: Map<u32, str> = Map.new()
+    for p in w.players {
+        let who = p.c.name
+        own_all(mut seen, mut bad, w, who, p.c.items)
+        for s in p.sold { own_all(mut seen, mut bad, w, "$who's vendor", [s.held.clone()]) }
+        for l in p.c.mail { own_all(mut seen, mut bad, w, "a letter to $who", l.items) }
+        let places: Set<u32> = Set.new()
+        for h in p.c.items {
+            if !places.insert(h.slot) { bad.push("$who has two things in place ${h.slot}") }
+            if h.slot > 255 && p.c.item_at(h.slot >> 8).is_none() { bad.push("$who has a thing in place ${h.slot}, and no bag there") }
+            if h.slot > 255 && p.c.item_at(h.slot >> 8) is .Some(b) { if c.items.lookup(p.c.items[b].entry) is .Some(it) { if h.slot & 255 >= it.bag { bad.push("$who has a thing in place ${h.slot & 255} of a bag of ${it.bag}") } } }
+            if h.slot <= 255 && (h.slot >= 150 || h.slot >= game.SOLD_FROM && h.slot < game.SOLD_FROM + 12) { bad.push("$who has a thing in place ${h.slot}, which there isn't") }
+            if c.items.lookup(h.entry) is .Some(it) { if h.count > std.num.max(it.stack, 1) { bad.push("$who has ${h.count} of kind ${h.entry} in one place, of which ${it.stack} go together") } } else { bad.push("$who has a thing of kind ${h.entry}, which there isn't") }
+        }
+        let life = p.fields[game.U_HEALTH]
+        let most = p.fields[game.U_MAXHEALTH]
+        if life > most || most == 0 { bad.push("$who has $life of $most health") }
+        if most != p.stats.health { bad.push("$who is shown $most health, and has ${p.stats.health}") }
+        if p.c.ghost && life > 1 { bad.push("$who is a ghost with $life health") }
+        for k in 0..7u64 { if p.fields[game.U_POWER1 + k] > p.fields[game.U_MAXPOWER1 + k] { bad.push("$who has ${p.fields[game.U_POWER1 + k]} of ${p.fields[game.U_MAXPOWER1 + k]} of power $k") } }
+        if !p.move_.is_sane() { bad.push("$who is at ${p.move_.x} ${p.move_.y} ${p.move_.z}") }
+        let land = ground.land(p.c.map)
+        if !p.away && land != p.c.map && w.copy_at(p.c.map).is_none() && w.match_on(p.c.map).is_none() { bad.push("$who is on map ${p.c.map}, which there isn't") }
+        if w.player(p.guid) is .Some(k) { if w.players[k].guid != p.guid { bad.push("$who is lost among the players") } } else { bad.push("$who can't be found") }
+        if w.session(p.sid) is .Some(s) { if w.sessions[s].guid != p.guid { bad.push("$who's session is somebody else's") } } else { bad.push("$who is here without a session") }
+        if p.fields[game.PF_COINAGE] != p.c.money { bad.push("$who is shown ${p.fields[game.PF_COINAGE]} copper, and has ${p.c.money}") }
+        if p.c.level == 0 || p.c.level > 80 { bad.push("$who is of level ${p.c.level}") }
+        if p.offer.with != 0 && p.offer.open { if w.player(p.offer.with) is .Some(k) { if w.players[k].offer.with != p.guid { bad.push("$who trades with one who doesn't") } } else { bad.push("$who trades with nobody") } }
+        let g = w.guild_of(p.c.id)
+        let shown = p.fields[game.P_GUILD]
+        if g is .Some(n) { if w.guilds[n].id != shown { bad.push("$who is shown in guild $shown, and is in ${w.guilds[n].id}") } } else if shown != 0 { bad.push("$who is shown in guild $shown, and is in none") }
+        if w.players.count({ q => q.guid == p.guid }) != 1 { bad.push("$who is here twice") }
+    }
+    for x in w.characters.values_view() {
+        if w.player(x.id.to_u64()).is_some() { continue }
+        own_all(mut seen, mut bad, w, "${x.name} (away)", x.items)
+        for l in x.mail { own_all(mut seen, mut bad, w, "a letter to ${x.name} (away)", l.items) }
+    }
+    for x in w.auctions { own_all(mut seen, mut bad, w, "auction ${x.id}", [x.item.clone()]) }
+    for v in w.guildhall.vaults { for s in v.shelves { own_all(mut seen, mut bad, w, "guild ${v.guild}'s bank", s.items) }; if w.guilds.count({ g => g.id == v.guild }) != 1 { bad.push("there is a bank of guild ${v.guild}, and no such guild") } }
+    let mates: Set<u32> = Set.new()
+    for g in w.guilds {
+        if g.mates.count({ m => m.rank == 0 }) != 1 { bad.push("guild ${g.name} has ${g.mates.count({ m => m.rank == 0 })} leaders") }
+        for m in g.mates { if !mates.insert(m.id) { bad.push("character ${m.id} is in two guilds") }; if m.rank.to_u64() >= g.ranks.len() { bad.push("in guild ${g.name} is one of rank ${m.rank}, of ${g.ranks.len()}") }; if !w.characters.contains(m.id) { bad.push("in guild ${g.name} is character ${m.id}, whom there isn't") } }
+    }
+    let grouped: Set<u64> = Set.new()
+    for g in w.groups {
+        // A side of a match is a group beside one's own.
+        for m in g.members { if g.field == 0 && !grouped.insert(m.guid) { bad.push("${m.name} is in two groups") } }
+        if !g.members.is_empty() && !g.members.any({ m => m.guid == g.leader }) { bad.push("group ${g.id} is led by ${g.leader}, who isn't in it") }
+        if g.members.len() > 40 || !g.raid && g.members.len() > 5 { bad.push("group ${g.id} has ${g.members.len()} members") }
+    }
+    for k in 0..w.creatures.len() {
+        let x = w.creatures[k]
+        // The spirits of things that act are of no kind, and found by the thing.
+        if x.mode == .Gone || x.kind == 0 { continue }
+        if x.health > x.max_health { bad.push("creature ${x.guid} of kind ${x.kind} has ${x.health} of ${x.max_health} health") }
+        if x.mana > x.max_mana { bad.push("creature ${x.guid} of kind ${x.kind} has ${x.mana} of ${x.max_mana} mana") }
+        if x.mode == .Dead && x.health != 0 { bad.push("creature ${x.guid} of kind ${x.kind} is dead with ${x.health} health") }
+        if x.mode != .Dead && x.health == 0 { bad.push("creature ${x.guid} of kind ${x.kind} lives without health") }
+        if !(x.x > -20000.0 && x.x < 20000.0 && x.y > -20000.0 && x.y < 20000.0 && x.z > -20000.0 && x.z < 20000.0) { bad.push("creature ${x.guid} of kind ${x.kind} is at ${x.x} ${x.y} ${x.z}") }
+        if w.by_guid.lookup(x.guid) is .Some(n) { if n != k { bad.push("creature ${x.guid} is at $k and at $n") } } else { bad.push("creature ${x.guid} of kind ${x.kind} can't be found") }
+    }
+    for k in w.kept { let x = w.creatures[k.to_u64()]; if x.mode != .Gone && x.owner != 0 && x.owner < 0x1_0000_0000 && w.player(x.owner).is_none() { bad.push("creature ${x.guid} of kind ${x.kind} belongs to ${x.owner}, who isn't here") } }
+    bad
+}

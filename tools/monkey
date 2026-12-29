@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Lets players who say everything a client can say loose on worlds of the real tables, one for each seed (see monkey/),
+and makes what goes wrong as short as it can.
+
+  tools/monkey [SEEDS [SECONDS [FIRST]]]   that many worlds of so much game time each (4 of 300 s, from seed 1)
+  tools/monkey again FILE                  plays what such a run left in out/monkeys
+  tools/monkey short SEED [SECONDS]        only makes one that went wrong shorter
+
+JOBS worlds at a time, 4 if unset. At the end it names the messages that never were answered nor did anything."""
+import collections, concurrent.futures, glob, os, pathlib, re, subprocess, sys, time
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT, JOBS = ROOT / 'out/monkeys', int(os.environ.get('JOBS', 4))
+OUT.mkdir(parents=True, exist_ok=True)
+if (ROOT / '.env').exists():
+    for line in (ROOT / '.env').read_text().splitlines():
+        if '=' in line and not line.startswith('#'): k, v = line.split('=', 1); os.environ.setdefault(k.removeprefix('export ').strip(), v.strip().strip('"\''))
+DATA = os.environ.get('LEYLINE_DATA', '/data')
+pool = concurrent.futures.ThreadPoolExecutor(JOBS)
+
+def monkey(*args, out=subprocess.DEVNULL):
+    p = subprocess.run(['nice', ROOT / 'out/monkey', ROOT / 'out/content', DATA, *map(str, args)], stdout=out, stderr=subprocess.PIPE, text=True, errors='replace')
+    return p.returncode, p.stderr
+def fault(code, said):
+    """What went wrong, without the numbers and names that change when the run does; nothing if nothing did."""
+    if code == 0: return ''
+    trap = re.search(r'blood trap: .*? in (\S+ at \S+)', said)
+    if trap: return trap[1].rstrip(':')
+    wrong = re.search(r'^WRONG (.*)', said, re.M)
+    return re.sub(r'\bA[a-z]{6}\b|-?\d+(\.\d+)?', '#', wrong[1]) if wrong else f'ended with {code}'
+def told(said): return next((l for l in said.splitlines() if l.startswith(('WRONG', 'blood trap'))), said[-300:].strip())
+
+def shorten(seed, seconds, most=600):
+    """The run again, written down, then without whatever it goes wrong without. What hangs on one throw of the dice
+    stays as long as it is: whoever is left out leaves their throws to others."""
+    path = OUT / f'{seed}.run'
+    with path.open('w') as f: code, said = monkey(seconds, seed, 40, 'log', out=f)
+    want, lines, end = fault(code, said), path.read_text().splitlines(), time.time() + most
+    if not want: return f'seed {seed} went well this time'
+    n = 0
+    def still(some):
+        nonlocal n
+        n += 1; f = OUT / f'{seed}.{n}.try'; f.write_text('\n'.join(some) + '\n')
+        try: return fault(*monkey('again', f)) == want
+        finally: f.unlink()
+    if not still(lines): return f'{told(said)}\n  written down it goes otherwise; {path.relative_to(ROOT)} has all of it'
+    def without(parts):
+        """Leaves out each of these sets of lines that isn't needed, some at a time."""
+        nonlocal lines
+        parts = [set(p) for p in parts]
+        for k in range(0, len(parts), JOBS):
+            if time.time() > end: return
+            some = parts[k:k + JOBS]
+            fine = [p for p, ok in zip(some, pool.map(lambda p: still([l for l in lines if l[0] not in p]), some)) if ok]
+            if len(fine) > 1 and not still([l for l in lines if not any(l[0] in p for p in fine)]): fine = fine[:1]
+            for p in fine: lines = [l for l in lines if l[0] not in p]
+    # Each line by its number, as the same one may come twice.
+    whole, lines = lines, list(enumerate(lines))
+    keep = still; still = lambda some: keep([l[1] for l in some])
+    of = collections.defaultdict(list)
+    for k, l in lines:
+        if l[0] in 'CDOM': of[l.split()[1]].append(k)
+    without(of.values())
+    size = max(len(lines) // 2, 1)
+    while time.time() < end:
+        was = len(lines); without([[l[0] for l in lines[k:k + size]] for k in range(len(lines) - 1, -1, -1) if k % size == 0])
+        if size == 1 and len(lines) == was: break
+        size = max(size // 2, 1)
+    path.write_text('\n'.join(l[1] for l in lines) + '\n')
+    return f'{told(said)}\n  {len(lines)} of {len(whole)} lines are left in {path.relative_to(ROOT)}'
+
+names, theirs = {}, {}
+for f in glob.glob(str(ROOT / 'game/*.blood')):
+    for m in re.finditer(r'const ([A-Z_0-9]*MSG_[A-Z_0-9]+)(?:: u16)? = (0x[0-9A-Fa-f]+)', pathlib.Path(f).read_text()):
+        names[int(m[2], 16)] = m[1]
+        if m[1].startswith('SMSG'): theirs[int(m[2], 16)] = m[1]
+def name(op): return f'0x{op:03X} {names.get(op, "").lower()}'.strip()
+
+def many(seeds, seconds):
+    ops, bad, hours, players = collections.defaultdict(lambda: [0, 0, 0, 0]), {}, 0.0, []
+    marks, spoken = {}, set()
+    def one(seed): return seed, *monkey(seconds, seed)
+    for seed, code, said in pool.map(one, seeds):
+        if m := re.search(r'^RAN (\d+) s', said, re.M): hours += int(m[1]) / 3600
+        for op, a, b, c, d, mark in re.findall(r'(\d+)=(\d+)/(\d+)/(\d+)/(\d+)([-.?]*)', (re.search(r'^OPS(.*)', said, re.M) or [''])[0]):
+            for k, v in enumerate((a, b, c, d)): ops[int(op)][k] += int(v)
+            marks[int(op)] = mark
+        spoken |= set(map(int, (re.search(r'^TOLD(.*)', said, re.M) or ['', ''])[1].split()))
+        why = fault(code, said)
+        if why:
+            if why not in bad: print(f'seed {seed}: {told(said)}', flush=True)
+            bad.setdefault(why, []).append(seed)
+    print(f'{len(seeds)} worlds, {hours:.1f} game hours, {sum(v[0] for v in ops.values())} messages of {len(ops)} kinds; {sum(map(len, bad.values()))} went wrong, in {len(bad)} ways')
+    for why, those in bad.items(): print(f'  {len(those)} times: {why}; seeds {" ".join(map(str, those[:8]))}')
+    said = lambda what, v: v and print(f'{what}: ' + ', '.join(map(name, sorted(v))))
+    heard = {op for op, m in marks.items() if '-' not in m}
+    said('never answered, and never did anything', [op for op in heard if ops[op][0] and '.' not in marks[op] and not ops[op][1] and not ops[op][2]])
+    said('listened to, but monkey/says.blood has no shape for it', [op for op in heard if '?' in marks[op]])
+    said('has a shape, but nobody listens', [op for op, m in marks.items() if '-' in m and '?' not in m and not ops[op][1]])
+    said('of a shape that is too short', [op for op, v in ops.items() if v[3]])
+    said('never said by the server', set(theirs) - spoken)
+    return bad
+
+if __name__ == '__main__':
+    a = sys.argv[1:]
+    if a[:1] == ['again']: code, said = monkey('again', a[1]); print(told(said) if code else 'it goes well'); sys.exit(code)
+    if a[:1] == ['short']: print(shorten(int(a[1]), int(a[2]) if len(a) > 2 else 300)); sys.exit()
+    count, seconds, first = [int(a[k]) if len(a) > k else d for k, d in enumerate((4, 300, 1))]
+    bad = many(range(first, first + count), seconds)
+    for why, those in bad.items():
+        if "SHORTEN" not in os.environ or os.environ["SHORTEN"] != "0": print(shorten(those[0], seconds))
+    sys.exit(1 if bad else 0)
