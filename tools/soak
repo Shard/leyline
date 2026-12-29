@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Keeps one server up for days with players who come, play and go: tools/soak HOURS [PLAYERS]
+#
+# Round after round they walk, hunt and fight as a raid (tools/versus.ts), log out and come back, on a server that saves
+# them as it would for anyone. Each round adds a line to out/soak/rounds.tsv: when, what, how many blows and kills, and what the
+# server took of the processor and holds in memory. It ends at once, and badly, when the server stops, starts anew or
+# doesn't answer, or when nobody got a blow in; the server's own words are in out/soak/server.log. PORT is the first
+# of three ports (38170 if unset). Afterwards look at whether memory went on growing.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."; [[ -f .env ]] && { set -a; . ./.env; set +a; }
+hours=${1:?for how many hours?} players=${2:-40} P=${PORT:-38170} D=$PWD/out/soak
+[[ -e $D/state ]] && mv "$D/state" "$D/state.$(date +%s)"; mkdir -p "$D"/{state,mods.d}; cp out/leyline "$D/leyline"
+export MODULE_SECRET; MODULE_SECRET=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+LEYLINE_LISTEN=127.0.0.1 LEYLINE_LOGIN_PORT=$P LEYLINE_WORLD_PORT=$((P + 1)) LEYLINE_MODULE_PORT=$((P + 2)) LEYLINE_MODULE_SECRET=$MODULE_SECRET \
+  LEYLINE_STATE=$D/state LEYLINE_MODS=$D/mods.d "$D/leyline" serve > "$D/server.log" 2>&1 & pid=$!
+trap 'kill "$pid" 2> /dev/null || true' EXIT
+export MODULE_URL=http://127.0.0.1:$((P + 2)) SERVER_PID=$pid ACCOUNTS=SOAK
+well() { kill -0 "$pid" 2> /dev/null && curl -sf -m 5 -o /dev/null -H "authorization: Bearer $MODULE_SECRET" "$MODULE_URL/health"; }
+for _ in $(seq 100); do well && break; sleep 0.2; done
+bun --env-file=/dev/null tools/versus.ts raiders "$players" 2> /dev/null
+printf 'time\tround\tload\tcpu%%\tMB\tblows\tkills\n' > "$D/rounds.tsv"
+end=$(($(date +%s) + $(awk -v h="$hours" 'BEGIN { print int(h * 3600) }'))) n=0
+while (($(date +%s) < end)); do
+  for load in walk hunt raid idle; do
+    n=$((n + 1)); r=$(timeout $((${ROUND:-240} + 180)) bun --env-file=/dev/null tools/versus.ts load $load "$players" "${ROUND:-240}" 2> "$D/players.log" | tail -1) || true
+    well || { echo "round $n ($load): the server is gone or doesn't answer; see $D/server.log"; tail -3 "$D/server.log"; exit 1; }
+    f() { grep -oE "\"$1\":[0-9.]+" <<< "$r" | cut -d: -f2; }
+    [[ -n $(f cpuPercent) ]] || { echo "round $n ($load): the players came to nothing; see $D/players.log"; tail -3 "$D/players.log"; exit 1; }
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%FT%T)" $n $load "$(f cpuPercent)" "$(f memoryMB)" "$(f swings)" "$(f kills)" | tee -a "$D/rounds.tsv"
+    [[ $load != hunt && $load != raid || $(f swings) -gt 0 ]] || { echo "round $n ($load): nobody got a blow in"; exit 1; }
+  done
+done
+kill -INT "$pid"; wait "$pid" && echo "soak: $n rounds in $hours hours, one server throughout, and it stopped well" || { echo "it didn't stop well"; exit 1; }

@@ -35,7 +35,7 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 
 `POST /place {account, character, place}` puts a character who isn't in the world into a prepared state, for the holder of the secret: level, place, spells, talents, quests half done, things worn and carried. `place` is a scenario as WrathBench writes them (`game/placing.blood` lists what it may say), and the answer names what couldn't be given.
 
-`tools/wrathbench/run` plays WrathBench's own live test scripts against a Leyline it starts for that, from a clean copy, and says which pass. `tools/versus.ts` puts the same players on Leyline and on AzerothCore and measures what each server spends on them.
+`tools/wrathbench/run` plays WrathBench's own live test scripts against a Leyline it starts for that, from a clean copy, and says which pass. `tools/versus.ts` puts the same players on Leyline and on AzerothCore and measures what each server spends on them. `tools/soak HOURS` keeps one server up for days with players who come and go, and ends badly when it stops.
 
 ## Scenarios, and making them fast
 
