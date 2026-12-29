@@ -8,6 +8,7 @@
 // the spell, the spell once more in parts, its effects, its damage, its ticks, a blow of so many schools; or, for
 // `S`, which auras go as an immunity comes; for `T`, whom a creature turns to, of foes under auras, near and far; for
 // `F`, what a fall does to someone. `lab wards` holds its own against them.
+#include <bitset>
 #include <functional>
 #define main spell_main
 #include "spell.cpp"
@@ -65,9 +66,12 @@ struct FallPosition { float z; float GetPositionZ() const { return z; } }; struc
 enum { RATE_DAMAGE_FALL, CHEAT_GOD, DAMAGE_FALL, ACHIEVEMENT_CRITERIA_TYPE_FALL_WITHOUT_DYING };
 class Player : public Unit { public: float m_lastFallZ = 0; uint32 most = 0, hurt = 0; bool isDead() const { return false; } bool IsAlive() const { return true; } bool IsGameMaster() const { return false; } bool GetCommandStatus(int) const { return false; } uint32 GetHealth() const { return most; } uint32 GetMaxHealth() const { return most; }
     uint32 EnvironmentalDamage(int, uint32 n) { hurt = n; return n; } void UpdateAchievementCriteria(int, uint32) {} void HandleFall(MovementInfo const&); bool InBattleground() const { return false; } Battleground* GetBattleground() const { return nullptr; } };
-class Creature : public Unit { public: uint64 template_mechanics = 0; CreatureTemplate kind; CreatureTemplate const* GetCreatureTemplate() const { return &kind; } bool HasMechanicTemplateImmunity(uint64 m) const { return template_mechanics & m; }
+class Creature : public Unit { public: int32 _creatureImmunitiesId = 0; void LoadTemplateImmunities(int32); uint64 template_mechanics = 0; CreatureTemplate kind; CreatureTemplate const* GetCreatureTemplate() const { return &kind; } bool HasMechanicTemplateImmunity(uint64 m) const { return template_mechanics & m; }
     using Unit::IsImmunedToSpell; bool IsImmunedToSpell(SpellInfo const*, Spell const*) override; bool IsImmunedToSpellEffect(SpellInfo const*, uint32, Unit const* = nullptr) const override; };
 #include "wards_picked.inc"
+// The table of what creatures are immune to, read and put on them by AzerothCore's own functions.
+namespace Acore { static std::vector<std::string_view> Tokenize(std::string_view s, char by, bool) { std::vector<std::string_view> v; while (!s.empty()) { auto n = s.find(by); if (n) v.push_back(s.substr(0, n)); if (n == s.npos) break; s.remove_prefix(n + 1); } return v; } template <class T> std::optional<T> StringTo(std::string_view s) { if (s.empty() || s.find_first_not_of("0123456789") != s.npos) return {}; return T(strtoul(std::string(s).c_str(), nullptr, 10)); } }
+#include "wards_table.inc"
 #include "wards_fall.inc"
 // Threat as a creature weighs it. Who is offline and who taunts are left out: the world sees to both before.
 struct ThreatReference {
@@ -94,18 +98,18 @@ static void run(int count) {
         s->_LoadImmunityInfo(); any.push_back(s); bool is = false, aura = false; for (auto& e : s->Effects) { if (e.IsAura()) aura = true; if (e.IsEffect() && kinds.count(uint32(e.ApplyAuraName))) is = true; }
         if (is) warding.push_back(s); if (s->GetAllEffectsMechanicMask() || s->Dispel || aura && !s->IsPositive()) held.push_back(s);
     }
-    dice = 20261229; leastRoll = false;
+    dice = 20261229; leastRoll = false; rows.LoadCreatureImmunities(); std::vector<std::pair<uint32, int32>> born; { auto q = WorldDatabase.Query("SELECT entry, CreatureImmunitiesId FROM creature_template"); do { auto f = q->Fetch(); if (int32 id = f[1].Get<int32>()) born.push_back({f[0].Get<uint32>(), id}); } while (q->NextRow()); }
     for (int n = 0; n < count; ++n) {
         Player p; Creature c; Player from; bool beast = !pick(3); Unit& u = beast ? static_cast<Unit&>(c) : p; u.player = !beast; Worn w; uint32 side = pick(3); bool kin = side < 2; Unit* by = side ? &from : &u; from.friendly = kin; u.friendly = kin;
-        uint32 school = 0;
-        if (beast) { if (pick(2)) c.template_mechanics = nextDie() & nextDie() & 0x1FFFFFFFFEull; if (!pick(3)) c.kind.type = CREATURE_TYPE_MECHANICAL; if (!pick(3)) school = nextDie() & nextDie() & 127; for (int i = 0; i < 7; ++i) if (school >> i & 1) c.ApplySpellImmune(0xFFFFFFFFu, IMMUNITY_SCHOOL, 1u << i, true); for (int i = 1; i < 37; ++i) if (c.template_mechanics >> i & 1) c.ApplySpellImmune(0xFFFFFFFFu, IMMUNITY_MECHANIC, i, true); }
+        uint32 school = 0, entry = 0;
+        if (beast && pick(2)) { auto& b = born[pick(uint32(born.size()))]; entry = b.first; c.LoadTemplateImmunities(b.second); if (auto* r = rows.GetCreatureImmunities(b.second)) c.template_mechanics = r->Mechanic.to_ullong(); } else if (beast) { if (pick(2)) c.template_mechanics = nextDie() & nextDie() & 0x1FFFFFFFFEull; if (!pick(3)) c.kind.type = CREATURE_TYPE_MECHANICAL; if (!pick(3)) school = nextDie() & nextDie() & 127; for (int i = 0; i < 7; ++i) if (school >> i & 1) c.ApplySpellImmune(0xFFFFFFFFu, IMMUNITY_SCHOOL, 1u << i, true); for (int i = 1; i < 37; ++i) if (c.template_mechanics >> i & 1) c.ApplySpellImmune(0xFFFFFFFFu, IMMUNITY_MECHANIC, i, true); }
         auto one = [&](std::vector<SpellInfo const*>& of) { return of[pick(uint32(of.size()))]; };
         if (n % 4) {
             std::string worn; for (uint32 k = 1 + pick(3); k; --k) { auto s = one(warding); wear(u, w, s, &u, true); worn += (worn.empty() ? "" : ",") + std::to_string(s->Id); } if (!pick(40)) { wear(u, w, manager.GetSpellInfo(27827), &u, true); worn += ",27827"; }
             // What one comes under may have taken something off again.
             std::string still; for (auto& [id, a] : u.m_appliedAuras) still += (still.empty() ? "" : ",") + std::to_string(id);
             auto s = pick(3) ? one(held) : pick(3) ? one(any) : one(warding); Spell x{by, s}; uint32 blow = pick(4) ? 1u << pick(7) : 1 + pick(127);
-            printf("I %u %u %d %lu %u %d %u %s|", s->Id, side, beast, (unsigned long)c.template_mechanics, school, c.kind.type == CREATURE_TYPE_MECHANICAL, blow, still.c_str());
+            printf("I %u %u %d %lu %u %d %u %u %s|", s->Id, side, beast, (unsigned long)c.template_mechanics, school, c.kind.type == CREATURE_TYPE_MECHANICAL, blow, entry, still.c_str());
             printf("%d %d %d%d%d %d %d %d\n", u.IsImmunedToSpell(s, &x), u.IsImmunedToSpell(s, &x) || u.IsImmunedToSpell(s, 7u, by), s->Effects[0].IsEffect() && u.IsImmunedToSpellEffect(s, 0, by), s->Effects[1].IsEffect() && u.IsImmunedToSpellEffect(s, 1, by), s->Effects[2].IsEffect() && u.IsImmunedToSpellEffect(s, 2, by), u.IsImmunedToDamage(by, s), u.IsImmunedToAuraPeriodicTick(by, s), u.IsImmunedToDamageOrSchool(SpellSchoolMask(blow)));
         } else {
             std::string worn; for (uint32 k = 2 + pick(6); k; --k) { auto s = one(held); if (u.m_appliedAuras.count(s->Id)) continue; bool good = s->IsPositive(); w.all.reserve(8); wear(u, w, s, &u, good); worn += (worn.empty() ? "" : ",") + std::to_string(s->Id) + (good ? "+" : "-"); }

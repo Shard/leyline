@@ -104,7 +104,7 @@ static Store<GtNPCManaCostScalerEntry> sGtNPCManaCostScalerStore;
 static Store<AreaGroupEntry> sAreaGroupStore; static Store<AreaTableEntry> sAreaTableStore; static Store<MapEntry> sMapStore; static Store<WorldMapAreaEntry> sWorldMapAreaStore;
 
 // Queries over the exported files: SELECT columns FROM table [ORDER BY ...].
-struct Field { std::string v; template <class T> T Get() const { if constexpr (std::is_same_v<T, float>) return strtof(v.c_str(), nullptr); else return T(strtoll(v.c_str(), nullptr, 10)); } };
+struct Field { std::string v; template <class T> T Get() const { if constexpr (std::is_same_v<T, float>) return strtof(v.c_str(), nullptr); else if constexpr (std::is_same_v<T, std::string>) return v; else return T(strtoll(v.c_str(), nullptr, 10)); } };
 static std::vector<std::string> cut(std::string const& s, char at) { std::vector<std::string> v; std::string x; std::istringstream in(s); while (std::getline(in, x, at)) v.push_back(x); return v; }
 struct Result {
     std::vector<std::vector<Field>> rows; size_t at = 0;
