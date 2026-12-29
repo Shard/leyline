@@ -44,6 +44,9 @@ pub struct Walk {
     pub active: bool = false
     /// The client was told it can't move.
     pub rooted: bool = false
+    /// The creature that goes there in the player's place, as they drive it; and whether it flies.
+    mover: u64 = 0
+    flies: bool = false
     id: u64 = 0
     points: Vec<engine.Vec3> = []
     /// The point it is on its way to.
@@ -102,10 +105,23 @@ priv fn fall_ms(down: f32) -> u64 {
     (s * 1000.0).to_u64()
 }
 
+/// The creature a player moves in their own place, as a client does once it was given control.
+priv fn steered(w: game.World, i: u64) -> Option<u64> { w.driven_by(w.players[i].guid) }
+/// Where whatever a player moves is, and which way it looks.
+pub fn body_at(w: game.World, i: u64) -> (engine.Vec3, f32) {
+    if steered(w, i) is .Some(c) { (w.creatures[c].at(), w.creatures[c].o) } else { (w.players[i].at(), w.players[i].move_.o) }
+}
+/// For what follows, the messages are for what the player moves now. True when that isn't themselves.
+priv fn Door.takes(mut d: Door, k: u64, i: u64, w: game.World) -> bool {
+    d.agents[k].walk.mover = if steered(w, i) is .Some(c) { w.creatures[c].guid } else { 0 }
+    d.agents[k].walk.mover != 0
+}
+priv fn pace_of(w: game.World, i: u64, data: content.Content) -> f32 { if steered(w, i) is .Some(c) { w.pace(c, true, data) } else { w.players[i].speeds()[1] } }
+
 /// Sends one movement message as this player's client.
 priv fn Door.send_move(mut d: Door, k: u64, mut w: game.World, data: content.Content, op: u32, flags: u32, at: engine.Vec3, o: f32, air: Option<(u32, f32, f32)>) {
     let p = wire.Packet.new(op.to_u16())
-    p.packed(d.agents[k].guid)
+    p.packed(if d.agents[k].walk.mover != 0 { d.agents[k].walk.mover } else { d.agents[k].guid })
     let m = game.Movement.at(content.Place { map: 0, x: at.x, y: at.y, z: at.z, o: o })
     m.flags = flags; m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
     if air is .Some(a) { m.fall_ms = a.0; m.jump = [-a.1, std.f32.sin(o), std.f32.cos(o), a.2] }
@@ -126,10 +142,16 @@ priv fn Door.finish(mut d: Door, k: u64, status: str, w: game.World, more: (mut 
     let gone = status == "transferred" || status == "teleported"
     let spot = engine.Vec3 { x: a.at.x, y: a.at.y, z: a.z }
     let o = a.o
-    if !gone && w.player_of(d.agents[k].sid) is .Some(i) { spot = w.players[i].at(); o = w.players[i].move_.o }
+    if a.mover != 0 {
+        if w.by_guid.lookup(a.mover) is .Some(c) { spot = w.creatures[c].at(); o = w.creatures[c].o }
+        j.field_str("mover", "${a.mover}")
+        if a.flies { j.field_bool("flight", true) }
+    } else if !gone && w.player_of(d.agents[k].sid) is .Some(i) { spot = w.players[i].at(); o = w.players[i].move_.o }
     place(mut j, "pos", spot.x, spot.y, spot.z, .Some(o))
     number(mut j, "pathLength", a.length); j.field_u64("etaMs", a.eta_ms)
-    if !gone { j.field_bool("swimming", a.swims) }
+    if !gone && a.mover == 0 { j.field_bool("swimming", a.swims) }
+    d.agents[k].walk.mover = 0
+    d.agents[k].walk.flies = false
     more(mut j)
     d.post(k, move j)
 }
@@ -138,8 +160,9 @@ priv fn Door.finish(mut d: Door, k: u64, status: str, w: game.World, more: (mut 
 priv fn Door.refuse(mut d: Door, k: u64, i: u64, status: str, w: game.World, more: (mut std.json.Writer) -> ()) -> Reply {
     let id = d.agents[k].walk.id
     let j = opening(d.agents[k].seq, "WB_MOVE_RESULT", 0xFF01, wall_ms(w))
-    let m = w.players[i].move_
-    j.field_u64("moveId", id); j.field_str("status", status); place(mut j, "pos", m.x, m.y, m.z, .Some(m.o)); j.field_bool("swimming", m.flags & SWIMMING != 0)
+    let b = body_at(w, i)
+    j.field_u64("moveId", id); j.field_str("status", status); place(mut j, "pos", b.0.x, b.0.y, b.0.z, .Some(b.1))
+    if steered(w, i) is .Some(c) { j.field_str("mover", "${w.creatures[c].guid}") } else { j.field_bool("swimming", w.players[i].move_.flags & SWIMMING != 0) }
     more(mut j)
     d.post(k, move j)
     let r = good()
@@ -149,6 +172,7 @@ priv fn Door.refuse(mut d: Door, k: u64, i: u64, status: str, w: game.World, mor
 
 /// Why this player can't move by itself, if it can't.
 priv fn held_by(w: game.World, i: u64, rooted: bool) -> Option<str> {
+    if steered(w, i) is .Some(c) { return if w.creatures[c].magic.flags != 0 { .Some("stunned") } else if w.creatures[c].mind.rooted { .Some("rooted") } else { .None } }
     if w.players[i].fields[59] & 0x4_0000 != 0 { return .Some("stunned") }
     if rooted { .Some("rooted") } else { .None }
 }
@@ -173,7 +197,11 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     let force = f.yes("force")
     let map = w.players[i].c.map
     let held = held_by(w, i, d.agents[k].walk.rooted)
-    // One that starts anew ends the one before.
+    let beast = steered(w, i)
+    let mover = if beast is .Some(c) { w.creatures[c].guid } else { 0u64 }
+    let flies = if beast is .Some(c) { w.creatures[c].wings } else { false }
+    // One that starts anew ends the one before, and nobody listens for what isn't steered any more.
+    if d.agents[k].walk.active && d.agents[k].walk.mover != mover { d.end_walk(k, "controlling", w) }
     if d.agents[k].walk.active { d.halt(k, mut w, data, if held is .Some(h) { h } else { "superseded" }) }
     d.next_move += 1
     d.agents[k].walk.id = d.next_move
@@ -182,13 +210,26 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     if d.agents[k].walk.arc.is_some() { return d.refuse(k, i, "falling", w, { _j => () }) }
     if f.yes("fly") { return d.refuse(k, i, "cannot_fly", w, { _j => () }) }
     if w.players[i].ride.is_some() { return d.refuse(k, i, "interrupted", w, { _j => () }) }
-    let from = w.players[i].at()
-    if flat(from, want) > FARTHEST { return d.refuse(k, i, "too_far", w, { _j => () }) }
+    let from = body_at(w, i).0
+    if flat(from, want) > FARTHEST || flies && std.f32.abs(from.z - want.z) > FARTHEST { return d.refuse(k, i, "too_far", w, { _j => () }) }
+    // Its script leads it somewhere just now.
+    if beast is .Some(c) && w.creatures[c].mind.walk.is_some() { return d.refuse(k, i, "interrupted", w, { _j => () }) }
+    if flies {
+        if through_air(w, map, from, want) is .Some(p) { return d.refuse(k, i, "path_incomplete", w, { j => j.field_bool("flight", true); point(mut j, "reachedPos", p) }) }
+        let far = ground.apart(from, want)
+        let ms = (far / pace_of(w, i, data) * 1000.0).to_u64()
+        let o = if flat(from, want) < 0.01 { body_at(w, i).1 } else { turn(from, want) }
+        d.agents[k].walk = Walk { active: true, mover: mover, flies: true, id: d.next_move, at: from, z: from.z, o: o, rise: 1, length: far, eta_ms: ms, last_ms: w.now_ms, beat_ms: w.now_ms, told_ms: w.now_ms, want: want, points: [from, want] }
+        d.send_move(k, mut w, data, 0x0B5, FORWARD, from, o, .None)
+        let r = good()
+        r.field_str("action", "move_to"); r.field_u64("moveId", d.next_move); r.field_bool("flight", true); number(mut r, "pathLength", far); r.field_u64("etaMs", ms)
+        return done(move r)
+    }
     if !w.ground.has_mesh(map) && !w.ground.has_mesh(ground.land(map)) { return d.refuse(k, i, "no_mesh", w, { _j => () }) }
 
     let unit = !f.text("guid").is_empty()
-    let swims = w.players[i].move_.flags & SWIMMING != 0
-    let here = deep(w.ground, map, from)
+    let swims = mover == 0 && w.players[i].move_.flags & SWIMMING != 0
+    let here: Option<f32> = if mover == 0 { deep(w.ground, map, from) } else { .None }
     let way = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
     match lead(mut w, map, from, want, unit, false, [], mut way) {
         1 => return d.refuse(k, i, "start_off_mesh", w, { _j => () })
@@ -200,7 +241,7 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
         }
         _ => ()
     }
-    let run = w.players[i].speeds()[1]
+    let run = pace_of(w, i, data)
     // A way over a ledge is tried again round what is steep, and then without the ground under the
     // ledges of the way before.
     if ledge(w, map, way, force) is .Some(_) {
@@ -245,20 +286,21 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     }
     let near: Vec<u32> = []
     let inside: Vec<u32> = []
-    for t in data.places.triggers.keys_view() {
+    // Places take notice of players only.
+    for t in if mover == 0 { [t for t in data.places.triggers.keys_view()] } else { [] } {
         let .Some(g) = data.places.triggers.get_view(t) else { continue }
         if g.place.map != ground.land(map) || !points.any({ p => game.near(p.x, p.y, g.place.x, g.place.y, 40.0 + g.radius + g.size[0] + g.size[1]) }) { continue }
         near.push(t)
         if g.holds(ground.land(map), from.x, from.y, from.z, 0.0) { inside.push(t) }
     }
     let o = turn(from, points[1])
-    if flat(from, points[1]) < 0.01 { o = w.players[i].move_.o }
+    if flat(from, points[1]) < 0.01 { o = body_at(w, i).1 }
     let a = Walk {
-        active: true, rooted: false, aloft: false, id: d.next_move, at: from, z: from.z, o: o, swims: swims, rise: rise, dive: dive, length: length, eta_ms: ms.to_u64(), last_ms: w.now_ms, beat_ms: w.now_ms, told_ms: w.now_ms
+        active: true, rooted: false, aloft: false, mover: mover, id: d.next_move, at: from, z: from.z, o: o, swims: swims, rise: rise, dive: dive, length: length, eta_ms: ms.to_u64(), last_ms: w.now_ms, beat_ms: w.now_ms, told_ms: w.now_ms
         want: want, near: move near, inside: move inside, points: move points, leaves: move leaves
     }
     d.agents[k].walk = a
-    if w.players[i].c.ghost || w.players[i].fields[74] & 255 != 0 { w.receive(data, d.agents[k].sid, 0x101, [0, 0, 0, 0]) }
+    if mover == 0 && (w.players[i].c.ghost || w.players[i].fields[74] & 255 != 0) { w.receive(data, d.agents[k].sid, 0x101, [0, 0, 0, 0]) }
     // It stands with its feet in deep water already, or no longer does.
     let wet = here.is_some()
     if wet != swims { d.agents[k].walk.swims = wet; d.send_move(k, mut w, data, if wet { 0x0CA } else { 0x0CB }, if wet { SWIMMING } else { 0 }, from, o, .None) }
@@ -266,6 +308,19 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     let r = good()
     r.field_str("action", "move_to"); r.field_u64("moveId", d.next_move); number(mut r, "pathLength", length); r.field_u64("etaMs", ms.to_u64())
     done(move r)
+}
+
+/// The last clear point of a straight line through the air, if something is in its way: the ground, or what
+/// stands on it.
+priv fn through_air(w: game.World, map: u32, from: engine.Vec3, to: engine.Vec3) -> Option<engine.Vec3> {
+    let n = std.num.max((ground.apart(from, to) / 4.0).to_u64() + 1, 1)
+    let last = from
+    for m in 1..n + 1 {
+        let p = between(from, to, m.to_f32() / n.to_f32())
+        if w.ground.height(map, p.x, p.y) is .Some(h) && h > p.z + 0.5 || !w.ground.sees(map, last, p) { return .Some(last) }
+        last = p
+    }
+    .None
 }
 
 /// Where the mesh ends above what was asked for, a client's character walks on to the edge and falls:
@@ -425,6 +480,7 @@ pub fn Door.come_down(mut d: Door, k: u64, mut w: game.World, data: content.Cont
     let .Some(i) = w.player_of(d.agents[k].sid) else { return }
     let was = d.agents[k].walk.aloft
     d.agents[k].walk.aloft = w.players[i].ride.is_some()
+    if steered(w, i).is_some() { return }
     if !was || d.agents[k].walk.aloft || d.agents[k].walk.active { return }
     let at = w.players[i].at()
     let o = w.players[i].move_.o
@@ -440,10 +496,12 @@ pub fn Door.step_walk(mut d: Door, k: u64, mut w: game.World, data: content.Cont
     if d.agents[k].walk.arc is .Some(arc) && arc.jump { d.step_jump(k, arc, mut w, data); return }
     if !d.agents[k].walk.active { return }
     let .Some(i) = w.player_of(sid) else { return }
+    // Another body than the one that set out is the player's to move now.
+    if d.agents[k].walk.mover != (if steered(w, i) is .Some(c) { w.creatures[c].guid } else { 0u64 }) { d.end_walk(k, "controlling", w); return }
     if held_by(w, i, d.agents[k].walk.rooted) is .Some(h) { d.halt(k, mut w, data, h); return }
     if !w.players[i].is_alive() && !w.players[i].c.ghost || w.players[i].ride.is_some() { d.halt(k, mut w, data, "interrupted"); return }
     let map = w.players[i].c.map
-    let run = w.players[i].speeds()[1]
+    let run = pace_of(w, i, data)
     let now = w.now_ms
     let left_ms = std.num.min(now - d.agents[k].walk.last_ms, 250)
     d.agents[k].walk.last_ms = now
@@ -500,7 +558,7 @@ pub fn Door.step_walk(mut d: Door, k: u64, mut w: game.World, data: content.Cont
         if step < far { d.agents[k].walk.at = between(at, to, step / far); s = 0.0 } else { d.agents[k].walk.at = to; s -= far / speed; d.agents[k].walk.leg = n + 1 }
         // How high the body is: held in deep water, else on the ground.
         let p = d.agents[k].walk.at
-        let level = deep(w.ground, map, p)
+        let level: Option<f32> = if d.agents[k].walk.mover == 0 { deep(w.ground, map, p) } else { .None }
         let wet = level.is_some()
         if line { d.agents[k].walk.z = p.z } else if level is .Some(l) { d.agents[k].walk.z = l - HOLD } else {
             // What is built counts too: the bare ground may lie just under a floor, and from inside the
@@ -547,7 +605,8 @@ pub fn Door.step_walk(mut d: Door, k: u64, mut w: game.World, data: content.Cont
         let o = a.o
         let length = a.length
         let eta = a.eta_ms
-        d.emit(k, "WB_MOVE_PROGRESS", 0xFF02, wall_ms(w), { j => j.field_u64("moveId", id); place(mut j, "pos", body.x, body.y, body.z, .Some(o)); number(mut j, "pathLength", length); j.field_u64("etaMs", eta) })
+        let mover = a.mover
+        d.emit(k, "WB_MOVE_PROGRESS", 0xFF02, wall_ms(w), { j => j.field_u64("moveId", id); if mover != 0 { j.field_str("mover", "$mover") }; place(mut j, "pos", body.x, body.y, body.z, .Some(o)); number(mut j, "pathLength", length); j.field_u64("etaMs", eta) })
     }
 }
 
@@ -585,8 +644,10 @@ priv fn Door.touch(mut d: Door, k: u64, at: engine.Vec3, mut w: game.World, data
 pub fn Door.stop(mut d: Door, k: u64, i: u64, mut w: game.World, data: content.Content) -> Reply {
     if d.agents[k].walk.arc.is_some() { return fine("stop") }
     if d.agents[k].walk.active { d.halt(k, mut w, data, if held_by(w, i, d.agents[k].walk.rooted) is .Some(h) { h } else { "stopped" }) } else {
-        let m = w.players[i].move_
-        d.send_move(k, mut w, data, 0x0B7, m.flags & SWIMMING, w.players[i].at(), m.o, .None)
+        let b = body_at(w, i)
+        let flags = if d.takes(k, i, w) { 0u32 } else { w.players[i].move_.flags & SWIMMING }
+        d.send_move(k, mut w, data, 0x0B7, flags, b.0, b.1, .None)
+        d.agents[k].walk.mover = 0
     }
     fine("stop")
 }
@@ -595,19 +656,21 @@ pub fn Door.face(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, data: 
     let to = f.has("x") && f.has("y")
     if !f.has("orientation") && !to { return lacks("face", "missing_face_target", "orientation or x,y") }
     if bad_axis(f, ["orientation", "x", "y"]) is .Some(n) { return lacks("face", "invalid_position", n) }
-    if w.players[i].fields[59] & 0x4_0000 != 0 { return no(409, "stunned") }
+    if held_by(w, i, false) is .Some(h) && h == "stunned" { return no(409, h) }
     if d.agents[k].walk.arc.is_some() { return no(409, "falling") }
     if d.agents[k].walk.active { return no(409, "moving") }
-    let at = w.players[i].at()
+    let at = body_at(w, i).0
     let o = if f.has("orientation") { let v = f.num("orientation"); (v - std.f64.floor(v / 6.283185307179586) * 6.283185307179586).to_f32() } else { turn(at, engine.Vec3 { x: f.num("x").to_f32(), y: f.num("y").to_f32(), z: 0.0 }) }
-    let flags = w.players[i].move_.flags & SWIMMING
+    let flags = if d.takes(k, i, w) { 0u32 } else { w.players[i].move_.flags & SWIMMING }
     d.send_move(k, mut w, data, 0x0DA, flags, at, o, .None)
+    d.agents[k].walk.mover = 0
     let j = good()
     j.field_str("action", "face"); number(mut j, "orientation", o)
     done(move j)
 }
 
 pub fn Door.jump(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, data: content.Content) -> Reply {
+    if steered(w, i).is_some() { return no(409, "controlling") }
     if d.agents[k].walk.arc.is_some() { return no(409, "falling") }
     if w.players[i].ride.is_some() { return no(409, "in_flight") }
     if held_by(w, i, d.agents[k].walk.rooted) is .Some(h) { return no(409, h) }
