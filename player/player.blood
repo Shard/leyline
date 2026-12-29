@@ -1,0 +1,137 @@
+/// How somebody without a client walks up to a creature, strikes it, plays spells one after the other and takes
+/// what it leaves: what a trial's fighters do, and the sweep's player who does a quest the long way.
+/// It sends what a client would send. Whom to fight, and what else there is to do, is the caller's to say.
+namespace player
+
+pub struct Fighter {
+    pub sid: u64, pub prey: u64, pub prey_at: u64, pub at: engine.Vec3, pub way: Vec<engine.Vec3>, pub swinging: bool, pub give_up_ms: u64
+    pub harm: Vec<u32>, pub mend: Vec<u32>, pub reach: f32, pub turn: u64, pub cast_ms: u64, pub shunned: Vec<u64>, pub kills: u64, pub falls: u64, pub tried: Vec<Tried>
+    /// Plays its spells in earnest: tries again the one that came too soon, and keeps the distance a shot needs.
+    pub keen: bool
+}
+
+priv const RUN: f32 = 0.7
+priv const NEAR: f32 = 90.0
+
+
+priv fn put_packed(mut b: std.bytes.Bytes, g: u64) {
+    let ids: Vec<u8> = []
+    let mask: u8 = 0
+    for i in 0..8u64 { let v = (g >> (i * 8) & 255).to_u8(); if v != 0 { mask |= 1u8 << i.to_u8(); ids.push(v) } }
+    b.push_byte(mask)
+    for v in ids { b.push_byte(v) }
+}
+pub fn guid_body(g: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(g); b.into_vec() }
+
+/// Tells the server where one is, on the way or standing.
+pub fn walk(mut w: game.World, c: content.Content, f: Fighter, guid: u64, o: f32, going: bool) {
+    let p = std.bytes.Bytes.new()
+    put_packed(mut p, guid)
+    p.push_u32_le(if going { 1 } else { 0 }); p.push_u16_le(0); p.push_u32_le((w.now_ms & 0xFFFF_FFFF).to_u32())
+    for v in [f.at.x, f.at.y, f.at.z, o] { p.push_u32_le(v.to_bits()) }
+    p.push_u32_le(0)
+    w.receive(c, f.sid, if going { game.MSG_MOVE_HEARTBEAT.to_u32() } else { 0xB7 }, p.into_vec())
+}
+pub fn cast(mut w: game.World, c: content.Content, sid: u64, spell: u32, at: u64) {
+    let p = std.bytes.Bytes.new()
+    p.push_byte(1); p.push_u32_le(spell); p.push_byte(0); p.push_u32_le(2)
+    put_packed(mut p, at)
+    w.receive(c, sid, 0x12E, p.into_vec())
+}
+
+/// What became of the spells they tried: how often each went off or was begun, and was refused, and the
+/// last reason for that. One that isn't known is dropped without a word, as by AzerothCore: 255.
+pub struct Tried { pub spell: u32, pub went: u64, pub refused: u64, pub why: u8 }
+pub fn count_cast(mut all: Vec<Tried>, w: game.World, sid: u64, spell: u32, from: u64) {
+    let why: Option<u8> = .Some(255)
+    for n in from..w.out.len() {
+        let op = w.out[n].packet.op
+        let b = w.out[n].packet.body.view_of()
+        if op == 0x131 || op == 0x132 { why = .None }
+        if w.out[n].sid == sid && op == 0x130 && b.len() > 5 { why = .Some(b[5]) }
+    }
+    let at = match all.find_index({ x => x.spell == spell }) { .Some(n) => n, .None => { all.push(Tried { spell: spell, went: 0, refused: 0, why: 0 }); all.len() - 1 } }
+    if why is .Some(r) { all[at].refused += 1; all[at].why = r } else { all[at].went += 1 }
+}
+
+/// Whether the last cast was refused because one is still under way.
+priv fn too_soon(w: game.World, sid: u64, from: u64) -> bool {
+    for n in from..w.out.len() { let b = w.out[n].packet.body.view_of(); if w.out[n].sid == sid && w.out[n].packet.op == 0x130 && b.len() > 5 && b[5] == 105 { return true } }
+    false
+}
+
+/// The nearest creature somebody may fight and hasn't given up on.
+pub fn pick(w: game.World, f: Fighter, i: u64, c: content.Content) -> Option<(u64, u64)> {
+    let best = NEAR
+    let v: Option<(u64, u64)> = .None
+    for g in w.players[i].seen.items_view() {
+        let .Some(k) = w.by_guid.lookup(g) else { continue }
+        if !w.may_attack(i, k, c) || w.creatures[k].level > w.players[i].c.level + 5 || w.creatures[k].mode == .Dead || w.creatures[k].mode == .Gone || f.shunned.contains(g) { continue }
+        let d = ground.apart(w.creatures[k].at(), w.players[i].at())
+        // Of two as near as each other always the same one, however the set is ordered.
+        if d < best || d == best && v is .Some(o) && g < o.0 { best = d; v = .Some((g, k)) }
+    }
+    v
+}
+
+/// A tenth of a second's run along the way one is on.
+pub fn steps(mut f: Fighter, mut w: game.World, c: content.Content, guid: u64, o: f32) {
+    let to = f.way[0]
+    let left = ground.apart(f.at, to)
+    if left <= RUN { f.at = to; let _ = f.way.remove(0) ?? to } else {
+        let s = RUN / left
+        f.at = engine.Vec3 { x: f.at.x + (to.x - f.at.x) * s, y: f.at.y + (to.y - f.at.y) * s, z: f.at.z + (to.z - f.at.z) * s }
+    }
+    walk(mut w, c, f, guid, o, true)
+}
+
+/// A turn against the one chosen, ten times a second: up to it, at it, and through its pockets. `first` is whoever takes what it leaves.
+pub fn strike(mut f: Fighter, mut w: game.World, c: content.Content, i: u64, first: bool) needs { nav.Ways } {
+    let guid = w.players[i].guid
+    let k = f.prey_at
+    let p = w.creatures[k].at()
+    if w.creatures[k].guid != f.prey || w.creatures[k].mode == .Gone { f.prey = 0; return }
+    if w.creatures[k].mode == .Dead {
+        if first {
+            w.receive(c, f.sid, game.CMSG_LOOT.to_u32(), guid_body(f.prey))
+            w.receive(c, f.sid, game.CMSG_LOOT_MONEY.to_u32(), [])
+            for s in 0..4u8 { w.receive(c, f.sid, game.CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [s]) }
+            w.receive(c, f.sid, game.CMSG_LOOT_RELEASE.to_u32(), guid_body(f.prey))
+        }
+        f.prey = 0
+        f.kills += 1
+        return
+    }
+    if w.now_ms > f.give_up_ms && first && w.creatures[k].mode == .Rest { f.shunned.push(f.prey); f.prey = 0; return }
+    let d = ground.apart(f.at, p)
+    let o = game.facing(f.at.x, f.at.y, p.x, p.y)
+    if f.keen && w.players[i].c.class == 3 && d < 9.0 {
+        // Straight away from it, if there is ground.
+        let k = 14.0 / std.f32.max(d, 0.5)
+        let back = if d < 0.5 { engine.Vec3 { x: p.x + 14.0, y: p.y, z: p.z } } else { engine.Vec3 { x: p.x + (f.at.x - p.x) * k, y: p.y + (f.at.y - p.y) * k, z: f.at.z } }
+        let way = w.ground.route(w.players[i].c.map, f.at, back)
+        if !way.is_empty() { f.at = way[way.len() - 1]; walk(mut w, c, f, guid, o, true); f.swinging = false }
+    }
+    if d > f.reach {
+        if f.way.is_empty() { f.way = w.ground.route(w.players[i].c.map, f.at, p); if f.way.is_empty() { f.way = [p] } }
+        steps(mut f, mut w, c, guid, o)
+        f.swinging = false
+        return
+    }
+    if !f.swinging {
+        f.way = []
+        walk(mut w, c, f, guid, o, false)
+        w.receive(c, f.sid, game.CMSG_ATTACKSWING.to_u32(), guid_body(f.prey))
+        f.swinging = true
+    }
+    if w.now_ms >= f.cast_ms && f.harm.len() > 0 {
+        walk(mut w, c, f, guid, o, false)
+        let n = w.out.len()
+        let x = f.harm[f.turn % f.harm.len()]
+        cast(mut w, c, f.sid, x, f.prey)
+        if f.keen && too_soon(w, f.sid, n) { f.cast_ms = w.now_ms + 200; return }
+        count_cast(mut f.tried, w, f.sid, x, n)
+        f.turn += 1
+        f.cast_ms = w.now_ms + 1600
+    }
+}
