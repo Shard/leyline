@@ -91,6 +91,41 @@ class Env:
         """
         return self._call("stop")
 
+    def talk(self, to: str, choose: str = "") -> str:
+        """Go to somebody and talk: to take quests and hand them in, to learn spells, or to sell what you carry.
+
+        Args:
+            to: Their name, such as "Marshal McBride".
+            choose: What of theirs you want, by its name as you were told: a quest, a spell, or "sell". Left out, you hear what they have.
+
+        Returns:
+            What they have for you, or what came of your choice.
+        """
+        return self._call("talk", to=to, choose=choose)
+
+    def use(self, what: str, on: str = "") -> str:
+        """Use something you carry, put on clothes or a weapon, or use a thing in view, such as a crate.
+
+        Args:
+            what: Its name.
+            on: Whom to use it on, if it is for somebody. Left out, it is for yourself.
+
+        Returns:
+            What came of it.
+        """
+        return self._call("use", what=what, on=on)
+
+    def loot(self, what: str = "") -> str:
+        """Go to what you have killed and take everything that is on it and on others close by.
+
+        Args:
+            what: The name of the dead. Left out, it is the nearest.
+
+        Returns:
+            What you got.
+        """
+        return self._call("loot", what=what)
+
     def _call(self, tool: str, **args) -> str:
         if self._id is None:
             raise EpisodeOver("There is no episode yet.")
@@ -117,6 +152,24 @@ class Duel(Env):
     class, level, foe, place and distance."""
 
     task = "duel"
+
+
+class Boss(Env):
+    """One of a party of five against one of the first bosses of the Deadmines; the other four play
+    themselves. The seed chooses the boss, the part one has in the party, and its level."""
+
+    task = "boss"
+
+
+class Levels(Env):
+    """A new character in Northshire who has 45 minutes to get from level 1 to level 5 by quests and
+    kills. The seed chooses the class and the dice."""
+
+    task = "levels"
+
+
+#: The three tasks by name.
+TASKS = {kind.task: kind for kind in (Duel, Boss, Levels)}
 
 
 def held_out(kind: type[Env]) -> type[Env]:

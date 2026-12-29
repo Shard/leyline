@@ -1,0 +1,143 @@
+/// Levels: a new human in Northshire has 45 minutes to get from level 1 to level 5 by quests and kills,
+/// in the world as it is. The seed chooses the class, the dice and how long the world has been going.
+///
+/// Dying costs time and nothing else: one gets up at the graveyard.
+namespace gym
+
+priv const LEVELS_CALLS: u32 = 400
+priv const LEVELS_SECONDS: u64 = 2700
+priv const GOAL_LEVEL: u32 = 5
+/// Northshire, from the vineyards to the mine.
+priv const NORTHSHIRE: engine.Vec3 = engine.Vec3 { x: -8880.0, y: -230.0, z: 82.0 }
+priv const NORTHSHIRE_REACH: f32 = 340.0
+/// Until one is up again, which is about what walking back to one's corpse would take.
+priv const DEAD_MS: u64 = 30_000
+priv const NEWCOMERS: [u8; 6] = [1, 2, 4, 5, 8, 9]
+
+pub fn levels_draw(seed: u64) -> u8 { let r = mixed_up(seed); NEWCOMERS[below(mut r, 6)] }
+
+pub fn Host.newcomer(mut h: Host, class: u8) -> Episode {
+    let key = "levels $class"
+    if h.ready.get_cloned_str(key) is .Some(e) { return e }
+    let e = Episode { w: game.World.new(1, 1_700_000_000, ""), task: .Levels }
+    e.w.keeps_seasons = false
+    hands.come_in(mut e.w, h.s.c, ME, "gym", hands.letters(ME), 1, class)
+    h.ready.insert(key, e.clone())
+    e
+}
+
+pub fn Episode.begin_levels(mut e: Episode, s: Stage, seed: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let r = mixed_up(seed)
+    let _ = r.next()
+    e.w.rng = engine.Rng.new(r.next())
+    e.middle = NORTHSHIRE
+    e.radius = NORTHSHIRE_REACH
+    e.calls_most = LEVELS_CALLS
+    // Whoever wanders is somewhere else each time.
+    e.ends_ms = e.w.now_ms + 1_000_000
+    for _n in 0..50 + below(mut r, 600) { e.beat(s) }
+    e.learn_kit(s)
+    e.start(s, LEVELS_SECONDS)
+    e.last = e.belongings(s)
+}
+
+/// The spells one can cast oneself, each in the best rank known. Which those are is in the book.
+pub fn Episode.learn_kit(mut e: Episode, s: Stage) {
+    let i = e.me()
+    let class = e.w.players[i].c.class
+    let taught: Set<u32> = Set.new()
+    if s.c.spells.lessons.get_view(class) is .Some(list) { for l in list { let _ = taught.insert(s.c.spells.first(l.spell)) } }
+    let all = e.w.players[i].c.spells.clone()
+    all.sort()
+    let v: Vec<u32> = []
+    for id in all {
+        let .Some(sp) = s.c.spells.get(id) else { continue }
+        // What a class has of its own; stances and the like are of no use with one of them.
+        if sp.is_passive() || sp.family == 0 || sp.has_aura(36) || !s.spells.contains(id) || sp.has_effect(47) { continue }
+        let first = s.c.spells.first(id)
+        if all.any({ x => x != id && s.c.spells.first(x) == first && s.c.spells.rank(x) > s.c.spells.rank(id) }) { continue }
+        v.push(id)
+    }
+    e.kit = v
+}
+
+/// What one has at a moment, to tell what came and went between two.
+@derive(keep.Keep)
+pub struct Belongings { pub xp: u64 = 0, pub level: u32 = 1, pub money: u32 = 0, pub items: Map<u32, u32> = [], pub quests: Vec<(u32, str)> = [] }
+
+priv fn Stage.xp_until(s: Stage, level: u32) -> u64 { let n = 0u64; for l in 1..std.num.min(level.to_u64(), s.c.xp.len()) { n += s.c.xp[l].to_u64() }; n }
+
+pub fn Episode.belongings(e: Episode, s: Stage) -> Belongings {
+    let c = e.w.players[e.me()].c
+    let b = Belongings { xp: s.xp_until(c.level) + c.xp.to_u64(), level: c.level, money: c.money }
+    for h in c.items { if !c.is_banked(h.slot) { b.items.insert(h.entry, (b.items.lookup(h.entry) ?? 0) + h.count) } }
+    for t in c.quests.taken { b.quests.push((t.id, if t.state == .Ready { "done" } else { std.text.join(e.goals_of(s, t.id), ", ") })) }
+    b
+}
+
+/// What came in since the last call.
+pub fn Episode.gains(mut e: Episode, s: Stage) -> Vec<str> {
+    let now = e.belongings(s)
+    let was = std.mem.replace(mut e.last, now.clone())
+    let v: Vec<str> = []
+    if now.xp > was.xp { v.push("You gain ${now.xp - was.xp} experience.") }
+    if now.level > was.level { v.push("You are level ${now.level} now."); e.learn_kit(s) }
+    let got: Vec<str> = []
+    if now.money > was.money { got.push(copper(now.money - was.money)) }
+    let ids: Vec<u32> = [x for x in now.items.keys_view()]
+    ids.sort()
+    for id in ids { let more = (now.items.lookup(id) ?? 0).to_i64() - (was.items.lookup(id) ?? 0).to_i64(); if more > 0 { got.push("${s.item(id)}${if more > 1 { " x$more" } else { "" }}") } }
+    if !got.is_empty() { v.push("You get ${std.text.join(got, ", ")}.") }
+    for q in now.quests {
+        let .Some(n) = was.quests.find_index { x => x.0 == q.0 } else { continue }
+        if was.quests[n].1 == q.1 { continue }
+        if s.c.quests.all.get_view(q.0) is .Some(x) { v.push(if q.1 == "done" { "${x.title}: done, to be handed in." } else { "${x.title}: ${q.1}." }) }
+    }
+    v
+}
+
+/// What the character carries and is asked to do, for `look`.
+pub fn Episode.pack_lines(e: Episode, s: Stage) -> Vec<str> {
+    let c = e.w.players[e.me()].c
+    let v: Vec<str> = []
+    let quests = e.quest_lines(s)
+    if !quests.is_empty() { v.push("Your quests:"); for q in quests { v.push(q.clone()) } }
+    let bags: Vec<str> = []
+    let worn: Vec<str> = []
+    for h in c.items { if c.is_banked(h.slot) { continue }; if h.slot < 19 { worn.push(s.item(h.entry)) } else { bags.push("${s.item(h.entry)}${if h.count > 1 { " x${h.count}" } else { "" }}") } }
+    v.push("You wear ${if worn.is_empty() { "nothing" } else { std.text.join(worn, ", ") }}.")
+    v.push("You carry ${copper(c.money)}${if bags.is_empty() { "" } else { ", ${std.text.join(bags, ", ")}" }}.")
+    v
+}
+
+/// One who fell gets up at the graveyard after a while.
+pub fn Episode.rise(mut e: Episode, s: Stage) needs { nav.Ways } {
+    if e.task != .Levels || e.alive() || !e.goes_on() { return }
+    e.falls += 1
+    e.prey = 0; e.way = []; e.walking = false
+    e.w.receive(s.c, ME, game.CMSG_REPOP_REQUEST.to_u32(), [0])
+    e.listen(s)
+    for _n in 0..DEAD_MS / 50 { let to = e.w.now_ms + 50; e.w.step(s.c, to); e.listen(s) }
+    let guid = e.guid()
+    e.w.receive(s.c, ME, game.CMSG_SPIRIT_HEALER_ACTIVATE.to_u32(), hands.guid_body(guid))
+    e.listen(s)
+    e.after_me = []
+    e.low = 0
+    e.tell("You died. ${DEAD_MS / 1000} s later you get up at the graveyard with half of your health.")
+    e.woke = true
+    if e.w.now_ms >= e.ends_ms { e.over = "The time is up." }
+}
+
+pub fn Episode.levels_won(e: Episode) -> bool { e.w.players[e.me()].c.level >= GOAL_LEVEL }
+
+pub fn Episode.levels_goal(_e: Episode) -> str {
+    "You are new in Northshire. Gain as much experience as you can, by quests and by killing, until you are level $GOAL_LEVEL. Quests give the most: take them from those who are marked as having one, and hand them in when they are done. Trainers of your class teach you spells for money, and merchants buy what you don't need. When you die you lose time and nothing else. You have ${LEVELS_SECONDS / 60} minutes of game time and $LEVELS_CALLS calls; time only passes while you act or wait."
+}
+
+/// The share of the way to level 5, by experience.
+pub fn Episode.levels_score(e: Episode, s: Stage) -> Vec<(str, f64)> {
+    let c = e.w.players[e.me()].c
+    let xp = s.xp_until(c.level) + c.xp.to_u64()
+    let share = std.num.min(xp.to_f64() / std.num.max(s.xp_until(GOAL_LEVEL), 1).to_f64(), 1.0)
+    [("score", share), ("level", c.level.to_f64()), ("experience", xp.to_f64()), ("quests_done", c.quests.done.len().to_f64()), ("deaths", e.falls.to_f64())]
+}

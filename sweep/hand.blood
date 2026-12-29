@@ -7,26 +7,6 @@ pub const SID: u64 = 1
 /// One step of the world.
 priv const STEP_MS: u64 = 100
 
-/// A line of a window that can be picked.
-@derive(Copy)
-pub struct Line { pub id: u32, pub coded: bool }
-pub struct Window { pub npc: u64, pub menu: u32, pub lines: Vec<Line>, pub quests: Vec<u32> }
-
-/// What the client was told since it last asked.
-pub struct Ear {
-    pub window: Option<Window> = .None
-    /// Quests by the window that showed them: to take, to bring what is asked, to be paid, and paid.
-    pub offered: Vec<u32> = []
-    pub asked: Vec<u32> = []
-    pub payable: Vec<u32> = []
-    pub paid: Vec<u32> = []
-    /// Why a quest was refused, and a cast.
-    pub refused: Option<u32> = .None
-    pub cast_failed: Option<u8> = .None
-    pub went: bool = false
-    pub full: bool = false
-}
-
 /// What of a quest is looked at.
 @derive(Copy)
 pub enum Aim { Count(u64), Item(u32), Seen, Slain, Whole }
@@ -35,7 +15,7 @@ pub struct Play {
     pub w: game.World
     pub data: str
     pub q: u32
-    pub ear: Ear = Ear {}
+    pub ear: hands.Ear = hands.Ear {}
     /// Short cuts taken, and by what means it went.
     pub marks: Vec<str> = []
     pub means: Vec<str> = []
@@ -67,46 +47,6 @@ pub fn Play.map(p: Play) -> u32 { p.w.players[p.me()].c.map }
 pub fn Play.has(p: Play, item: u32) -> u32 { p.w.players[p.me()].c.count(item) }
 
 pub fn Play.send(mut p: Play, c: content.Content, op: u32, move body: Vec<u8>) { p.w.receive(c, SID, op, body); p.listen(c) }
-
-priv fn read_window(mut r: wire.Reader) -> Window fails { wire.Short } {
-    let v = Window { npc: r.u64()?, menu: r.u32()?, lines: [], quests: [] }
-    let _ = r.u32()?
-    for _i in 0..r.u32()? {
-        let id = r.u32()?
-        let _ = r.u8()?
-        let coded = r.u8()? != 0
-        let _ = r.u32()?; let _ = r.text()?; let _ = r.text()?
-        v.lines.push(Line { id: id, coded: coded })
-    }
-    for _i in 0..r.u32()? { v.quests.push(read_row(mut r)?) }
-    v
-}
-priv fn read_row(mut r: wire.Reader) -> u32 fails { wire.Short } { let q = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u8()?; let _ = r.text()?; q }
-priv fn read_list(mut r: wire.Reader) -> Vec<u32> fails { wire.Short } {
-    let _ = r.u64()?; let _ = r.text()?; let _ = r.u32()?; let _ = r.u32()?
-    let v: Vec<u32> = []
-    for _i in 0..r.u8()? { v.push(read_row(mut r)?) }
-    v
-}
-
-/// One that breaks off is taken as far as it goes.
-priv fn Ear.hear(mut e: Ear, op: u16, b: Vec<u8>) fails { wire.Short } {
-    let r = wire.Reader.new(b.clone())
-    match op {
-        0x17D => e.window = .Some(read_window(mut r)?)
-        0x17E => e.window = .None
-        0x185 => for q in read_list(mut r)? { e.offered.push(q) }
-        0x188 => { let _ = r.u64()?; let _ = r.u64()?; e.offered.push(r.u32()?) }
-        0x18B => { let _ = r.u64()?; e.asked.push(r.u32()?) }
-        0x18D => { let _ = r.u64()?; e.payable.push(r.u32()?) }
-        0x191 => e.paid.push(r.u32()?)
-        0x18F => e.refused = .Some(r.u32()?)
-        0x130 => { let _ = r.u8()?; let _ = r.u32()?; e.cast_failed = .Some(r.u8()?) }
-        0x132 => e.went = true
-        0x112 => { if r.u8()? == 50 { e.full = true } }
-        _ => ()
-    }
-}
 
 /// Takes in what the world said, and answers what a client answers by itself.
 pub fn Play.listen(mut p: Play, c: content.Content) {
@@ -294,29 +234,15 @@ pub fn Play.use_item(mut p: Play, c: content.Content, a: Atlas, item: u32, on: u
     let b = wire.Packet.new(0)
     if h.slot < 256 { b.u8(255); b.u8(h.slot.to_u8()) } else { b.u8((h.slot >> 8).to_u8()); b.u8((h.slot & 255).to_u8()) }
     b.u8(1); b.u32(spell); b.u64(game.ITEM_ID | h.id.to_u64()); b.u32(0); b.u8(0)
-    p.put_targets(mut b, spell, on, c)
+    hands.put_targets(mut b, p.w, c, SID, spell, on)
     p.cast(c, 0x0AB, b.body.into_vec(), spell)
 }
 /// Casts a spell from the book.
 pub fn Play.use_spell(mut p: Play, c: content.Content, spell: u32, on: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let b = wire.Packet.new(0)
     b.u8(1); b.u32(spell); b.u8(0)
-    p.put_targets(mut b, spell, on, c)
+    hands.put_targets(mut b, p.w, c, SID, spell, on)
     p.cast(c, 0x12E, b.body.into_vec(), spell)
-}
-priv fn Play.put_targets(p: Play, mut b: wire.Packet, spell: u32, on: u64, c: content.Content) {
-    let asks = if c.spells.get(spell) is .Some(sp) { sp.target_mask } else { 0 }
-    let thing = on >> 48 == game.THING_ID >> 48
-    let mask = if on == 0 { 0u32 } else if thing { 0x800 } else { 2 }
-    if asks & 0x40 != 0 { mask |= 0x40 }
-    if asks & 0x20 != 0 { mask |= 0x20 }
-    b.u32(mask)
-    if on != 0 { b.packed(on) }
-    let at = p.at()
-    // Where the target stands, or a few yards ahead.
-    let to = if p.w.by_guid.lookup(on) is .Some(k) { p.w.creatures[k].at() } else if thing { at } else { engine.Vec3 { x: at.x + 2.0, y: at.y, z: at.z } }
-    if mask & 0x20 != 0 { b.packed(0); b.f32(at.x); b.f32(at.y); b.f32(at.z) }
-    if mask & 0x40 != 0 { b.packed(0); b.f32(to.x); b.f32(to.y); b.f32(to.z) }
 }
 priv fn Play.cast(mut p: Play, c: content.Content, op: u32, body: Vec<u8>, spell: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let ms = if c.spells.get(spell) is .Some(sp) { std.num.max(sp.cast_ms ?? 0, 0).to_u64() } else { 0 }
@@ -384,7 +310,7 @@ pub fn Play.watch(mut p: Play, c: content.Content, aim: Aim, had: u32, ms: u64) 
 
 /// Opens someone's window.
 pub fn Play.hello(mut p: Play, c: content.Content, guid: u64) { p.ear.window = .None; p.ear.offered.clear(); p.send(c, 0x17B, hands.guid_body(guid)) }
-pub fn Play.pick(mut p: Play, c: content.Content, w: Window, n: u64) {
+pub fn Play.pick(mut p: Play, c: content.Content, w: hands.Window, n: u64) {
     let b = wire.Packet.new(0)
     b.u64(w.npc); b.u32(w.menu); b.u32(w.lines[n].id)
     if w.lines[n].coded { b.text("") }

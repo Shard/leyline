@@ -6,28 +6,47 @@ import re
 Call = tuple[str, dict]
 
 
+def _spells(first: str) -> str:
+    """The part of a look that lists the spells."""
+    return re.split(r"^(?:In view|Your party|Nobody else)", first.partition("Your spells:")[2], flags=re.M)[0]
+
+
 class RandomPlayer:
-    """Any tool with any sensible argument."""
+    """Any tool with any argument that makes some sense, from the names it was told last."""
 
     def __init__(self, seed: int, first: str) -> None:
         self.dice = random.Random(seed)
-        self.spells = [m[1] for m in re.finditer(r"^- ([^:\n]+): ", first, re.M)]
-        self.names = [m[1] for m in re.finditer(r"^- (.+? #\d+), ", first, re.M)]
-        self.here = tuple(int(v) for v in re.search(r" at \((-?\d+), (-?\d+)\)", first).groups())
+        self.long = "Northshire" in first
+        self.spells: list[str] = []
+        self.names: list[str] = []
+        self.offers: list[str] = []
+        self.here = (0, 0)
+        self._read(first)
+
+    def _read(self, text: str) -> None:
+        if spells := re.findall(r"^- ([^:\n]+(?:: Pain)?(?:: Shield)?): ", _spells(text), re.M):
+            self.spells = spells
+        if names := re.findall(r"^- (.+? #\d+)(?: \(.*?\))?, level", text, re.M):
+            self.names = names
+        if here := re.search(r"^You are a level .* at \((-?\d+), (-?\d+)\)", text, re.M):
+            self.here = (int(here[1]), int(here[2]))
+        self.offers = re.findall(r"^- (.+?): (?:done, can|a quest to take|a spell to learn)", text, re.M)
 
     def choose(self, text: str) -> Call:
+        self._read(text)
         dice = self.dice
-        tool = dice.choice(["look", "go", "attack", "cast", "cast", "cast", "wait", "stop"])
+        tool = dice.choice(["look", "go", "attack", "cast", "cast", "cast", "wait", "stop"] + ["talk", "talk", "loot"] * self.long)
         if tool == "go":
             point = f"{self.here[0] + dice.randint(-40, 40)}, {self.here[1] + dice.randint(-40, 40)}"
             return tool, {"to": dice.choice([*self.names, point])}
-        if tool == "attack":
-            return tool, {"target": dice.choice(self.names)}
-        if tool == "cast":
+        if tool in ("attack", "talk") and self.names:
+            who = dice.choice(self.names)
+            return tool, {"target": who} if tool == "attack" else {"to": who, "choose": dice.choice(self.offers or [""])}
+        if tool == "cast" and self.spells:
             return tool, {"spell": dice.choice(self.spells)}
         if tool == "wait":
             return tool, {"seconds": dice.randint(1, 10)}
-        return tool, {}
+        return tool if tool in ("look", "stop", "loot") else "look", {}
 
 
 class SimplePlayer:
@@ -35,10 +54,12 @@ class SimplePlayer:
     ready, healing below half, and the weapon when there is nothing else."""
 
     def __init__(self, first: str) -> None:
-        self.spells = dict(m.groups() for m in re.finditer(r"^- ([^:\n]+(?:: Pain)?(?:: Shield)?): (.+)$", first, re.M))
+        self.spells = dict(m.groups() for m in re.finditer(r"^- ([^:\n]+(?:: Pain)?(?:: Shield)?): (.+)$", _spells(first), re.M))
         self.tried: set[str] = set()
         self.last = ""
         self.queued = False
+        self.started = 6
+        self.pause = 1.5
         self.role = m[1] if (m := re.search(r"You are (?:its|there to do) (tank|healer|damage)", first)) else ""
         self.target = ""
         self.looked = False
@@ -74,7 +95,7 @@ class SimplePlayer:
             return "wait", {"seconds": 2}
         if self.role and (call := self._party(text, foe, ready, use)):
             return call
-        helps = [n for n, does in self.spells.items() if re.search(r"\bhelps\b|\bheals\b|\babsorbs\b|hurts attackers", does)]
+        helps = [n for n, does in self.spells.items() if re.search(r"on yourself|on you or a friend|on your whole party", does)]
         if health * 2 < most:
             for name in helps:
                 if re.search("heals|absorbs", self.spells[name]) and ready(name) and f"{name} " not in me.partition("on you:")[2]:
@@ -112,13 +133,13 @@ class SimplePlayer:
         if "attack" not in self.tried and (not casts or away <= 5):
             self.tried.add("attack")
             return "attack", {}
-        return "wait", {"seconds": 1.5}
+        return "wait", {"seconds": self.pause}
 
     def _party(self, text: str, foe: str, ready, use) -> Call | None:
         """What belonging to a party adds: a healer heals, damage waits for the tank, and everybody looks for the next foe."""
         if self.looked:
             self.looked = False
-            names = re.findall(r"^- (.+? #\d+), .*hostile(?!.*dead)", text, re.M)
+            names = re.findall(r"^- (.+? #\d+)(?: \(.*?\))?, .*hostile(?!.*dead)", text, re.M)
             if names:
                 self.tried.discard("attack")
                 self.target = names[0]
@@ -146,6 +167,112 @@ class SimplePlayer:
                 self.patience -= 1
                 return "wait", {"seconds": 3}
         return None
+
+
+class QuestPlayer:
+    """For the long task: hands in and takes whatever is marked, goes where the map says, and kills what
+    the quests ask for, one at a time. Fights as `SimplePlayer` does."""
+
+    def __init__(self, first: str) -> None:
+        self.seen = first
+        self.queue: list[Call] = []
+        self.fighter: SimplePlayer | None = None
+        self.shunned: dict[str, int] = {}
+        self.calls = 0
+        self.last: Call = ("look", {})
+        self.full = False
+
+    def choose(self, text: str) -> Call:
+        self.calls += 1
+        self.last = self._choose(text)
+        return self.last
+
+    def _choose(self, text: str) -> Call:
+        state = text.partition("\nYou: ")[2] or text.partition("You: ")[2]
+        foe = next((line for line in state.splitlines()[1:2] if "#" in line), "")
+        health, most = (int(v) for v in re.match(r"(\d+)/(\d+) health", state).groups())
+        if "comes for you" in text and (m := re.search(r"^(.+? #\d+) comes for you", text, re.M)) and "fighting you" not in foe:
+            self.queue = []
+            self.fighter = SimplePlayer(self.seen)
+            return "attack", {"target": m[1]}
+        if self.fighter:
+            if "fighting you" in foe or self.fighter.started > 0 and ": dead" not in foe and "going back" not in foe and "You died" not in text:
+                self.fighter.started -= 1
+                return self.fighter.choose(text)
+            self.fighter = None
+            self.queue = [("loot", {})] if ": dead" in foe else []
+        if self.last[0] == "look":
+            # What the spells do is only told when there are new ones.
+            if "Your spells:" in text:
+                self.seen = text
+            self.queue = self._plan(text, health / most)
+        elif self.last[0] == "talk" and "choose one by its name" in text:
+            who = self.last[1]["to"]
+            chosen = [m[1] for m in re.finditer(r"^- (.+?): (?:done, can|a quest to take|a spell to learn)", text, re.M)]
+            self.queue = [("talk", {"to": who, "choose": title}) for title in chosen] + self.queue
+        elif self.last[0] == "talk" and (m := re.search(r'Choose "(.+?)", or another', text)):
+            self.queue.insert(0, ("talk", {"to": self.last[1]["to"], "choose": m[1]}))
+        elif self.last[0] == "go" and "still on your way" in text:
+            self.queue.insert(0, self.last)
+        elif "no way" in text or "can't get nearer" in text or "can't attack" in text:
+            self.shunned[str(self.last[1].get("target", self.last[1].get("to")))] = self.calls
+        if "bags are full" in text:
+            self.full = True
+        if not self.queue:
+            return "look", {}
+        call = self.queue.pop(0)
+        if call[0] == "attack":
+            self.fighter = SimplePlayer(self.seen)
+            self.fighter.started = 6
+            self.fighter.pause = 10
+            self.fighter.tried.add("attack")
+        return call
+
+    def _plan(self, text: str, whole: float) -> list[Call]:
+        here = tuple(int(v) for v in re.search(r" at \((-?\d+), (-?\d+)\)", text).groups())
+        level = int(re.search(r"You are a level (\d+)", text)[1])
+        rows = re.findall(r"^- (.+? #\d+)(?: \(.*?\))?, level (\d+) \w+(.*?), at \((-?\d+), (-?\d+)\), (\d+) yards? away(.*)$", text, re.M)
+        if self.full:
+            # The merchants stand around the wagon in front of the abbey.
+            merchant = re.search(r"([^,:]+? #\d+) \([^)]*merchant\)", text)
+            if merchant:
+                self.full = False
+                return [("talk", {"to": merchant[1].strip(), "choose": "sell"})]
+            return [("go", {"to": "-8902, -115", "within": 15})]
+        if whole < 0.6:
+            return [("wait", {"seconds": 15})]
+        for name, _, _, _, _, _, rest in rows:
+            if "quest" in rest and not self._shuns(name):
+                self.shunned[name] = self.calls
+                return [("talk", {"to": name})]
+        for name in re.findall(r"^- (.+?), a thing you can use", text, re.M):
+            return [("use", {"what": name})]
+        quests = re.findall(r"^- (.+?): (.+?)(?:, marked on your map around| at) \((-?\d+), (-?\d+)\)(?!, outside)", text.partition("Your quests:")[2], re.M)
+        wanted = " ".join(what for _, what, _, _ in quests if "done" not in what)
+        foes = [(int(far), name) for name, foe_level, mood, _, _, far, rest in rows if ("neutral" in mood or "hostile" in mood) and "dead" not in rest and int(foe_level) <= level + 2 and not self._shuns(name)]
+        asked = [foe for foe in foes if re.sub(r" #\d+", "", foe[1]) in wanted]
+        if asked and min(asked)[0] < 60:
+            return [("attack", {"target": min(asked)[1]})]
+        places = sorted((abs(int(x) - here[0]) + abs(int(y) - here[1]), "done" not in what, f"{x}, {y}") for _, what, x, y in quests if not self._shuns(f"{x}, {y}"))
+        places.sort(key=lambda p: p[1])
+        for far, open_still, point in places:
+            # Whatever a quest wants from there, somebody there has it.
+            if far <= 60 and open_still and foes:
+                return [("attack", {"target": min(foes)[1]})]
+            if far > 25:
+                return [("go", {"to": point, "within": 15})]
+            self.shunned[point] = self.calls
+        if foes:
+            return [("attack", {"target": min(foes)[1]})]
+        return [("go", {"to": f"{here[0] + random.Random(self.calls).randint(-60, 60)}, {here[1] + random.Random(-self.calls).randint(-60, 60)}"})]
+
+    def _shuns(self, name: str) -> bool:
+        return self.calls - self.shunned.get(name, -99) < 12
+
+
+def simple(task: str, first: str):
+    """The simple player for a task."""
+    return QuestPlayer(first) if task == "levels" else SimplePlayer(first)
 
 
 class IdlePlayer:
