@@ -78,7 +78,7 @@ A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.js
 | `wild/` | Makes mods at random and lets a world live with them, to find what a number can break. |
 | `monkey/` | Forty players who send everything a client can, sense and nonsense, and what must hold all the same. `tools/monkey` plays many worlds of it and shortens what went wrong; `tools/rubbish` does the like at a server's sockets. |
 | `trial/` | Plays a scenario and measures it. |
-| `feats/` | Casts every spell and talent of a class with the real tables and says what came of it. |
+| `feats/` | Casts every spell and talent of a class with the real tables and says what came of it, and with each glyph and without it what that changed. |
 | `sweep/` | Plays every quest and says which can be done. |
 | `gym/`, `python/` | Tasks for training language models (a duel, a boss, the first levels): a program that plays many small worlds over JSON lines, and the Python package for it, with a benchmark of its speed: see [python/README.md](python/README.md). |
 | `crowd/` | Fills a world with hunting players and measures what that costs. |
@@ -88,7 +88,7 @@ A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.js
 
 Missing altogether:
 
-- **The dungeon finder**, glyphs, a second set of talents, and the hunters' stable.
+- **The dungeon finder**, a second set of talents, and the hunters' stable.
 - **Phasing**: places that change for you alone as a story goes on. About 115 quests wait for it, most of them in Northrend.
 - **Battlegrounds**: Alterac Valley, Strand of the Ancients, Isle of Conquest, and Wintergrasp. Warsong Gulch, Arathi Basin, Eye of the Storm and the arenas are here.
 
@@ -100,7 +100,7 @@ There, but only as far as AzerothCore's tables go, without what its scripts add,
 And to know before you rely on it:
 
 - **Quests**: `tools/sweep` finds a way through 89 of 100 in the open world: 99 of 100 up to level 20, 95 up to 40, 77 from 71 on. It proves the quest's logic, not that it plays well.
-- **Classes**: all ten have their spells and talents to level 80. What gear and auras make of a character, a swing or a spell, what sets off which aura, immunities, threat and falls come out as AzerothCore's own functions have them, on the same dice, and so does how surely a companion strikes and what it resists. AzerothCore's scripts for class spells are ported and tested one by one, not compared: known to be missing are glyphs, creatures and players who take a player under their will, and what Sentry Totem shows its shaman.
+- **Classes**: all ten have their spells and talents to level 80. What gear and auras make of a character, a swing or a spell, what sets off which aura, immunities, threat and falls come out as AzerothCore's own functions have them, on the same dice, and so does how surely a companion strikes and what it resists. All 349 glyphs that things hold go in, and what they change of a spell comes out as AzerothCore has it. AzerothCore's scripts for class spells are ported and tested one by one, not compared, but for those of gear and most of the glyphs that answer to something: known to be missing are creatures and players who take a player under their will, and what Sentry Totem shows its shaman.
 - **Memory**: ground that was loaded stays loaded, about 3 GB for the whole world.
 - **Time**: nobody has run it for weeks with many players yet.
 
