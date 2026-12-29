@@ -24,6 +24,8 @@ pub struct Ear {
     pub refused: Option<u32> = .None
     pub cast_failed: Option<u8> = .None
     pub went: bool = false
+    /// Spells that went off in sight: whose, and which.
+    pub seen: Vec<(u64, u32)> = []
     pub full: bool = false
 }
 
@@ -108,7 +110,14 @@ priv fn Ear.hear(mut e: Ear, op: u16, b: Vec<u8>) fails { wire.Short } {
         0x191 => e.paid.push(r.u32()?)
         0x18F => e.refused = .Some(r.u32()?)
         0x130 => { let _ = r.u8()?; let _ = r.u32()?; e.cast_failed = .Some(r.u8()?) }
-        0x132 => e.went = true
+        0x132 => {
+            let _ = r.packed()?
+            let by = r.packed()?
+            let _ = r.u8()?
+            let spell = r.u32()?
+            if by >> 48 == 0 { e.went = true }
+            e.seen.push((by, spell))
+        }
         0x112 => { if r.u8()? == 50 { e.full = true } }
         _ => ()
     }
@@ -128,6 +137,8 @@ pub fn Play.listen(mut p: Play, c: content.Content) {
                 _ => ()
             }
         }
+        let seen = std.mem.take(mut p.ear.seen)
+        if p.loud { for x in seen { let whose = if p.w.by_guid.lookup(x.0) is .Some(k) { p.w.creatures[k].kind } else { 0 }; p.tell("    (at ${p.w.now_ms / 100}: $whose casts ${x.1})") } }
         if !moved { return }
         p.w.receive(c, SID, 0x0DC, [])
     }
@@ -174,16 +185,18 @@ pub fn Play.beside(mut p: Play, c: content.Content, k: u64) needs { nav.Ways, na
     p.send(c, 0x13D, guid_body(p.w.creatures[k].guid))
 }
 
+priv const UNTOUCHED: u32 = 0x102
 /// The nearest living creature of a kind.
 pub fn Play.near_one(p: Play, kind: u32, reach: f32) -> Option<u64> {
-    let best = (0u64, reach * 2.0)
+    let best = (0u64, reach * 5.0)
     let found = false
     let at = p.at()
     for u in p.w.nearby(p.map(), at, reach) {
         let game.Who.Beast(k) = u else { continue }
         let v = p.w.creatures[k]
         if v.kind != kind && v.entry() != kind || v.hidden || v.health == 0 || !p.w.lives(u) { continue }
-        let d = ground.apart(v.at(), at) + if p.spent.contains(v.guid) { reach } else { 0.0 }
+        // One of them may be set apart for a scene, and struck by nobody.
+        let d = ground.apart(v.at(), at) + if p.spent.contains(v.guid) { reach } else { 0.0 } + if v.flags & UNTOUCHED != 0 { reach * 2.0 } else { 0.0 }
         if !found || d < best.1 || d == best.1 && v.guid < p.w.creatures[best.0].guid { best = (k, d); found = true }
     }
     if found { .Some(best.0) } else { .None }
@@ -274,6 +287,13 @@ pub fn Play.thing_here(mut p: Play, c: content.Content, kind: u32) -> Option<u64
     .None
 }
 
+/// Goes to war with those of a creature's side whom one may only strike then, as a client's list of standings lets one.
+pub fn Play.declare(mut p: Play, c: content.Content, k: u64) {
+    if p.w.may_attack(p.me(), k, c) { return }
+    let .Some(f) = c.factions.lookup(p.w.creatures[k].faction) else { return }
+    for r in c.reputations { if r.faction == f.faction { let b = wire.Packet.new(0); b.u32(r.list); b.u8(1); p.send(c, 0x125, b.body.into_vec()) } }
+}
+
 /// Kills a creature with the owner's word. False when it lives on.
 pub fn Play.kill(mut p: Play, c: content.Content, k: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
     p.beside(c, k)
@@ -311,7 +331,11 @@ pub fn Play.take(mut p: Play, c: content.Content, item: u32) -> bool {
 
 /// Uses something carried, on a unit or a thing (their ids), or on the ground underfoot. Waits for the cast. False when it failed.
 pub fn Play.use_item(mut p: Play, c: content.Content, a: Atlas, item: u32, on: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    // What it takes may have to be fetched from elsewhere.
+    let map = p.map()
+    let stood = p.at()
     if c.spells.get(a.tool_of.lookup(item) ?? 0) is .Some(sp) { for r in sp.reagents { if r.0 != 0 && r.1 != 0 && !p.obtain(c, a, r.0, r.1) { return false } } }
+    if p.map() != map || ground.apart(p.at(), stood) > 3.0 { p.go(c, spot(map, stood)); p.run(c, 500) }
     let i = p.me()
     let .Some(n) = p.w.players[i].c.items.find_index { h => h.entry == item && !p.w.players[i].c.is_banked(h.slot) } else { return false }
     let h = p.w.players[i].c.items[n].clone()
@@ -346,18 +370,29 @@ priv fn Play.put_targets(p: Play, mut b: wire.Packet, spell: u32, on: u64, c: co
     if mask & 0x20 != 0 { b.packed(0); b.f32(at.x); b.f32(at.y); b.f32(at.z) }
     if mask & 0x40 != 0 { b.packed(0); b.f32(to.x); b.f32(to.y); b.f32(to.z) }
 }
+/// Lets time go by; on guard, with nobody else striking them.
+priv fn Play.stay(mut p: Play, c: content.Content, ms: u64, guard: bool) needs { nav.Ways, nav.Detour, std.sys.Fs } { if !guard { p.run(c, ms); return }; let until = p.w.now_ms + ms; while p.w.now_ms < until { p.run(c, std.num.min(until - p.w.now_ms, 300)); p.fend(c) } }
 priv fn Play.cast(mut p: Play, c: content.Content, op: u32, body: Vec<u8>, spell: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let ms = if c.spells.get(spell) is .Some(sp) { std.num.max(sp.cast_ms ?? 0, 0).to_u64() } else { 0 }
+    // The first time in peace: whoever comes may be the very one the spell calls. Cut short, again and on guard.
+    let cut = false
     for n in 0..2 {
         p.fend(c)
         p.ear.cast_failed = .None; p.ear.went = false
         p.send(c, op, body.clone())
         p.tell("casts $spell for ${ms / 1000} s: ${if p.ear.cast_failed is .Some(w) { "refused $w" } else if p.w.players[p.me()].magic.cast is .Some(_) { "begun" } else if p.ear.went { "went" } else { "no word" }}")
-        if p.ear.cast_failed is .Some(_) { if n == 0 { p.say(c, ".cool"); p.run(c, 1500); continue }; return false }
-        p.run(c, ms + 200)
+        if p.ear.cast_failed is .Some(_) { if n == 0 { p.say(c, ".cool"); p.run(c, 1500); continue }; return cut }
+        p.stay(c, ms + 200, cut)
         if p.ear.cast_failed is .Some(w) { p.tell("refused $w at the end"); continue }
         // What it does may take a moment: something flies, or is channeled.
-        if p.w.players[p.me()].magic.cast is .Some(x) { let left = std.num.min(std.num.max(x.ends_ms, p.w.now_ms) - p.w.now_ms, 60_000); p.run(c, left + 200) }
+        if p.w.players[p.me()].magic.cast is .Some(x) {
+            let left = std.num.min(std.num.max(x.ends_ms, p.w.now_ms) - p.w.now_ms, 60_000)
+            if cut { p.stay(c, left + 200, true); return true }
+            let until = p.w.now_ms + left
+            while p.w.now_ms < until && p.w.players[p.me()].magic.cast.is_some() { p.run(c, 200) }
+            if n == 0 && p.w.now_ms + 400 < until { p.tell("cut short"); cut = true; p.say(c, ".cool"); p.run(c, 1500); continue }
+            p.run(c, 200)
+        }
         return true
     }
     false
