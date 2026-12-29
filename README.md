@@ -1,10 +1,8 @@
 # Leyline
 
-A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory. It aims to stand in for AzerothCore one proven piece at a time: for evals and training, for WrathPlus and mods, and later for servers that link together.
+A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory.
 
-**This is an alpha.** Much is missing, and nobody has run a public server on it: see [what it can't do yet](#what-it-cant-do-yet).
-
-You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds with a charter and share a bank, choose talents, a second set of them too, put in glyphs, fight beside a pet or a totem, and change the rules with Lua while it runs.
+**This is an alpha.** Much is missing and the repo is a bit of a mess still but the basics should be functional [what it can't do yet](#what-it-cant-do-yet).
 
 ## Playing
 
@@ -27,7 +25,7 @@ A 3.3.5a client logs in with `set realmlist "127.0.0.1:3725"` in its `realmlist.
 
 Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. `LEYLINE_LOGIN_PORT` (3725) and `LEYLINE_WORLD_PORT` (8086) are its ports, `LEYLINE_NAME` and `LEYLINE_MOTD` the realm's name and greeting, and `LEYLINE_PVP=1` makes it a realm where the two sides fight. `LEYLINE_STATE` and `LEYLINE_MODS` name other folders than `state` and `mods.d`. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
-## How much it takes
+## Performance
 
 The same players did the same things on both servers at the same moment (`tools/versus.ts`), three times 45 seconds each; the figures are the means, in percent of one processor core. AzerothCore stands there twice: as it comes, when it goes round its loop every millisecond and its maps every ten whether anyone plays or not, and slowed to Leyline's pace of 50 ms (`MinWorldUpdateTime` and `MapUpdateInterval` at 50).
 
@@ -92,6 +90,6 @@ Each ported file says at its top what was left out.
 
 ## Licence
 
-GPL-3.0-or-later ([LICENSE](LICENSE)), because much of it is ported from AzerothCore, which is GPL-2.0-or-later but for some files under the AGPL that Leyline doesn't use. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) says what comes from whom.
+GPL-3.0 ([LICENSE](LICENSE)), because much of it is ported from AzerothCore, which is GPL-2.0-or-later but for some files under the AGPL that Leyline doesn't use. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-Leyline has nothing to do with Blizzard Entertainment and isn't endorsed by them. World of Warcraft is their trademark. No game data, or anything made from it, is in this repository: you bring your own.
+Leyline is unaffiliated with Blizzard Entertainment. World of Warcraft and other Blizzard IP is owned by Blizzard Entertainment.
