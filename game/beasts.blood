@@ -1,0 +1,231 @@
+/// Hunters' beasts: their talents and how those are learned, what these do that no table says, and what a
+/// beast takes from its hunter.
+///
+/// Ported from AzerothCore's `Player::LearnPetTalent`, `BuildPetTalentsInfoData`, the talents of `Pet.cpp`,
+/// `pet_hunter.cpp` and the parts of `spell_hunter.cpp` that are for beasts (GPL-2.0-or-later). Which
+/// family may have which of two talents that share a place is for the client alone, as there. The stable
+/// isn't here.
+namespace game
+
+priv const CMSG_PET_LEARN_TALENT: u16 = 0x47A
+priv const CMSG_LEARN_PREVIEW_TALENTS_PET: u16 = 0x4C2
+priv const SMSG_PET_LEARNED_SPELL: u16 = 0x499
+priv const SMSG_PET_REMOVED_SPELL: u16 = 0x49A
+priv const PET_RANKS: u64 = 3
+priv const MORE_POINTS: u32 = 145
+
+/// The talent and the rank a spell is.
+priv fn talent_of(spell: u32, data: content.Content) -> Option<(u32, u64)> {
+    for id in data.kits.talents.keys() { if data.kits.talents.lookup(id) is .Some(t) && t.beasts != 0 { for r in 0..PET_RANKS { if t.ranks[r] == spell { return .Some((id, r)) } } } }
+    .None
+}
+priv fn has_ranks(had: Vec<u32>, t: content.Talent) -> u32 { for r in 0..PET_RANKS { if had.contains(t.ranks[PET_RANKS - 1 - r]) && t.ranks[PET_RANKS - 1 - r] != 0 { return (PET_RANKS - r).to_u32() } }; 0 }
+priv fn points_spent(had: Vec<u32>, data: content.Content) -> u32 { let n = 0u32; for s in had { if talent_of(s, data) is .Some(t) { n += t.1.to_u32() + 1 } }; n }
+/// How many points a beast has at a level; a master of beasts gets more out of it.
+pub fn World.pet_points(w: World, k: u64, i: u64) -> u32 {
+    let level = w.creatures[k].level
+    let more = if w.players[i].magic.auras.has(MORE_POINTS) { w.players[i].magic.auras.total(MORE_POINTS) } else { 0 }
+    (if level >= 20 { (level - 16) / 4 } else { 0 }) + std.num.max(more, 0).to_u32()
+}
+priv fn World.points_open(w: World, k: u64, i: u64, data: content.Content) -> u32 {
+    let spent = points_spent(w.creatures[k].keep.talents, data)
+    std.num.max(w.pet_points(k, i), spent) - spent
+}
+
+/// More talents than there are points for: all are forgotten. Notes what is left to spend besides.
+pub fn World.limit_talents(mut w: World, k: u64, i: u64, data: content.Content) {
+    if !w.creatures[k].keep.tamed { return }
+    if points_spent(w.creatures[k].keep.talents, data) > w.pet_points(k, i) { w.forget_talents(k, i, data) }
+    w.creatures[k].bytes1 = w.creatures[k].bytes1 & ~0xFF00u32 | std.num.min(w.points_open(k, i, data), 255) << 8
+}
+priv fn World.forget_talents(mut w: World, k: u64, i: u64, data: content.Content) {
+    let gone = std.mem.replace(mut w.creatures[k].keep.talents, [])
+    let sid = w.players[i].sid
+    for s in gone { w.unteach_pet(k, sid, s, data) }
+}
+priv fn World.unteach_pet(mut w: World, k: u64, sid: u64, spell: u32, data: content.Content) {
+    let g = w.creatures[k].guid
+    if data.spells.get(spell) is .Some(sp) && sp.is_passive() { w.take_aura(.Beast(k), spell, g, data) }
+    let p = wire.Packet.new(SMSG_PET_REMOVED_SPELL)
+    p.u32(spell)
+    w.send(sid, p)
+}
+
+/// The points of the beast at a hunter's side and what they went into.
+pub fn World.show_pet_talents(mut w: World, i: u64, data: content.Content) {
+    let p = wire.Packet.new(SMSG_TALENTS_INFO)
+    let list: Vec<(u32, u32)> = []
+    let open = 0u32
+    if w.pet(i) is .Some(k) && w.creatures[k].keep.tamed {
+        open = w.points_open(k, i, data)
+        for s in w.creatures[k].keep.talents { if talent_of(s, data) is .Some(t) { list.push((t.0, t.1.to_u32())) } }
+        list.sort()
+        let b = w.creatures[k].bytes_1()
+        w.show(k, [(U_BYTES_1, b)])
+    }
+    p.u8(1); p.u32(open); p.u8((list.len() & 255).to_u8())
+    for t in list { p.u32(t.0); p.u8(t.1.to_u8()) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Puts points into one of a beast's talents up to `rank`.
+pub fn World.learn_pet_talent(mut w: World, i: u64, guid: u64, id: u32, rank: u32, data: content.Content) -> bool {
+    let .Some(k) = w.pet(i) else { return false }
+    let c = w.creatures[k]
+    if c.guid != guid || !c.keep.tamed || rank.to_u64() >= PET_RANKS { return false }
+    let had = c.keep.talents.clone()
+    let .Some(t) = data.kits.talents.lookup(id) else { return false }
+    let .Some(kind) = data.kinds.get_view(c.kind) else { return false }
+    let .Some(f) = data.kits.families.get_view(kind.family) else { return false }
+    let .Some(temper) = f.temper else { return false }
+    if t.beasts >> temper & 1 == 0 { return false }
+    let has = has_ranks(had, t)
+    if has > rank || w.points_open(k, i, data) < rank + 1 - has { return false }
+    if t.needs != 0 && data.kits.talents.lookup(t.needs) is .Some(o) && has_ranks(had, o) <= t.needs_rank { return false }
+    let spent = 0u32
+    for s in had { if talent_of(s, data) is .Some(x) && data.kits.talents.lookup(x.0) is .Some(o) && o.tab == t.tab { spent += x.1.to_u32() + 1 } }
+    if spent < t.row * PET_RANKS.to_u32() { return false }
+    let spell = t.ranks[rank.to_u64()]
+    let .Some(sp) = data.spells.get(spell) else { return false }
+    let sid = w.players[i].sid
+    for r in t.ranks { if r != 0 && had.contains(r) { w.creatures[k].keep.talents.retain { x => x != r }; w.unteach_pet(k, sid, r, data) } }
+    w.creatures[k].keep.talents.push(spell)
+    let p = wire.Packet.new(SMSG_PET_LEARNED_SPELL)
+    p.u32(spell)
+    w.send(sid, p)
+    if sp.is_passive() { let _ = w.begin_cast(.Beast(k), { let s = Cast.of(spell, 0, Targets.unit(guid)); s.triggered = true; s }, data) }
+    w.limit_talents(k, i, data)
+    w.grow_pet(k, i, data)
+    w.show_bar(i, k, data)
+    w.note_pet(i)
+    true
+}
+
+/// A trainer has a beast forget its talents, for nothing.
+pub fn World.wipe_pet(mut w: World, i: u64, data: content.Content) {
+    let .Some(k) = w.pet(i) else { return }
+    if !w.creatures[k].keep.tamed { return }
+    w.forget_talents(k, i, data)
+    w.limit_talents(k, i, data)
+    w.grow_pet(k, i, data)
+    w.show_bar(i, k, data)
+    w.note_pet(i)
+    w.show_pet_talents(i, data)
+}
+
+pub fn World.handle_beasts(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_PET_LEARN_TALENT => { let g = r.u64()?; let id = r.u32()?; let rank = r.u32()?; let _ = w.learn_pet_talent(i, g, id, rank, data) }
+        CMSG_LEARN_PREVIEW_TALENTS_PET => {
+            let g = r.u64()?
+            let n = std.num.min(r.u32()?, 30)
+            for _k in 0..n { let id = r.u32()?; let rank = r.u32()?; let _ = w.learn_pet_talent(i, g, id, rank, data) }
+        }
+        _ => return false
+    }
+    w.show_pet_talents(i, data)
+    true
+}
+
+// ---- What a beast takes from its hunter
+
+/// A beast's stamina and attack power out of its hunter's, and the power of its spells.
+pub fn World.lent_by(w: World, k: u64, i: u64) -> (u32, u32, i32) {
+    let s = w.players[i].stats
+    let a = w.players[i].magic.auras
+    let had = w.creatures[k].keep.talents
+    // The wild hunt: more of both, by rank.
+    let wild: (u32, u32) = if had.contains(62762) { (40u32, 30u32) } else if had.contains(62758) { (20, 15) } else { (0, 0) }
+    let geared = a.has_spell(38297)
+    let stamina = s.stats[2] * (45 + 45 * wild.0 / 100) / 100 + if geared { 52 } else { 0 }
+    let power = s.ranged
+    // A hunter used to the wild lends part of their own stamina too.
+    if a.has(POWER_OF_STAMINA) { power += (s.stats[2].to_i32() * a.total(POWER_OF_STAMINA) / 100).to_u32() }
+    let share = 22 + 22 * wild.1 / 100
+    (stamina, power * share / 100 + if geared { 70 } else { 0 }, (s.ranged.to_f32() * (12.87 + 12.87 * wild.1.to_f32() / 100.0) / 100.0).to_i32())
+}
+priv const POWER_OF_STAMINA: u32 = 268
+
+/// How surely anything of a player's strikes, by how surely they do: to hit with blows, with spells, and
+/// how little is dodged or parried.
+pub fn lent_aim(p: Player) -> (i32, i32, i32) {
+    let h = p.stats.hit
+    let from = if p.c.class == 3 { h[1] / 8.0 } else if p.stats.power == POWER_MANA { h[2] / 17.0 } else { h[0] / 8.0 }
+    ((from * 8.0).to_i32(), (from * 17.0).to_i32(), (from * 26.0).to_i32())
+}
+
+// ---- What their spells do
+
+const GROWL_ICON: u32 = 201
+/// Claws, bites and smacks.
+pub fn is_bite(sp: content.Spell) -> bool { sp.icon == 262 || sp.icon == 1680 || sp.icon == 473 }
+
+pub fn World.beast_refuses(w: World, k: u64, sp: content.Spell, data: content.Content) -> Option<u8> {
+    match sp.first {
+        55709 => if w.lives(.Beast(k)) { .Some(NOT_DEAD) } else if w.has_on(.Beast(k), 55711) { .Some(content.FAIL_CASTER_AURASTATE) } else { .None }
+        54044 => {
+            let c = w.creatures[k]
+            let i = w.player(c.master())
+            if i is .Some(m) { for v in w.nearby(c.home.map, c.at(), sp.range.most[0]) { if w.was_foe(.One(m), v, data) { return .None } } }
+            .Some(NO_CARRION)
+        }
+        _ => .None
+    }
+}
+priv const NOT_DEAD: u8 = 119
+priv const NO_CARRION: u8 = 141
+
+pub fn World.beast_lands(mut w: World, u: Who, sp: content.Spell, data: content.Content) -> bool {
+    let .Beast(k) = u else { return false }
+    let me = w.creatures[k].guid
+    match sp.first {
+        53478 => { let much = part_of(w.creatures[k].max_health, 30); let _ = w.set_off(u, 53479, me, .Some(much), data) }
+        // It stands up again by itself, whole, and not twice in a while.
+        55709 => if w.player(w.creatures[k].master()) is .Some(i) {
+            let _ = w.set_off(.One(i), 54114, me, .Some(100), data)
+            if !(w.pet(i) is .Some(n) && w.lives(.Beast(n))) { w.revive_pet(i, 100, data) }
+            if w.pet(i) is .Some(n) && w.lives(.Beast(n)) { let g = w.creatures[n].guid; let _ = w.set_off(.Beast(n), 55711, g, .None, data) }
+        }
+        54044 => { let _ = w.set_off(u, 54045, me, .None, data) }
+        _ => return false
+    }
+    true
+}
+
+pub fn beast_answers(x: Aura) -> bool { x.first == 53178 || x.first == 62764 }
+pub fn beast_declines(x: Aura, by: Option<content.Spell>) -> bool {
+    match x.first {
+        61680 => !(by is .Some(b) && is_bite(b))
+        53178 | 62764 => !(by is .Some(b) && b.icon == GROWL_ICON)
+        _ => false
+    }
+}
+pub fn World.beast_answer(mut w: World, v: Who, other: Who, x: Aura, by: Option<content.Spell>, data: content.Content) -> bool {
+    let me = w.guid_of(v)
+    if x.first == 62764 { let _ = w.set_off(v, if x.spell == 62764 { 62800 } else { 62801 }, me, .None, data); return true }
+    // Its growl is heard further, and it likes to.
+    let _ = w.set_off(v, 54445, me, .None, data)
+    if other is .Beast(k) && by is .Some(b) { w.provoke(k, v, b.effects[0].least().to_f32() * x.parts[0].amount.to_f32() / 100.0, data) }
+    true
+}
+/// More health for a while, which goes with it again.
+pub fn World.beast_grows(mut w: World, k: u64, by: i32, data: content.Content) {
+    let .Some(i) = w.player(w.creatures[k].master()) else { return }
+    if w.creatures[k].keep.sort != PET { return }
+    if by < 0 { w.creatures[k].health = std.num.max(w.creatures[k].health.to_i64() + by.to_i64(), 1).to_u32() }
+    w.fit(k, i, data)
+    if by > 0 { w.creatures[k].health = std.num.min(w.creatures[k].health + by.to_u32(), w.creatures[k].max_health) }
+    let h = w.creatures[k].health
+    w.show(k, [(U_HEALTH, h)])
+}
+/// All that is a player's goes after somebody, unless it was told to keep still or is busy.
+pub fn World.sends_after(mut w: World, i: u64, prey: u64, data: content.Content) {
+    let me = w.players[i].guid
+    if !w.may_hunt(i, prey, data) { return }
+    for n in w.kept.clone() {
+        let k = n.to_u64()
+        let c = w.creatures[k]
+        if c.master() == me && c.keep.sort != TOTEM && c.keep.react != 0 && c.keep.prey == 0 && w.lives(.Beast(k)) { w.creatures[k].keep.prey = prey }
+    }
+}

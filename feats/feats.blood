@@ -1,0 +1,273 @@
+/// Every spell of every class cast once in a world with the real tables, and what came of it: which
+/// spells went off, whose auras changed, who was hurt or healed, moved, or came into the world.
+///
+/// It is for finding what does nothing. A character of level 80 stands before a creature with a friend
+/// beside them, holding what the spell asks for and in the state it asks for; the spell is cast as a
+/// client casts it, and ten seconds pass.
+namespace feats
+
+priv const ME: u64 = 1
+priv const FRIEND: u64 = 2
+priv const MAP: u32 = 1
+priv const SPOT: (f32, f32, f32) = (-1932.0, -1983.0, 92.0)
+
+priv fn class_name(c: u32) -> str { match c { 1 => "warrior", 2 => "paladin", 3 => "hunter", 4 => "rogue", 5 => "priest", 6 => "death knight", 7 => "shaman", 8 => "mage", 9 => "warlock", _ => "druid" } }
+priv fn race_of(c: u32) -> u8 { match c { 3 | 11 => 4, 7 => 11, _ => 1 } }
+
+priv fn clear_of_life(mut w: game.World, x: f32, y: f32) {
+    let cx = content.cell_index(x)
+    let cy = content.cell_index(y)
+    for a in std.num.max(cx, 6) - 6..std.num.min(cx + 7, 1024) { for b in std.num.max(cy, 6) - 6..std.num.min(cy + 7, 1024) { let _ = w.woken.insert(content.cell_of(MAP, a, b)) } }
+}
+
+/// What is said of one spell.
+priv struct Tale { went: Vec<u32>, put: Vec<(u64, u32)>, harmed: Vec<(u64, u32)>, healed: Vec<(u64, u32)>, more: Vec<(u64, u32)>, refused: Option<u8>, missed: bool, why: u8 = 0, fresh: bool = true }
+
+priv fn listen(mut t: Tale, w: game.World, spell: u32, from: u64) {
+    for o in w.out {
+        if o.sid != ME && !o.to.contains(ME) { continue }
+        let r = wire.Reader.new(o.packet.body.view_of().to_vec())
+        let _ = try hear(mut t, o.packet.op, mut r, spell, from)
+    }
+}
+priv fn hear(mut t: Tale, op: u16, mut r: wire.Reader, spell: u32, from: u64) fails { wire.Short } {
+    match op {
+        0x132 => { let _ = r.packed()?; let by = r.packed()?; let _ = r.u8()?; let s = r.u32()?; if !t.went.contains(s) { t.went.push(s) }; let _ = r.bytes(8)?; let n = r.u8()?; let _ = r.bytes(n.to_u64() * 8)?; if s == spell && by == from && r.u8()? > 0 { let _ = r.u64()?; t.missed = true; t.why = r.u8()? } }
+        0x250 => { let to = r.packed()?; let _ = r.packed()?; let s = r.u32()?; let n = r.u32()?; note(mut t.harmed, to, s, n) }
+        0x150 => { let to = r.packed()?; let _ = r.packed()?; let s = r.u32()?; let n = r.u32()?; note(mut t.healed, to, s, n) }
+        0x151 => { let to = r.packed()?; let _ = r.packed()?; let s = r.u32()?; let _ = r.u32()?; let n = r.u32()?; note(mut t.more, to, s, n) }
+        0x24E => { let to = r.packed()?; let _ = r.packed()?; let s = r.u32()?; let _ = r.u32()?; let kind = r.u32()?; if kind == 3 || kind == 89 { note(mut t.harmed, to, s, 1) } else if kind == 8 || kind == 20 { note(mut t.healed, to, s, 1) } else { note(mut t.more, to, s, 1) } }
+        0x496 => { let to = r.packed()?; while r.left() > 0 { let _ = r.u8()?; let s = r.u32()?; if s == 0 { continue }; if t.fresh && !t.put.contains((to, s)) { t.put.push((to, s)) }; let how = r.u8()?; let _ = r.bytes(2)?; if how & 8 == 0 { let _ = r.packed()? }; if how & 0x20 != 0 { let _ = r.bytes(8)? } } }
+        0x130 => { let _ = r.u8()?; let s = r.u32()?; let why = r.u8()?; if s == spell && t.refused.is_none() { t.refused = .Some(why) } }
+        _ => ()
+    }
+}
+priv fn note(mut v: Vec<(u64, u32)>, to: u64, spell: u32, n: u32) { if n > 0 && !v.contains((to, spell)) { v.push((to, spell)) } }
+
+/// Everything one could look at: who has which auras, where they are, and what they have.
+priv struct Sight { auras: Vec<(u64, u32)>, places: Vec<(u64, f32, f32)>, here: Vec<u64>, things: u32, power: u32, foes: u64 }
+priv fn look(w: game.World) -> Sight {
+    let s = Sight { auras: [], places: [], here: [], things: 0, power: 0, foes: 0 }
+    for p in w.players { for x in p.magic.auras.list { s.auras.push((p.guid, x.spell)) }; s.places.push((p.guid, p.move_.x, p.move_.y)) }
+    for c in w.creatures { if c.mode == .Gone { continue }; s.here.push(c.guid); for x in c.magic.auras.list { s.auras.push((c.guid, x.spell)) }; s.places.push((c.guid, c.x, c.y)); s.foes += c.foes.len() }
+    if w.player_of(ME) is .Some(i) { for h in w.players[i].c.items { s.things += h.count }; s.power = w.players[i].power(); s.things += w.traps.len().to_u32() * 100_000 }
+    s
+}
+
+priv struct Stage { c: content.Content, names: Map<u32, str>, data: str }
+priv fn Stage.name(s: Stage, id: u32) -> str { "$id ${s.names.get_cloned(id) ?? "?"}" }
+
+/// A creature to try things on, by the bits of the kinds a spell is for.
+priv fn beast_for(kinds: u32) -> u32 {
+    if kinds == 0 || kinds >> 6 & 1 != 0 { 27434 } else if kinds & 1 != 0 { 27228 } else if kinds & 2 != 0 { 11262 } else if kinds & 4 != 0 { 37919 } else if kinds & 8 != 0 { 30876 } else { 35546 }
+}
+
+priv fn pass(mut w: game.World, s: Stage, ms: u64, mut t: Tale, mut seen: Sight, spell: u32, from: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for _n in 0..ms / 50 {
+        let to = w.now_ms + 50
+        w.step(s.c, to)
+        loader.load(mut w.ground, s.data)
+        listen(mut t, w, spell, from)
+        hands.arrive(mut w, s.c)
+        w.out.clear()
+        for x in look(w).auras { if !seen.auras.contains(x) { seen.auras.push(x); if !t.put.contains(x) { t.put.push(x) } } }
+    }
+}
+
+/// A character of a class at level 80 with a friend, who knows all that trainers teach.
+priv fn come(s: Stage, class: u32) -> game.World needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let w = game.World.new(1, 1_700_000_000, "")
+    w.commands = true
+    w.keeps_seasons = false
+    let race = race_of(class)
+    for f in [(race, class.to_u8()), (1u8, 5u8)] { if s.c.starts.get_view(content.pair(f.0.to_u32(), f.1.to_u32())) is .Some(at) { clear_of_life(mut w, at.place.x, at.place.y) } }
+    clear_of_life(mut w, SPOT.0, SPOT.1)
+    hands.come_in(mut w, s.c, ME, "one", "Tryer", race, class.to_u8())
+    hands.come_in(mut w, s.c, FRIEND, "two", "Friend", 1, 5)
+    for sid in [ME, FRIEND] {
+        let i = w.player_of(sid) ?? 0
+        hands.say(mut w, s.c, sid, ".levelup ${80 - w.players[i].c.level}")
+        if sid == ME { for _n in 0..3 { hands.say(mut w, s.c, sid, ".learnall") } }
+        hands.say(mut w, s.c, sid, ".go ${SPOT.0} ${SPOT.1} ${SPOT.2} $MAP 0")
+        hands.wait(mut w, s.c, s.data, 300)
+        hands.practise(mut w, s.c, sid)
+        hands.say(mut w, s.c, sid, ".max")
+        hands.say(mut w, s.c, sid, ".heal")
+    }
+    let ask = std.bytes.Bytes.new()
+    ask.push_str("Friend"); ask.push_byte(0); ask.push_u32_le(0)
+    w.receive(s.c, ME, 0x06E, ask.into_vec())
+    let yes = std.bytes.Bytes.new(); yes.push_u32_le(0)
+    w.receive(s.c, FRIEND, 0x072, yes.into_vec())
+    hands.wait(mut w, s.c, s.data, 200)
+    w
+}
+
+/// Puts a thing right where it is worn, whoever may wear it.
+priv fn wear(mut w: game.World, i: u64, entry: u32, slot: u32) {
+    w.players[i].c.items.retain { h => h.slot != slot }
+    if entry != 0 { w.players[i].c.items.push(game.Held { id: 9_000_000 + slot, entry: entry, count: 1, slot: slot }) }
+}
+/// The first weapon or shield of a kind that fits a hand, by its number.
+priv fn tool(c: content.Content, class: u8, subclasses: u32, slots: Vec<u8>) -> u32 {
+    let best = 0u32
+    for id in c.items.keys() { if c.items.lookup(id) is .Some(it) { if it.class == class && it.subclass < 32 && subclasses >> it.subclass.to_u32() & 1 != 0 && slots.contains(it.slot) && it.level <= 80 && it.level > 40 && (it.max > 0.0 || class == 4) && (best == 0 || id < best) { best = id } } }
+    best
+}
+
+priv struct Tools { left: u32, right: u32, bow: u32, shield: u32, wand: u32, two: u32, dagger: u32, bolts: u32 }
+
+/// Tries one spell and says what came of it.
+priv fn try_one(base: game.World, s: Stage, id: u32, class: u32, t: Tools) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let said = ""
+    // A miss tells nothing, so it is tried again with other dice.
+    for n in 0..6u64 { said = try_with(base, s, id, class, t, n); if !said.contains("missed") { break } }
+    said
+}
+priv fn try_with(base: game.World, s: Stage, id: u32, class: u32, t: Tools, dice: u64) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(sp) = s.c.spells.get(id) else { return "" }
+    let w = base.clone()
+    w.rng = engine.Rng.new((id.to_u64() * 48_271 + dice) * 1_000_003 + 7)
+    let i = w.player_of(ME) ?? 0
+    let f = w.player_of(FRIEND) ?? 1
+    let me = w.players[i].guid
+    let friend = w.players[f].guid
+    if !w.players[i].c.spells.contains(id) { w.teach(i, id, s.c) }
+    // What it wants held.
+    wear(mut w, i, t.right, 15); wear(mut w, i, if class == 2 || class == 7 && sp.item_class != 2 || sp.item_class == 4 { t.shield } else { t.left }, 16); wear(mut w, i, if class == 3 { t.bow } else if class is 5 | 8 | 9 { t.wand } else { 0 }, 17)
+    if sp.item_class == 2 && sp.item_subclasses != 0 {
+        if sp.item_subclasses & 0xC000C == 0 && sp.item_subclasses & 1 << 13 == 0 && sp.item_subclasses & 1 << 15 != 0 { wear(mut w, i, t.dagger, 15); wear(mut w, i, t.dagger, 16) }
+        if sp.has(content.ATTR0_USES_RANGED_SLOT) { wear(mut w, i, if sp.item_subclasses & 0x4_0000 != 0 || sp.item_subclasses & 4 != 0 { t.bow } else { tool(s.c, 2, sp.item_subclasses, [25, 26]) }, 17) }
+    }
+    if class == 6 { wear(mut w, i, t.two, 15); wear(mut w, i, 0, 16) }
+    hands.say(mut w, s.c, ME, ".additem ${t.bolts} 200")
+    w.players[i].c.ammo = t.bolts
+    for r in sp.reagents { if r.0 != 0 { hands.say(mut w, s.c, ME, ".additem ${r.0} ${r.1 * 2}") } }
+    for r in sp.totems { if r != 0 { hands.say(mut w, s.c, ME, ".additem $r 1") } }
+    for r in [5176u32, 5175, 5177, 5178, 6265] { if class == 7 || r == 6265 && class == 9 { hands.say(mut w, s.c, ME, ".additem $r 1") } }
+    // As good with it as can be.
+    let full = w.players[i].c.level * 5
+    for id in [43u32, 44, 45, 46, 54, 55, 118, 136, 160, 162, 172, 173, 176, 226, 228, 229, 473] { if !w.players[i].c.skills.any({ x => x.id == id }) { w.players[i].c.skills.push(game.Known { id: id, value: full, max: full, step: 0 }) } }
+    for x in mut w.players[i].c.skills { if x.max > 1 { x.value = full; x.max = full } }
+    w.reckon(.One(i), s.c)
+    // The one before them.
+    let far = if sp.range.least[0] > 0.0 { 15.0f32 } else if sp.range.most[0] > 6.0 { 8.0 } else { 3.0 }
+    let at = w.players[i].at()
+    let z = w.ground.height(MAP, at.x + far, at.y) ?? at.z
+    let .Some(k) = w.summon(beast_for(sp.creature_types), content.Place { map: MAP, x: at.x + far, y: at.y, z: z, o: if sp.facing != 0 || sp.custom & content.CUSTOM_BEHIND_TARGET != 0 { 0.0 } else { 3.14 } }, 0, game.TIMED_OR_DEAD, 300_000, s.c) else { return "no foe" }
+    let foe = w.creatures[k].guid
+    w.creatures[k].faction = 14
+    w.creatures[k].max_health = 2_000_000; w.creatures[k].health = 2_000_000
+    if sp.level < 80 && sp.max_target_level > 0 { w.creatures[k].level = std.num.min(sp.max_target_level, 80) }
+    w.creatures[k].mind.swings = false
+    let raises = sp.has_effect(content.EFFECT_RESURRECT) || sp.has_effect(content.EFFECT_RESURRECT_NEW)
+    if raises { w.creatures[k].mind.react = game.PASSIVE }
+    // The shape it is done in.
+    if sp.stances != 0 { for x in [(17u32, 2457u32), (18, 71), (19, 2458), (1, 768), (8, 9634), (31, 24858), (2, 33891), (30, 1784), (28, 15473), (16, 2645), (3, 783)] { if sp.stances >> (x.0 - 1) & 1 != 0 && x.1 != id { let _ = w.set_off(.One(i), x.1, me, .None, s.c); break } } }
+    if sp.caster_aura != 0 { let _ = w.set_off(.One(i), sp.caster_aura, me, .None, s.c) }
+    if sp.target_aura != 0 { let _ = w.set_off(.One(i), sp.target_aura, foe, .None, s.c) }
+    let until = w.now_ms + 20_000
+    if sp.caster_state != 0 { let a = w.lift_auras(.One(i)); a.hold(sp.caster_state.to_u8(), until); w.put_auras(.One(i), a) }
+    if sp.target_state != 0 { let a = w.lift_auras(.Beast(k)); a.hold((sp.target_state & 255).to_u8(), until); w.put_auras(.Beast(k), a) }
+    w.show_states(.One(i)); w.show_states(.Beast(k))
+    // Hurt, and somewhat spent.
+    for n in [i, f] { let h = w.players[n].stats.health; w.players[n].set(game.U_HEALTH, h / 2) }
+    if raises { w.hurt_player(f, w.players[f].fields[game.U_HEALTH]) }
+    if class is 3 | 9 && id != 1515 {
+        let n = w.players[i].c.pets.len()
+        if class == 9 { let _ = w.set_off(.One(i), if sp.target_mask & 0 == 0 { 691 } else { 688 }, me, .None, s.c) } else { let _ = n; let g = w.creatures[k].guid; let _ = g; tame_one(mut w, s, i) }
+    }
+    if class == 6 && !(id is 46584) { w.players[i].c.spells.push(52143); let _ = w.set_off(.One(i), 52150, me, .None, s.c) }
+    let nothing = Tale { went: [], put: [], harmed: [], healed: [], more: [], refused: .None, missed: false }
+    let idle = look(w)
+    w.players[i].target = foe
+    pass(mut w, s, 1700, mut nothing, mut idle, 0, me)
+    hands.say(mut w, s.c, ME, ".cool")
+    if w.players[i].stats.power != 0 || true { let most = w.players[i].stats.max_power(); w.players[i].set_power(if sp.has_effect(content.EFFECT_ENERGIZE) { most / 2 } else { most }) }
+    if sp.target_state == 2 || sp.target_state == 13 { w.creatures[k].health = 100_000; w.show_states(.Beast(k)) }
+    if sp.first == 3411 { w.players[f].move_.x += 14.0 }
+    if sp.is_finisher() || class == 4 || class == 11 { w.set_combo(i, foe, 5) }
+    if class == 1 { w.set_combo(i, foe, 1) }
+    let tale = Tale { went: [], put: [], harmed: [], healed: [], more: [], refused: .None, missed: false }
+    let before = look(w)
+    let now = look(w)
+    // At whom.
+    let m = sp.target_mask
+    let to = if raises { friend } else if m & 0x80 != 0 || m & 0x2 != 0 && (!sp.is_positive() || sp.creature_types != 0) { foe } else if m & 0x10C != 0 || m & 0x2 != 0 { friend } else { 0 }
+    w.out.clear()
+    if m & 0x40 != 0 {
+        let p = std.bytes.Bytes.new()
+        p.push_byte(1); p.push_u32_le(id); p.push_byte(0); p.push_u32_le(if to == 0 { 0x40 } else { 0x42 })
+        if to != 0 { wire.push_packed(mut p, to) }
+        wire.push_packed(mut p, 0)
+        let c = w.creatures[k].at()
+        for v in [c.x, c.y, c.z] { p.push_u32_le(v.to_bits()) }
+        w.receive(s.c, ME, 0x12E, p.into_vec())
+    } else { hands.cast(mut w, s.c, ME, id, to) }
+    // What waits for the next blow gets one.
+    if sp.is_next_swing() { w.players[i].attacking = foe; w.players[i].swing_ms = w.now_ms }
+    listen(mut tale, w, id, me)
+    let cast = std.num.max(sp.cast_ms ?? 0, 0).to_u64()
+    pass(mut w, s, cast + 6000, mut tale, mut now, id, me)
+    let after = look(w)
+    let out = "${class_name(class)}\t${s.name(id)}\t"
+    if tale.refused is .Some(why) { out.push("refused $why\t") } else if tale.went.is_empty() { out.push("never went\t") } else if tale.missed { out.push("missed ${tale.why}\t") } else { out.push("\t") }
+    let deeds = 0u32
+    let person = [(me, "self"), (friend, "friend"), (foe, "foe")]
+    let call = "went:"
+    for x in tale.went { if x != id { call.push(" $x"); deeds += 1 } }
+    out.push("$call\t")
+    for part in [(tale.put, "auras"), (tale.harmed, "harm"), (tale.healed, "heal"), (tale.more, "power")] {
+        if part.0.is_empty() { continue }
+        out.push("${part.1}:")
+        for x in part.0 { deeds += 1; let n = called(person, x.0); out.push(" $n ${x.1}") }
+        out.push("; ")
+    }
+    for x in before.auras { if !after.auras.contains(x) && !(x.0 == foe && !after.here.contains(foe)) { deeds += 1; let n = called(person, x.0); out.push("lost $n ${x.1}; ") } }
+    for x in after.here { if !before.here.contains(x) { deeds += 1; out.push("came ${w.creatures[w.by_guid.lookup(x) ?? 0].kind}; ") } }
+    for x in before.here { if !after.here.contains(x) { deeds += 1; out.push("gone ${x & 0xFFFF_FF}; ") } }
+    for x in before.places { for y in after.places { if x.0 == y.0 && std.f32.hypot(x.1 - y.1, x.2 - y.2) > 1.0 { deeds += 1; let n = called(person, x.0); out.push("moved $n; ") } } }
+    if before.things != after.things { deeds += 1; out.push("things ${before.things} ${after.things}; ") }
+    if before.foes != after.foes { out.push("enmity; ") }
+    if deeds == 0 && tale.refused.is_none() { out.push("NOTHING") }
+    out
+}
+priv fn called(all: [(u64, str)], guid: u64) -> str { for p in all { if p.0 == guid { return p.1.clone() } }; "other" }
+/// A tame beast for a hunter.
+priv fn tame_one(mut w: game.World, s: Stage, i: u64) {
+    w.players[i].c.pets = [game.Companion { number: 77, entry: 3823, spell: 883, name: "Beast", level: 80, health: 0xFFFF_FFFF, mana: 0xFFFF_FFFF, out: true }]
+    let _ = w.call_pet(i, 0, s.c)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, content.BadContent } {
+    let a = std.os.args()
+    if a.len() < 2 { std.sys.Stdio.eprintln("usage: feats CONTENT DATA [CLASS [SPELL...]]"); return 2 }
+    let names: Map<u32, str> = Map.new()
+    let d = content.Dbc.new(std.sys.Fs.read("${a[1]}/dbc/Spell.dbc")?)?
+    for i in 0..d.rows { let n = d.text(i, 136); if !n.is_empty() { names.insert(d.u32(i, 0), n) } }
+    let s = Stage { c: content.load(a[0], "${a[1]}/dbc")?, names: move names, data: a[1].clone() }
+    let t = Tools { right: tool(s.c, 2, 1 << 7, [13, 21]), left: tool(s.c, 2, 1 << 7, [13, 22]), bow: tool(s.c, 2, 1 << 2, [15]), shield: tool(s.c, 4, 1 << 6, [14]), wand: tool(s.c, 2, 1 << 19, [26]), two: tool(s.c, 2, 1 << 8, [17]), dagger: tool(s.c, 2, 1 << 15, [13]), bolts: 41586 }
+    provide { nav.Detour, nav.Ways.Mesh } {
+        for class in [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 11] {
+            if a.len() > 2 && (std.num.parse_u64(a[2]) ?? 0) != class.to_u64() { continue }
+            let base = come(s, class)
+            // The best rank of each line of spells, whether a trainer or a talent gives it.
+            let best: Map<u32, (u32, u32)> = Map.new()
+            let all = s.c.spells.learnable(race_of(class).to_u32(), class, 80, [])
+            if s.c.spells.lessons.get_view(class) is .Some(list) { for l in list { if l.level <= 80 && s.c.spells.suits(l.spell, race_of(class).to_u32(), class) { all.push(l.spell) } } }
+            for id in s.c.kits.talents.keys() { if s.c.kits.talents.lookup(id) is .Some(x) { if x.classes >> (class - 1) & 1 != 0 { for r in x.ranks { if r != 0 { all.push(r) } } } } }
+            let me = base.players[base.player_of(ME) ?? 0]
+            for x in me.c.spells { all.push(x) }
+            // Some only teach others.
+            for id in all.clone() { if s.c.spells.get(id) is .Some(sp) { for e in sp.effects { if e.kind == 36 && e.trigger != 0 { all.push(e.trigger) } } } }
+            for id in all { if s.c.spells.get(id) is .Some(sp) && !sp.is_passive() { let r = s.c.spells.rank(id); if best.lookup(sp.first) is .Some(b) { if r > b.0 { best.insert(sp.first, (r, id)) } } else { best.insert(sp.first, (r, id)) } } }
+            let ids: Vec<u32> = [b.1 for b in best.values()]
+            ids.sort()
+            for id in ids {
+                if a.len() > 3 && !a.any({ x => (std.num.parse_u64(x) ?? 0) == id.to_u64() }) { continue }
+                std.sys.Stdio.write_out("${try_one(base, s, id, class, t)}\n")?
+            }
+        }
+    }
+    0
+}
