@@ -33,7 +33,7 @@ class Batch:
         self.steps: list[Step] = []
 
     def reset(self, of: "list[int] | range", **more) -> list[Step]:
-        """New episodes, one for each seed, in place of the ones before. `more` goes along with the request."""
+        """New episodes, one for each seed, in place of the ones before. `more` goes along with each request, such as `level=3`."""
         of = [seeds.check(seed, self.held_out) for seed in of]
         if len(of) > self.size:
             raise ValueError(f"there is room for {self.size} episodes, not {len(of)}")

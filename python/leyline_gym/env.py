@@ -27,7 +27,8 @@ class Env:
         """Begins the episode that a seed stands for and returns what the player is told first."""
         seed = seeds.check(seed, self.held_out)
         self._close()
-        return self._take(program.shared().ask({"op": "new", "task": self.task, "seed": seed}))
+        options = {"level": columns["level"]} if self.task == "levels" and "level" in columns else {}
+        return self._take(program.shared().ask({"op": "new", "task": self.task, "seed": seed, **options}))
 
     def get_reward(self) -> float:
         """What a trainer pays for the episode as it stands: the score."""
@@ -166,20 +167,18 @@ class Boss(Env):
 
 
 class Levels(Env):
-    """A new character who has 45 minutes and 400 calls to get from level 1 to level 5 by quests and
-    kills. The seed chooses where it begins, of eight places, its race and class, and the dice."""
+    """A new character in Northshire who has 45 minutes and 400 calls to get from level 1 to level 5 by quests and
+    kills, or to level 3 for a shorter episode. The seed chooses the class and the dice."""
 
     task = "levels"
 
-
-class ShortLevels(Env):
-    """The same as `Levels`, but to level 3 in 10 minutes and 100 calls: for training."""
-
-    task = "levels-short"
+    def reset(self, seed: int = 0, level: int = 5, **columns) -> str:
+        """Begins an episode in which `level` is to be reached, 3 or 5."""
+        return super().reset(seed, level=level)
 
 
-#: The tasks by name.
-TASKS = {kind.task: kind for kind in (Duel, Boss, Levels, ShortLevels)}
+#: The three tasks by name.
+TASKS = {kind.task: kind for kind in (Duel, Boss, Levels)}
 
 
 def held_out(kind: type[Env]) -> type[Env]:

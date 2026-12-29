@@ -278,7 +278,7 @@ class QuestPlayer:
 
 def simple(task: str, first: str):
     """The simple player for a task."""
-    return QuestPlayer(first) if task.startswith("levels") else SimplePlayer(first)
+    return QuestPlayer(first) if task == "levels" else SimplePlayer(first)
 
 
 class IdlePlayer:
