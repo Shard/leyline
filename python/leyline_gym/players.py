@@ -39,6 +39,17 @@ class SimplePlayer:
         self.tried: set[str] = set()
         self.last = ""
         self.queued = False
+        self.role = m[1] if (m := re.search(r"You are (?:its|there to do) (tank|healer|damage)", first)) else ""
+        self.target = ""
+        self.looked = False
+        self.patience = 0
+        self.renewed: dict[str, float] = {}
+
+    def _lingers(self, name: str) -> bool:
+        """Whether a spell does most of its harm over time, so that it is no use twice at once."""
+        later = re.search(r"(\d+) damage over", self.spells[name])
+        at_once = re.search(r"(?:to )?(\d+) damage(?! over)", self.spells[name])
+        return later is not None and "roots" not in self.spells[name] and (at_once is None or int(later[1]) > int(at_once[1]))
 
     def choose(self, text: str) -> Call:
         mine, _, rest = text.partition("\nYou: ") if "\nYou: " in text else ("", "", text)
@@ -59,6 +70,10 @@ class SimplePlayer:
             self.last = name
             return "cast", {"spell": name}
 
+        if ", stunned" in me or ", out of control" in me:
+            return "wait", {"seconds": 2}
+        if self.role and (call := self._party(text, foe, ready, use)):
+            return call
         helps = [n for n, does in self.spells.items() if re.search(r"\bhelps\b|\bheals\b|\babsorbs\b|hurts attackers", does)]
         if health * 2 < most:
             for name in helps:
@@ -74,15 +89,20 @@ class SimplePlayer:
         if casts and away > 28:
             self.last = ""
             return "go", {"to": foe.partition(":")[0], "within": 26}
+        # What goes on by itself comes first, then what is over at once.
+        far.sort(key=lambda n: 0 if "repeats" in self.spells[n] else 1 if self._lingers(n) else 2)
         for name in far + (near if away <= 5 else []):
             does = self.spells[name]
             reach = int(m[1]) if (m := re.search(r"(?:up to|\d+ to) (\d+) yards", does)) else 5
             least = int(m[1]) if (m := re.search(r"(\d+) to \d+ yards", does)) else 0
-            lasts = " over " in does and "to cast" not in does or "frightens" in does or "roots" in does or "slows" in does and "damage" not in does
+            lasts = self._lingers(name) or "frightens" in does or "roots" in does or "slows" in does and "damage" not in does
             # What waits for the next blow, or only came to nothing, isn't asked for twice in a row.
             if "next blow" in does and self.queued:
                 continue
             if lasts and name in foe or "uses up combo" in does and combo < 3 or "repeats" in does and name in self.tried:
+                continue
+            # Calling them back is for when they are after somebody else.
+            if "makes it attack you" in does and ("fighting you" in foe or "fighting" not in foe):
                 continue
             if least <= away <= reach and ready(name):
                 self.tried.add(name)
@@ -93,3 +113,43 @@ class SimplePlayer:
             self.tried.add("attack")
             return "attack", {}
         return "wait", {"seconds": 1.5}
+
+    def _party(self, text: str, foe: str, ready, use) -> Call | None:
+        """What belonging to a party adds: a healer heals, damage waits for the tank, and everybody looks for the next foe."""
+        if self.looked:
+            self.looked = False
+            names = re.findall(r"^- (.+? #\d+), .*hostile(?!.*dead)", text, re.M)
+            if names:
+                self.tried.discard("attack")
+                self.target = names[0]
+                return "attack", {"target": names[0]}
+        if self.role == "healer":
+            now = float(re.search(r"^([\d.]+) of \d+ s", text, re.M)[1])
+            party = re.search(r"^Party: (.*)\.$", text, re.M)[1]
+            hurt = sorted((int(share), name) for name, share in re.findall(r"(\w+) (\d+)%", party))
+            for name in ("Heal", "Lesser Heal"):
+                if hurt and hurt[0][0] < 65 and name in self.spells and ready(name):
+                    return "cast", {"spell": name, "target": hurt[0][1]}
+            if hurt and hurt[0][0] < 90 and now - self.renewed.get(hurt[0][1], -99) > 14 and ready("Renew"):
+                self.renewed[hurt[0][1]] = now
+                return "cast", {"spell": "Renew", "target": hurt[0][1]}
+            return "wait", {"seconds": 1.5}
+        if ": dead" in foe or not foe.count("%") or foe.startswith("Party"):
+            self.looked = True
+            return "look", {}
+        if self.role == "damage":
+            # The tank gets a head start, and gets them back when they come over.
+            if "fighting" not in foe or "fighting you" in foe:
+                self.patience = 2
+                return "wait", {"seconds": 2}
+            if self.patience > 0:
+                self.patience -= 1
+                return "wait", {"seconds": 3}
+        return None
+
+
+class IdlePlayer:
+    """Does nothing at all: what the task gives away for being there."""
+
+    def choose(self, text: str) -> Call:
+        return "wait", {"seconds": 30}
