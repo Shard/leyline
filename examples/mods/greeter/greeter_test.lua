@@ -1,0 +1,12 @@
+test("visits are counted", function()
+  local anna = test.player("Anna")
+  test.wait(1)
+  assert(test.heard(anna):find("Hello Anna, this is visit 1.", 1, true))
+end)
+
+test("everyone hears of a new level", function()
+  local anna, bert = test.player("Anna"), test.player("Bert")
+  world.give_xp(anna, 400)
+  test.wait(1)
+  assert(test.heard(bert):find("Anna has reached level 2!", 1, true))
+end)

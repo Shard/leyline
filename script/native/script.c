@@ -43,6 +43,7 @@ typedef struct {
   Mod* mod;                // whose code runs
   int at_mod, at_handler, handler_count;  // progress of the current event
   int only;                // the one mod it is for, or -1
+  Buf events;              // the names `on` takes; any when there are none
   Buf event, args, out, ask, reply, at, trace;
 } Runtime;
 
@@ -411,7 +412,13 @@ static int counted(lua_State* L) {
 
 static int l_on(lua_State* L) {
   Runtime* rt = runtime(L);
-  luaL_checkstring(L, 1); luaL_checktype(L, 2, LUA_TFUNCTION); lua_settop(L, 2);
+  size_t n; const char* name = luaL_checklstring(L, 1, &n); luaL_checktype(L, 2, LUA_TFUNCTION); lua_settop(L, 2);
+  if (rt->events.n) {
+    const uint8_t* p = rt->events.p;
+    uint32_t left = get_u32(&p);
+    for (; left; left--) { size_t m; const char* s = get_str(&p, &m); if (m == n && !memcmp(s, name, n)) break; }
+    if (!left) return fail(L, "there is no event \"%s\"", name);
+  }
   lua_rawgeti(L, LUA_REGISTRYINDEX, rt->mod->handlers);
   lua_pushvalue(L, 1); lua_rawget(L, 3);
   if (lua_isnil(L, 4)) { lua_settop(L, 3); lua_newtable(L); lua_pushvalue(L, 1); lua_pushvalue(L, 4); lua_rawset(L, 3); }
@@ -741,11 +748,18 @@ uint64_t ley_script_new(const uint8_t* commands, size_t cn, const uint8_t* queri
   return (uint64_t)(uintptr_t)rt;
 }
 
+// The only names that `on` takes from now on, or any for an empty list.
+void ley_script_events(uint64_t h, const uint8_t* names, size_t n) {
+  Runtime* rt = (Runtime*)(uintptr_t)h;
+  const uint8_t* p = names;
+  if (get_u32(&p)) set(&rt->events, names, n); else rt->events.n = 0;
+}
+
 void ley_script_close(uint64_t h) {
   Runtime* rt = (Runtime*)(uintptr_t)h;
   lua_close(rt->L);
   for (int i = 0; i < rt->mod_count; i++) free(rt->mods[i].name);
-  Buf* all[] = { &rt->event, &rt->args, &rt->out, &rt->ask, &rt->reply, &rt->at, &rt->trace };
+  Buf* all[] = { &rt->events, &rt->event, &rt->args, &rt->out, &rt->ask, &rt->reply, &rt->at, &rt->trace };
   for (size_t i = 0; i < sizeof all / sizeof *all; i++) free(all[i]->p);
   free(rt->mods); free(rt->bytes); free(rt);
 }
