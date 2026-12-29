@@ -1,0 +1,259 @@
+/// The rarer kinds of aura. What is expected follows from AzerothCore's code, whose function each test names.
+namespace game
+
+/// An aura of one kind on oneself, that lasts.
+fn badge(id: u32, kind: u32, amount: i32, misc: i32) -> (u32, Vec<(u64, u32)>) {
+    let n = amount - 1
+    (id, [(28, 1), (46, 1), (40, 3), (71, 6), (95, kind), (74, 1), (80, if n < 0 { 0xFFFF_FFFF - (0 - n - 1).to_u32() } else { n.to_u32() }), (110, misc.to_u32()), (86, 1)])
+}
+
+// Spell::_cast
+test "a cast starts swings and shots over, but for those that say otherwise" {
+    provide { nav.Ways.None } {
+        let blow = made(900, 4, [1, 0, 0], 2)
+        let c = arena([but(blow, [(31, 8)]), but(made(901, 4, [1, 0, 0], 2), [(31, 8), (6, 0x2_0000)]), but(made(902, 4, [1, 0, 0], 2), [(31, 8), (10, 0x200_0000)]), but(made(903, 4, [1, 0, 0], 2), [(31, 8), (28, 2)]), made(904, 4, [1, 0, 0], 2), but(badge(910, KEEPS_RHYTHM, 1, 0), [(208, 4), (122, 1)])], [])?
+        let w = begun(c)
+        w.players[0].stats.swing_ms = 2000
+        // Whether a cast of so many milliseconds puts the next swing off.
+        let shifts = [(900u32, 0u64, true), (901, 0, false), (902, 0, false), (902, 1500, true), (903, 0, false), (903, 1500, true), (904, 0, false)]
+        for x in shifts {
+            let .Some(sp) = c.spells.get(x.0) else { assert false; return }
+            w.players[0].swing_ms = w.now_ms + 100
+            w.breaks_rhythm(.One(0), sp, x.1, c)
+            assert w.players[0].swing_ms == w.now_ms + if x.2 { 2000 } else { 100 }
+        }
+        w.apply_own(0, 910, c)
+        let .Some(sp) = c.spells.get(900) else { assert false; return }
+        w.players[0].swing_ms = w.now_ms + 100
+        w.breaks_rhythm(.One(0), sp, 1500, c)
+        assert w.players[0].swing_ms == w.now_ms + 100
+    }
+}
+
+// Spell::HandleLaunchPhase
+test "each foe a shot harms takes an arrow, a miss too" {
+    let s = content.made_spells([but(made(900, 9, [1, 0, 0], 3), [(4, 2)]), but(made(901, 9, [1, 0, 0], 3), [(4, 2), (10, 32)]), but(made(902, 9, [1, 0, 0], 3), [(4, 2), (86, 16)]), but(badge(910, SPARES_AMMO, 1, 0), [(208, 9), (122, 1)])], "", "")?
+    let struck: Vec<(u64, u32, u32, bool)> = [(1, 1, 0, false), (2, 1, 0, false), (3, 2, 0, false)]
+    let .Some(plain) = s.get(900) else { assert false; return }
+    let .Some(free) = s.get(901) else { assert false; return }
+    let .Some(area) = s.get(902) else { assert false; return }
+    let a = Auras.new()
+    assert ammo_for(plain, a, false, struck, 0) == 2 && ammo_for(plain, a, false, struck, 1) == 3 && ammo_for(free, a, false, struck, 1) == 0
+    // What a trap or a volley sets off takes none, the volley itself does.
+    assert ammo_for(area, a, true, struck, 0) == 0 && ammo_for(area, a, false, struck, 0) == 2
+    assert ammo_for(plain, with_on(s, [910], 1)?, false, struck, 1) == 0
+}
+
+// Unit::AddComboPoints, AuraEffect::HandleAuraRetainComboPoints
+test "points kept back go when the time is up, unless they were put to use" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(900, KEEPS_POINTS, 2, 0), made(901, 8, [1, 0, 0], 2)], [])?
+        let w = begun(c)
+        let foe = w.creatures[0].guid
+        let .Some(ahead_of) = c.spells.get(900) else { assert false; return }
+        let .Some(stab) = c.spells.get(901) else { assert false; return }
+        w.apply_own(0, 900, c)
+        w.add_combo(0, foe, 2, ahead_of, c)
+        assert w.players[0].magic.combo == 2 && w.has_on(.One(0), 900)
+        let x = w.players[0].magic.auras.list[0]
+        w.points_lapse(.One(0), x)
+        assert w.players[0].magic.combo == 0
+        // Another point makes them safe, and spending them ends it as well.
+        w.add_combo(0, foe, 2, ahead_of, c)
+        w.add_combo(0, foe, 1, stab, c)
+        assert w.players[0].magic.combo == 3 && !w.has_on(.One(0), 900)
+        w.apply_own(0, 900, c)
+        w.clear_combo(0, c)
+        assert w.players[0].magic.combo == 0 && !w.has_on(.One(0), 900)
+    }
+}
+
+fn World.picks(mut w: World, c: content.Content, x: f32, y: f32) -> u64 {
+    w.creatures[0].foes = [Foe { guid: w.players[0].guid, threat: x }, Foe { guid: w.players[1].guid, threat: y }]
+    w.best_foe(0, c)
+}
+// ThreatManager::ReselectVictim, ThreatReference::ShouldBeSuppressed
+test "a creature turns to another at a tenth more threat near by and three tenths far off, and leaves alone whom it can't hurt" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(900, 39, 1, 1), badge(901, 39, 1, 4), badge(902, DETAUNTED, 1, 0), badge(903, 5, 1, 0), badge(904, LEFT_ALONE, 1, 0)], [])?
+        let w = begun(c)
+        w.befriended(c)
+        let a = w.players[0].guid
+        let b = w.players[1].guid
+        w.players[1].move_.x = 1.0; w.players[1].move_.y = 0.0
+        w.creatures[0].target = a
+        assert w.picks(c, 100.0, 109.0) == a && w.picks(c, 100.0, 111.0) == b
+        w.players[1].move_.x = 30.0
+        assert w.picks(c, 100.0, 129.0) == a && w.picks(c, 100.0, 131.0) == b
+        // Whoever nothing physical harms comes after everyone else; magic is another matter.
+        w.apply_own(0, 901, c)
+        assert w.picks(c, 100.0, 10.0) == a
+        w.apply_own(0, 900, c)
+        assert w.picks(c, 100.0, 10.0) == b
+        w.take_aura(.One(0), 900, 0, c)
+        w.apply_own(0, 903, c)
+        assert w.picks(c, 100.0, 10.0) == b
+        w.take_aura(.One(0), 903, 0, c)
+        // To be let alone counts for the creature that was told so.
+        w.apply_own(0, 902, c)
+        assert w.picks(c, 100.0, 10.0) == a
+        w.take_aura(.One(0), 902, 0, c)
+        // One nobody may touch is no choice at all, and keeps the threat for later.
+        w.apply_own(0, 904, c)
+        assert w.picks(c, 100.0, 10.0) == b && w.creatures[0].foes.len() == 2
+        w.creatures[0].foes = [Foe { guid: a, threat: 5.0 }]
+        assert w.best_foe(0, c) == 0
+        w.creatures[0].foes = []
+        assert w.best_foe(0, c) == 0
+    }
+}
+
+// AuraEffect::HandleRaidProcFromChargeAuraProc
+test "a shiver strikes its bearer and goes on to another of the party while it has uses" {
+    provide { nav.Ways.None } {
+        let c = arena([but(badge(43593, 4, 1, 0), [(36, 3), (34, 0x10_0000), (35, 100), (92, 2), (46, 3), (86, 21)]), but(made(43594, 0, [0, 0, 0], 1), [(225, 32), (80, 99), (86, 25)])], [])?
+        let w = begun(c)
+        w.befriended(c)
+        w.players[1].move_.x = 2.0; w.players[1].move_.y = 0.0
+        w.apply_own(0, 43593, c)
+        assert w.uses_left(.One(0), 43593) == 3
+        let x = w.players[0].magic.auras.list[0]
+        let was = w.players[0].fields[U_HEALTH]
+        w.hops_on(.One(0), x, c)
+        assert w.players[0].fields[U_HEALTH] < was && !w.has_on(.One(0), 43593) && w.uses_left(.One(1), 43593) == 2
+        let y = w.players[1].magic.auras.list[0]
+        w.hops_on(.One(1), y, c)
+        let z = w.players[0].magic.auras.list[0]
+        assert w.uses_left(.One(0), 43593) == 1
+        w.hops_on(.One(0), z, c)
+        assert !w.has_on(.One(0), 43593) && !w.has_on(.One(1), 43593)
+    }
+}
+
+fn looks(w: World) -> [u32; 9] {
+    let f = w.players[0].fields
+    [f[O_SCALE_X], f[U_FLAGS] & 0x2A, f[U_FLAGS_2] & 0x58, f[U_BYTES_1] >> 16 & 255, f[PF_BYTES] & 2, f[PF_BYTES_2] >> 24, f[U_FACTIONTEMPLATE], f[P_FLAGS] & 0x80_0000, f[P_FAKE_INEBRIATION]]
+}
+// The handlers of SpellAuraEffects.cpp, Unit::RecalculateObjectScale
+test "what is only seen of an aura is seen, and gone with it" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(900, BIGGER, 50, 0), badge(901, BIGGER_TOO, -20, 0), badge(902, LEFT_ALONE, 1, 0), badge(903, GETS_READY, 1, 0), badge(904, DRIVEN_ON, 1, 0), badge(905, KNOWS_TONGUE, 1, 7), badge(906, UNTRACKABLE, 1, 0), badge(907, SEES_HIDDEN, 1, 0), badge(908, SEES_LOVE, 1, 3), badge(909, TAKES_SIDE, 1, 2), badge(910, ONLY_FIGHTS, 1, 0), badge(911, TIPSY, 40, 0)], [])?
+        let w = begun(c)
+        let before = looks(w)
+        assert before == [(1.0f32).to_bits(), 0x8, 0, 0, 0, 0, 1, 0, 0]
+        for id in 900..912u32 { w.apply_own(0, id, c) }
+        w.reckon(.One(0), c)
+        assert looks(w) == [(1.3f32).to_bits(), 0x22, 0x48, 4, 2, 4, 2, 0x80_0000, 40]
+        for id in 900..912u32 { w.take_aura(.One(0), id, 0, c) }
+        assert looks(w) == before
+        // A creature grows on top of its own size, and goes back to its own side.
+        w.resize(0, 2.0)
+        for id in [900u32, 902, 904, 906, 909] { let me = w.creatures[0].guid; let _ = w.set_off(.Beast(0), id, me, .None, c) }
+        let f = w.creatures[0].fields(c)
+        assert f[O_SCALE_X] == (2.5f32).to_bits() && f[U_FLAGS] & 2 != 0 && f[U_FLAGS_2] & 0x40 != 0 && f[U_BYTES_1] >> 16 & 4 != 0 && f[U_FACTIONTEMPLATE] == 2
+        for id in [900u32, 902, 904, 906, 909] { w.take_aura(.Beast(0), id, 0, c) }
+        let g = w.creatures[0].fields(c)
+        assert g[O_SCALE_X] == (2.0f32).to_bits() && g[U_FLAGS] & 2 == 0 && g[U_FLAGS_2] & 0x40 == 0 && g[U_BYTES_1] >> 16 & 4 == 0
+    }
+}
+
+fn spared(w: World, c: content.Content, id: u32) -> bool { if c.spells.get(id) is .Some(sp) { w.players[0].spares_reagents(sp) } else { false } }
+fn held_up(w: World, c: content.Content, id: u32) -> bool { if c.spells.get(id) is .Some(sp) { w.players[0].is_busy_fighting(sp) } else { false } }
+// ChatHandler.cpp, Player::CanNoReagentCast, Spell::CheckCast
+test "a tongue lent, reagents spared, and nothing else while the blades whirl" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(900, KNOWS_TONGUE, 1, 8), badge(901, SPEAKS_TONGUE, 1, 14), but(badge(902, NEEDS_NOTHING, 1, 0), [(122, 4), (208, 6)]), badge(903, ONLY_FIGHTS, 1, 0), badge(904, GETS_READY, 1, 0), made(910, 6, [4, 0, 0], 1), made(911, 6, [8, 0, 0], 1), but(made(912, 6, [0, 0, 0], 1), [(9, 2)]), but(made(913, 4, [0, 0, 0], 2), [(4, 4)])], [])?
+        let w = begun(c)
+        let p = w.players[0]
+        assert !p.understands(8) && p.tongue_for(1, 7) == 7
+        w.apply_own(0, 900, c); w.apply_own(0, 901, c)
+        let q = w.players[0]
+        // What is whispered stays in one's own.
+        assert q.understands(8) && !q.understands(7) && q.tongue_for(1, 7) == 14 && q.tongue_for(6, 7) == 14 && q.tongue_for(7, 7) == 7
+        assert !spared(w, c, 910) && !spared(w, c, 912)
+        w.apply_own(0, 902, c); w.apply_own(0, 904, c)
+        assert spared(w, c, 910) && !spared(w, c, 911) && spared(w, c, 912)
+        assert !held_up(w, c, 910)
+        w.apply_own(0, 903, c)
+        assert held_up(w, c, 910) && !held_up(w, c, 913)
+    }
+}
+
+// Unit::Kill, AuraEffect::HandleSpiritOfRedemption
+test "a priest is a spirit for a while before death counts" {
+    provide { nav.Ways.None } {
+        let form = but(badge(SPIRIT_SHAPE, 36, 1, 32), [(40, 1)])
+        let c = arena([badge(20711, 4, 1, 0), form, but(badge(27792, LEFT_ALONE, 1, 0), [(4, 0x40)]), but(badge(27795, SPIRIT, 1, 0), [(4, 0x40)]), badge(SPIRIT_GUARD, 40, 1, 127)], [])?
+        let w = begun(c)
+        w.players[0].c.class = 5
+        w.apply_own(0, 20711, c)
+        w.creatures[0].foes = [Foe { guid: w.players[0].guid, threat: 5.0 }]
+        w.hurt_player(0, 1_000_000)
+        assert w.players[0].is_alive()
+        w.pass(c, 50)
+        assert w.is_spirit(.One(0)) && w.players[0].fields[U_HEALTH] == 1 && w.has_on(.One(0), SPIRIT_GUARD) && !w.creatures[0].foes.any({ f => f.guid == w.players[0].guid })
+        assert w.players[0].fields[U_FLAGS] & 2 != 0
+        let foe = w.creatures[0].guid
+        w.attack(0, foe, c)
+        assert w.players[0].attacking == 0
+        w.pass(c, 9_000)
+        assert w.players[0].is_alive()
+        w.pass(c, 1_500)
+        assert !w.players[0].is_alive() && !w.has_on(.One(0), SPIRIT_GUARD) && !w.is_spirit(.One(0))
+    }
+}
+
+fn World.falls_from(mut w: World, far: f32) -> u32 {
+    let most = w.players[0].stats.health
+    w.players[0].set(U_HEALTH, most)
+    w.players[0].fall_z = w.players[0].move_.z + far
+    w.fall(0, 0xC9)
+    most - w.players[0].fields[U_HEALTH]
+}
+// Player::HandleFall
+test "a fall is softened by what makes falls safe, and nothing to one no blow can harm" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(900, 144, 10, 0), badge(901, 39, 1, 1), badge(902, 201, 1, 0)], [])?
+        let w = begun(c)
+        let most = w.players[0].stats.health.to_f32()
+        assert w.falls_from(30.0) == ((0.018 * 30.0 - 0.2426) * most).to_u32()
+        w.apply_own(0, 900, c)
+        assert w.falls_from(30.0) == ((0.018f32 * 20.0 - 0.2426) * most).to_u32() && w.falls_from(20.0) == 0
+        for id in [901u32, 902] {
+            w.wipe(c, [900, 901, 902])
+            w.apply_own(0, id, c)
+            assert w.falls_from(30.0) == 0
+        }
+    }
+}
+
+// SpellInfo::GetImmunityInfo and Unit::RemoveAurasWithMechanic, with the numbers a trinket has
+test "a trinket frees from every hold at once, and keeps new ones off" {
+    provide { nav.Ways.None } {
+        let c = arena([but(badge(42292, AURA_WARD_77, 1, 1), [(5, 0x8000), (40, 1)]), but(echo(900), [(95, 12), (3, 12), (86, 6)]), but(echo(901), [(95, 26), (3, 7), (86, 6)]), but(echo(902), [(95, 3), (3, 15), (86, 6)])], [])?
+        let w = begun(c)
+        let me = w.players[0].guid
+        for id in [900u32, 901, 902] { let _ = w.set_off(.Beast(0), id, me, .None, c); assert w.has_on(.One(0), id) }
+        let _ = w.set_off(.One(0), 42292, me, .None, c)
+        // A stun and a root go, an open wound stays.
+        assert !w.has_on(.One(0), 900) && !w.has_on(.One(0), 901) && w.has_on(.One(0), 902)
+    }
+}
+const AURA_WARD_77: u32 = 77
+
+// SPELL_AURA_SHARE_DAMAGE_PCT in Unit::DealDamage
+test "whoever laid a bond on someone is hurt with them, once" {
+    provide { nav.Ways.None } {
+        let c = arena([but(badge(900, 300, 50, 127), [(46, 3), (86, 21)])], [])?
+        let w = begun(c)
+        w.befriended(c)
+        let b = w.players[1].guid
+        let _ = w.set_off(.One(0), 900, b, .None, c)
+        let was = w.players[0].fields[U_HEALTH]
+        assert w.has_on(.One(1), 900)
+        w.share_out(.One(1), .Some(.Beast(0)), 100, 1, c)
+        assert w.players[0].fields[U_HEALTH] + 50 == was && !w.sharing
+        w.share_out(.One(1), .Some(.Beast(0)), 100, 128, c)
+        assert w.players[0].fields[U_HEALTH] + 50 == was
+    }
+}
