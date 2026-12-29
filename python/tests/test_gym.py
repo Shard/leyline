@@ -1,17 +1,19 @@
 """Against the real program: PYTHONPATH=python python3 -m unittest discover -s python/tests"""
 
+import contextlib
+import io
 import random
 import unittest
 
-from leyline_gym import FIRST_HELD_OUT, Batch, Duel, EpisodeOver, ProgramError, held_out, tool_schemas
-from leyline_gym.players import RandomPlayer, SimplePlayer
+from leyline_gym import FIRST_HELD_OUT, TASKS, Batch, Boss, Duel, EpisodeOver, Levels, ProgramError, bench, held_out, tool_schemas
+from leyline_gym.players import IdlePlayer, RandomPlayer, SimplePlayer, simple
 
-SEEDS = range(24)
+SEEDS = {"duel": range(24), "boss": range(12), "levels": range(4)}
 
 
-def alone(seed: int) -> list:
+def alone(task: str, seed: int) -> list:
     """One episode by itself: every text with its score."""
-    env = Duel()
+    env = TASKS[task]()
     text = env.reset(seed=seed)
     player, told = RandomPlayer(seed, text), [(text, env.score)]
     while not env.done:
@@ -22,8 +24,8 @@ def alone(seed: int) -> list:
     return told
 
 
-def together(seeds: list[int], processes: int) -> dict[int, list]:
-    with Batch("duel", len(seeds), processes=processes) as worlds:
+def together(task: str, seeds: list[int], processes: int) -> dict[int, list]:
+    with Batch(task, len(seeds), processes=processes) as worlds:
         steps = worlds.reset(seeds)
         players = [RandomPlayer(seed, step.text) for seed, step in zip(seeds, steps)]
         told = [[(step.text, step.score)] for step in steps]
@@ -38,12 +40,14 @@ def together(seeds: list[int], processes: int) -> dict[int, list]:
 
 class Gym(unittest.TestCase):
     def test_the_same_seed_and_calls_give_the_same_text_and_score(self):
-        by_itself = {seed: alone(seed) for seed in SEEDS}
-        mixed = list(SEEDS)
-        random.Random(1).shuffle(mixed)
-        self.assertEqual(by_itself, together(mixed, 1))
-        self.assertEqual(by_itself, together(mixed, 3))
-        self.assertEqual(by_itself[5], alone(5))
+        for task, seeds in SEEDS.items():
+            with self.subTest(task):
+                by_itself = {seed: alone(task, seed) for seed in seeds}
+                mixed = list(seeds)
+                random.Random(1).shuffle(mixed)
+                self.assertEqual(by_itself, together(task, mixed, 1))
+                self.assertEqual(by_itself, together(task, mixed, 3))
+                self.assertEqual(by_itself[3], alone(task, 3))
 
     def test_training_and_held_out_seeds_stay_apart(self):
         with self.assertRaises(ValueError):
@@ -67,9 +71,51 @@ class Gym(unittest.TestCase):
         env.reset(seed=4)
         self.assertFalse(env.done)
 
+    def test_the_simple_player_does_what_each_task_is_about(self):
+        text = (env := Levels()).reset(seed=1)
+        player = simple("levels", text)
+        while not env.done:
+            name, args = player.choose(text)
+            text = getattr(env, name)(**args)
+        self.assertGreater(env.parts["quests_done"], 3)
+        self.assertGreater(env.parts["level"], 2)
+        self.assertIn("Party: ", Boss().reset(seed=1))
+
+    def test_the_way_to_level_3_is_shorter(self):
+        ends = {}
+        for level in (3, 5):
+            text = (env := Levels()).reset(seed=2, level=level)
+            self.assertIn(f"until you are level {level}.", text)
+            player = simple("levels", text)
+            while not env.done:
+                name, args = player.choose(text)
+                text = getattr(env, name)(**args)
+            ends[level] = env
+        self.assertEqual((ends[3].get_reward(), ends[3].parts["level"]), (1.0, 3))
+        self.assertLess(ends[3].parts["calls"], ends[5].parts["calls"])
+        with self.assertRaises(ProgramError):
+            Levels().reset(seed=2, level=4)
+
+    def test_who_does_nothing_in_the_party_gets_nothing(self):
+        with Batch("boss", 60, processes=4) as worlds:
+            steps = worlds.reset(range(60))
+            while not all(step.done for step in steps):
+                steps = worlds.act([None if step.done else IdlePlayer().choose(step.text) for step in steps])
+        self.assertEqual({step.score for step in steps}, {0.0})
+
+    def test_the_benchmark_tells_a_change_in_what_is_played(self):
+        calls, once = bench.play("duel", 8)
+        self.assertEqual((calls, once), bench.play("duel", 8))
+        self.assertEqual(once["calls"], sum(map(len, calls)))
+        now = {"duel": {**once, "reset_ms": 1, "speed": {}, "memory_mb": dict.fromkeys(map(str, bench.WORLDS), 1)}}
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertTrue(bench.tell(now, now))
+            self.assertFalse(bench.tell(now, {"duel": {**now["duel"], "digest": "another"}}))
+        self.assertIn("NOT what was kept", said.getvalue())
+
     def test_every_public_method_is_a_tool(self):
         tools = {tool["function"]["name"]: tool["function"] for tool in tool_schemas(Duel)}
-        self.assertEqual(set(tools), {"look", "go", "attack", "cast", "wait", "stop"})
+        self.assertEqual(set(tools), {"look", "go", "attack", "cast", "wait", "stop", "talk", "use", "loot"})
         self.assertEqual(tools["cast"]["parameters"]["required"], ["spell"])
         self.assertEqual(tools["wait"]["parameters"]["properties"]["seconds"]["type"], "number")
 

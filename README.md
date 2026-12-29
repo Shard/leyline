@@ -6,14 +6,13 @@ You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, figh
 
 ## Playing
 
-You need Docker, AzerothCore's extracted data (`dbc`, `maps`, `mmaps`, `vmaps`), its source tree for the world tables, and a client. Name them in `.env`, which git ignores:
+You need Linux with Docker and git, a processor from 2013 or later, and AzerothCore's extracted game data: a folder with `dbc`, `maps`, `vmaps` and `mmaps` in it, which [AzerothCore's own guide](https://www.azerothcore.org/wiki/server-setup) says how to make from a 3.3.5a client. Then, once:
 
 ```sh
-LEYLINE_DATA=/path/to/azerothcore/data
-LEYLINE_AC=/path/to/azerothcore-wotlk
-LEYLINE_CLIENT=/path/to/wrathplus                  # the program
-LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"
+./setup /path/to/data
 ```
+
+It builds the server in a container and prepares the world's tables, from AzerothCore's source at the commit Leyline is checked against (or from a tree of yours: `./setup DATA AZEROTHCORE`). What it finds it writes to `.env`, which git ignores. After that:
 
 ```sh
 tools/play account mark        # asks for a password
@@ -22,7 +21,9 @@ tools/play                     # in another terminal: opens the game
 tools/play agent claude 17990  # an account without a window, for an agent to play through that port
 ```
 
-The first `server` takes a minute or two to prepare the world tables. Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
+Any 3.3.5a client can log in: `set realmlist "127.0.0.1:3725"` in its `realmlist.wtf`. To have `tools/play` open WrathPlus by itself, name it in `.env`: `LEYLINE_CLIENT=/path/to/wrathplus` and `LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"`.
+
+Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
 ## Agents
 
@@ -31,6 +32,10 @@ A program can play too, over the protocol of WrathBench's module (HTTP for what 
 With `LEYLINE_CLOCK=held` the world stands still until `POST /advance` moves it, so a program that thinks for a minute misses nothing, and one that thinks fast plays hundreds of times faster than life. `LEYLINE_EPOCH` sets the date such a world begins at. `tools/door-try.ts` tries all of it.
 
 The holder of the secret may keep a moment of such a world (`POST /moment {name}`) and take it back there (`POST /moment/back {name}`), which takes less than a millisecond: a boss fight again from its start, as often as needed. Whoever then opens a session on an account that was there goes on as its character. Moments are gone when the server stops.
+
+`POST /place {account, character, place}` puts a character who isn't in the world into a prepared state, for the holder of the secret: level, place, spells, talents, quests half done, things worn and carried. `place` is a scenario as WrathBench writes them (`game/placing.blood` lists what it may say), and the answer names what couldn't be given.
+
+`tools/wrathbench/run` plays WrathBench's own live test scripts against a Leyline it starts for that, from a clean copy, and says which pass. `tools/versus.ts` puts the same players on Leyline and on AzerothCore and measures what each server spends on them.
 
 ## Scenarios, and making them fast
 
@@ -51,9 +56,29 @@ All rows take some things for granted: the character is put next to whoever it n
 
 ## Mods
 
-Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has some to copy, `script/README.md` explains the language's limits, and `mods/api.blood` lists what mods may ask and do.
+Every folder in `mods.d/` with `.lua` or `.json` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has some to copy, `script/README.md` explains the language's limits, and `mods/api.blood` lists what mods may ask and do.
 
 Mods make creatures and rule them: `world.spawn` one, have it walk, talk, fight and cast, change its health, size and side, open a window at it with lines to pick from, and hear when its fight starts and ends. `examples/mods/champion` is one who fights whoever asks him to. What a mod made goes when its code changes, and its `start` makes it anew.
+
+A mod brings its own content in `.json` files (any name but `mod.json`): creatures, items, spells, quests, and changes to the game's own, with only the fields that differ. `examples/mods/old-tom` has a man who sells a tonic and wants kobolds gone.
+
+```
+{
+  "creatures": {
+    "tom": { "like": 250, "name": "Old Tom", "level": 20, "sells": ["tonic"], "spawns": [{ "map": 0, "x": -8902.6, "y": -162.6, "z": 81.9 }] },
+    "6": { "HealthModifier": 1.5 },
+  },
+  "items": { "tonic": { "like": 118, "name": "Tom's Tonic" } },
+}
+```
+
+- A name makes something new, which begins as what it is `like`; a number changes one of the game's own. Fields are the columns of AzerothCore's tables, or the easier words that `content/made.blood` lists. `//` begins a remark.
+- Other files and Lua (`world.spawn("tom", place)`) use the same names; `other-mod:name` is another mod's. Mods are read in the order of their folders' names, so a mod can use what those before it made, and the last to change a field has it.
+- The numbers behind names come from the names alone. They stay the same over an edit, a restart or another server, and change when a folder or a thing gets another name: then it is another thing.
+- Saving puts it into the running world. The world stands still for that long, a second or so. A file with a mistake changes nothing: the server names the file, the line and the field.
+- A number must lie within what the game's own things have in that column.
+- When a mod is gone, so are its creatures and auras. What characters have of it (items, quests, spells) sleeps and is back when the mod is.
+- Clients know spells only from their own files. A mod's spell does what it likes, but looks, sounds and reads like the one that is its `look` (what it is `like`, if it doesn't say). Its number holds the look, so another look makes it another spell. Someone who knows two spells of one look casts the game's own.
 
 A mod may also reach into the game client. Put a `client.lua` beside its other files, and install the addon in `client/AddOns/Leyline` (`tools/play` does that for you). The server sends that file to everyone who has the addon, and again whenever it changes, so an edit shows in every client within seconds. The two halves talk with `world.send(player, text)` and `server.send(text)`. `examples/mods/kill-race` shows a window with everyone's kills. The addon runs whatever Lua the server sends, with the powers of any other addon: install it for servers you trust.
 
@@ -78,10 +103,11 @@ Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` bui
 | `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
 | `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
 | `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
+| `wild/` | Makes mods at random and lets a world live with them, to find what a number can break. |
 | `trial/` | Plays a scenario and measures it. |
 | `feats/` | Casts every spell and talent of a class with the real tables and says what came of it. |
 | `sweep/` | Plays every quest and says which can be done. |
-| `gym/`, `python/` | Tasks for training language models: a program that plays many small worlds over JSON lines, and the Python package for it. |
+| `gym/`, `python/` | Tasks for training language models (a duel, a boss, the first levels): a program that plays many small worlds over JSON lines, and the Python package for it, with a benchmark of its speed: see [python/README.md](python/README.md). |
 | `crowd/` | Fills a world with hunting players and measures what that costs. |
 | `oracle/`, `lab/` | AzerothCore's own code compiled to compare against, and our side of the comparison. |
 

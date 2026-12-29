@@ -1,0 +1,341 @@
+/// What mods add to the world's tables and change in them: creatures, items, spells and quests of
+/// their own. `made.blood` reads it from mods' files; here is how it lies over the tables.
+///
+/// The tables themselves stay as they are. A row that a mod changed takes the old one's place, new
+/// ones come at the end, and the whole is written to a folder that `load` reads like any other.
+///
+/// A mod names its things, and a name's number follows from the name alone: so it is the same after
+/// a reload, a restart and on another server, and nobody has to hand out ranges. Two names that give
+/// one number are found and refused.
+namespace content
+
+pub const OWN_CREATURE: u32 = 1
+pub const OWN_ITEM: u32 = 2
+pub const OWN_SPELL: u32 = 3
+pub const OWN_QUEST: u32 = 4
+pub const OWN_SPAWN: u32 = 5
+
+/// Above all numbers in the tables, and small enough for the place that a creature's kind has in its id.
+pub const FIRST_OWN: u32 = 0x80_0000
+/// Spawns share their place in ids with creatures that were summoned and those in dungeons.
+pub const FIRST_OWN_SPAWN: u32 = 0x60_0000
+/// Clients know every spell below this, or none by that number.
+pub const FIRST_OWN_SPELL: u32 = 0x2_0000
+
+/// The spell that clients are told of in a spell's place: a mod's own spell has it in its number,
+/// since a client knows spells from its own files alone and shows nothing for any other.
+pub fn shown_spell(id: u32) -> u32 { if id < 0x4000_0000 { id & (FIRST_OWN_SPELL - 1) } else { id } }
+
+/// Mods' names with their numbers, and for all that mods made or changed what became of it, as one number.
+pub struct Own { pub names: Map<str, u32> = [], pub marks: Map<u64, u64> = [] }
+pub fn own_key(sort: u32, id: u32) -> u64 { sort.to_u64() << 32 | id.to_u64() }
+/// The number of a mod's name; `other:name` is another mod's.
+pub fn Own.find(o: Own, sort: u32, owner: str, name: str) -> Option<u32> {
+    match try std.text.split_once(name, ":") {
+        .Ok(p) => o.names.lookup_str(own_name(sort, p.before, p.after))
+        .Err(_) => o.names.lookup_str(own_name(sort, owner, name))
+    }
+}
+/// Another number for whatever mods made: clients keep names, items and quests from visit to visit
+/// for as long as this stays the same. Zero without mods.
+pub fn Own.version(o: Own) -> u32 { let v = 0u64; for k in o.marks.keys_view() { v = v.wrapping_add((k ^ (o.marks.lookup(k) ?? 0)).wrapping_mul(0x9E37_79B9_7F4A_7C15)) }; if o.marks.is_empty() { 0 } else { (v >> 33).to_u32() + 1 } }
+pub fn own_name(sort: u32, owner: str, name: str) -> str { "$sort/$owner/$name" }
+
+/// What a column of a table holds: 0 whole numbers, 1 any numbers, 2 text; and the least and most there is.
+@derive(Copy)
+struct Limit { sort: u32, least: f64, most: f64 }
+priv const LIMIT_TEXT: u32 = 2
+/// A table as it is without mods.
+priv struct Sheet { text: str, names: Vec<str>, cols: Map<str, u64>, rows_at: Map<i64, Vec<u64>>, limits: Vec<Limit> }
+
+/// Rows in place of a table's own, by the number in their first column.
+priv struct Layer { rows: Map<i64, Vec<Vec<str>>> }
+/// All that mods made so far.
+priv struct Made { over: Map<str, Layer>, names: Map<str, u32>, given: Map<u64, str> }
+
+/// The tables with mods' work over them.
+pub struct Tables { dir: str, dbc: str, priv sheets: Map<str, Sheet>, priv raw: Option<Dbc>, priv raw_at: Map<u32, u64>, priv raw_limits: Vec<Limit>, priv made: Made }
+
+pub fn Tables.new(dir: str, dbc: str) -> Tables { Tables { dir: dir.clone(), dbc: dbc.clone(), sheets: Map.new(), raw: .None, raw_at: Map.new(), raw_limits: [], made: Made { over: Map.new(), names: Map.new(), given: Map.new() } } }
+pub fn Tables.is_changed(t: Tables) -> bool { !t.made.over.is_empty() }
+
+/// Reads a table the first time that a mod needs it.
+fn Tables.open(mut t: Tables, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if t.sheets.contains(name) { return }
+    let text = std.bytes.Bytes.from_vec(std.sys.Fs.read("${t.dir}/$name.tsv")?).into_str_lossy()
+    let s = Sheet { text: "", names: [], cols: Map.new(), rows_at: Map.new(), limits: [] }
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    s.names = cut_row(text, 0)
+    for i in 0..s.names.len() { s.cols.insert(std.text.ascii_lower_str(s.names[i]), i) }
+    s.limits = Vec.filled(s.names.len(), Limit { sort: 0, least: 1.0e18, most: -1.0e18 })
+    let at = end + 1
+    while at < text.len() {
+        let from = at
+        let key = 0i64
+        let col = 0u64
+        loop {
+            // One field: a number, or anything else.
+            let start = at
+            let whole = 0i64
+            let odd = false
+            let dot = false
+            let neg = at < text.len() && text.byte(at) == '-'
+            if neg { at += 1 }
+            while at < text.len() {
+                let b = text.byte(at)
+                if b == '\t' || b == '\n' { break }
+                if b >= '0' && b <= '9' { if whole < 1_000_000_000_000_000 { whole = whole * 10 + (b - '0').to_i64() } } else if b == '.' || b == 'e' && at > start { dot = true } else if !(dot && (b == '-' || b == '+')) { odd = true }
+                at += 1
+            }
+            let empty = at == start
+            if col == 0 { key = if neg { -whole } else { whole } }
+            if col < s.limits.len() && !empty {
+                let l = s.limits[col]
+                if odd { if text[start..at] != "NULL" { l.sort = LIMIT_TEXT } } else if l.sort != LIMIT_TEXT {
+                    let v = if neg { -whole.to_f64() } else { whole.to_f64() }
+                    if dot { l.sort = 1; v = std.num.parse_f64(text[start..at]) ?? 0.0 }
+                    l.least = std.num.min(l.least, v)
+                    l.most = std.num.max(l.most, v)
+                }
+                s.limits[col] = l
+            }
+            col += 1
+            if at >= text.len() || text.byte(at) == '\n' { at += 1; break }
+            at += 1
+            continue
+        }
+        s.rows_at.push_entry(key, from)
+    }
+    s.text = move text
+    t.sheets.insert(name.clone(), s)
+}
+
+/// The fields of the line that starts at `from`.
+priv fn cut_row(text: str, from: u64) -> Vec<str> {
+    let v: Vec<str> = []
+    let a = from
+    let i = from
+    loop {
+        if i >= text.len() || text.byte(i) == '\n' { v.push(text[a..i].clone()); break }
+        if text.byte(i) == '\t' { v.push(text[a..i].clone()); a = i + 1 }
+        i += 1
+        continue
+    }
+    v
+}
+
+/// The rows with this number in a table that is open, with what mods made of them.
+fn Tables.rows(t: Tables, table: str, key: i64) -> Vec<Vec<str>> {
+    if t.made.over.get_view_str(table) is .Some(l) && l.rows.get_cloned(key) is .Some(v) { return v }
+    let v: Vec<Vec<str>> = []
+    if t.sheets.get_view_str(table) is .Some(s) && s.rows_at.get_view(key) is .Some(list) { for at in list { v.push(cut_row(s.text, at)) } }
+    v
+}
+fn Tables.has(t: Tables, table: str, key: i64) -> bool {
+    if t.made.over.get_view_str(table) is .Some(l) && l.rows.get_view(key) is .Some(v) { return !v.is_empty() }
+    if t.sheets.get_view_str(table) is .Some(s) { s.rows_at.contains(key) } else { false }
+}
+fn Tables.put(mut t: Tables, table: str, key: i64, move rows: Vec<Vec<str>>) {
+    if !t.made.over.contains(table) { t.made.over.insert(table.clone(), Layer { rows: Map.new() }) }
+    if t.made.over.index_of_opt(table) is .Some(i) { t.made.over.with_value_mut(i) { mut l => l.rows.insert(key, rows.clone()) } }
+}
+/// The rows of one number for another besides, with that number in them.
+fn Tables.carry(mut t: Tables, table: str, from: i64, to: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    t.open(table)?
+    let v = t.rows(table, from)
+    if v.is_empty() && !t.has(table, to) { return }
+    for r in mut v { r[0] = "$to" }
+    t.put(table, to, v)
+}
+fn Tables.column(t: Tables, table: str, name: str) -> Option<u64> { if t.sheets.get_view_str(table) is .Some(s) { s.cols.lookup_str(std.text.ascii_lower_str(name)) } else { .None } }
+fn Tables.width(t: Tables, table: str) -> u64 { if t.sheets.get_view_str(table) is .Some(s) { s.names.len() } else { 0 } }
+/// Sets a field that is known to be there and to take this.
+fn Tables.plain(t: Tables, table: str, mut row: Vec<str>, name: str, v: str) { if t.column(table, name) is .Some(c) { row[c] = v.clone() } }
+fn Tables.seen(t: Tables, table: str, row: Vec<str>, name: str) -> i64 { if t.column(table, name) is .Some(c) { std.num.parse_i64(row[c]) ?? 0 } else { 0 } }
+
+/// From what to what a number may be: the least and the most that the game's own things have. All rules
+/// are known to bear those, and what is beyond them is mostly a slip of the hand.
+fn Limit.span(l: Limit) -> (f64, f64) { if l.least > l.most { (0.0, 0.0) } else { (l.least, l.most) } }
+priv fn figures(x: f64) -> str { if x == std.f64.floor(x) && x > -1.0e15 && x < 1.0e15 { "${x.to_i64()}" } else { "$x" } }
+
+/// What a value is written as in a column, or why it can't be.
+fn Limit.fit(l: Limit, k: NoteKind) -> Result<str, str> {
+    match k {
+        .Text(s) => {
+            if l.sort != LIMIT_TEXT && l.least <= l.most { return .Err("a number belongs here") }
+            if s.len() > 3000 { return .Err("too long") }
+            .Ok(s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t"))
+        }
+        .Number(x) => {
+            if l.sort == LIMIT_TEXT { return .Ok(figures(x)) }
+            if l.sort == 0 && x != std.f64.floor(x) { return .Err("only whole numbers here") }
+            let s = l.span()
+            if x < s.0 || x > s.1 { return .Err("it takes ${figures(s.0)} to ${figures(s.1)}") }
+            .Ok(figures(x))
+        }
+        .Yes(b) => if l.sort == LIMIT_TEXT { .Err("a text belongs here") } else { .Ok(if b { "1" } else { "0" }) }
+        .Nothing => .Ok(if l.sort == LIMIT_TEXT { "" } else { "0" })
+        _ => .Err("one value belongs here")
+    }
+}
+
+// ---- Spells, most of which are only in the client's table
+
+fn Tables.open_spells(mut t: Tables) needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    t.open("spell_dbc")?
+    for n in SPELL_KIN { t.open(n)? }
+    if t.raw.is_some() { return }
+    let d = Dbc.new(std.sys.Fs.read("${t.dbc}/Spell.dbc")?)?
+    let limits: Vec<Limit> = []
+    for c in 0..234u64 { limits.push(if c >= 136 && c < 204 { Limit { sort: LIMIT_TEXT, least: 0.0, most: 0.0 } } else { Limit { sort: if is_float(c) { 1 } else { 0 }, least: 1.0e18, most: -1.0e18 } }) }
+    for i in 0..d.rows {
+        t.raw_at.insert(d.u32(i, 0), i)
+        for c in 0..234u64 {
+            if c == 136 { continue }
+            if limits[c].sort == LIMIT_TEXT { continue }
+            let v = if limits[c].sort == 1 { d.f32(i, c).to_f64() } else { d.u32(i, c).to_i32().to_f64() }
+            limits[c].least = std.num.min(limits[c].least, v)
+            limits[c].most = std.num.max(limits[c].most, v)
+        }
+    }
+    t.raw = .Some(d)
+    t.raw_limits = move limits
+}
+/// Tables about spells that a spell like another is in as well.
+priv const SPELL_KIN: [str; 6] = ["spell_fixes", "spell_cooldown_overrides", "spell_bonus_data", "spell_threat", "spell_proc", "spell_custom_attr"]
+
+/// A whole spell as a row, AzerothCore's corrections worked into it.
+fn Tables.spell_row(t: Tables, id: u32) -> Option<Vec<str>> {
+    let old = t.rows("spell_dbc", id.to_i64())
+    let row: Vec<str> = []
+    if !old.is_empty() { row = old[0].clone() } else {
+        let .Some(at) = t.raw_at.lookup(id) else { return .None }
+        if t.raw is .Some(d) { for c in 0..234u64 { row.push(if c >= 136 && c < 204 { "" } else if is_float(c) { figures(d.f32(at, c).to_f64()) } else { "${d.u32(at, c).to_i32()}" }) } }
+    }
+    for f in t.rows("spell_fixes", id.to_i64()) {
+        let c = std.num.parse_u64(f[1]) ?? 999
+        if c < 234 { let v = ((std.num.parse_i64(f[2]) ?? 0) & 0xFFFF_FFFF).to_u32(); row[c] = if is_float(c) { figures(std.f32.from_bits(v).to_f64()) } else { "${v.to_i32()}" } }
+    }
+    for w in t.rows("spell_cooldown_overrides", id.to_i64()) { row[29] = w[1].clone(); row[30] = w[2].clone() }
+    .Some(row)
+}
+/// Puts a spell's row in place, with all else that is said of the one it was made from.
+fn Tables.put_spell(mut t: Tables, from: u32, id: u32, move row: Vec<str>) {
+    row[0] = "$id"
+    for n in SPELL_KIN {
+        let v = t.rows(n, from.to_i64())
+        if n == "spell_cooldown_overrides" { v.clear() }
+        // Of the corrections only the marks are left; the rest is in the row.
+        if n == "spell_fixes" { v.retain { r => (std.num.parse_u64(r[1]) ?? 999) >= 234 } }
+        if v.is_empty() && !t.has(n, id.to_i64()) { continue }
+        for r in mut v { r[0] = "$id" }
+        t.put(n, id.to_i64(), v)
+    }
+    t.put("spell_dbc", id.to_i64(), [row])
+}
+
+// ---- Names
+
+/// Whether a thing is there, in the tables or by a mod.
+fn Tables.exists(t: Tables, sort: u32, id: u32) -> bool {
+    match sort {
+        OWN_CREATURE => t.has("creature_template", id.to_i64())
+        OWN_ITEM => t.has("item_template", id.to_i64())
+        OWN_QUEST => t.has("quest_template", id.to_i64())
+        _ => t.has("spell_dbc", id.to_i64()) || t.raw_at.contains(id)
+    }
+}
+
+/// Gives a name its number. `look` is the spell clients are told of, for a spell. Nothing when another has it.
+fn Tables.name_it(mut t: Tables, sort: u32, owner: str, name: str, look: u32 = 0) -> Option<u32> {
+    let full = own_name(sort, owner, name)
+    let h = keep.key(full)
+    let id = match sort {
+        OWN_SPELL => (h % 8191 + 1) * FIRST_OWN_SPELL + look
+        OWN_SPAWN => FIRST_OWN_SPAWN + h % (FIRST_OWN - FIRST_OWN_SPAWN)
+        _ => FIRST_OWN + h % FIRST_OWN
+    }
+    if t.made.given.get_cloned(own_key(sort, id)) is .Some(who) && who != full { return .None }
+    t.made.given.insert(own_key(sort, id), full.clone())
+    t.made.names.insert(full, id)
+    .Some(id)
+}
+
+// ---- What comes of it
+
+/// Mods' names, and what they made as numbers that change with it.
+pub fn Tables.own(t: Tables) -> Own {
+    let o = Own { names: t.made.names.clone() }
+    for name in t.made.over.keys_view() {
+        let sort = match name {
+            "creature" => OWN_SPAWN
+            "item_template" => OWN_ITEM
+            "quest_template" | "quest_template_addon" | "quest_offer_reward" | "quest_request_items" => OWN_QUEST
+            "creature_template" | "creature_template_model" | "creature_template_addon" | "creature_equip_template" | "creature_queststarter" | "creature_questender" | "creature_template_resistance" | "smart_scripts" => OWN_CREATURE
+            "spell_dbc" => OWN_SPELL
+            _ => continue
+        }
+        let .Some(l) = t.made.over.get_view_str(name) else { continue }
+        for k in l.rows.keys_view() {
+            if k < 0 || k > 0xFFFF_FFFF { continue }
+            // Added up, since the order of the tables says nothing.
+            let sum = o.marks.lookup(own_key(sort, k.to_u32())) ?? 1
+            if l.rows.get_view(k) is .Some(rows) { for r in rows { sum = sum.wrapping_add(keep.key("$name\t${std.text.join(r, "\t")}").to_u64() * 0x9E37_79B9) } }
+            o.marks.insert(own_key(sort, k.to_u32()), sum)
+        }
+    }
+    o
+}
+
+/// Writes the tables with all that mods made to a folder: whole files where they changed, and links to the rest.
+pub fn Tables.write(mut t: Tables, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(to)?
+    std.sys.Fs.make_dir_all(to)?
+    let from = std.sys.Fs.resolve(t.dir)?
+    for e in std.sys.Fs.list(t.dir)? { if e.name.ends_with(".tsv") && !t.made.over.contains(e.name[0..e.name.len() - 4]) { std.sys.Fs.symlink("$from/${e.name}", "$to/${e.name}")? } }
+    for name in t.made.over.keys_view().to_vec() {
+        t.open(name)?
+        let (.Some(s), .Some(l)) = (t.sheets.get_view_str(name), t.made.over.get_view_str(name)) else { continue }
+        let out = std.bytes.Bytes.with_capacity(s.text.len() + 65536)
+        // Pieces of the old text between changed rows. Changed rows stay where they were, since creatures are known by their place.
+        let marks: Vec<(u64, i64, bool)> = []
+        let fresh: Vec<i64> = []
+        for k in l.rows.keys_view() { if s.rows_at.get_view(k) is .Some(list) { for n in 0..list.len() { marks.push((list[n], k, n == 0)) } } else { fresh.push(k) } }
+        marks.sort()
+        fresh.sort()
+        let at = 0u64
+        for m in marks {
+            out.push_str(s.text[at..m.0])
+            if m.2 { put_lines(mut out, l, m.1) }
+            at = std.num.min(std.bytes.find_byte(s.text, m.0, s.text.len(), '\n') + 1, s.text.len())
+        }
+        out.push_str(s.text[at..s.text.len()])
+        if !s.text.ends_with("\n") { out.push_byte('\n') }
+        for k in fresh { put_lines(mut out, l, k) }
+        std.sys.Fs.write("$to/$name.tsv", out.into_vec())?
+    }
+}
+priv fn put_lines(mut out: std.bytes.Bytes, l: Layer, k: i64) { if l.rows.get_view(k) is .Some(rows) { for r in rows { out.push_str(std.text.join(r, "\t")); out.push_byte('\n') } } }
+
+/// A column of a table as mods may fill it: 0 whole numbers, 1 any, 2 text; and from what to what.
+pub struct ColumnSpan { pub name: str, pub sort: u32, pub least: f64, pub most: f64 }
+/// What a mod may set in one of the tables that things are made in.
+pub fn Tables.columns(mut t: Tables, sort: u32) -> Vec<ColumnSpan> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let table = table_for(sort)
+    if sort == OWN_SPELL { t.open_spells()? } else { t.open(table)? }
+    let v: Vec<ColumnSpan> = []
+    if t.sheets.get_view_str(table) is .Some(s) {
+        for i in 1..s.names.len() {
+            let l = if sort == OWN_SPELL && i < t.raw_limits.len() { t.raw_limits[i] } else { s.limits[i] }
+            let w = l.span()
+            v.push(ColumnSpan { name: s.names[i].clone(), sort: l.sort, least: w.0, most: w.1 })
+        }
+    }
+    v
+}
+/// The numbers of all there is of a sort in the game's own tables.
+pub fn Tables.numbers(mut t: Tables, sort: u32) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    if sort == OWN_SPELL { t.open_spells()?; return t.raw_at.keys() }
+    t.open(table_for(sort))?
+    if t.sheets.get_view_str(table_for(sort)) is .Some(s) { [k.to_u32() for k in s.rows_at.keys_view() if k > 0 && k < 0xFFFF_FFFF] } else { [] }
+}

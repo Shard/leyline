@@ -6,7 +6,7 @@
 namespace gym
 
 @derive(Copy, Eq, keep.Keep)
-pub enum Task { Duel }
+pub enum Task { Duel, Boss, Levels }
 
 /// Something that was done, by whom to whom; the same again adds up to one line. `text` is a line of its own instead.
 @derive(keep.Keep)
@@ -33,6 +33,8 @@ pub struct Episode {
     pub foe: u64 = 0
     /// The spells the player is told of, by which it casts.
     pub kit: Vec<u32> = []
+    /// Those whose working it was told.
+    pub told: Vec<u32> = []
     pub met: Vec<Met> = []
     /// Who was after the player at the last look.
     pub after_me: Vec<u64> = []
@@ -49,6 +51,23 @@ pub struct Episode {
     pub casting: u32 = 0
     pub went: bool = false
     pub refused: Option<u8> = .None
+    /// Who else is of the party and plays by itself, and what each is there for; and what the player is.
+    pub team: Vec<hands.Fighter> = []
+    pub trades: Vec<u64> = []
+    pub seat: u64 = 0
+    /// Whether the player has struck or cast at all.
+    pub acted: bool = false
+    /// The level to be reached.
+    pub goal: u32 = 5
+    /// Which enemy is after which of the others.
+    pub after_them: Vec<(u64, u64)> = []
+    /// Whose fall was told of already.
+    pub fell: Vec<u64> = []
+    /// What windows said, and what a trainer has.
+    pub ear: hands.Ear = hands.Ear {}
+    pub lessons: Vec<Offer> = []
+    pub last: Belongings = Belongings {}
+    pub falls: u32 = 0
     deeds: Vec<Deed> = []
     beats: u64 = 0
 }
@@ -79,12 +98,14 @@ pub fn Episode.beat(mut e: Episode, s: Stage) needs { nav.Ways, nav.Detour, std.
     if e.beats % 4 == 0 { let at = e.at(); let map = e.w.players[i].c.map; fetch(mut e.w, s, at, map) }
     e.beats += 1
     e.keep_at_it(s)
+    e.party_beat(s)
     for _n in 0..2 {
         e.listen(s)
         let to = e.w.now_ms + STEP_MS
         e.w.step(s.c, to)
     }
     e.settle(s)
+    e.rise(s)
 }
 /// Takes in how things stand now.
 pub fn Episode.settle(mut e: Episode, s: Stage) {
@@ -97,33 +118,49 @@ pub fn Episode.settle(mut e: Episode, s: Stage) {
 /// Whether the episode has ended, and how.
 priv fn Episode.judge(mut e: Episode, s: Stage) {
     if !e.goes_on() { return }
-    let won = match e.task { .Duel => e.duel_won() }
-    if won { e.over = "You have won." } else if !e.alive() { e.over = "You have died." } else if e.w.now_ms >= e.ends_ms { e.over = "The time is up." }
+    let won = match e.task { .Duel => e.duel_won(), .Boss => e.boss_won(), .Levels => e.levels_won() }
+    if won { e.over = if e.task == .Levels { "You have reached the level you were to reach." } else { "You have won." } } else if !e.alive() && e.task != .Levels { e.over = "You have died." } else if e.w.now_ms >= e.ends_ms { e.over = "The time is up." }
+}
+
+/// Everything stands where it should: the clock begins, once each has come into view of the others.
+pub fn Episode.start(mut e: Episode, s: Stage, seconds: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    e.began_ms = e.w.now_ms
+    e.ends_ms = e.began_ms + seconds * 1000
+    for _n in 0..5 { e.beat(s) }
+    let foe = e.foe
+    if foe != 0 { e.meet(foe); e.w.receive(s.c, ME, 0x13D, hands.guid_body(foe)) }
+    e.forget()
+    e.began_ms = e.w.now_ms
+    e.ends_ms = e.began_ms + seconds * 1000
 }
 
 // ---- Hearing
 
 pub fn Episode.meet(mut e: Episode, guid: u64) {
-    if guid == 0 || guid == e.guid() || e.met.any({ m => m.guid == guid }) { return }
+    if guid == 0 || guid == e.guid() || e.is_own(guid) || e.met.any({ m => m.guid == guid }) { return }
     e.met.push(Met { guid: guid })
 }
 /// What somebody is called: "you", a player's name, or a creature's with its number.
 pub fn Episode.name(e: Episode, s: Stage, guid: u64) -> str {
     if guid == e.guid() { return "you" }
     if e.w.player(guid) is .Some(i) { return e.w.players[i].c.name.clone() }
-    let kind = (guid >> 24 & 0xFF_FFFF).to_u32()
+    let kind = if e.w.by_guid.lookup(guid) is .Some(k) { e.w.creatures[k].kind } else { (guid >> 24 & 0xFF_FFFF).to_u32() }
+    if e.is_own(guid) && s.c.kinds.get_view(kind) is .Some(k) { return "your ${k.name}" }
     let name = if s.c.kinds.get_view(kind) is .Some(k) { k.name.clone() } else { "somebody" }
     if e.met.find_index({ m => m.guid == guid }) is .Some(n) { "$name #${n + 1}" } else { name }
 }
 
 /// Whatever happened until now is nobody's business.
-pub fn Episode.forget(mut e: Episode) { e.deeds = []; e.woke = false; e.low = 0 }
+pub fn Episode.forget(mut e: Episode) { e.deeds = []; e.woke = false; e.low = 0; e.acted = false }
 
 pub fn Episode.tell(mut e: Episode, text: str) { e.deeds.push(Deed { by: 0, spell: 0, to: 0, heals: false, text: text.clone() }) }
 
+/// Whether somebody is the player's demon or beast.
+pub fn Episode.is_own(e: Episode, guid: u64) -> bool { e.w.pet(e.me()) is .Some(k) && e.w.creatures[k].guid == guid }
+
 priv fn Episode.note(mut e: Episode, by: u64, spell: u32, to: u64, heals: bool) -> Option<u64> {
     let mine = e.guid()
-    if by != mine && to != mine { return .None }
+    if by != mine && to != mine && !e.is_own(by) && !e.is_own(to) { return .None }
     e.meet(by); e.meet(to)
     let at = e.deeds.find_index { d => d.by == by && d.spell == spell && d.to == to && d.heals == heals && d.text.is_empty() }
     if at.is_some() { return at }
@@ -157,6 +194,7 @@ priv fn Episode.hear(mut e: Episode, s: Stage, op: u16, body: std.bytes.Bytes) f
             let _ = r.bytes(n * 12)?
             let absorbed = 0u32
             if how & 0x60 != 0 { for _i in 0..n { absorbed += r.u32()? } }
+            if by == mine { e.acted = true }
             if harm == 0 && absorbed == 0 { e.count_miss(by, 0, to) } else { e.count(by, 0, to, false, harm, absorbed, how & 0x200 != 0) }
         }
         0x250 => {
@@ -195,7 +233,7 @@ priv fn Episode.hear(mut e: Episode, s: Stage, op: u16, body: std.bytes.Bytes) f
             let _ = r.u8()?
             let spell = r.u32()?
             let _ = r.bytes(8)?
-            if by == mine && spell == e.casting { e.went = true }
+            if by == mine && spell == e.casting { e.went = true; e.acted = true }
             let hit = r.u8()?.to_u64()
             let _ = r.bytes(hit * 8)?
             for _i in 0..r.u8()? { let to = r.u64()?; if r.u8()? == 11 { let _ = r.u8()? }; e.count_miss(by, spell, to) }
@@ -227,6 +265,12 @@ priv fn Episode.hear(mut e: Episode, s: Stage, op: u16, body: std.bytes.Bytes) f
     }
 }
 
+priv fn Episode.read_lessons(mut e: Episode, b: Vec<u8>) fails { wire.Short } {
+    let r = wire.Reader.new(b.clone())
+    let _ = r.bytes(12)?
+    for _i in 0..r.u32()? { let spell = r.u32()?; let state = r.u8()?; let cost = r.u32()?; let _ = r.bytes(29)?; e.lessons.push(Offer { spell: spell, state: state, cost: cost }) }
+}
+
 /// Takes in what the world said, and answers what a client answers by itself.
 pub fn Episode.listen(mut e: Episode, s: Stage) {
     for _n in 0..3 {
@@ -240,6 +284,8 @@ pub fn Episode.listen(mut e: Episode, s: Stage) {
                     // One cut short tells nothing; the world never sends one.
                     if (try e.hear(s, o.packet.op, o.packet.body)) is .Err(_) { continue }
                 }
+                0x17D | 0x17E | 0x185 | 0x188 | 0x18B | 0x18D | 0x191 | 0x192 | 0x18F | 0x112 => { if (try e.ear.hear(o.packet.op, o.packet.body.view_of().to_vec())) is .Err(_) { continue } }
+                0x1B1 => { if (try e.read_lessons(o.packet.body.view_of().to_vec())) is .Err(_) { continue } }
                 0x03E => moved = true
                 _ => ()
             }
@@ -265,6 +311,18 @@ priv fn Episode.notice(mut e: Episode, s: Stage) {
         let dead = if e.beast(g) is .Some(k) { e.w.creatures[k].mode == .Dead } else { e.met[n].dead }
         if dead && !e.met[n].dead { let who = e.name(s, g); e.tell("$who dies."); e.woke = true }
         e.met[n].dead = dead
+    }
+    if !e.team.is_empty() {
+        let after: Vec<(u64, u64)> = []
+        for g in e.w.players[i].seen.items_view() { if e.beast(g) is .Some(k) { let c = e.w.creatures[k]; if c.mode == .Fight && c.target != mine && e.w.player(c.target).is_some() { after.push((g, c.target)) } } }
+        after.sort()
+        // Keeping them off the others is the tank's business.
+        for x in after { if !e.after_them.contains(x) { e.meet(x.0); e.tell("${e.name(s, x.0)} goes for ${e.name(s, x.1)}."); if e.is_tank() { e.woke = true } } }
+        e.after_them = after
+    }
+    for n in 0..e.team.len() {
+        let sid = e.team[n].sid
+        if e.w.player_of(sid) is .Some(p) { if !e.w.players[p].is_alive() && !e.fell.contains(sid) { e.fell.push(sid); e.tell("${e.w.players[p].c.name} dies."); e.woke = true } }
     }
     let share = e.w.players[i].fields[game.U_HEALTH].to_u64() * 100 / std.num.max(e.w.players[i].stats.health, 1).to_u64()
     let low: u8 = if share < 25 { 2 } else if share < 50 { 1 } else { 0 }
@@ -314,6 +372,7 @@ pub fn Episode.own_state(e: Episode, s: Stage) -> str {
     let kind = p.stats.power
     let by = if kind == 1 || kind == 6 { 10u32 } else { 1 }
     let t = "You: ${p.fields[game.U_HEALTH]}/${p.stats.health} health, ${p.power() / by}/${p.stats.max_power() / by} ${power_name(kind)}"
+    if e.task == .Levels && p.c.level.to_u64() < s.c.xp.len() { t = "$t, level ${p.c.level} with ${p.c.xp} of ${s.c.xp[p.c.level.to_u64()]} experience" }
     if p.magic.combo > 0 { t = "$t, ${p.magic.combo} combo points" }
     let c = p.magic.auras.control()
     if c.stunned { t = "$t, stunned" } else if c.fleeing || c.confused { t = "$t, out of control" } else if c.rooted { t = "$t, rooted" }
@@ -329,11 +388,11 @@ pub fn Episode.own_state(e: Episode, s: Stage) -> str {
 /// A creature as its frame shows it.
 pub fn Episode.its_state(e: Episode, s: Stage, k: u64) -> str {
     let c = e.w.creatures[k]
-    let away = std.f32.round(ground.apart(c.at(), e.at())).to_u64()
+    let away = yards(c.at(), e.at())
     let t = "${e.name(s, c.guid)}: "
-    if c.mode == .Dead { return "${t}dead, $away yards away." }
+    if c.mode == .Dead { return "${t}dead, $away away." }
     // A living one never shows as nothing.
-    t = "$t${std.num.max(c.health.to_u64() * 100 / std.num.max(c.max_health, 1).to_u64(), 1)}% health, $away yards away"
+    t = "$t${std.num.max(c.health.to_u64() * 100 / std.num.max(c.max_health, 1).to_u64(), 1)}% health, $away away"
     if c.mode == .Fight { t = "$t, fighting ${if e.w.lives(e.w.who(c.target) ?? .One(e.me())) && c.target != 0 { e.name(s, c.target) } else { "" }}" }
     if c.mode == .Home { t = "$t, going back" }
     let a = c.magic.auras.control()
@@ -349,10 +408,12 @@ pub fn Episode.report(mut e: Episode, s: Stage, first: str) -> str {
     let b = std.bytes.Bytes.new()
     if !first.is_empty() { b.push_str(capital(first)); b.push_byte('\n') }
     for d in std.mem.take(mut e.deeds) { b.push_str(capital(e.sentence(s, d))); b.push_byte('\n') }
+    if e.task == .Levels { for x in e.gains(s) { b.push_str(x); b.push_byte('\n') } }
     b.push_str(e.own_state(s)); b.push_byte('\n')
     let i = e.me()
     let t = e.w.players[i].target
     if e.beast(t) is .Some(k) { if e.w.players[i].seen.contains(t) { b.push_str(e.its_state(s, k)); b.push_byte('\n') } }
+    if !e.team.is_empty() { b.push_str(e.party_line()); b.push_byte('\n') }
     b.push_str("${tenths(e.w.now_ms - e.began_ms)} of ${(e.ends_ms - e.began_ms) / 1000} s, call ${e.calls} of ${e.calls_most}.")
     if !e.goes_on() { b.push_str("\n${e.over} The episode is over.") }
     b.into_str_lossy()
