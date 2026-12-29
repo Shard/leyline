@@ -47,7 +47,7 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 - `fail`: with how far it came and why. `script NAME` is a C++ script of AzerothCore that isn't here and has to do with it; it may not be the only thing missing.
 - `ac`: it can't be done on AzerothCore either: switched off, nobody gives or takes it, its event never comes, or it wants something that no table and no script there mentions.
 
-All rows take some things for granted: the character is put next to whoever it needs, kills with the owner's `.kill`, is healed all the time, has a level and the quests before this one given, and what it killed or emptied is back at once. So a pass doesn't say that a way there can be walked, that a fight can be won or is worth it, or what a second player near by would see. A failure says that the sweep found no way; it plans from the tables (`sweep/ways.blood`), and there may be one that it doesn't know.
+All rows take some things for granted: the character is put next to whoever it needs, kills with the owner's `.kill`, is healed ten times a second and gets up where it fell, has a level and the quests before this one given, and what it killed or emptied is back at once. So a pass doesn't say that a way there can be walked, that a fight can be won or is worth it, or what a second player near by would see. A failure says that the sweep found no way; it plans from the tables (`sweep/ways.blood`), and there may be one that it doesn't know.
 
 ## Mods
 
