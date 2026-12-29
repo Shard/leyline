@@ -55,6 +55,13 @@ pub struct Episode {
     pub team: Vec<hands.Fighter> = []
     pub trades: Vec<u64> = []
     pub seat: u64 = 0
+    /// The level to be reached.
+    pub goal: u32 = 5
+    /// What the player did for the party, in points of health, and what all enemies had of them; see `Episode.did`.
+    pub work: u64 = 0
+    pub whole: u64 = 0
+    /// When the player last struck or cast.
+    pub struck_ms: u64 = 0
     /// Which enemy is after which of the others.
     pub after_them: Vec<(u64, u64)> = []
     /// Whose fall was told of already.
@@ -64,6 +71,9 @@ pub struct Episode {
     pub lessons: Vec<Offer> = []
     pub last: Belongings = Belongings {}
     pub falls: u32 = 0
+    /// Experience for kills beneath the player, and the level it had when last heard from; see `Episode.levels_score`.
+    pub beneath: u64 = 0
+    pub grown: u32 = 1
     deeds: Vec<Deed> = []
     beats: u64 = 0
 }
@@ -117,6 +127,12 @@ priv fn Episode.judge(mut e: Episode, s: Stage) {
     let won = match e.task { .Duel => e.duel_won(), .Boss => e.boss_won(), .Levels => e.levels_won() }
     if won { e.over = if e.task == .Levels { "You have reached the level you were to reach." } else { "You have won." } } else if !e.alive() && e.task != .Levels { e.over = "You have died." } else if e.w.now_ms >= e.ends_ms { e.over = "The time is up." }
 }
+
+/// Longer than most stuns and frights last, and than it takes to step back.
+priv const LAST_WORD_MS: u64 = 10_000
+/// Whether it was a fight to the end: the player struck or cast a moment ago, and the foe hasn't given up or
+/// did so only when the player fell. Whoever hurt it and then ran, or waits for the end, has no part in this.
+pub fn Episode.still_fought(e: Episode) -> bool { e.w.now_ms - e.struck_ms <= LAST_WORD_MS && (!e.alive() || e.beast(e.foe) is .Some(k) && (e.w.creatures[k].mode == .Fight || e.w.creatures[k].mode == .Dead)) }
 
 /// Everything stands where it should: the clock begins, once each has come into view of the others.
 pub fn Episode.start(mut e: Episode, s: Stage, seconds: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
@@ -172,6 +188,17 @@ priv fn Episode.count(mut e: Episode, by: u64, spell: u32, to: u64, heals: bool,
 }
 priv fn Episode.count_miss(mut e: Episode, by: u64, spell: u32, to: u64) { if e.note(by, spell, to, false) is .Some(n) { e.deeds[n].missed += 1 } }
 
+priv fn less(a: u32, b: u32) -> u32 { a - std.num.min(a, b) }
+/// What the player did for their party: harm to its enemies, health given back that somebody was missing, harm a
+/// healer's shields took, and for a tank the blows it drew, which nobody else had to bear.
+pub fn Episode.did(mut e: Episode, by: u64, to: u64, harm: u32, absorbed: u32) {
+    if e.team.is_empty() { return }
+    let mine = e.guid()
+    let foe = e.w.player(by).is_none() && !e.is_own(by)
+    if (by == mine || e.is_own(by)) && e.w.player(to).is_none() { e.work += harm.to_u64() } else if foe && to == mine && e.is_tank() { e.work += (harm + absorbed).to_u64() } else if foe && e.is_healer() { e.work += absorbed.to_u64() }
+}
+pub fn Episode.mended(mut e: Episode, by: u64, health: u32) { if !e.team.is_empty() && by == e.guid() { e.work += health.to_u64() } }
+
 priv const LONGEST_SPEECH: u64 = 200
 priv fn long_text(mut r: wire.Reader) -> str fails { wire.Short } { let _ = r.u32()?; r.text()? }
 
@@ -185,11 +212,13 @@ priv fn Episode.hear(mut e: Episode, s: Stage, op: u16, body: std.bytes.Bytes) f
             let by = r.packed()?
             let to = r.packed()?
             let harm = r.u32()?
-            let _ = r.u32()?
+            let over = r.u32()?
             let n = r.u8()?.to_u64()
             let _ = r.bytes(n * 12)?
             let absorbed = 0u32
             if how & 0x60 != 0 { for _i in 0..n { absorbed += r.u32()? } }
+            e.did(by, to, less(harm, over), absorbed)
+            if by == mine { e.struck_ms = e.w.now_ms }
             if harm == 0 && absorbed == 0 { e.count_miss(by, 0, to) } else { e.count(by, 0, to, false, harm, absorbed, how & 0x200 != 0) }
         }
         0x250 => {
@@ -197,8 +226,10 @@ priv fn Episode.hear(mut e: Episode, s: Stage, op: u16, body: std.bytes.Bytes) f
             let by = r.packed()?
             let spell = r.u32()?
             let harm = r.u32()?
-            let _ = r.bytes(5)?
+            let over = r.u32()?
+            let _ = r.u8()?
             let absorbed = r.u32()?
+            e.did(by, to, less(harm, over), absorbed)
             let _ = r.bytes(10)?
             e.count(by, spell, to, false, harm, absorbed, r.u32()? & 2 != 0)
         }
@@ -209,10 +240,10 @@ priv fn Episode.hear(mut e: Episode, s: Stage, op: u16, body: std.bytes.Bytes) f
             let _ = r.u32()?
             let kind = r.u32()?
             let amount = r.u32()?
-            if kind == 3 || kind == 89 { let _ = r.bytes(8)?; e.count(by, spell, to, false, amount, r.u32()?, false) }
-            if kind == 8 || kind == 20 { e.count(by, spell, to, true, amount, 0, false) }
+            if kind == 3 || kind == 89 { let over = r.u32()?; let _ = r.u32()?; let absorbed = r.u32()?; e.did(by, to, less(amount, over), absorbed); e.count(by, spell, to, false, amount, absorbed, false) }
+            if kind == 8 || kind == 20 { e.mended(by, less(amount, r.u32()?)); e.count(by, spell, to, true, amount, 0, false) }
         }
-        0x150 => { let to = r.packed()?; let by = r.packed()?; let spell = r.u32()?; let amount = r.u32()?; let _ = r.bytes(8)?; e.count(by, spell, to, true, amount, 0, r.u8()? != 0) }
+        0x150 => { let to = r.packed()?; let by = r.packed()?; let spell = r.u32()?; let amount = r.u32()?; e.mended(by, less(amount, r.u32()?)); let _ = r.u32()?; e.count(by, spell, to, true, amount, 0, r.u8()? != 0) }
         0x131 => {
             let _ = r.packed()?
             let by = r.packed()?
@@ -228,7 +259,7 @@ priv fn Episode.hear(mut e: Episode, s: Stage, op: u16, body: std.bytes.Bytes) f
             let _ = r.u8()?
             let spell = r.u32()?
             let _ = r.bytes(8)?
-            if by == mine && spell == e.casting { e.went = true }
+            if by == mine { e.struck_ms = e.w.now_ms; if spell == e.casting { e.went = true } }
             let hit = r.u8()?.to_u64()
             let _ = r.bytes(hit * 8)?
             for _i in 0..r.u8()? { let to = r.u64()?; if r.u8()? == 11 { let _ = r.u8()? }; e.count_miss(by, spell, to) }
@@ -279,12 +310,14 @@ pub fn Episode.listen(mut e: Episode, s: Stage) {
                     // One cut short tells nothing; the world never sends one.
                     if (try e.hear(s, o.packet.op, o.packet.body)) is .Err(_) { continue }
                 }
-                0x17D | 0x17E | 0x185 | 0x188 | 0x18B | 0x18D | 0x191 | 0x18F | 0x112 => { if (try e.ear.hear(o.packet.op, o.packet.body.view_of().to_vec())) is .Err(_) { continue } }
+                0x17D | 0x17E | 0x185 | 0x188 | 0x18B | 0x18D | 0x191 | 0x192 | 0x18F | 0x112 => { if (try e.ear.hear(o.packet.op, o.packet.body.view_of().to_vec())) is .Err(_) { continue } }
+                0x1D0 => { if (try e.gained(o.packet.body.view_of().to_vec())) is .Err(_) { continue } }
                 0x1B1 => { if (try e.read_lessons(o.packet.body.view_of().to_vec())) is .Err(_) { continue } }
                 0x03E => moved = true
                 _ => ()
             }
         }
+        e.grown = e.w.players[e.me()].c.level
         if !moved { return }
         e.w.receive(s.c, ME, 0x0DC, [])
     }
