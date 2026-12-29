@@ -11,7 +11,7 @@ namespace game
 priv const FROST_FEVER: u32 = 55095
 priv const BLOOD_PLAGUE: u32 = 55078
 priv const GHOUL: u32 = 26125
-priv const RUNE_WEAPON: u32 = 27893
+const RUNE_WEAPON: u32 = 27893
 priv const DISEASE: u32 = 3
 
 /// The rank of a line of spells that another spell's rank goes with; the last there is, if there are fewer.
@@ -186,7 +186,7 @@ pub fn World.knight_declines(mut w: World, v: Who, other: Who, x: Aura, e: Event
         49004 => e.hits & 0x30 == 0 && e.amount == 0
         49005 | 49194 | 51459 | 63611 | 50453 => e.amount == 0
         65661 => (w.rng.next() % 100).to_i32() >= x.parts[0].amount || !(v is .One(i) && w.players[i].stats.off_ms > 0)
-        49028 => e.amount == 0 || !w.lives(other) || by is .Some(b) && (b.id != 47632 && !(v is .One(i) && w.players[i].c.spells.contains(b.id)) || b.family_flags[0] & 0x20A_1220 != 0 || b.family_flags[1] & 0x1000_0000 != 0 || b.is_positive())
+        49028 => !w.lives(other) || by is .Some(b) && (b.id != 47632 && !(v is .One(i) && w.players[i].c.spells.contains(b.id)) || b.family_flags[0] & 0x20A_1220 != 0 || b.family_flags[1] & 0x1000_0000 != 0 || b.is_area() && other != v || b.has_effect(content.EFFECT_SUMMON) || b.is_positive())
         _ => false
     }
 }
@@ -227,18 +227,40 @@ pub fn World.knight_answer(mut w: World, v: Who, other: Who, x: Aura, sp: conten
         // What worms of blood drink is their owner's.
         50453 => if w.master_of(v) is .One(i) { let g = w.players[i].guid; let _ = w.set_off(v, 50454, g, .Some((e.amount.to_f32() * 1.5).to_i32()), data) }
         49188 => { if v is .One(i) { w.refresh(i, { s => s.first == 49184 }, data) }; return false }
-        // The weapon that dances strikes when its owner does, half as hard.
-        49028 => for k32 in w.kept.clone() {
-            let k = k32.to_u64()
-            if w.creatures[k].kind != RUNE_WEAPON || w.creatures[k].master() != me || !w.lives(other) { continue }
-            let g = w.creatures[k].guid
-            let school = if by is .Some(b) { b.school } else { 1 }
-            let _ = w.deal(.Some(.Beast(k)), g, other, Harm { damage: e.amount / 2, resisted: 0, blocked: 0, crit: false, school: school }, by ?? sp, .None, data)
+        // The weapon that dances does what its owner does, by itself.
+        49028 => if v is .One(i) {
+            let some = [k.to_u64() for k in w.kept if w.creatures[k.to_u64()].kind == RUNE_WEAPON && w.creatures[k.to_u64()].master() == me]
+            if some.is_empty() || !w.lives(other) { return true }
+            let k = some[0]
+            let at = w.place_of(other).1
+            w.creatures[k].o = facing(w.creatures[k].x, w.creatures[k].y, at.x, at.y)
+            if by is .Some(b) { let _ = w.set_off(.Beast(k), b.id, them, .None, data) } else { w.weapon_swings(k, i, other, e.hand == 1, data) }
         }
         _ => return false
     }
     true
 }
+/// It strikes as its owner would, half as hard.
+priv fn World.weapon_swings(mut w: World, k: u64, i: u64, v: Who, off: bool, data: content.Content) {
+    let v = w.stands_in(.One(i), v, data) ?? v
+    let guid = w.creatures[k].guid
+    let them = w.guid_of(v)
+    let health = w.health_of(v).0
+    let b = w.swung(.One(i), v, off, data)
+    for n in 0..2u64 { b.hurts[n].damage /= 2 }
+    let hurt = b.damage()
+    w.around(guid, swing_packet(guid, them, b, health, off), false)
+    if hurt > 0 { w.shaken(v, hurt, 0, true, data) }
+    match v { .One(n) => if hurt > 0 { w.hurt_player_by(n, guid, hurt, data) }, .Beast(n) => w.hurt_by(n, .Beast(k), hurt, hurt.to_f32(), data) }
+}
+/// It has come: it looks like what its owner holds, and what it does is held against them.
+pub fn World.dances(mut w: World, k: u64, i: u64, spell: u32) {
+    let arms: [u32; 3] = [0, 0, 0]
+    for n in 0..2u64 { if w.players[i].c.item_at(15 + n.to_u32()) is .Some(h) { arms[n] = w.players[i].c.items[h].entry } }
+    w.arm_with(k, arms)
+    w.blame(.Beast(k), spell, .One(i), 100)
+}
+
 priv const ACCLIMATIONS: [(u32, u32); 6] = [(2, 50490), (4, 50362), (8, 50488), (16, 50485), (32, 50489), (64, 50486)]
 /// An aura's clock begins anew.
 priv fn World.start_over(mut w: World, v: Who, spell: u32, caster: u64) {
@@ -295,6 +317,7 @@ pub fn World.knight_off(mut w: World, v: Who, x: Aura, data: content.Content) {
     match x.first {
         48266 | 48263 | 48265 => { for s in PRESENCE_GIFTS { w.take_aura(v, s, 0, data) }; if v is .One(i) { let now = w.now_ms; w.players[i].show_rune_pace(now) } }
         45529 | 49467 | 49208 | 54639 => if v is .One(i) { w.unturn_runes(i, x.spell) }
+        49028 => { let me = w.guid_of(v); w.turned.retain { t => t.1 != x.spell || t.2 != me } }
         // The clutch lets go with the fever it came of.
         FROST_FEVER => { let c = x.caster; for y in w.auras_of(v).list { if y.caster == c && data.spells.get(y.spell) is .Some(s) && s.family == content.FAMILY_DEATHKNIGHT && s.family_flags[1] & 0x4_0000 != 0 && y.parts[0].kind == content.AURA_MOD_DECREASE_SPEED { w.take_aura(v, y.spell, c, data) } } }
         _ => ()
