@@ -1,0 +1,195 @@
+/// Creatures that mods made or named: who hears what becomes of them, whose window they show, and
+/// what a mod does to one that no script of the tables does.
+///
+/// They are creatures like any other and live by the same rules. How they come into the world and
+/// leave it is in `summon.blood`, what else can be asked of one in `roles.blood`. Mods hear of them
+/// afterwards, as of all else (`news.blood`).
+namespace game
+
+/// What mods have to do with one creature, by its id, or with all of a kind, by its entry.
+@derive(keep.Keep)
+pub struct Named {
+    /// The mods that hear of it.
+    pub by: Vec<str> = []
+    /// The mod that made it, if one did.
+    pub maker: str = ""
+    /// Whoever talks to it gets that mod's window instead of the tables'.
+    pub talks: bool = false
+}
+
+/// Texts of mods' windows that are kept at once. A client asks for one as soon as its window opens.
+priv const MOST_WORDS: u64 = 4000
+/// Above every text of the tables.
+priv const FIRST_WORDS: u32 = 0x4000_0000
+/// Spells whose looks a mod's own stun and root borrow: every client knows them, and they do nothing else.
+pub const PLAIN_STUN: u32 = 9179
+pub const PLAIN_ROOT: u32 = 23414
+/// More than this would be too much for the sums that rules do with it.
+priv const MOST_HEALTH: u32 = 1_000_000_000
+/// The number of the walks that mods send creatures on.
+priv const MOD_WALK: u32 = 0xFF_FFFD
+
+/// Someone as mods know them: players by number, all others by text, since Lua's numbers would round their ids.
+pub fn fact_of(guid: u64) -> Fact {
+    if guid == 0 { return .Nobody }
+    if guid <= 0xFFFF_FFFF { return .Num(guid.to_f64()) }
+    let t = ""
+    std.text.push_hex_u64(mut t, guid, 16)
+    .Text(move t)
+}
+
+/// Has a mod hear of a creature, or of every one of a kind.
+pub fn World.name(mut w: World, which: u64, by: str) {
+    let n = w.named.get_cloned(which) ?? Named {}
+    if n.by.contains(by) { return }
+    n.by.push(by.clone())
+    w.named.insert(which, n)
+}
+
+/// Makes a creature for a mod, for so long. `guid` is from `id_for`.
+pub fn World.make_for(mut w: World, by: str, guid: u64, place: content.Place, ms: u64, data: content.Content) -> bool {
+    if w.by_guid.contains(guid) { return false }
+    let .Some(_) = w.bring_in(guid, place, 0, TIMED, ms, 0, data) else { return false }
+    w.named.insert(guid, Named { by: [by.clone()], maker: by.clone() })
+    true
+}
+
+/// Forgets what a mod named and takes what it made out of the world, before its new code runs or
+/// because there is none any more.
+pub fn World.disown(mut w: World, by: str, data: content.Content) {
+    let all = w.named.keys_view().to_vec()
+    for g in all {
+        let .Some(x) = w.named.get_cloned(g) else { continue }
+        let n = x
+        if n.maker == by { let _ = w.named.remove(g); if w.by_guid.lookup(g) is .Some(k) { w.dismiss(k, 0, data) }; continue }
+        if !n.by.contains(by) { continue }
+        n.by.retain { m => m != by }
+        if n.by.is_empty() { let _ = w.named.remove(g) } else { w.named.insert(g, n) }
+    }
+}
+/// The mods that made or named anything.
+pub fn World.namers(w: World) -> Vec<str> {
+    let v: Vec<str> = []
+    for n in w.named.values_view() { for m in n.by { if !v.contains(m) { v.push(m.clone()) } } }
+    v
+}
+
+/// Something happened to a creature: those who named it hear of what a mod can use.
+pub fn World.tell_namers(mut w: World, k: u64, event: u32, by: u64, a: u32, b: u32) {
+    let guid = w.creatures[k].guid
+    let me = fact_of(guid)
+    let news: (str, Vec<Fact>) = match event {
+        AGGRO => ("creature_fight", [move me, fact_of(by)])
+        EVADED => ("creature_calm", [move me])
+        DIED => ("creature_death", [move me, fact_of(by)])
+        GREETED => ("talk", [fact_of(by), move me])
+        LINE_PICKED => if a == OWN_MENU { ("pick", [fact_of(by), move me, .Num(b.to_f64() + 1.0)]) } else { return }
+        MOVED => if a == 8 && b == MOD_WALK { ("creature_arrived", [move me]) } else { return }
+        _ => return
+    }
+    w.tell_of(guid, news.0, news.1)
+}
+/// It is gone for good.
+pub fn World.unname(mut w: World, guid: u64) {
+    w.tell_of(guid, "creature_gone", [fact_of(guid)])
+    let _ = w.named.remove(guid)
+}
+priv fn World.tell_of(mut w: World, guid: u64, what: str, facts: [Fact]) {
+    if !w.listened { return }
+    let to: Vec<str> = []
+    for key in [guid, guid >> 24 & 0xFF_FFFF] { if w.named.get_view(key) is .Some(n) { for m in n.by { if !to.contains(m) { to.push(m.clone()) } } } }
+    for m in to { w.news.push(News { name: what.clone(), facts: facts.to_vec(), to: m.clone() }) }
+}
+
+// ---- Windows
+
+pub fn World.has_own_window(w: World, guid: u64) -> bool { if w.named.is_empty() { false } else if w.named.get_view(guid) is .Some(n) { n.talks } else { false } }
+/// Lets players talk to a creature, by a mod's words, or gives it back what it had.
+pub fn World.lets_talk(mut w: World, k: u64, on: bool, by: str, data: content.Content) {
+    let guid = w.creatures[k].guid
+    w.name(guid, by)
+    let n = w.named.get_cloned(guid) ?? Named {}
+    n.talks = on
+    w.named.insert(guid, n)
+    let had = if data.kinds.get_view(w.creatures[k].kind) is .Some(o) { o.npc_flags & NPC_GOSSIP } else { 0u32 }
+    w.set_roles(k, if on { w.creatures[k].roles | NPC_GOSSIP } else { w.creatures[k].roles & ~NPC_GOSSIP | had })
+}
+/// Opens a window at a creature with a text and lines to pick from, for one player.
+pub fn World.shows_words(mut w: World, i: u64, k: u64, text: str, lines: [str], data: content.Content) {
+    let id = w.word_id(text)
+    let me = w.players[i].guid
+    let guid = w.creatures[k].guid
+    w.offers(me, guid, id, lines, data)
+}
+/// The number a client asks for a text by. It keeps what it once was told, so another text is another number.
+priv fn World.word_id(mut w: World, text: str) -> u32 {
+    let id = FIRST_WORDS | keep.key(text) & 0xFFF_FFFF
+    while w.words.get_view(id) is .Some(x) { if x == text { return id }; id += 1 }
+    if w.words.len() >= MOST_WORDS { w.words.clear() }
+    w.words.insert(id, text.clone())
+    id
+}
+pub fn words_answer(id: u32, text: str) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_NPC_TEXT_UPDATE)
+    p.u32(id)
+    p.f32(1.0); p.text(text); p.text(text); p.zeros(28)
+    // It has room for seven more to choose among.
+    for _n in 1..8u64 { p.f32(0.0); p.text(""); p.text(""); p.zeros(28) }
+    p
+}
+
+// ---- What mods do to creatures and players
+
+/// Says a line aloud, or to `to` alone. False when there is no such way of saying it.
+pub fn World.says_as(mut w: World, k: u64, how: str, text: str, to: u64, data: content.Content) -> bool {
+    let kind = match how { "" | "say" => MONSTER_SAY, "yell" => MONSTER_YELL, "whisper" => MONSTER_WHISPER, "emote" => MONSTER_EMOTE, _ => return false }
+    w.speak(k, kind, 0, 0, text, to, data)
+    true
+}
+/// Sends it to a place on its map, where it then stays.
+pub fn World.walks_to(mut w: World, k: u64, at: engine.Vec3, o: f32, runs: bool) {
+    w.creatures[k].mind.runs = runs
+    let map = w.creatures[k].home.map
+    w.creatures[k].home = content.Place { map, x: at.x, y: at.y, z: at.z, o }
+    w.goes(k, MOD_WALK, at.x, at.y, at.z)
+}
+/// Has it fight someone before anyone else, even one that never fights by itself.
+pub fn World.goes_for(mut w: World, k: u64, u: Who, data: content.Content) {
+    if w.creatures[k].mind.react == PASSIVE { w.creatures[k].mind.react = DEFENSIVE }
+    w.provoke(k, u, 0.0, data)
+    let g = w.guid_of(u)
+    if w.creatures[k].mode == .Fight && w.creatures[k].target != g { w.lead_foe(k, g, data) }
+}
+/// Ends its fight where it stands; those who named it hear of that as of a fight it gave up.
+pub fn World.calms(mut w: World, k: u64, data: content.Content) {
+    if w.creatures[k].mode != .Fight { return }
+    w.stand_down(k, data)
+    if !w.named.is_empty() { w.tell_namers(k, EVADED, 0, 0, 0) }
+}
+/// Takes health, past armor and shields, unless nothing may hurt them now. `by` gets the kill.
+pub fn World.takes_harm(mut w: World, u: Who, by: Option<Who>, n: u32, data: content.Content) {
+    if !w.lives(u) || w.is_spared(w.guid_of(u)) { return }
+    let n = std.num.min(n, MOST_HEALTH)
+    match u {
+        .One(i) => if by is .Some(b) { let from = w.guid_of(b); w.hurt_player_by(i, from, n, data) } else { w.hurt_player(i, n) }
+        .Beast(k) => if by is .Some(b) && b != u { w.hurt_by(k, b, n, n.to_f32(), data) } else { w.wound(k, n, data) }
+    }
+}
+/// Sets a creature's health, up to its most.
+pub fn World.sets_health(mut w: World, k: u64, n: u32) {
+    if !w.lives(.Beast(k)) { return }
+    let h = std.num.clamp(n, 1, std.num.max(w.creatures[k].max_health, 1))
+    w.creatures[k].health = h
+    w.show(k, [(U_HEALTH, h)])
+}
+/// Sets the most health it can have, and gives it all of that.
+pub fn World.sets_most(mut w: World, k: u64, n: u32) {
+    if !w.lives(.Beast(k)) { return }
+    w.creatures[k].max_health = std.num.clamp(n, 1, MOST_HEALTH)
+    w.show(k, [(U_MAXHEALTH, w.creatures[k].max_health)])
+    w.sets_health(k, n)
+}
+/// Makes it so many times its usual size.
+pub fn World.resizes(mut w: World, k: u64, s: f32) { w.creatures[k].size = s; w.show(k, [(O_SCALE_X, s.to_bits())]) }
+/// Has someone cast at someone: as they would themselves, or at once and for nothing.
+pub fn World.has_cast(mut w: World, u: Who, spell: u32, to: u64, at_once: bool, data: content.Content) -> bool { w.bid(u, spell, to, if at_once { CAST_FREE } else { 0 }, data) }

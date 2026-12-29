@@ -51,7 +51,9 @@ All rows take some things for granted: the character is put next to whoever it n
 
 ## Mods
 
-Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has two to copy, and `script/README.md` explains the language's limits. `mods/mods.blood` lists what mods hear, may ask and may do.
+Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has some to copy, `script/README.md` explains the language's limits, and `mods/api.blood` lists what mods may ask and do.
+
+Mods make creatures and rule them: `world.spawn` one, have it walk, talk, fight and cast, change its health, size and side, open a window at it with lines to pick from, and hear when its fight starts and ends. `examples/mods/champion` is one who fights whoever asks him to. What a mod made goes when its code changes, and its `start` makes it anew.
 
 A mod may also reach into the game client. Put a `client.lua` beside its other files, and install the addon in `client/AddOns/Leyline` (`tools/play` does that for you). The server sends that file to everyone who has the addon, and again whenever it changes, so an edit shows in every client within seconds. The two halves talk with `world.send(player, text)` and `server.send(text)`. `examples/mods/kill-race` shows a window with everyone's kills. The addon runs whatever Lua the server sends, with the powers of any other addon: install it for servers you trust.
 
