@@ -60,7 +60,8 @@ static int32 irand(int32 a, int32 b) { if (forced >= 0 && b == 10000) return std
 static uint32 urand(uint32 a, uint32 b) { if (forced >= 0 && b == 10000) return uint32(forced); if (a == b) return a; return leastRoll ? a : a + uint32(nextDie() % uint64(b - a + 1)); }
 static double rand_norm() { return leastRoll ? 0.0 : double(nextDie() >> 40) / 16777216.0; }
 static bool roll_chance_i(int c) { return c > irand(0, 99); }
-static bool roll_chance_f(float c) { return c > float(rand_norm()) * 100.0f; }
+static std::vector<float> rolled;
+static bool roll_chance_f(float c) { rolled.push_back(c); if (rolled.size() > 4096) rolled.clear(); return c > float(rand_norm()) * 100.0f; }
 constexpr auto IN_MILLISECONDS = 1000; constexpr float SPEED_CHARGE = 42.0f;
 static uint32 getMSTime() { return 0; }
 static uint32 GetMSTimeDiffToNow(uint32) { return 0; }

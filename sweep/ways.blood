@@ -1,0 +1,736 @@
+/// How a quest's goal might be reached: plans read backwards out of the tables, from the credit to
+/// something a player can do. A plan proves nothing; it is carried out, and only what the quest then
+/// counts is believed.
+namespace sweep
+
+/// One thing to do. Creatures and things are by kind.
+@derive(Copy)
+pub enum Act {
+    Near(u32)
+    NearThing(u32)
+    Kill(u32)
+    /// Fights it down without killing it at a blow.
+    Strike(u32)
+    /// Picks a line of a window: whose, which window, which line. `ANY` tries them all.
+    Talk(u32, u32, u32)
+    UseThing(u32)
+    /// Something carried, at a creature, at a thing, or where one stands.
+    UseOn(u32, u32)
+    UseOnThing(u32, u32)
+    UseHere(u32)
+    CastOn(u32, u32)
+    /// At the last one killed.
+    UseOnDead(u32)
+    /// Lets it strike until its spell is on one.
+    Suffer(u32, u32)
+    /// Fights it down until little is left of it.
+    Weaken(u32)
+    Walk(u32)
+    /// Walks to a creature with the last one found coming along.
+    Lead(u32)
+    /// Waits until a creature may be fought.
+    Await(u32)
+    Emote(u32, u32)
+    Click(u32)
+    /// Hands in the quest before, which sets something off.
+    Pay(u32)
+    /// Goes on for so long.
+    Wait(u32)
+    /// Uses something carried on oneself until whoever comes along has reached a creature.
+    LeadAwake(u32, u32)
+    /// Goes where the quest's map points.
+    Marked
+}
+pub const ANY: u32 = 0xFFFF_FFFF
+
+pub struct Plan { pub acts: Vec<Act>, pub ms: u64, pub how: str }
+
+priv fn plan(acts: [Act], ms: u64, how: str) -> Plan { let v: Vec<Act> = []; for x in acts { v.push(x) }; Plan { acts: move v, ms: ms, how: how.clone() } }
+/// Each of some plans with more after it.
+priv fn then(list: Vec<Plan>, more: [Act], ms: u64, how: str) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    for x in list { let v = x.acts.clone(); for m in more { v.push(m) }; out.push(Plan { acts: v, ms: std.num.max(x.ms, ms), how: if x.how == "near" { how.clone() } else { "${x.how}+$how" } }) }
+    out
+}
+
+/// Works plans out for one quest.
+pub struct Planner {
+    pub q: u32
+    /// Items of the quest that can be used.
+    pub tools: Vec<u32>
+    /// Whom the quest names.
+    pub folk: Vec<u32>
+    /// Lines and spells on the way here, so that no plan goes in a circle.
+    priv path: Vec<u64> = []
+    priv steps: u32 = 0
+    /// Scripts that AzerothCore has in C++ and this world lacks, among all it came by; the nearest first.
+    pub lacks: Vec<(u64, str)> = []
+    pub needs_vehicle: bool = false
+}
+const DEEP: u64 = 11
+const WIDE: u64 = 6
+/// How long something of a script takes, and an escort at most.
+priv const SCRIPTED_MS: u64 = 60_000
+priv const ESCORT_MS: u64 = 900_000
+priv const SOON_MS: u64 = 4000
+
+pub fn Planner.lacking(mut n: Planner, name: str) { if !n.lacks.any({ x => x.1 == name }) { n.lacks.push((n.path.len(), name.clone())) } }
+pub fn Planner.meet_kind(mut n: Planner, kind: u32, w: game.World, c: content.Content) { if c.plots.parts.lookup(kind) is .Some(s) { if w.book.role_named(s) == 0 { n.lacking(s) } } }
+pub fn Planner.meet_thing(mut n: Planner, kind: u32, w: game.World, c: content.Content) { if c.plots.thing_parts.lookup(kind) is .Some(s) { if w.book.role_named(s) == 0 { n.lacking(s) } } }
+pub fn Planner.meet_spell(mut n: Planner, spell: u32, w: game.World, c: content.Content) { if c.plots.spell_parts.get_view(spell) is .Some(l) { for s in l { if !w.book.spells.contains(s) { n.lacking("$s") } } } }
+
+/// Steps into a line or a spell; false when it is on the way here already, or too deep.
+priv fn Planner.enter(mut n: Planner, key: u64) -> bool { if n.path.len() >= DEEP || n.path.contains(key) || n.steps > 1500 { return false }; n.steps += 1; n.path.push(key); true }
+priv fn Planner.leave(mut n: Planner) { let k = n.path.len(); if k > 0 { n.path.truncate(k - 1) } }
+
+/// Ways to have a creature of a kind before one.
+pub fn Planner.present(mut n: Planner, kind: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    n.meet_kind(kind, w, c)
+    if a.spawns.contains(kind) { return [plan([.Near(kind)], SOON_MS, "near")] }
+    if !n.enter(1u64 << 40 | kind.to_u64()) { return [] }
+    let v: Vec<Plan> = []
+    for l in few(list_of(a.calls, kind)) { for x in n.fires(l, w, c, a) { v.push(x.clone()) } }
+    for s in few(list_of(a.spell_calls, kind)) { for x in n.casting(s, w, c, a) { v.push(x.clone()) } }
+    for e in few(list_of(a.event_calls, kind)) { for x in n.event(e, w, c, a) { v.push(x.clone()) } }
+    n.leave()
+    v.truncate(8)
+    then(v, [.Near(kind)], SOON_MS, "called")
+}
+pub fn Planner.thing_present(mut n: Planner, kind: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    n.meet_thing(kind, w, c)
+    if a.things.contains(kind) { return [plan([.NearThing(kind)], SOON_MS, "near")] }
+    if !n.enter(2u64 << 40 | kind.to_u64()) { return [] }
+    let v: Vec<Plan> = []
+    for l in few(list_of(a.sets, kind)) { for x in n.fires(l, w, c, a) { v.push(x.clone()) } }
+    for s in few(list_of(a.spell_things, kind)) { for x in n.casting(s, w, c, a) { v.push(x.clone()) } }
+    for e in few(list_of(a.event_things, kind)) { for x in n.event(e, w, c, a) { v.push(x.clone()) } }
+    n.leave()
+    v.truncate(8)
+    then(v, [.NearThing(kind)], SOON_MS, "called")
+}
+priv fn few(l: Vec<u32>) -> Vec<u32> { let v = l.clone(); v.truncate(WIDE); v }
+
+/// Ways to bring a spell about that nobody in particular has to be hit by.
+pub fn Planner.casting(mut n: Planner, spell: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let v: Vec<Plan> = []
+    if !n.enter(3u64 << 40 | spell.to_u64()) { return v }
+    n.meet_spell(spell, w, c)
+    for i in few(list_of(a.tools, spell)) {
+        if !n.tools.contains(i) && list_of(a.tools, spell).any({ x => n.tools.contains(x) }) { continue }
+        for x in n.aimed(i, spell, w, c, a) { v.push(x.clone()) }
+        // Some only work for those who suffer from something.
+        if c.seeks.casts.lookup(spell) is .Some(needs) { for need in needs { if need.kind == 1 && !need.not && !need.of_npc { for l in few(list_of(a.casts, need.a)) { let k = kind_of(a.owners[l.to_u64()], c); if k != 0 { for x in then(n.present(k, w, c, a), [.Suffer(k, need.a), .UseHere(i)], SOON_MS, "suffer") { v.push(x.clone()) } } } } } }
+        for t in few(list_of(a.keyed, i)) { for x in then(n.thing_present(t, w, c, a), [.UseThing(t)], SCRIPTED_MS / 4, "object") { v.push(x.clone()) } }
+        for f in n.folk.clone() { for x in then(n.present(f, w, c, a), [.UseOn(i, f)], SOON_MS, "item") { v.push(x.clone()) } }
+        v.push(plan([.UseHere(i)], SOON_MS, "item"))
+        v.push(plan([.Marked, .UseHere(i)], SOON_MS, "item"))
+    }
+    for l in few(list_of(a.casts, spell)) { for x in n.fires(l, w, c, a) { v.push(x.clone()) } }
+    for t in few(list_of(a.thing_spells, spell)) { for x in then(n.thing_present(t, w, c, a), [.UseThing(t)], SOON_MS, "object") { v.push(x.clone()) } }
+    for k in few(list_of(a.clicks, spell)) { for x in then(n.present(k, w, c, a), [.Click(k)], SOON_MS, "click") { v.push(x.clone()) } }
+    if a.drivers.contains(spell) { n.needs_vehicle = true }
+    for s in few(list_of(a.parents, spell)) { for x in n.casting(s, w, c, a) { v.push(x.clone()) } }
+    n.leave()
+    v
+}
+
+/// Ways to have a creature that will fight: as it stands, or once something has set it off.
+priv fn Planner.roused(mut n: Planner, kind: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let v = n.present(kind, w, c, a)
+    if v.is_empty() || !n.enter(7u64 << 40 | kind.to_u64()) { return v }
+    let more: Vec<Plan> = []
+    for l in list_of(a.rouses, kind) { for x in n.fires(l, w, c, a) { if !x.acts.is_empty() && x.how != "fight" && x.how != "wait" && more.len() < 6 { more.push(x.clone()) } } }
+    n.leave()
+    for x in then(more, [.Await(kind)], SCRIPTED_MS / 4, "roused") { v.push(x.clone()) }
+    v
+}
+
+/// Ways to use something carried where its spell finds what it looks for by itself.
+priv fn Planner.aimed(mut n: Planner, item: u32, spell: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let v: Vec<Plan> = []
+    for k in few(list_of(a.aims, spell)) {
+        let pre = n.present(k, w, c, a)
+        if a.on_dead.contains(spell) { for x in then(pre, [.Kill(k), .UseOnDead(item)], SOON_MS, "item on dead") { v.push(x.clone()) }; for x in then(pre, [.Kill(k), .UseHere(item)], SOON_MS, "item on dead") { v.push(x.clone()) } }
+        for x in then(pre, [.UseOn(item, k)], SOON_MS, "item") { v.push(x.clone()) }
+        for x in then(pre, [.UseHere(item)], SOON_MS, "item") { v.push(x.clone()) }
+    }
+    for k in few(list_of(a.aims_things, spell)) {
+        let pre = n.thing_present(k, w, c, a)
+        for x in then(pre, [.UseHere(item)], SOON_MS, "item") { v.push(x.clone()) }
+        for x in then(pre, [.UseOnThing(item, k)], SOON_MS, "item") { v.push(x.clone()) }
+    }
+    v
+}
+
+/// Ways to have a spell hit a creature of a kind.
+priv fn Planner.hitting(mut n: Planner, spell: u32, kind: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let v: Vec<Plan> = []
+    if !n.enter(4u64 << 40 | spell.to_u64()) { return v }
+    n.meet_spell(spell, w, c)
+    for i in few(list_of(a.tools, spell)) { for x in then(n.present(kind, w, c, a), [.UseOn(i, kind)], SOON_MS, "item") { v.push(x.clone()) } }
+    for l in few(list_of(a.casts, spell)) { for x in n.fires(l, w, c, a) { v.push(x.clone()) } }
+    for t in few(list_of(a.thing_spells, spell)) { for x in then(n.thing_present(t, w, c, a), [.UseThing(t)], SOON_MS, "object") { v.push(x.clone()) } }
+    for s in few(list_of(a.parents, spell)) { for x in n.hitting(s, kind, w, c, a) { v.push(x.clone()) } }
+    if a.drivers.contains(spell) { n.needs_vehicle = true }
+    if v.is_empty() || c.spells.get(spell) is .Some(sp) && (sp.family != 0 || sp.effects[0].kind == 6 && sp.effects[0].aura == 27) { for x in then(n.present(kind, w, c, a), [.CastOn(spell, kind)], SOON_MS, "spell") { v.push(x.clone()) } }
+    n.leave()
+    v
+}
+
+pub fn Planner.event(mut n: Planner, id: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let v: Vec<Plan> = []
+    if !n.enter(5u64 << 40 | id.to_u64()) { return v }
+    let ms = SOON_MS
+    if c.plots.steps.get_view(id) is .Some(l) { for s in l { ms = std.num.max(ms, std.num.min(s.after_s, 300).to_u64() * 1000 + SOON_MS) } }
+    for t in few(list_of(a.thing_events, id)) { for x in then(n.thing_present(t, w, c, a), [.UseThing(t)], ms, "object") { v.push(x.clone()) } }
+    for s in few(list_of(a.spell_events, id)) { for x in n.casting(s, w, c, a) { v.push(Plan { ms: std.num.max(x.ms, ms), ..x.clone() }) } }
+    n.leave()
+    v
+}
+
+/// Ways to have a line of a script come up.
+pub fn Planner.fires(mut n: Planner, at: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    if !n.enter(6u64 << 40 | at.to_u64()) { return [] }
+    let v = n.fires_now(at, w, c, a)
+    let l = c.scripts.lines[at.to_u64()]
+    if l.phases != 0 && !v.is_empty() {
+        // In a phase that something else has to bring first.
+        let own = own_lines(at, a)
+        let tried = 0u32
+        for m in own.0..own.1 {
+            let b = c.scripts.lines[m.to_u64()]
+            if b.action != 22 || b.a[0] == 0 || l.phases & (1u32 << (std.num.min(b.a[0], 31) - 1)) == 0 || tried >= 3 { continue }
+            tried += 1
+            for x in n.fires(m, w, c, a) { if x.acts.is_empty() { continue }; for y in few_plans(v) { let acts = x.acts.clone(); for z in y.acts { acts.push(z) }; if acts.len() < 9 && v.len() < 24 { v.push(Plan { acts: acts, ms: std.num.max(x.ms, y.ms), how: y.how.clone() }) } } }
+        }
+    }
+    n.leave()
+    v
+}
+priv fn few_plans(l: Vec<Plan>) -> Vec<Plan> { let v = l.clone(); v.truncate(3); v }
+priv fn Planner.fires_now(mut n: Planner, at: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let l = c.scripts.lines[at.to_u64()]
+    let o = a.owners[at.to_u64()]
+    let v: Vec<Plan> = []
+    if o.sort == 5 { return [plan([.Walk(o.id)], SCRIPTED_MS, "place")] }
+    if o.sort == 2 {
+        // Its turn comes when those before it are done.
+        let first = own_lines(at, a).0
+        let ms = SOON_MS
+        for m in first..at + 1 { ms += std.num.min(c.scripts.lines[m.to_u64()].e[1], 600_000).to_u64() }
+        for s in few(list_of(a.lists, o.id)) { for x in n.fires(s, w, c, a) { v.push(Plan { ms: std.num.max(x.ms + ms, SCRIPTED_MS), ..x.clone() }) } }
+        return v
+    }
+    // The rest of the same script, for lines that hang on others.
+    let own = own_lines(at, a)
+    if l.event == 61 { for m in own.0..own.1 { if c.scripts.lines[m.to_u64()].link == l.id { for x in n.fires(m, w, c, a) { v.push(x.clone()) } } }; return v }
+    let thing = thing_of(o, c)
+    if thing != 0 {
+        if l.event == 19 { return if l.e[0] == n.q { [plan([], SCRIPTED_MS, "taken")] } else { [] } }
+        if l.event == 20 { return if l.e[0] != n.q { [plan([.Pay(l.e[0])], SCRIPTED_MS, "handed in")] } else { [] } }
+        let pre = n.thing_present(thing, w, c, a)
+        if l.event == 8 && l.e[0] != 0 { for i in few(list_of(a.tools, l.e[0])) { for x in then(pre, [.UseOnThing(i, thing)], SOON_MS, "item") { v.push(x.clone()) } } }
+        if l.event == 62 { for x in then(pre, [.UseThing(thing), .Talk(0, l.e[0], l.e[1])], SOON_MS, "gossip") { v.push(x.clone()) }; return v }
+        for x in then(pre, [.UseThing(thing)], if l.event == 60 || l.event == 1 { SCRIPTED_MS } else { SOON_MS }, "object") { v.push(x.clone()) }
+        return v
+    }
+    let kind = kind_of(o, c)
+    if kind == 0 { return v }
+    match l.event {
+        6 => return then(n.roused(kind, w, c, a), [.Kill(kind)], SOON_MS, "kill")
+        8 => if l.e[0] != 0 { return n.hitting(l.e[0], kind, w, c, a) }
+        0 | 2 | 4 | 5 | 7 | 9 | 12 | 13 | 32 | 33 | 21 | 26 | 105 | 106 => return then(n.roused(kind, w, c, a), [.Strike(kind)], SCRIPTED_MS, "fight")
+        62 => return then(n.present(kind, w, c, a), [.Talk(kind, l.e[0], l.e[1])], SOON_MS, "gossip")
+        64 => return then(n.present(kind, w, c, a), [.Talk(kind, ANY, 0)], SOON_MS, "talk")
+        // Taken already, by the time anything is planned: it is under way.
+        19 => return if l.e[0] == n.q || l.e[0] == 0 { [plan([], SCRIPTED_MS, "taken")] } else { [] }
+        20 => return if l.e[0] != 0 && l.e[0] != n.q { [plan([.Pay(l.e[0])], SCRIPTED_MS, "handed in")] } else { [] }
+        22 => return then(n.present(kind, w, c, a), [.Emote(kind, l.e[0])], SOON_MS, "emote")
+        75 => {
+            // Someone who follows has to be led there.
+            let kinds: u32 = if l.e[1] != 0 { l.e[1] } else if c.spawn_of(l.e[0]) is .Some(s) { c.spawns[s].kind } else { 0 }
+            for m in few(list_of(a.trails, kind)) { for x in then(n.fires(m, w, c, a), [.Lead(kinds)], SCRIPTED_MS, "lead") { v.push(x.clone()) } }
+        }
+        38 => { let key = l.e[0].to_u64() << 32 | l.e[1].to_u64(); if a.tells.lookup(key) is .Some(list) { for m in list { if near_kin(m, kind, c, a) { for x in n.fires(m, w, c, a) { v.push(x.clone()); if v.len() > 12 { return v } } } } }
+            // Whoever tells it has to be near it.
+            for x in few_plans(v) { if a.spawns.contains(kind) && !x.acts.is_empty() && v.len() < 14 { let acts: Vec<Act> = [.Near(kind)]; for y in x.acts { acts.push(y) }; v.push(Plan { acts: acts, ms: x.ms, how: x.how.clone() }) } }
+            return v
+        }
+        59 => { for m in own.0..own.1 { let b = c.scripts.lines[m.to_u64()]; if (b.action == 67 || b.action == 73) && b.a[0] == l.e[0] || b.action == 125 && b.a[0] <= l.e[0] && b.a[1] >= l.e[0] { for x in n.fires(m, w, c, a) { v.push(Plan { ms: std.num.max(x.ms, SCRIPTED_MS * 2), ..x.clone() }) } } }; return v }
+        39 | 40 | 55 | 56 | 57 | 58 | 108 | 109 => { for m in own.0..own.1 { let b = c.scripts.lines[m.to_u64()]; if b.action == 53 || b.action == 232 || b.action == 113 || b.action == 233 { for x in n.fires(m, w, c, a) { v.push(Plan { ms: ESCORT_MS, ..x.clone() }) } } }; for m in few(list_of(a.treks, kind)) { if m < own.0 || m >= own.1 { for x in n.fires(m, w, c, a) { v.push(Plan { ms: ESCORT_MS, ..x.clone() }) } } }; return if v.is_empty() { then(n.present(kind, w, c, a), [], ESCORT_MS, "way") } else { v } }
+        34 => { for m in own.0..own.1 { let b = c.scripts.lines[m.to_u64()]; if (b.action == 69 || b.action == 201) && b.a[0] == l.e[1] { for x in n.fires(m, w, c, a) { v.push(Plan { ms: std.num.max(x.ms, SCRIPTED_MS), ..x.clone() }) } } }; return v }
+        52 => { for m in own.0..own.1 { let b = c.scripts.lines[m.to_u64()]; if b.action == 1 && b.a[0] == l.e[0] { for x in n.fires(m, w, c, a) { v.push(Plan { ms: std.num.max(x.ms, SCRIPTED_MS), ..x.clone() }) } } }; return v }
+        77 => { for m in own.0..own.1 { let b = c.scripts.lines[m.to_u64()]; if b.action == 63 && b.a[0] == l.e[0] { for x in n.fires(m, w, c, a) { v.push(x.clone()) } } }; return v }
+        17 | 35 | 82 => {
+            for m in own.0..own.1 { let b = c.scripts.lines[m.to_u64()]; if (b.action == 12 && (l.e[0] == 0 || b.a[0] == l.e[0]) || b.action == 107) { for x in n.fires(m, w, c, a) { v.push(if l.event == 82 && b.action == 12 { let y = x.clone(); y.acts.push(.Kill(b.a[0])); y.ms = std.num.max(y.ms, SCRIPTED_MS); y } else { x.clone() }) } } }
+            return v
+        }
+        _ => ()
+    }
+    // Times, sight and beginnings: being there is enough.
+    for x in then(n.present(kind, w, c, a), [], if l.event == 1 || l.event == 60 { std.num.min(std.num.max(l.e[1], l.e[3]).to_u64() + 5000, 180_000) } else { SCRIPTED_MS / 4 }, "wait") { v.push(x.clone()) }
+    v
+}
+
+/// The lines of the script that a line is in.
+priv fn own_lines(at: u32, a: Atlas) -> (u32, u32) {
+    let o = a.owners[at.to_u64()]
+    let low = at
+    while low > 0 && a.owners[(low - 1).to_u64()] == o { low -= 1 }
+    let high = at + 1
+    while high.to_u64() < a.owners.len() && a.owners[high.to_u64()] == o { high += 1 }
+    (low, high)
+}
+/// Whether a line that sets data may well mean a creature of this kind: many scripts use the same small numbers.
+priv fn near_kin(line: u32, kind: u32, c: content.Content, a: Atlas) -> bool {
+    let l = c.scripts.lines[line.to_u64()]
+    let from = kind_of(a.owners[line.to_u64()], c)
+    match l.target {
+        9 | 11 | 19 => l.t[0] == kind || l.t[0] == 0 && from == kind
+        10 => l.t[1] == kind || (if c.spawn_of(l.t[0]) is .Some(n) { c.spawns[n].kind == kind } else { false })
+        0 | 1 => from == kind
+        7 | 12 | 23 | 204 | 27 => true
+        _ => false
+    }
+}
+
+/// Ways to what a line gives: for one that has someone follow, that is where it leads them.
+priv fn Planner.ends(mut n: Planner, at: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let l = c.scripts.lines[at.to_u64()]
+    let v = n.fires(at, w, c, a)
+    if l.action == 29 && l.a[2] != 0 { then(v, [.Lead(l.a[2])], SOON_MS, "lead") } else { v }
+}
+
+/// The things that open to what the quest gives or asks for.
+priv fn Planner.locked(n: Planner, a: Atlas) -> Vec<u32> { let v: Vec<u32> = []; for i in n.tools { for t in few(list_of(a.keyed, i)) { v.push(t) } }; v }
+
+/// What only the words of a quest tell: whom to help with one's own spells, whom to greet and how.
+priv fn told(q: u32) -> Vec<Plan> {
+    let healed: u32 = match q { 5621 => 12429, 5624 => 12423, 5625 => 12427, 5648 => 12430, 5650 => 12428, _ => 0 }
+    if healed != 0 { return [plan([.Near(healed), .CastOn(2052, healed), .CastOn(1243, healed)], SOON_MS, "spells")] }
+    match q {
+        // The gift is another spell for each class.
+        9283 => [plan([.Near(16483), .CastOn(28880, 16483)], SOON_MS * 2, "spell")]
+        2460 => [plan([.Near(3401), .Wait(8000), .Emote(3401, 78)], SOON_MS, "emote")]
+        9531 => [plan([.UseHere(23792)], SCRIPTED_MS * 4, "item")]
+        5321 => [plan([.Near(11218), .LeadAwake(11219, 13536)], SOON_MS, "lead")]
+        _ => []
+    }
+}
+
+/// Ways to a credit for a kind of creature.
+pub fn Planner.credit(mut n: Planner, kind: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let v = told(n.q)
+    let kinds: Vec<u32> = [kind]
+    for k in list_of(a.likes, kind) { if kinds.len() < 6 && !kinds.contains(k) { kinds.push(k) } }
+    for k in kinds { for x in then(n.roused(k, w, c, a), [.Kill(k)], SOON_MS, "kill") { v.push(x.clone()) } }
+    for l in list_of(a.credits, kind) { for x in n.ends(l, w, c, a) { v.push(x.clone()); if v.len() > 24 { break } } }
+    for s in few(list_of(a.spell_credits, kind)) { for x in n.casting(s, w, c, a) { v.push(x.clone()) } }
+    for e in few(list_of(a.event_credits, kind)) { for x in n.event(e, w, c, a) { v.push(x.clone()) } }
+    for i in n.tools.clone() {
+        for x in n.aimed(i, a.tool_of.lookup(i) ?? 0, w, c, a) { v.push(x.clone()) }
+        for k in kinds {
+            let pre = n.present(k, w, c, a)
+            for x in then(pre, [.UseOn(i, k)], SOON_MS, "item") { v.push(x.clone()) }
+            for x in then(pre, [.Weaken(k), .UseOn(i, k)], SOON_MS, "item on weak") { v.push(x.clone()) }
+            for x in then(pre, [.Kill(k), .UseOnDead(i)], SOON_MS, "item on dead") { v.push(x.clone()) }
+        }
+    }
+    for x in then(n.present(kind, w, c, a), [.Talk(kind, ANY, 0)], SOON_MS, "talk") { v.push(x.clone()) }
+    for t in n.locked(a) { for x in then(n.thing_present(t, w, c, a), [.UseThing(t)], SCRIPTED_MS / 4, "object") { v.push(x.clone()) } }
+    if c.rides.clicks.contains(kind) { for x in then(n.present(kind, w, c, a), [.Click(kind)], SOON_MS, "click") { v.push(x.clone()) } }
+    v.push(plan([], SCRIPTED_MS, "taken"))
+    for i in n.tools.clone() { v.push(plan([.Marked, .UseHere(i)], SOON_MS, "item")) }
+    v
+}
+
+/// Ways to use a kind of thing.
+pub fn Planner.used(mut n: Planner, kind: u32, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let v: Vec<Plan> = []
+    let pre = n.thing_present(kind, w, c, a)
+    for x in then(pre, [.UseThing(kind)], SOON_MS, "object") { v.push(x.clone()) }
+    for i in n.tools.clone() { for x in then(pre, [.UseOnThing(i, kind)], SOON_MS, "item") { v.push(x.clone()) }; for x in then(pre, [.UseHere(i)], SOON_MS, "item") { v.push(x.clone()) } }
+    v
+}
+
+/// Ways to what a quest waits for that is neither a kill nor an item.
+pub fn Planner.seen(mut n: Planner, w: game.World, c: content.Content, a: Atlas) -> Vec<Plan> {
+    let v = told(n.q)
+    let q = n.q
+    for t in list_of(a.places, q) {
+        if c.plots.area_parts.lookup(t) is .Some(s) { if w.book.role_named(s) == 0 { n.lacking(s) } }
+        v.push(plan([.Walk(t)], SOON_MS, "place"))
+    }
+    for l in few(list_of(a.dones, q)) { for x in n.ends(l, w, c, a) { v.push(if c.scripts.lines[l.to_u64()].action == 53 { Plan { ms: ESCORT_MS, how: "escort", acts: x.acts.clone() } } else { x.clone() }) } }
+    for s in few(list_of(a.spell_dones, q)) { for x in n.casting(s, w, c, a) { v.push(x.clone()) } }
+    for e in few(list_of(a.event_dones, q)) { for x in n.event(e, w, c, a) { v.push(x.clone()) } }
+    for f in n.folk.clone() { for x in then(n.present(f, w, c, a), [.Talk(f, ANY, 0)], SOON_MS, "talk") { v.push(x.clone()) } }
+    for i in n.tools.clone() { for x in n.aimed(i, a.tool_of.lookup(i) ?? 0, w, c, a) { v.push(x.clone()) } }
+    for t in n.locked(a) { for x in then(n.thing_present(t, w, c, a), [.UseThing(t)], SCRIPTED_MS / 4, "object") { v.push(x.clone()) } }
+    v.push(plan([], ESCORT_MS, "escort"))
+    v
+}
+
+// ---- Carrying plans out
+
+/// Does one thing. False when it can't be done.
+pub fn Play.act(mut p: Play, c: content.Content, a: Atlas, x: Act, aim: Aim, had: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    match x {
+        .Near(kind) => p.find(c, a, kind).is_some()
+        .NearThing(kind) => p.find_thing(c, a, kind).is_some()
+        .Kill(kind) => { let .Some(k) = p.find(c, a, kind) else { return false }; let guid = p.w.creatures[k].guid; if !p.w.may_attack(p.me(), k, c) { return false }; let dead = p.kill(c, k); let _ = guid; dead || p.have(aim) > had }
+        .Strike(kind) => {
+            let .Some(k) = p.find(c, a, kind) else { return false }
+            if !p.w.may_attack(p.me(), k, c) { return false }
+            let guid = p.w.creatures[k].guid
+            p.send(c, 0x141, guid_body(guid))
+            for part in [90u32, 60, 40, 25, 15, 5, 1] {
+                if p.w.creatures[k].guid != guid || p.w.creatures[k].mode != .Fight && part < 90 { break }
+                p.beside(c, k)
+                p.say(c, ".wound $part")
+                if p.watch(c, aim, had, 2000) { return true }
+            }
+            if p.w.creatures[k].guid == guid && p.w.creatures[k].mode == .Fight { let _ = p.kill(c, k) }
+            true
+        }
+        .Talk(kind, menu, line) => {
+            let g = if kind == 0 { p.w.players[p.me()].talking } else { let .Some(k) = p.find(c, a, kind) else { return false }; p.w.creatures[k].guid }
+            if kind != 0 { p.hello(c, g); if p.watch(c, aim, had, 500) { return true } }
+            p.chat(c, menu, line, aim, had, 0)
+        }
+        .UseThing(kind) => { let .Some(g) = p.find_thing(c, a, kind) else { return false }; p.open(c, a, g) }
+        .UseOn(item, kind) => { if !p.obtain(c, a, item, 1) { return false }; let .Some(k) = p.find(c, a, kind) else { return false }; let g = p.w.creatures[k].guid; p.use_item(c, a, item, g) }
+        .UseOnThing(item, kind) => { if !p.obtain(c, a, item, 1) { return false }; let .Some(g) = p.find_thing(c, a, kind) else { return false }; p.use_item(c, a, item, g) }
+        .UseHere(item) => p.obtain(c, a, item, 1) && p.use_item(c, a, item, 0)
+        .CastOn(spell, kind) => { let .Some(k) = p.find(c, a, kind) else { return false }; if !p.w.players[p.me()].c.spells.contains(spell) { return false }; let g = p.w.creatures[k].guid; p.use_spell(c, spell, g) }
+        .Walk(t) => { let .Some(z) = c.places.triggers.lookup(t) else { return false }; p.go(c, z.place); p.run(c, 200); p.fend(c); let b = wire.Packet.new(0); b.u32(t); p.send(c, 0x0B4, b.body.into_vec()); true }
+        .Lead(kind) => p.lead(c, a, kind)
+        .Wait(ms) => { let _ = p.watch(c, aim, had, ms.to_u64()); true }
+        .LeadAwake(kind, item) => { if !p.obtain(c, a, item, 1) { return false }; p.wakes = item; let ok = p.lead(c, a, kind); p.wakes = 0; ok }
+        .Await(kind) => {
+            for _t in 0..120 { if p.near_one(kind, 90.0) is .Some(k) { if p.w.may_attack(p.me(), k, c) { p.beside(c, k); return true } }; p.run(c, 1000); if p.have(aim) > had { return true } }
+            false
+        }
+        .Emote(kind, emote) => { let .Some(k) = p.find(c, a, kind) else { return false }; let b = wire.Packet.new(0); b.u32(emote); b.u32(0); b.u64(p.w.creatures[k].guid); p.send(c, 0x104, b.body.into_vec()); true }
+        .UseOnDead(item) => { let g = p.corpse; g != 0 && p.obtain(c, a, item, 1) && p.use_item(c, a, item, g) }
+        .Suffer(kind, spell) => {
+            let .Some(k) = p.find(c, a, kind) else { return false }
+            if !p.w.may_attack(p.me(), k, c) { return false }
+            p.send(c, 0x141, guid_body(p.w.creatures[k].guid))
+            for _n in 0..120 { if p.w.bears(.One(p.me()), spell, 0) { let _ = p.kill(c, k); return true }; p.say(c, ".heal"); p.beside(c, k); p.run(c, 500) }
+            false
+        }
+        .Weaken(kind) => {
+            let .Some(k) = p.find(c, a, kind) else { return false }
+            if !p.w.may_attack(p.me(), k, c) { return false }
+            p.send(c, 0x141, guid_body(p.w.creatures[k].guid))
+            p.friend = p.w.creatures[k].guid
+            p.run(c, 300)
+            p.say(c, ".wound 15")
+            true
+        }
+        .Click(kind) => { let .Some(k) = p.find(c, a, kind) else { return false }; p.send(c, 0x3F8, guid_body(p.w.creatures[k].guid)); true }
+        .Pay(q) => p.pay(c, a, q)
+        .Marked => {
+            let .Some(l) = c.quests.areas.get_view(p.q) else { return false }
+            for z in l {
+                if z.goal < 0 || z.points.is_empty() { continue }
+                let x: i64 = 0
+                let y: i64 = 0
+                for q in z.points { x += q.0.to_i64(); y += q.1.to_i64() }
+                let n = z.points.len().to_i64()
+                let at = engine.Vec3 { x: (x / n).to_f32(), y: (y / n).to_f32(), z: 0.0 }
+                p.w.ground.ask(z.map, at.x, at.y, 100.0)
+                p.load()
+                let .Some(h) = p.w.ground.height(z.map, at.x, at.y) else { continue }
+                at.z = h
+                p.go(c, spot(z.map, at))
+                return true
+            }
+            false
+        }
+    }
+}
+
+/// Hands in another quest, everything it asks for given.
+priv fn Play.pay(mut p: Play, c: content.Content, a: Atlas, id: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(q) = c.quests.all.get_view(id) else { return false }
+    let me = p.me()
+    p.w.players[me].c.quests.done.retain { x => x != id }
+    p.say(c, ".quest $id")
+    for i in q.items { if i.0 != 0 { p.say(c, ".additem ${i.0} ${i.1}") } }
+    let .Some(n) = p.w.players[me].c.quests.taken.find_index { t => t.id == id } else { return false }
+    for i in 0..4u64 { p.w.players[me].c.quests.taken[n].counts[i] = q.goals[i].1 }
+    p.w.players[me].c.quests.taken[n].explored = true
+    p.w.players[me].c.quests.taken[n].slain = q.slain
+    p.mark("again:$id")
+    let g: Option<u64> = .None
+    for k in list_of(a.takers, id) { if g is .None && p.find(c, a, k) is .Some(m) { g = .Some(p.w.creatures[m].guid) } }
+    for k in list_of(a.thing_takers, id) { if g is .None { g = p.find_thing(c, a, k) } }
+    let .Some(to) = g else { return false }
+    p.ask(c, 0x18A, to, id)
+    let b = wire.Packet.new(0)
+    b.u64(to); b.u32(id); b.u32(0)
+    p.send(c, 0x18E, b.body.into_vec())
+    p.w.players[p.me()].c.quests.was_done(id)
+}
+
+/// Whether a line of a menu opens another by some way. A menu the tables don't have may lead anywhere.
+priv fn leads(from: u32, line: u32, to: u32, c: content.Content) -> bool {
+    let .Some(m) = c.npcs.menus.get_view(from) else { return true }
+    let seen: Vec<u32> = [x.menu for x in m.choices if x.id == line && x.menu != 0]
+    let at: u64 = 0
+    while at < seen.len() && seen.len() < 200 {
+        if seen[at] == to { return true }
+        if c.npcs.menus.get_view(seen[at]) is .Some(n) { for x in n.choices { if x.menu != 0 && !seen.contains(x.menu) { seen.push(x.menu) } } }
+        at += 1
+    }
+    false
+}
+
+/// Goes through windows for a line, or through all lines until the quest is further.
+priv fn Play.chat(mut p: Play, c: content.Content, menu: u32, line: u32, aim: Aim, had: u32, depth: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(open) = std.mem.replace(mut p.ear.window, .None) else { return false }
+    if open.menu == menu { if open.lines.find_index({ l => l.id == line }) is .Some(n) { p.pick(c, open, n); return true } }
+    if depth > if open.lines.len() < 3 { 9 } else { 4 } { return false }
+    for n in 0..std.num.min(open.lines.len(), 12) {
+        // Only the lines that can lead there.
+        if menu != ANY && !leads(open.menu, open.lines[n].id, menu, c) { continue }
+        let m = p.save()
+        p.pick(c, open, n)
+        if menu == ANY && p.watch(c, aim, had, 1000) { return true }
+        if p.chat(c, menu, line, aim, had, depth + 1) { return true }
+        p.back(m)
+    }
+    false
+}
+
+/// Carries a plan out once. True when the quest is further for it.
+priv fn Play.attempt(mut p: Play, c: content.Content, a: Atlas, x: Plan, aim: Aim) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let had = p.have(aim)
+    for n in 0..x.acts.len() {
+        let y = x.acts[n]
+        if p.failed() { return false }
+        // What was set off may take its time.
+        if n > 0 { match y {
+            .Near(k) => for _t in 0..std.num.min(x.ms, 150_000) / 1000 { if p.near_one(k, 90.0).is_some() { break }; p.run(c, 1000); p.fend(c) }
+            .NearThing(k) => for _t in 0..std.num.min(x.ms, 150_000) / 1000 { if p.thing_here(c, k).is_some() { break }; p.run(c, 1000) }
+            _ => ()
+        } }
+        if !p.act(c, a, y, aim, had) { p.tell("can't ${act_name(y)}${if p.ear.cast_failed is .Some(w) { ", cast refused $w" } else { "" }}"); return p.have(aim) > had }
+        if p.have(aim) > had { return true }
+    }
+    p.watch(c, aim, had, x.ms)
+}
+
+/// Tries plans until one of them takes the quest as far as it asks. True when it is there.
+pub fn Play.pursue(mut p: Play, c: content.Content, a: Atlas, plans: Vec<Plan>, aim: Aim, need: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if p.have(aim) >= need { return true }
+    p.say(c, ".cool")
+    let m = p.save()
+    let tried: Vec<str> = []
+    for x in plans {
+        let key = "${x.how}"
+        for y in x.acts { key.push(" "); key.push(act_name(y)) }
+        if tried.contains(key) { continue }
+        if tried.len() >= MOST_PLANS { break }
+        tried.push(key.clone())
+        let misses = 0u32
+        while misses < 2 {
+            let had = p.have(aim)
+            if had >= need { break }
+            if p.attempt(c, a, x, aim) { misses = 0 } else { if had == 0 || p.failed() { break }; misses += 1 }
+            if p.have(aim) < need { p.freshen(c) }
+        }
+        if p.loud { p.tell("$key: ${p.have(aim)} of $need, at ${p.w.now_ms / 1000} s") }
+        if p.have(aim) >= need { p.by(x.how); return true }
+        p.back(m)
+    }
+    false
+}
+priv const MOST_PLANS: u64 = 30
+
+pub fn act_name(x: Act) -> str {
+    match x {
+        .Near(k) => "near $k", .NearThing(k) => "at $k", .Kill(k) => "kill $k", .Strike(k) => "fight $k", .Talk(k, m, l) => "talk $k $m $l", .UseThing(k) => "use $k"
+        .UseOnDead(i) => "item $i on corpse", .Weaken(k) => "weaken $k", .Suffer(k, s) => "suffer $s of $k", .UseOn(i, k) => "item $i on $k", .UseOnThing(i, k) => "item $i at $k", .UseHere(i) => "item $i", .CastOn(s, k) => "cast $s on $k", .Walk(t) => "walk $t", .Lead(k) => "lead to $k", .Await(k) => "await $k", .Wait(n) => "wait $n", .LeadAwake(k, i) => "lead to $k with $i", .Emote(k, e) => "emote $e to $k", .Click(k) => "click $k", .Pay(q) => "hand in $q", .Marked => "marked"
+    }
+}
+
+// ---- Getting items
+
+/// Gets so many of an item by the game's own means. False when there are none to be had.
+pub fn Play.obtain(mut p: Play, c: content.Content, a: Atlas, item: u32, n: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if p.has(item) >= n { return true }
+    if p.deep >= 3 { return false }
+    p.deep += 1
+    let ok = p.obtain_now(c, a, item, n)
+    p.deep -= 1
+    ok
+}
+
+priv fn Play.obtain_now(mut p: Play, c: content.Content, a: Atlas, item: u32, n: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let all: Vec<Source> = a.sources.lookup(item) ?? []
+    // Whatever is there and yields it most often comes first; dungeons last.
+    let best: Vec<(u32, u64, u64)> = []
+    for k in 0..all.len() {
+        let s = all[k]
+        let there: Option<bool> = match s.sort {
+            CORPSE | POCKET | SKIN => if a.spawns.get_view(s.id) is .Some(l) { .Some(c.halls.contains(c.spawns[l[0].to_u64()].place.map)) } else { .None }
+            CHEST => if a.things.get_view(s.id) is .Some(l) { .Some(c.halls.contains(c.things.all[l[0].to_u64()].place.map)) } else { .None }
+            _ => .None
+        }
+        if there is .Some(hall) { best.push((if hall { 1 } else { 0 }, (100_000.0 - std.num.min(s.chance, 100.0) * 1000.0).to_u64(), k)) }
+    }
+    best.sort()
+    best.truncate(5)
+    let m = p.save()
+    let luck = false
+    for x in best {
+        let s = all[x.2]
+        let r = p.gather(c, a, item, n, s)
+        p.tell("item $item, source ${s.sort} of ${s.id} at ${s.chance}: ${p.has(item)} of $n, at ${p.w.now_ms / 1000} s")
+        if r == Luck.All { p.by(match s.sort { CORPSE => "loot", CHEST => "chest", _ => "loot" }); return true }
+        // It does drop, but not often enough to wait for.
+        if r == Luck.Some { p.by("loot"); return p.gift(c, item, n, "luck") }
+        if r == Luck.Rare { luck = true }
+        p.back(m)
+    }
+    if p.buy(c, a, item, n) { p.by("vendor"); return true }
+    p.back(m)
+    let plans = Planner { q: p.q, tools: tools_of(p.q, c, a), folk: folk_of(p.q, c) }
+    let ways: Vec<Plan> = []
+    for l in list_of(a.gives, item) { for y in plans.fires(l, p.w, c, a) { ways.push(y.clone()) } }
+    for s in few(list_of(a.spell_makes, item)) { if !c.trades.abilities.contains(s) { for y in plans.casting(s, p.w, c, a) { ways.push(y.clone()) } } }
+    // Those that some call for it.
+    for s in all { if s.sort == CORPSE && !a.spawns.contains(s.id) && ways.len() < 24 { for y in plans.present(s.id, p.w, c, a) { ways.push(Plan { how: "called+loot", acts: y.acts.clone(), ms: LOOTS }) } } }
+    for y in ways {
+        if y.ms == LOOTS {
+            let ok = true
+            for z in y.acts { if ok && !p.act(c, a, z, .Item(item), 0) { ok = false } }
+            if ok { for s in all { if s.sort == CORPSE && p.near_one(s.id, 60.0) is .Some(_) { let r = p.gather(c, a, item, n, s); if r == Luck.All { p.by(y.how); return true }; if r == Luck.Some { p.by(y.how); return p.gift(c, item, n, "luck") } } } }
+            p.back(m)
+        } else if p.pursue(c, a, [y.clone()], .Item(item), n) { return true }
+    }
+    // Something else that holds it.
+    for s in all { if s.sort == BOX && s.id != item {
+        if !p.obtain(c, a, s.id, 1) { continue }
+        let me = p.me()
+        if p.w.players[me].c.items.find_index({ h => h.entry == s.id }) is .Some(k) {
+            let slot = p.w.players[me].c.items[k].slot
+            p.send(c, 0x0AC, if slot < 256 { [255u8, slot.to_u8()] } else { [(slot >> 8).to_u8(), (slot & 255).to_u8()] })
+            if p.take(c, item) && p.has(item) >= n { p.by("box"); return true }
+            if p.has(item) > 0 || s.chance < 30.0 { return p.gift(c, item, n, "luck") }
+        }
+        p.back(m)
+    } }
+    if luck { return p.gift(c, item, n, "rare") }
+    // The trades have their own checks; what they make is given here, and said so.
+    for s in all { let how = match s.sort { WATER => "fish", DUST => "dust", ORE => "ore", HERB => "herb", SKIN => "skin", POCKET => "pocket", SPELL_LOOT => "made", _ => "" }; if !how.is_empty() { return p.gift(c, item, n, how) } }
+    for s in list_of(a.spell_makes, item) { if c.trades.abilities.contains(s) { return p.gift(c, item, n, "craft") } }
+    for q in list_of(a.rewards, item) { if q != p.q && !a.off.contains(q) { return p.gift(c, item, n, "quest $q") } }
+    false
+}
+priv const LOOTS: u64 = 1
+
+/// Why an item isn't to be had.
+pub fn Planner.lacks_item(mut n: Planner, item: u32, w: game.World, c: content.Content, a: Atlas) -> str {
+    let from: Vec<Source> = a.sources.lookup(item) ?? []
+    let gone: Option<str> = .None
+    let phased: Option<u32> = .None
+    let there = false
+    for s in from {
+        let thing = s.sort == CHEST
+        if !thing && s.sort != CORPSE && s.sort != SKIN && s.sort != POCKET { continue }
+        if thing { n.meet_thing(s.id, w, c) } else { n.meet_kind(s.id, w, c) }
+        if (if thing { a.things.contains(s.id) } else { a.spawns.contains(s.id) }) { there = true; continue }
+        if (if thing { a.phased_things.contains(s.id) } else { a.phased.contains(s.id) }) { phased = .Some(s.id); continue }
+        let ways = if thing { n.thing_present(s.id, w, c, a) } else { n.present(s.id, w, c, a) }
+        if gone is .None { gone = .Some(if ways.is_empty() { if thing { "absent object ${s.id}" } else { "absent ${s.id}" } } else { "doesn't come ${s.id}" }) }
+    }
+    let made = false
+    for l in few(list_of(a.gives, item)) { made = true; let _ = n.fires(l, w, c, a) }
+    for s in few(list_of(a.spell_makes, item)) { made = true; let _ = n.casting(s, w, c, a) }
+    if there { "no drop, item $item" } else if phased is .Some(k) { "phase $k, item $item" } else if made { "not made, item $item" } else if gone is .Some(g) { "$g, item $item" } else if a.vendors.contains(item) { "not sold, item $item" } else if !from.is_empty() { "not found, item $item" } else { "no source for item $item" }
+}
+
+pub fn Play.gift(mut p: Play, c: content.Content, item: u32, n: u32, why: str) -> bool {
+    let left = n - std.num.min(p.has(item), n)
+    if left > 0 { p.mark("given:$why"); p.say(c, ".additem $item $left") }
+    p.has(item) >= n
+}
+
+/// How a source did: gave all, gave some, gives too seldom to tell, or should have given and didn't.
+@derive(Copy, Eq)
+enum Luck { All, Some, Rare, None }
+
+priv fn Play.gather(mut p: Play, c: content.Content, a: Atlas, item: u32, n: u32, s: Source) -> Luck needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let share = std.num.max(s.chance, 0.5) / 100.0
+    let most = std.num.clamp((n.to_f32() * 4.0 / share).to_u64(), 6, 50)
+    let tries: u64 = 0
+    while tries < most {
+        tries += 1
+        if s.sort == CHEST {
+            let .Some(g) = p.find_thing(c, a, s.id) else { return Luck.None }
+            if !p.open(c, a, g) { return Luck.None }
+            if p.w.players[p.me()].looting == 0 { p.run(c, 500) }
+            let _ = p.take(c, item)
+        } else {
+            let .Some(k) = p.find(c, a, s.id) else { return Luck.None }
+            let g = p.w.creatures[k].guid
+            if s.sort == POCKET {
+                if p.w.players[p.me()].c.class != 4 { return Luck.None }
+                let _ = p.use_spell(c, 1784, 0)
+                let _ = p.use_spell(c, 921, g)
+                let _ = p.take(c, item)
+            } else if s.sort == SKIN { return Luck.None } else {
+                if !p.w.may_attack(p.me(), k, c) || !p.kill(c, k) { return Luck.None }
+                p.send(c, 0x15D, guid_body(g))
+                let _ = p.take(c, item)
+            }
+        }
+        if p.has(item) >= n { return Luck.All }
+        p.freshen(c)
+    }
+    if p.has(item) > 0 { Luck.Some } else if share * most.to_f32() < 5.0 { Luck.Rare } else { Luck.None }
+}
+
+priv fn Play.buy(mut p: Play, c: content.Content, a: Atlas, item: u32, n: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let list = a.vendors.lookup(item) ?? []
+    let tried = 0u32
+    for v in list {
+        if !a.spawns.contains(v.0) || tried >= 4 { continue }
+        let .Some(wares) = c.npcs.wares.get_view(v.0) else { continue }
+        let x = wares[v.1.to_u64()]
+        tried += 1
+        p.say(c, ".money 100000000")
+        if x.cost != 0 && c.npcs.costs.lookup(x.cost) is .Some(k) { for i in k.items { if i.0 != 0 { if !p.obtain(c, a, i.0, i.1 * n) { let _ = p.gift(c, i.0, i.1 * n, "price") } } } }
+        let .Some(k) = p.find(c, a, v.0) else { continue }
+        let g = p.w.creatures[k].guid
+        p.send(c, 0x19E, guid_body(g))
+        for _k in 0..n {
+            if p.has(item) >= n { break }
+            let b = wire.Packet.new(0)
+            b.u64(g); b.u32(item); b.u32(v.1 + 1); b.u32(1); b.u8(0)
+            p.send(c, 0x1A2, b.body.into_vec())
+            p.w.scarce.clear()
+        }
+        if p.has(item) >= n { return true }
+    }
+    false
+}
+
+/// Things of a quest that can be used, and whom it names.
+pub fn tools_of(q: u32, c: content.Content, a: Atlas) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let .Some(x) = c.quests.all.get_view(q) else { return v }
+    if a.tool_of.contains(x.start_item) { v.push(x.start_item) }
+    for i in x.sources { if a.tool_of.contains(i.0) && !v.contains(i.0) { v.push(i.0) } }
+    for i in x.items { if a.tool_of.contains(i.0) && !v.contains(i.0) { v.push(i.0) } }
+    v
+}
+pub fn folk_of(q: u32, c: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    if c.quests.all.get_view(q) is .Some(x) { for g in x.goals { if g.0 > 0 && c.kinds.contains(g.0.to_u32()) { v.push(g.0.to_u32()) } } }
+    v
+}

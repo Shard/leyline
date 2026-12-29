@@ -1,0 +1,458 @@
+/// Plays quests of the world one after another, each as a client could, and says how far each one gets.
+///
+///   sweep CONTENT DATA list                every quest: id, map, place, zone, group, level, zone's name
+///   sweep CONTENT DATA [tell] ID...        plays these, a line for each, and tells what was tried
+///   sweep CONTENT DATA                     plays the ids it reads, a line of them at a time, `.` after each line
+///
+/// `tools/sweep` runs many of them side by side and writes the table. A line of it: quest, level,
+/// lowest level, zone, group, outcome, reason, by what means it went, short cuts taken, title.
+///
+/// Every quest begins from the same moment of the same empty world, so none touches the next, and a
+/// quest comes out the same alone as among all others. `ways.blood` works out what might bring a
+/// credit; only what the quest itself then counts is believed.
+namespace sweep
+
+/// A Monday in spring, when no holiday is on.
+priv const EPOCH_S: u64 = 1_777_291_200
+priv const DAY_S: u64 = 86400
+
+/// How it came out. `far` is for choosing the better of two tries.
+struct End { ok: bool, far: u32, reason: str, means: str, marks: str }
+
+priv fn fell(far: u32, reason: str, p: Play) -> End { End { ok: false, far: far, reason: reason.clone(), means: std.text.join(p.means, ","), marks: std.text.join(p.marks, ",") } }
+
+priv const ALLIANCE: [u32; 5] = [1, 3, 4, 7, 11]
+priv const HORDE: [u32; 5] = [2, 5, 6, 8, 10]
+priv fn allows(mask: u32, id: u32) -> bool { mask == 0 || mask & (1u32 << (id - 1)) != 0 }
+
+/// Whether someone could have done one of the quests that come before.
+priv fn came_by(q: content.Quest, race: u32, class: u32, c: content.Content) -> bool {
+    let any = false
+    for p in q.after { if c.quests.all.get_view(std.num.max(p, -p).to_u32()) is .Some(b) { if allows(b.races, race) && allows(b.classes, class) { return true }; any = true } }
+    !any
+}
+
+/// One of each side who may have it, if the side has any; someone who could have come to it, if there is such a one.
+priv fn who_may(q: content.Quest, c: content.Content) -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = []
+    for side in [ALLIANCE, HORDE] {
+        let found = false
+        for r in side { for k in [1u32, 2, 3, 4, 5, 7, 8, 9, 11, 6] { if !found && allows(q.races, r) && allows(q.classes, k) && c.starts.contains(content.pair(r, k)) && fits(q, r, k) && came_by(q, r, k, c) { v.push((r, k)); found = true } } }
+        for r in side { for k in [1u32, 2, 3, 4, 5, 7, 8, 9, 11, 6] { if !found && allows(q.races, r) && allows(q.classes, k) && c.starts.contains(content.pair(r, k)) && fits(q, r, k) { v.push((r, k)); found = true } } }
+    }
+    v
+}
+/// Conditions come in groups, one of which is enough: the first that this race and class can meet.
+priv fn first_group(q: content.Quest, race: u32, class: u32) -> u32 {
+    for n in q.needs {
+        let g = n.group
+        if q.needs.all({ m => m.group != g || (m.kind != 15 || allows(m.a, class) != m.not) && (m.kind != 16 || allows(m.a, race) != m.not) }) { return g }
+    }
+    0
+}
+
+/// What a quest's own conditions say about race and class.
+priv fn fits(q: content.Quest, race: u32, class: u32) -> bool {
+    if q.needs.is_empty() { return true }
+    for n in q.needs {
+        let g = n.group
+        if q.needs.all({ m => m.group != g || (m.kind != 15 || allows(m.a, class) != m.not) && (m.kind != 16 || allows(m.a, race) != m.not) }) { return true }
+    }
+    false
+}
+
+pub fn level_of(q: content.Quest) -> u32 { let l = std.num.max(if q.level > 0 { q.level.to_u32() } else { q.min_level }, 1); std.num.min(l, 80) }
+
+/// What sort of quest it is, as the summary keeps them apart.
+pub fn group_of(q: content.Quest, c: content.Content, a: Atlas) -> str {
+    let map = if q.sort > 0 && c.places.areas.lookup(q.sort.to_u32()) is .Some(z) { z.map } else { 0 }
+    let grounds: Vec<u32> = [30, 489, 529, 566, 607, 628]
+    let halls: Vec<u32> = [62, 81, 85, 88, 89]
+    let feasts: Vec<i32> = [-22, -41, -364, -366, -369, -370, -374, -375, -376, -284, -1002, -1003, -1005]
+    if q.kind == 41 || q.sort == -25 || grounds.contains(map) { return "battleground" }
+    if halls.contains(q.kind) || c.halls.contains(map) { return "dungeon" }
+    if a.feasts.contains(q.id) || c.quests.yearly.contains(q.id) || feasts.contains(q.sort) { return "holiday" }
+    if q.is_daily() || q.is_weekly() || q.is_monthly() { return "daily" }
+    "world"
+}
+
+/// When to play it: now, or when what it hangs on is there; or the event that never comes.
+priv fn time_for(q: content.Quest, c: content.Content, a: Atlas) -> Result<u64, u32> {
+    let event = a.feasts.lookup(q.id) ?? c.quests.yearly.lookup(q.id) ?? 0
+    if event == 0 {
+        for n in q.needs { if n.kind == content.NEED_EVENT && !n.not { event = n.a } }
+        // Only those of whom none is there without an event.
+        let when = 0u32
+        for part in 0..3u64 {
+            let sort: u64 = if part == 1 { content.POOL_THING << 32 } else { 0 }
+            let some = false
+            let comes_with = 0u32
+            for k in match part { 0 => list_of(a.givers, q.id), 1 => list_of(a.thing_givers, q.id), _ => list_of(a.takers, q.id) } { for n in if part == 1 { list_of(a.things, k) } else { list_of(a.spawns, k) } {
+                let comes = 0u32
+                if c.seasons.of.get_view(sort | n.to_u64()) is .Some(l) { for e in l { if e > 0 { comes = e.to_u32() } } }
+                if comes == 0 { some = true } else if comes_with == 0 { comes_with = comes }
+            } }
+            if !some && when == 0 { when = comes_with }
+        }
+        if event == 0 { event = when }
+    }
+    if event == 0 && !c.quests.rota_of.contains(q.id) { return .Ok(EPOCH_S) }
+    for n in 0..9000u64 {
+        let at = EPOCH_S + n * DAY_S / 24
+        if event != 0 && !c.seasons.all.any({ s => s.id == event && s.is_on(at.to_i64()) && s.is_on(at.to_i64() + 3600) }) { continue }
+        if !game.has_turn(q, game.Seeker { level: 80, race: 1, class: 1, now_s: at.to_u32() }, c.quests) { continue }
+        return .Ok(at)
+    }
+    .Err(event)
+}
+
+/// Quests that have to be behind one: done, or under way.
+priv fn before(q: content.Quest, race: u32, class: u32, c: content.Content) -> (Vec<u32>, Vec<u32>) {
+    let done: Vec<u32> = []
+    let going: Vec<u32> = []
+    let next: Vec<u32> = [q.id]
+    let at = 0u64
+    while at < next.len() && at < 200 {
+        let id = next[at]
+        at += 1
+        let .Some(x) = c.quests.all.get_view(id) else { continue }
+        let more: Vec<i32> = []
+        // One of them is enough; the first this character could have done.
+        for p in x.after { let o = c.quests.all.get_view(std.num.max(p, -p).to_u32()); if o is .Some(b) { if allows(b.races, race) && allows(b.classes, class) { more.push(p); break } } }
+        let group = first_group(x, race, class)
+        if id == q.id { for n in x.needs { if !n.not && n.group == group && c.quests.all.contains(n.a) { if n.kind == 8 || n.kind == 47 && n.b & 64 != 0 { more.push(n.a.to_i32()) } else if n.kind == 9 || n.kind == 28 { more.push(0 - n.a.to_i32()) } } } }
+        for p in more {
+            let b = std.num.max(p, -p).to_u32()
+            if b == q.id { continue }
+            if p < 0 { if id == q.id && !going.contains(b) { going.push(b) }; continue }
+            let all: Vec<u32> = [b]
+            if c.quests.all.get_view(b) is .Some(y) { if y.group < 0 { if c.quests.groups.get_view(y.group.to_u32()) is .Some(l) { for o in l { if o != b { all.push(o) } } } } }
+            for o in all { if !done.contains(o) && o != q.id { done.push(o); next.push(o) } }
+        }
+    }
+    (done, going)
+}
+
+/// Brings somebody into the world who may have the quest.
+priv fn Play.enter(mut p: Play, c: content.Content, q: content.Quest, race: u32, class: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    p.w.connect(SID, "sweep")
+    let b = wire.Packet.new(0)
+    b.text("Sweeper"); b.u8(race.to_u8()); b.u8(class.to_u8()); b.zeros(7)
+    p.send(c, game.CMSG_CHAR_CREATE.to_u32(), b.body.into_vec())
+    let guid = p.w.next_character.to_u64()
+    p.send(c, game.CMSG_PLAYER_LOGIN.to_u32(), guid_body(guid))
+    p.run(c, 500)
+    let level = std.num.clamp(std.num.max(level_of(q), q.min_level), 1, if q.max_level > 0 { q.max_level } else { 80 })
+    let now = p.w.players[p.me()].c.level
+    if level > now { p.say(c, ".levelup ${level - now}") }
+    p.say(c, ".learnall")
+    let (done, going) = before(q, race, class, c)
+    done.sort()
+    p.w.players[p.me()].c.quests.done = done
+    for g in going { p.say(c, ".quest $g") }
+    if q.skill.0 != 0 { let most = std.num.max(q.skill.1, 1); p.say(c, ".skill ${q.skill.0} $most $most") }
+    for f in [q.standing_min, q.standing] { if f.0 != 0 { if p.w.seeker(p.me(), c).stands(f.0) < f.1 { p.stand(c, f.0, f.1) } } }
+    for f in [q.standing_below, q.standing_max] { if f.0 != 0 { if p.w.seeker(p.me(), c).stands(f.0) >= f.1 { p.stand(c, f.0, f.1 - 1) } } }
+    let group = first_group(q, race, class)
+    for n in q.needs {
+        if n.not || n.group != group { continue }
+        match n.kind {
+            2 => p.say(c, ".additem ${n.a} ${n.b}")
+            5 => { for rank in 0..8u32 { if n.b & (1u32 << rank) != 0 { p.stand(c, n.a, [-42000i32, -6000, -3000, 0, 3000, 9000, 21000, 42000][rank.to_u64()]); break } } }
+            7 => p.say(c, ".skill ${n.a} ${std.num.max(n.b, 1)}")
+            47 => { let id = n.a; if n.b & 64 == 0 && !p.w.players[p.me()].c.quests.taken.any({ t => t.id == id }) && n.b & 1 == 0 { p.say(c, ".quest ${n.a}") } }
+            25 => p.say(c, ".learn ${n.a}")
+            _ => ()
+        }
+    }
+    if q.money < 0 { p.say(c, ".money ${0 - q.money.to_i64()}") }
+}
+/// Standing with a faction as a quest wants it.
+priv fn Play.stand(mut p: Play, c: content.Content, faction: u32, to: i32) {
+    let has = p.w.seeker(p.me(), c).stands(faction)
+    if has != to && (has < to || to < 0 || has > to) { p.say(c, ".standing $faction ${to - has}") }
+}
+
+/// Does what a plan says, whatever the quest makes of it, and lets it take its time. False when it can't be done.
+pub fn Play.follow(mut p: Play, c: content.Content, a: Atlas, x: Plan) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for k in 0..x.acts.len() {
+        // What was called may need a while to come.
+        if k > 0 && k + 1 == x.acts.len() { let was = p.w.now_ms; for _n in 0..std.num.min(x.ms, 120_000) / 2000 { if x.acts[k] is .Near(kind) && p.near_one(kind, 90.0).is_some() { break }; p.run(c, 2000); if x.acts[k] is .NearThing(kind) && p.find_thing(c, a, kind) is .Some(_) { break } }; let _ = was }
+        if !p.act(c, a, x.acts[k], .Whole, 99) { p.tell("can't ${act_name(x.acts[k])}"); return false }
+    }
+    true
+}
+
+/// Someone cold, but not at war with one's side, warms to one who has done the quests before this.
+priv fn Play.befriend(mut p: Play, c: content.Content, guid: u64) {
+    let .Some(k) = p.w.by_guid.lookup(guid) else { return }
+    if p.w.regard(p.me(), p.w.creatures[k].faction, c) > game.UNFRIENDLY { return }
+    let .Some(f) = c.factions.lookup(p.w.creatures[k].faction) else { return }
+    let has = p.w.seeker(p.me(), c).stands(f.faction)
+    if c.reputations.any({ r => r.faction == f.faction }) && has < 0 && has > -6000 { p.stand(c, f.faction, 0); p.mark("standing") }
+}
+
+/// Goes to someone of these kinds, creatures then things, who deals with one; their id. Or why not.
+priv fn Play.meet(mut p: Play, c: content.Content, a: Atlas, folk: Vec<u32>, things: Vec<u32>, mut plans: Planner) -> Result<u64, str> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let why = ""
+    for k in folk {
+        if p.find(c, a, k) is .Some(n) { return .Ok(p.w.creatures[n].guid) }
+        plans.meet_kind(k, p.w, c)
+        if a.spawns.contains(k) { why = "missing $k"; continue }
+        // Someone who is called.
+        let m = p.save()
+        for x in plans.present(k, p.w, c, a) {
+            if p.follow(c, a, x) && p.near_one(k, 60.0) is .Some(n) { p.by("called"); p.beside(c, n); return .Ok(p.w.creatures[n].guid) }
+            p.back(m)
+        }
+        why = if a.phased.contains(k) { "phase $k" } else { "absent $k" }
+    }
+    for k in things {
+        if p.find_thing(c, a, k) is .Some(g) { return .Ok(g) }
+        plans.meet_thing(k, p.w, c)
+        let m = p.save()
+        if !a.things.contains(k) { for x in plans.thing_present(k, p.w, c, a) {
+            if p.follow(c, a, x) && p.find_thing(c, a, k) is .Some(g) { p.by("called"); return .Ok(g) }
+            p.back(m)
+        } }
+        why = if a.things.contains(k) { "missing object $k" } else if a.phased_things.contains(k) { "phase object $k" } else { "absent object $k" }
+    }
+    .Err(why)
+}
+
+pub fn Play.ask(mut p: Play, c: content.Content, op: u32, guid: u64, q: u32) {
+    let b = wire.Packet.new(0)
+    b.u64(guid); b.u32(q)
+    if op == 0x186 { b.u8(1) } else { b.u32(0) }
+    p.send(c, op, b.body.into_vec())
+}
+
+/// Whether the window that somebody opened shows the quest.
+priv fn Play.shows(mut p: Play, c: content.Content, guid: u64, q: u32) -> bool {
+    p.ear = Ear {}
+    if guid >> 48 == game.THING_ID >> 48 { p.send(c, 0x0B1, guid_body(guid)) } else { p.hello(c, guid) }
+    if p.ear.offered.contains(q) || p.ear.asked.contains(q) || p.ear.payable.contains(q) { return true }
+    p.ear.window is .Some(w) && w.quests.contains(q)
+}
+
+/// The quest from the first word to the reward, by one character.
+priv fn attempt(mut p: Play, c: content.Content, a: Atlas, q: content.Quest, race: u32, class: u32) -> End needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    p.enter(c, q, race, class)
+    let folk = list_of(a.givers, q.id)
+    let things = list_of(a.thing_givers, q.id)
+    let plans = Planner { q: q.id, tools: tools_of(q.id, c, a), folk: folk_of(q.id, c) }
+    // 1. Somebody offers it.
+    let giver = 0u64
+    let met: Result<u64, str> = p.meet(c, a, folk, things, mut plans)
+    if met is .Ok(g) { p.befriend(c, g) }
+    let shown = false
+    if met is .Ok(g) {
+        giver = g
+        shown = p.shows(c, g, q.id)
+        // They may be busy, or not be who gives it until something is done for them.
+        if !shown && p.w.by_guid.lookup(g) is .Some(k) && p.w.creatures[k].mode != .Rest { p.run(c, 20_000); if p.near_one(p.w.creatures[k].kind, 90.0) is .Some(n) { p.beside(c, n); giver = p.w.creatures[n].guid; let to = giver; shown = p.shows(c, to, q.id) } }
+        let m = p.save()
+        if !shown { for k in folk { for l in few(list_of(a.wakes, k)) { for x in plans.fires(l, p.w, c, a) {
+            if shown { break }
+            let ok = p.follow(c, a, x)
+            for _n in 0..10 { if ok && !shown { p.run(c, 2000); if p.near_one(k, 90.0) is .Some(n) { p.beside(c, n); giver = p.w.creatures[n].guid; let to = giver; shown = p.shows(c, to, q.id) } } }
+            if shown { p.by("woken") } else { p.back(m) }
+        } } } }
+    }
+    if !shown && a.openers.get_view(q.id) is .Some(items) {
+        let m = p.save()
+        for i in items {
+            if !p.obtain(c, a, i, 1) { p.back(m); if giver == 0 { met = .Err(plans.lacks_item(i, p.w, c, a)) }; continue }
+            let me = p.me()
+            if p.w.players[me].c.items.find_index({ h => h.entry == i }) is .Some(n) { giver = game.ITEM_ID | p.w.players[me].c.items[n].id.to_u64(); shown = true; p.by("item starts"); break }
+        }
+    }
+    p.tell("giver $giver, shown $shown")
+    if giver == 0 {
+        if !plans.lacks.is_empty() { return fell(0, "giver: script ${plans.lacks[0].1}", p) }
+        return fell(0, if met is .Err(s) { "giver: $s" } else { "giver: none" }, p)
+    }
+    if !shown {
+        if p.w.by_guid.lookup(giver) is .Some(k) { let v = p.w.creatures[k]; p.tell("npc ${v.kind}: rests ${v.mode == .Rest}, hidden ${v.hidden}, health ${v.health}, roles ${v.roles}, ${ground.apart(v.at(), p.at())} yards, seen ${p.w.players[p.me()].seen.contains(giver)}, alive ${p.w.players[p.me()].is_alive()}, window ${p.ear.window is .Some(_)}") }
+        let s = p.w.seeker(p.me(), c)
+        if p.w.by_guid.lookup(giver) is .Some(k) && p.w.regard(p.me(), p.w.creatures[k].faction, c) <= game.UNFRIENDLY { return fell(0, "giver: unfriendly", p) }
+        for k in folk { plans.meet_kind(k, p.w, c) }
+        if game.refusal(q, p.w.players[p.me()].c.quests, s, c.quests) is .Some(why) { return fell(1, "not offered: refused $why", p) }
+        if !plans.lacks.is_empty() { return fell(1, "not offered: script ${plans.lacks[0].1}", p) }
+        return fell(1, "not offered", p)
+    }
+    let id = q.id
+    // Some are taken by being shown.
+    let had = p.w.players[p.me()].c.quests.taken.any({ t => t.id == id })
+    if !had { p.ear = Ear {}; p.ask(c, 0x186, giver, q.id) }
+    let instant = p.ear.payable.contains(q.id) || p.ear.asked.contains(q.id)
+    if had {} else if !instant && !p.ear.offered.contains(q.id) { return fell(1, "not offered${if p.ear.refused is .Some(w) { ": refused $w" } else { ": no details" }}", p) }
+    if !had && (!instant || q.special & 1 == 0 && !q.is_instant()) {
+        p.ask(c, 0x189, giver, q.id)
+        if !p.w.players[p.me()].c.quests.taken.any({ t => t.id == id }) && !p.w.players[p.me()].c.quests.done.contains(id) { return fell(1, "not accepted${if p.ear.refused is .Some(w) { ": refused $w" } else if p.ear.full { ": no room" } else { "" }}", p) }
+    }
+
+    // 2. What it asks for.
+    if q.slain != 0 { return fell(2, "players", p) }
+    for k in folk { plans.meet_kind(k, p.w, c) }
+    if q.special & content.QUEST_EXPLORE != 0 {
+        let more = Planner { q: q.id, tools: plans.tools.clone(), folk: plans.folk.clone(), lacks: plans.lacks.clone() }
+        // One that goes along begins at once.
+        let list = more.seen(p.w, c, a)
+        if starts_by_itself(q.id, folk, p.w, c) { let n = list.len() - 1; let last = list[n].clone(); let _ = try list.insert(0, last) }
+        if !p.pursue(c, a, list, .Seen, 1) { return fell(2, blame(more, "no credit", p), p) }
+    }
+    for i in 0..4u64 {
+        let g = q.goals[i]
+        if g.0 == 0 || g.1 == 0 || p.have(.Count(i)) >= g.1 { continue }
+        let more = Planner { q: q.id, tools: plans.tools.clone(), folk: if g.0 > 0 { [g.0.to_u32()] } else { plans.folk.clone() }, lacks: plans.lacks.clone() }
+        let what = std.num.max(g.0, 0 - g.0).to_u32()
+        let list = if g.0 > 0 { more.credit(what, p.w, c, a) } else { more.used(what, p.w, c, a) }
+        if p.pursue(c, a, list, .Count(i), g.1) { continue }
+        let some = p.have(.Count(i))
+        if g.0 < 0 { return fell(3, blame(more, if a.things.contains(what) || some > 0 { "no credit, object $what" } else if a.phased_things.contains(what) { "phase object $what" } else { "absent object $what" }, p), p) }
+        let plain = if a.spawns.contains(what) { if p.find(c, a, what) is .None { "missing $what" } else if some > 0 { "too few credits $what" } else { "no credit $what" } } else if a.phased.contains(what) { "phase $what" } else if list.len() > plans.tools.len() + 1 { "no credit $what" } else { "absent $what" }
+        return fell(3, blame(more, plain, p), p)
+    }
+    for i in q.items {
+        if i.0 == 0 || p.has(i.0) >= i.1 { continue }
+        if p.obtain(c, a, i.0, i.1) { continue }
+        let more = Planner { q: q.id, tools: plans.tools.clone(), folk: plans.folk.clone(), lacks: plans.lacks.clone() }
+        let why = more.lacks_item(i.0, p.w, c, a)
+        return fell(3, blame(more, why, p), p)
+    }
+    if q.money < 0 { p.say(c, ".money ${0 - q.money.to_i64()}") }
+    p.run(c, 200)
+    if p.failed() { return fell(3, "failed", p) }
+
+    // 3. Somebody takes it back, pays, and offers what comes next.
+    let last = Planner { q: q.id, tools: [], folk: [] }
+    let to = 0u64
+    match p.meet(c, a, list_of(a.takers, q.id), list_of(a.thing_takers, q.id), mut last) { .Ok(g) => to = g, .Err(s) => return fell(4, blame(last, "ender: $s", p), p) }
+    p.befriend(c, to)
+    p.fend(c)
+    let had: Vec<(u32, u32)> = []
+    for g in q.gifts { if g.0 != 0 { had.push((g.0, p.has(g.0) + g.1)) } }
+    let pick = 0u32
+    for n in 0..6u64 { if q.choices[n].0 != 0 { pick = n.to_u32(); had.push((q.choices[n].0, p.has(q.choices[n].0) + q.choices[n].1)); break } }
+    if !p.shows(c, to, q.id) {
+        // They may have been in the middle of something.
+        p.run(c, 30_000)
+        if p.meet(c, a, list_of(a.takers, q.id), list_of(a.thing_takers, q.id), mut last) is .Ok(g) { to = g }
+        if !p.shows(c, to, q.id) { return fell(4, blame(last, if p.w.by_guid.lookup(to) is .Some(k) && p.w.regard(p.me(), p.w.creatures[k].faction, c) <= game.UNFRIENDLY { "ender: unfriendly" } else { "ender: not taken" }, p), p) }
+    }
+    p.ear = Ear {}
+    p.ask(c, 0x18A, to, q.id)
+    if !p.ear.payable.contains(q.id) { p.ask(c, 0x18C, to, q.id) }
+    let state = "ender: not ready"
+    if p.w.players[p.me()].c.quests.taken.find_index({ t => t.id == id }) is .Some(n) { let t = p.w.players[p.me()].c.quests.taken[n]; if t.state == .Ready { state = "ender: no reward shown" } }
+    if !p.ear.payable.contains(q.id) { return fell(4, state, p) }
+    let next = q.next_offered
+    let more = next != 0 && c.quests.all.get_view(next) is .Some(x) && (list_of(a.givers, next).any({ k => p.w.by_guid.lookup(to) is .Some(n) && p.w.creatures[n].entry() == k }))
+    let b = wire.Packet.new(0)
+    b.u64(to); b.u32(q.id); b.u32(pick)
+    p.ear = Ear {}
+    p.send(c, 0x18E, b.body.into_vec())
+    if !p.ear.paid.contains(q.id) { return fell(4, if p.ear.full { "no reward: no room" } else { "no reward" }, p) }
+    for h in had { if p.has(h.0) < h.1 { return fell(5, "no reward: item ${h.0}", p) } }
+    if more {
+        let s = p.w.seeker(p.me(), c)
+        if c.quests.all.get_view(next) is .Some(x) { if game.can_take(x, p.w.players[p.me()].c.quests, s, c.quests) && !p.ear.offered.contains(next) { return fell(5, "next not offered", p) } }
+    }
+    End { ok: true, far: 9, reason: "", means: std.text.join(p.means, ","), marks: std.text.join(p.marks, ",") }
+}
+
+/// Whether taking the quest sets its giver off.
+priv fn starts_by_itself(q: u32, folk: Vec<u32>, w: game.World, c: content.Content) -> bool {
+    for k in folk {
+        if c.plots.parts.contains(k) { return true }
+        if c.scripts.kinds.lookup(k) is .Some(at) { for n in at.0..at.0 + at.1 { let l = c.scripts.lines[n.to_u64()]; if l.event == 19 && l.e[0] == q || l.action == 53 { return true } } }
+    }
+    false
+}
+
+/// The likeliest reason: a script that isn't here, or a vehicle to drive, before what was seen.
+priv fn blame(n: Planner, seen: str, p: Play) -> str {
+    if p.failed() { return "failed" }
+    if !n.lacks.is_empty() {
+        let best = 0u64
+        for k in 0..n.lacks.len() { if n.lacks[k].0 < n.lacks[best].0 { best = k } }
+        return "script ${n.lacks[best].1}"
+    }
+    if n.needs_vehicle { return "vehicle" }
+    seen.clone()
+}
+
+/// Plays one quest and gives its line of the table.
+pub fn play(q: content.Quest, empty: game.World, mut land: ground.Ground, c: content.Content, a: Atlas, data: str, loud: bool = false) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let end = End { ok: false, far: 0, reason: "nobody may have it", means: "", marks: "" }
+    let ac = if a.off.contains(q.id) { "disabled" } else if !a.givers.contains(q.id) && !a.thing_givers.contains(q.id) && !a.openers.contains(q.id) { "no giver" } else if !a.takers.contains(q.id) && !a.thing_takers.contains(q.id) { "no ender" } else { "" }
+    let outcome = "fail"
+    let tale: Vec<str> = []
+    let when = time_for(q, c, a)
+    if ac.is_empty() && when is .Err(e) { ac = "event $e never comes" }
+    if !ac.is_empty() { outcome = "ac"; end.reason = ac } else {
+        let at = if when is .Ok(t) { t } else { EPOCH_S }
+        for who in who_may(q, c) {
+            let p = Play { w: empty.clone(), data: data.clone(), q: q.id, loud: loud }
+            p.w.epoch_s = at
+            p.w.ground = std.mem.replace(mut land, ground.Ground.new())
+            let e = attempt(mut p, c, a, q, who.0, who.1)
+            land = std.mem.replace(mut p.w.ground, ground.Ground.new())
+            if loud { tale.push("race ${who.0}, class ${who.1}: ${if e.ok { "done" } else { e.reason }}"); for t in p.tale { tale.push(t.clone()) } }
+            let better = e.ok || e.far > end.far || end.reason == "nobody may have it"
+            if better { end = e }
+            if end.ok { break }
+        }
+        if end.ok { outcome = "ok" }
+    }
+    let marks = if end.marks.is_empty() { "-" } else { end.marks }
+    let means = if end.means.is_empty() { "-" } else { end.means }
+    let why = if end.reason.is_empty() { "-" } else { end.reason }
+    "${q.id}\t${level_of(q)}\t${q.min_level}\t${q.sort}\t${group_of(q, c, a)}\t$outcome\t$why\t$means\t$marks\t${q.title}${if tale.is_empty() { "" } else { "\n${std.text.join(tale, "\n")}" }}"
+}
+
+/// Where its giver is, so that quests near each other are played by the same process.
+priv fn seat(q: u32, c: content.Content, a: Atlas) -> content.Place {
+    for k in list_of(a.givers, q) { for n in list_of(a.spawns, k) { return c.spawns[n.to_u64()].place } }
+    for k in list_of(a.thing_givers, q) { for n in list_of(a.things, k) { return c.things.all[n.to_u64()].place } }
+    content.Place { map: 9999, x: 0.0, y: 0.0, z: 0.0, o: 0.0 }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, content.BadContent } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.write_out("sweep CONTENT DATA [list | ID...]\n")?; return }
+        let data = args[1]
+        let c = content.load(args[0], "$data/dbc")?
+        let a = Atlas.draw(c, args[0])?
+        if args.len() > 2 && args[2] == "list" {
+            let out = std.bytes.Bytes.new()
+            for (id, q) in c.quests.all.entries() {
+                let s = seat(id, c, a)
+                out.push_str("$id\t${s.map}\t${(s.x / 200.0).to_i64()}\t${(s.y / 200.0).to_i64()}\t${q.sort}\t${group_of(q, c, a)}\t${level_of(q)}\t${if q.sort > 0 { c.places.names.lookup(q.sort.to_u32()) ?? "" } else { "" }}\n")
+            }
+            std.sys.Stdio.write_out(out.view_of())?
+            return
+        }
+        let w = game.World.new(7, EPOCH_S, "")
+        w.commands = true
+        w.now_ms = 1000
+        let land = ground.Ground.new()
+        provide { nav.Detour, nav.Ways.Mesh } {
+            if args.len() > 2 {
+                let loud = args[2] == "tell"
+                for t in args[2..args.len()] { let id = std.num.parse_u64(t) ?? 0; if c.quests.all.get_view(id.to_u32()) is .Some(q) { let line = play(q, w, mut land, c, a, data, loud); std.sys.Stdio.write_out("$line\n")? } }
+                return
+            }
+            let b = std.bytes.Bytes.new()
+            loop {
+                b.clear()
+                if std.sys.Stdio.read_in(mut b)? == 0 { break }
+                let text = b.to_str()?
+                for t in text.trim().split(" ") { let id = std.num.parse_u64(t) ?? 0; if c.quests.all.get_view(id.to_u32()) is .Some(q) { let line = play(q, w, mut land, c, a, data); std.sys.Stdio.write_out("$line\n")? } }
+                std.sys.Stdio.write_out(".\n")?
+            }
+        }
+    }
+}

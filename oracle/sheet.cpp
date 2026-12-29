@@ -7,14 +7,15 @@
 //   oracle-sheet DBC CONTENT COUNT QUESTIONS > ANSWERS
 //
 // With a fifth word it sets two of them, or creatures, against each other: `blows` has one swing a weapon at
-// the other, `spells` has it cast one, on the same dice as the lab's.
+// the other, `spells` has it cast one, on the same dice as the lab's. `gear` has what one wears keep spells up
+// and set them off with a blow of each hand.
 #define main spell_main
 #include "spell.cpp"
 #undef main
 #undef LOG_ERROR
 #define LOG_ERROR(...) ((void)0)
 
-static Store<ScalingStatDistributionEntry> sScalingStatDistributionStore; static Store<ScalingStatValuesEntry> sScalingStatValuesStore; static Store<GemPropertiesEntry> sGemPropertiesStore; static Store<SpellItemEnchantmentConditionEntry> sSpellItemEnchantmentConditionStore;
+static Store<ScalingStatDistributionEntry> sScalingStatDistributionStore; static Store<ScalingStatValuesEntry> sScalingStatValuesStore; static Store<ItemSetEntry> sItemSetStore; static Store<GemPropertiesEntry> sGemPropertiesStore; static Store<SpellItemEnchantmentConditionEntry> sSpellItemEnchantmentConditionStore;
 static Store<ItemRandomSuffixEntry> sItemRandomSuffixStore; static Store<ItemRandomPropertiesEntry> sItemRandomPropertiesStore; static Store<RandomPropertiesPointsEntry> sRandomPropertiesPointsStore; static Store<ChrClassesEntry> sChrClassesStore;
 static Store<GtCombatRatingsEntry> sGtCombatRatingsStore; static Store<GtChanceToMeleeCritBaseEntry> sGtChanceToMeleeCritBaseStore; static Store<GtChanceToMeleeCritEntry> sGtChanceToMeleeCritStore; static Store<GtChanceToSpellCritBaseEntry> sGtChanceToSpellCritBaseStore;
 static Store<GtChanceToSpellCritEntry> sGtChanceToSpellCritStore; static Store<GtOCTClassCombatRatingScalarEntry> sGtOCTClassCombatRatingScalarStore; static Store<GtRegenMPPerSptEntry> sGtRegenMPPerSptStore;
@@ -28,18 +29,23 @@ namespace sheet {
 #include "sheet_enums.inc"
 
 class Player; class Creature; class AuraEffect; class Item; class Unit; struct Guardian { void UpdateAttackPowerAndDamage() {} };
-struct Everything { template <class... A> bool OnPlayerCanApplyEnchantment(A&&...) { return true; } template <class... A> bool OnPlayerCanArmorDamageModifier(A&&...) { return true; }
+struct Everything {
+#define GRANT(f) template <class... A> bool f(A&&...) { return true; }
+    GRANT(OnPlayerCanCastItemCombatSpell) GRANT(OnCastItemCombatSpell) GRANT(OnPlayerCanApplyEquipSpell) GRANT(CanItemApplyEquipSpell)
+    template <class... A> bool OnPlayerCanApplyEnchantment(A&&...) { return true; } template <class... A> bool OnPlayerCanArmorDamageModifier(A&&...) { return true; }
 #define SILENT(f) template <class... A> void f(A&&...) {}
     SILENT(OnPlayerAfterUpdateMaxHealth) SILENT(OnPlayerAfterUpdateMaxPower) SILENT(OnPlayerBeforeUpdateAttackPowerAndDamage) SILENT(OnPlayerAfterUpdateAttackPowerAndDamage) SILENT(OnPlayerCustomScalingStatValueBefore) SILENT(OnPlayerCustomScalingStatValue)
     SILENT(OnPlayerApplyItemModsBefore) SILENT(OnPlayerApplyWeaponDamage) SILENT(OnPlayerGetFeralApBonus) SILENT(OnPlayerApplyEnchantmentItemModsBefore) SILENT(OnPlayerApplyAmmoBonuses) SILENT(ModifyMeleeDamage) SILENT(OnBeforeRollMeleeOutcomeAgainst) SILENT(ModifySpellDamageTaken) template <class... A> bool OnSpellHealingBonusTakenNegativeModifiers(A&&...) { return false; }
 } static hooks, *sScriptMgr = &hooks;
 struct { template <class T> T GetOption(char const*, T v) { return v; } } static config, *sConfigMgr = &config;
 struct { std::map<uint32, ItemTemplate> all; ItemTemplate const* GetItemTemplate(uint32 id) { auto i = all.find(id); return i == all.end() ? nullptr : &i->second; } } static things, *sObjectMgr = &things;
-struct Rules { SpellInfo const* GetSpellInfo(uint32 id) { return manager.GetSpellInfo(id); } SpellSpellGroupMapBounds GetSpellSpellGroupMapBounds(uint32 id) const { return manager.GetSpellSpellGroupMapBounds(id); } SpellGroupStackRule GetSpellGroupStackRule(SpellGroup g) { return ruleOf(g); }
+#include "sheet_worn.inc"
+struct Rules { SpellEnchantProcEntry const* GetSpellEnchantProcEvent(uint32) const; SpellInfo const* GetSpellInfo(uint32 id) { return manager.GetSpellInfo(id); } SpellSpellGroupMapBounds GetSpellSpellGroupMapBounds(uint32 id) const { return manager.GetSpellSpellGroupMapBounds(id); } SpellGroupStackRule GetSpellGroupStackRule(SpellGroup g) { return ruleOf(g); }
     bool IsSpellMemberOfSpellGroup(uint32 id, SpellGroup g) { return manager.IsSpellMemberOfSpellGroup(id, g); } SameEffectStackMap& mSpellSameEffectStack = manager.mSpellSameEffectStack;
     SpellBonusEntry const* GetSpellBonusData(uint32 id) const { return manager.GetSpellBonusData(id); } uint32 GetFirstSpellInChain(uint32 id) const { return manager.GetFirstSpellInChain(id); } uint32 GetNextSpellInChain(uint32 id) const { return manager.GetNextSpellInChain(id); }
     bool AddSameEffectStackRuleSpellGroups(SpellInfo const*, uint32, int32, std::map<SpellGroup, int32>&) const; } static judge, *sSpellMgr = &judge;
 typedef Rules SpellMgr;
+static std::map<uint32, SpellEnchantProcEntry> strikes; SpellEnchantProcEntry const* Rules::GetSpellEnchantProcEvent(uint32 id) const { auto i = strikes.find(id); return i == strikes.end() ? nullptr : &i->second; }
 
 class Unit; typedef uint64 ObjectGuid; enum { NOBODY = 0 };
 // An aura with its effects, as one spell left it.
@@ -62,6 +68,7 @@ class Item {
 public:
     ItemTemplate const* proto; uint8 slot = 0; int32 random = 0; uint32 factor = 0; uint32 works[MAX_ENCHANTMENT_SLOT] = {}; bool broken = false;
     ItemTemplate const* GetTemplate() const { return proto; } bool IsBroken() const { return broken; } bool IsEquipped() const { return true; } uint8 GetSlot() const { return slot; } uint32 GetEnchantmentId(EnchantmentSlot s) const { return works[s]; } int32 GetItemRandomPropertyId() const { return random; }
+    uint32 GetEnchantmentCharges(EnchantmentSlot) const { return 0; } void SetEnchantmentCharges(EnchantmentSlot, uint32) {} void ClearEnchantment(EnchantmentSlot) {}
     uint32 GetItemSuffixFactor() const { return factor; } uint32 GetSkill() { return proto->GetSkill(); } uint32 GetEnchantmentDuration(EnchantmentSlot) const { return 0; } uint64 GetGUID() const { return 0; } bool HasSocket() const { return works[SOCK_ENCHANTMENT_SLOT] || works[SOCK_ENCHANTMENT_SLOT_2] || works[SOCK_ENCHANTMENT_SLOT_3] || works[PRISMATIC_ENCHANTMENT_SLOT] || proto->Socket[0].Color || GetEnchantmentId(PRISMATIC_ENCHANTMENT_SLOT); }
     bool IsFitToSpellRequirements(SpellInfo const*) const;
 };
@@ -72,7 +79,7 @@ struct Mind { void OnCalculateMeleeDamageReceived(uint32&, Unit*) {} void OnCalc
 class Unit {
 public:
     bool human = true, casting = false, sitting = false; uint64 guid = 0; uint32 entry = 0; float x = 0, o = 0; Player* owner = nullptr; std::multimap<uint32, uint32> m_spellImmune[MAX_SPELL_IMMUNITY]; Spell* m_currentSpells[4] = {}; bool instant = false; uint32 healthPct = 100; std::multimap<uint32, AuraApplication*> m_appliedAuras; typedef std::multimap<uint32, AuraApplication*> AuraApplicationMap; typedef std::pair<AuraApplicationMap::const_iterator, AuraApplicationMap::const_iterator> AuraApplicationMapBounds; AuraApplicationMap const& GetAppliedAuras() const { return m_appliedAuras; }
-    MeleeHitOutcome RollMeleeOutcomeAgainst(Unit const*, WeaponAttackType) const; MeleeHitOutcome RollMeleeOutcomeAgainst(Unit const*, WeaponAttackType, int32, int32, int32, int32, int32) const; bool HealthAbovePct(int32 p) const { return int32(healthPct) > p; } bool HealthBelowPct(int32 p) const { return int32(healthPct) < p; } bool HasAura(uint32 id) const { return m_appliedAuras.count(id); } bool IsTotem() const { return false; } bool IsSitState() const { return sitting; } uint8 getStandState() const { return 0; } void* FindCurrentSpellBySpellId(uint32) const { return nullptr; } bool CanInstantCast() const { return instant; }
+    MeleeHitOutcome RollMeleeOutcomeAgainst(Unit const*, WeaponAttackType) const; MeleeHitOutcome RollMeleeOutcomeAgainst(Unit const*, WeaponAttackType, int32, int32, int32, int32, int32) const; bool HealthAbovePct(int32 p) const { return int32(healthPct) > p; } bool HealthBelowPct(int32 p) const { return int32(healthPct) < p; } bool HasAura(uint32 id) const { return m_appliedAuras.count(id); } bool HasAura(uint32 id, uint64 by) const { auto r = m_appliedAuras.equal_range(id); for (auto i = r.first; i != r.second; ++i) if (i->second->base->caster == by) return true; return false; } bool IsTotem() const { return false; } bool IsSitState() const { return sitting; } uint8 getStandState() const { return 0; } void* FindCurrentSpellBySpellId(uint32) const { return nullptr; } bool CanInstantCast() const { return instant; }
     AuraEffect* GetAuraEffect(uint32, uint8, ObjectGuid = 0) const; AuraEffect* GetAuraEffectOfRankedSpell(uint32, uint8, ObjectGuid = 0) const; AuraEffect* GetAuraEffect(AuraType, SpellFamilyNames, uint32, uint8) const; AuraEffect* GetAuraEffect(AuraType, SpellFamilyNames, uint32, uint32, uint32, ObjectGuid = 0) const; AuraEffect* GetDummyAuraEffect(SpellFamilyNames n, uint32 icon, uint8 i) const { return GetAuraEffect(SPELL_AURA_DUMMY, n, icon, i); }
     uint32 GetDiseasesByCaster(uint64 g) const { uint32 n = 0; for (auto t : {SPELL_AURA_PERIODIC_DAMAGE, SPELL_AURA_LINKED}) for (auto e : byType[t]) n += e->GetSpellInfo()->Dispel == DISPEL_DISEASE && e->GetCasterGUID() == g; return n; } bool HasAuraWithMechanic(uint64 m) const { for (auto& a : m_appliedAuras) { if (a.second->base->s->Mechanic && (m & (1ull << a.second->base->s->Mechanic))) return true; for (auto& e : a.second->base->s->Effects) if (e.Effect && e.Mechanic && (m & (1ull << e.Mechanic))) return true; } return false; }
     bool HasAttackerSpellCritChanceAura() const { return HasAuraType(SPELL_AURA_MOD_ATTACKER_SPELL_CRIT_CHANCE); }
@@ -106,7 +113,7 @@ public:
     uint32 GetAttackTime(WeaponAttackType att) const { return (uint32)(GetFloatValue(UNIT_FIELD_BASEATTACKTIME + att) / m_modAttackSpeedPct[att] + 0.01f); } void SetAttackTime(WeaponAttackType att, uint32 v) { SetFloatValue(UNIT_FIELD_BASEATTACKTIME + att, v * m_modAttackSpeedPct[att]); }
     void SetBaseWeaponDamage(WeaponAttackType t, WeaponDamageRange r, float v, uint8 i = 0) { m_weaponDamage[t][r][i] = v; }
     AuraEffectList const& GetAuraEffectsByType(AuraType t) const { return byType[t]; } bool HasAuraType(AuraType t) const { return !byType[t].empty(); } bool HasAuraTypeWithMiscvalue(AuraType t, int32 m) const { for (auto e : byType[t]) if (e->GetMiscValue() == m) return true; return false; }
-    void CastSpell(...) {} void CastCustomSpell(...) {} void RemoveAurasDueToItemSpell(...) {}
+    void CastSpell(...) {} void CastCustomSpell(...) {} void RemoveAurasDueToItemSpell(...) {} void RemoveAurasDueToSpell(...) {} bool ready[3] = {}; bool isAttackReady(WeaponAttackType t) const { return ready[t]; }
     template <class F> void each(F) {}
 #include "sheet_unit_decl.inc"
     virtual void UpdateDamageDoneMods(WeaponAttackType, int32 = -1); virtual bool CheckAttackFitToAuraRequirement(WeaponAttackType, AuraEffect const*) const { return true; } virtual ~Unit() {}
@@ -120,6 +127,12 @@ public:
     uint16 GetSkillValue(uint32 s) const { auto i = skills.find(s); if (!s || i == skills.end()) return 0; auto m = skillMore.find(s); int32 v = int32(i->second) + (m == skillMore.end() ? 0 : m->second); return v < 0 ? 0 : v; } uint16 GetMaxSkillValue(uint32 s) const { if (!s || !skills.count(s)) return 0; auto m = skillMore.find(s); return uint16(std::max(0, int32(level * 5) + (m == skillMore.end() ? 0 : m->second))); }
     Item* GetItemByPos(uint8, uint8 s) const { return s < 19 ? m_items[s] : nullptr; } Item* GetUseableItemByPos(uint8, uint8 s) const { if (s >= 19) return nullptr; if (s >= 15 && !CanUseAttackType(GetAttackBySlot(s))) return nullptr; return m_items[s]; }
     static WeaponAttackType GetAttackBySlot(uint8 s) { return s == 15 ? BASE_ATTACK : s == 16 ? OFF_ATTACK : s == 17 ? RANGED_ATTACK : MAX_ATTACK; }
+    // Whatever something worn casts, with what it is worth where a suffix says so.
+    struct Done { uint32 spell; Item const* by; int32 points; bool self; }; std::vector<Done> done; std::vector<ItemSetEffect*> ItemSetEff; bool shiv = false; ~Player() { for (auto e : ItemSetEff) delete e; }
+    bool FindCurrentSpellBySpellId(uint32) const { return shiv; }
+    void CastSpell(Unit* t, SpellInfo const* s, bool, Item* by = nullptr) { done.push_back({s->Id, by, 0, t == this}); } void CastSpell(Unit* t, uint32 id, bool, Item* by = nullptr) { if (manager.GetSpellInfo(id)) done.push_back({id, by, 0, t == this}); }
+    void CastSpell(Unit* t, SpellInfo const* s, TriggerCastFlags, Item* by = nullptr) { CastSpell(t, s, true, by); } void CastSpell(Unit* t, uint32 id, TriggerCastFlags, Item* by = nullptr) { CastSpell(t, id, true, by); }
+    void CastCustomSpell(Unit* t, uint32 id, int32 const* points, int32 const*, int32 const*, bool, Item* by) { if (manager.GetSpellInfo(id)) done.push_back({id, by, *points, t == this}); }
     void AddEnchantmentDuration(...) {} void UpdateEquipSpellsAtFormChange() {} void UpdateRuneRegen(int) {} void UpdateEnergyRegen() {} std::vector<SpellModifier*> m_spellMods[MAX_SPELLMOD]; Spell* m_spellModTakingSpell = nullptr; bool HasSpellModApplied(SpellModifier*, Spell*) { return true; } void ApplyModToSpell(SpellModifier*, Spell*) {} template <class T> void ApplySpellMod(uint32, SpellModOp, T&, Spell* = nullptr, bool = false); bool IsAffectedBySpellmod(SpellInfo const*, SpellModifier*, Spell* = nullptr); int32 GetSpellPenetrationItemMod() const { return m_spellPenetrationItemMod; } bool HasOffhandWeaponForAttack() const override { return CanUseAttackType(OFF_ATTACK) && GetWeaponForAttack(OFF_ATTACK, true); } SpellSchoolMask GetMeleeDamageSchoolMask(WeaponAttackType = BASE_ATTACK, uint8 = 0) const override; float GetRealDodge() const { return m_realDodge; } float GetRealParry() const { return m_realParry; }
 #include "sheet_player_decl.inc"
 };
@@ -151,7 +164,7 @@ static void loadItems() {
         for (int i = 1; i <= 10; ++i) if (int32 v = int32(n("stat_value" + std::to_string(i)))) { t.ItemStat[t.StatsCount].ItemStatType = uint32(n("stat_type" + std::to_string(i))); t.ItemStat[t.StatsCount++].ItemStatValue = v; }
         t.ScalingStatDistribution = uint32(n("ScalingStatDistribution")); t.ScalingStatValue = uint32(n("ScalingStatValue")); for (int i = 0; i < 2; ++i) { auto k = std::to_string(i + 1); t.Damage[i] = {x("dmg_min" + k), x("dmg_max" + k), uint32(n("dmg_type" + k))}; }
         t.Armor = uint32(n("armor")); t.HolyRes = int32(n("holy_res")); t.FireRes = int32(n("fire_res")); t.NatureRes = int32(n("nature_res")); t.FrostRes = int32(n("frost_res")); t.ShadowRes = int32(n("shadow_res")); t.ArcaneRes = int32(n("arcane_res")); t.Delay = uint32(n("delay")); t.AmmoType = uint32(n("ammo_type"));
-        for (int i = 0; i < 5; ++i) { auto k = std::to_string(i + 1); t.Spells[i].SpellId = int32(n("spellid_" + k)); t.Spells[i].SpellTrigger = uint32(n("spelltrigger_" + k)); }
+        for (int i = 0; i < 5; ++i) { auto k = std::to_string(i + 1); t.Spells[i].SpellId = int32(n("spellid_" + k)); t.Spells[i].SpellTrigger = uint32(n("spelltrigger_" + k)); t.Spells[i].SpellPPMRate = x("spellppmRate_" + k); } t.ItemSet = uint32(n("itemset"));
         t.RandomProperty = int32(n("RandomProperty")); t.RandomSuffix = int32(n("RandomSuffix")); t.Block = uint32(n("block")); for (int i = 0; i < 3; ++i) t.Socket[i].Color = uint32(n("socketColor_" + std::to_string(i + 1))); t.socketBonus = uint32(n("socketBonus")); t.GemProperties = uint32(n("GemProperties")); t.ArmorDamageModifier = x("ArmorDamageModifier"); t.MaxDurability = uint32(n("MaxDurability"));
     }
 }
@@ -180,12 +193,15 @@ static std::vector<SpellInfo const*> choices(std::set<uint32> const& kinds) {
     return v;
 }
 
+// The set that whoever is dressed next has a liking for.
+static uint32 liked = 0;
 static Question make(std::vector<SpellInfo const*> const& spells, std::map<uint32, std::vector<ItemTemplate const*>> const& wear, std::vector<uint32> const& works, std::vector<uint32> const& gems, std::vector<ItemTemplate const*> const& darts, uint32 n) {
     Question q; auto k = births.kinds[pick(uint32(births.kinds.size()))]; q.race = k.first; q.cls = k.second; q.level = n % 4 == 0 ? 80 : 1 + pick(80); if (q.cls == 6 && q.level < 55) q.level = 55 + pick(26);
     q.flags = pick(8); q.skills[95] = uint32(std::max(1, int(q.level * 5) - int(pick(4) * pick(12)))); uint32 dressed = pick(4);
     for (uint32 slot = 0; slot < 19; ++slot) {
         if (slot == 3 || slot == 18 || (dressed == 0 && slot != 15) || pick(8) == 0) continue;
         auto& list = wear.at(slot); Item it; it.proto = nullptr;
+        if (liked) for (auto p : list) if (p->ItemSet == liked && pick(4)) it.proto = p;
         for (int t = 0; t < 60 && !it.proto; ++t) { auto p = list[pick(uint32(list.size()))]; if ((p->AllowableClass & (1u << (q.cls - 1))) && p->RequiredLevel <= q.level && (dressed < 3 || p->ScalingStatValue || t > 30 || p->Quality > 2)) it.proto = p; }
         if (!it.proto) continue; it.slot = uint8(slot); it.broken = pick(40) == 0 && it.proto->MaxDurability;
         if (it.proto->Class == ITEM_CLASS_WEAPON) { uint32 s = it.proto->GetSkill(); if (s) q.skills[s] = uint32(std::max(1, int(q.level * 5) - int(pick(3) * pick(30)))); }
@@ -248,7 +264,7 @@ static Player& dress(Question& q, uint64 guid, uint64 other = 0, uint32 healthPc
     p.m_canModifyStats = false; AuraApplication on{&p};
     for (auto& e : all) { p.byType[e.GetAuraType()].push_back(&e); auto t = e.GetAuraType(); if (t == SPELL_AURA_MOD_SKILL || t == SPELL_AURA_MOD_SKILL_TALENT) p.skillMore[e.GetMiscValue()] += e.amount; if (Handler h = handler(t)) (e.*h)(&on, AURA_EFFECT_HANDLE_REAL | AURA_EFFECT_HANDLE_STAT, true); }
     // As HandleAuraModDisarm does it.
-    if (!p.IsInFeralForm() || p.form == FORM_GHOSTWOLF) { int h = 0; for (auto t : {SPELL_AURA_MOD_DISARM, SPELL_AURA_MOD_DISARM_OFFHAND, SPELL_AURA_MOD_DISARM_RANGED}) { if (disarms.count(t)) { if (p.m_items[15 + h]) p._ApplyWeaponDamage(15 + h, p.m_items[15 + h]->proto, nullptr, false); p.disarmed |= 1u << h; } ++h; } }
+    { bool shaped = p.IsInFeralForm() && p.form != FORM_GHOSTWOLF; int h = 0; for (auto t : {SPELL_AURA_MOD_DISARM, SPELL_AURA_MOD_DISARM_OFFHAND, SPELL_AURA_MOD_DISARM_RANGED}) { if (disarms.count(t)) { if (p.m_items[15 + h] && !shaped) p._ApplyWeaponDamage(15 + h, p.m_items[15 + h]->proto, nullptr, false); p.disarmed |= 1u << h; } ++h; } }
     for (int i = 0; i < 3; ++i) p.UpdateWeaponDependentAuras(WeaponAttackType(i));
     p.m_canModifyStats = true; p.UpdateAllStats(); for (int i = 0; i < 5; ++i) p.UpdateStatBuffMod(Stats(i));
     for (int i = 0; i < 25; ++i) p.UpdateRating(CombatRating(i)); p.UpdateAllStats(); p.UpdateMeleeHitChances(); p.UpdateRangedHitChances(); p.UpdateSpellHitChances(); p.UpdateDamagePhysical(OFF_ATTACK);
@@ -326,6 +342,20 @@ static void answer(Fight& x, bool spells) {
     dice = x.seed; SpellNonMeleeDamage i(&a, &v, s, school); a.CalculateSpellDamageTaken(&i, int32(x.amount), s, att, x.flags & 32); printf("%uh %uh %uh %uh\n", i.damage, i.blocked, i.resist, x.flags & 32 ? Unit::SpellCriticalHealingBonus(&a, s, x.amount, &v) : 0);
 }
 
+// What is worn keeps up, by the slot it is in after nought for a set's, and what a blow with each hand sets off: with which chance each is asked, and which come of it.
+static void answerGear(Question& q, uint64 seed, uint32 flags, uint32 hits) {
+    Player& p = dress(q, 1); p.done.clear(); p.ready[0] = flags & 1; p.ready[1] = flags & 2; p.shiv = flags & 4; bool hurt = flags & 8, spell = flags & 16;
+    for (auto& i : q.items) { if (i.proto->ItemSet) AddItemsSetItem(&p, &i); if (!i.broken) { p.ApplyItemEquipSpell(&i, true); p.ApplyEnchantment(&i, true); } }
+    std::multiset<std::array<int64, 3>> kept; for (auto& c : p.done) kept.insert({c.spell, c.by ? c.by->slot + 1 : 0, c.points}); for (auto& c : kept) printf("%ld:%ld:%ld ", long(c[0]), long(c[1]), long(c[2]));
+    static Creature other; other.guid = 2; dice = seed;
+    for (int h = 0; h < 3; ++h) {
+        if (h == 1 && !p.HasOffhandWeaponForAttack()) { printf("| > "); continue; }
+        p.done.clear(); rolled.clear(); p.CastItemCombatSpell(&other, WeaponAttackType(h), (hurt ? PROC_FLAG_TAKEN_DAMAGE : 0) | (spell ? PROC_FLAG_TAKEN_SPELL_MELEE_DMG_CLASS : PROC_FLAG_TAKEN_MELEE_AUTO_ATTACK), hits);
+        printf("| "); for (float c : rolled) printf("%u ", bits(c)); printf("> "); for (auto& c : p.done) printf("%u:%u:%d ", c.spell, c.by->slot + 1, c.self);
+    }
+    printf("\n");
+}
+
 static void run(uint32 count, char const* path, std::string what) {
     loadItems(); loadBirths();
     std::map<uint32, std::vector<ItemTemplate const*>> wear; std::vector<ItemTemplate const*> darts; std::vector<uint32> works, gems;
@@ -336,7 +366,17 @@ static void run(uint32 count, char const* path, std::string what) {
     auto spells = choices(shows); fprintf(stderr, "%zu spells, %zu enchantments, %zu gems\n", spells.size(), works.size(), gems.size());
     FILE* f = fopen(path, "w"); dice = 20090; leastRoll = false;
     if (what.empty()) for (uint32 n = 0; n < count; ++n) { Question q = make(spells, wear, works, gems, darts, n); write(f, q); answer(q); }
-    else {
+    else if (what == "gear") {
+        auto r = WorldDatabase.Query("SELECT entry, customChance, PPMChance, procEx, attributeMask FROM spell_enchant_proc_data"); do { auto f = r->Fetch(); strikes[f[0].Get<uint32>()] = {f[1].Get<uint32>(), f[2].Get<float>(), f[3].Get<uint32>(), f[4].Get<uint32>()}; } while (r->NextRow());
+        // Enchantments that strike or keep a spell up come up as often as all the rest.
+        std::vector<uint32> busy; for (auto id : works) { auto e = sSpellItemEnchantmentStore.LookupEntry(id); for (int i = 0; i < 3; ++i) if (e->type[i] == 1 || e->type[i] == 3) { busy.push_back(id); break; } } for (size_t i = 0, most = works.size(); i < most; ++i) works.push_back(busy[i % busy.size()]);
+        std::vector<uint32> all; std::set<uint32> named; for (auto& i : things.all) if (i.second.ItemSet && sItemSetStore.LookupEntry(i.second.ItemSet)) named.insert(i.second.ItemSet); all.assign(named.begin(), named.end());
+        for (uint32 n = 0; n < count; ++n) {
+            liked = pick(3) ? all[pick(uint32(all.size()))] : 0; Question q = make(spells, wear, works, gems, darts, n * 2 + 1); if (auto t = sItemSetStore.LookupEntry(liked); t && t->required_skill_id && pick(3)) q.skills[t->required_skill_id] = 200 + pick(251);
+            static uint32 const ways[] = {1, 1, 2, 4, 16, 32, 65, 0}; uint32 hits = ways[pick(8)], flags = pick(4) == 0 ? pick(32) : 8 + (1u << pick(2)) + 16 * pick(2); uint64 seed = nextDie() >> 8;
+            fprintf(f, "%lu %u %u#", (unsigned long)seed, flags, hits); write(f, q); uint64 on = dice; answerGear(q, seed, flags, hits); dice = on;
+        }
+    } else {
         loadKinds(); bool casts = what == "spells"; std::vector<uint32> beasts; for (auto& k : kinds) if (k.second.DamageModifier > 0 && k.first != 27893) beasts.push_back(k.first); std::vector<uint32> bosses; for (auto& k : kinds) if ((k.second.type_flags & 4) && k.second.DamageModifier > 0) bosses.push_back(k.first);
         // What a sheet doesn't show and a fight does.
         auto all = shows;
@@ -352,7 +392,7 @@ static void run(uint32 count, char const* path, std::string what) {
             for (int i = 0; i < 2; ++i) {
                 Side& w = x.side[i]; w.beast = pair == 0 ? i == 1 : pair == 1 ? i == 0 : pair == 2 ? false : pick(2); auto& auras = w.beast ? w.b.auras : w.q.auras;
                 if (w.beast) { auto& from = pick(6) == 0 ? bosses : beasts; w.b = Beast{from[pick(uint32(from.size()))], uint32(std::max(1, int(level) - 5 + int(pick(12)))), pick(400), 0, pick(800), pick(12000), 1000 * (1 + pick(3)), pick(4) == 0}; w.b.most = w.b.least + pick(200); w.b.auras.clear(); pet |= w.b.pet; }
-                else { do w.q = make(spells, wear, works, gems, darts, n * 2 + 1); while (w.q.level + 9 < level && pick(20)); for (auto& i : w.q.items) if (i.slot > 14) i.broken = false; if (i == 0) level = w.q.level; w.q.auras.resize(std::min<size_t>(w.q.auras.size(), 2 + pick(3))); std::vector<Cast> kept; for (auto& c : w.q.auras) { bool bad = false; for (auto& e : c.s->Effects) bad |= e.Effect && (e.ApplyAuraName == SPELL_AURA_MOD_DISARM || e.ApplyAuraName == SPELL_AURA_MOD_DISARM_OFFHAND || e.ApplyAuraName == SPELL_AURA_MOD_DISARM_RANGED); if (!bad) kept.push_back(c); } w.q.auras = kept; }
+                else { do w.q = make(spells, wear, works, gems, darts, n * 2 + 1); while (w.q.level + 9 < level && pick(20)); if (i == 0) level = w.q.level; w.q.auras.resize(std::min<size_t>(w.q.auras.size(), 2 + pick(3))); std::vector<Cast> kept; for (auto& c : w.q.auras) { bool bad = false; for (auto& e : c.s->Effects) bad |= e.Effect && (e.ApplyAuraName == SPELL_AURA_MOD_DISARM || e.ApplyAuraName == SPELL_AURA_MOD_DISARM_OFFHAND || e.ApplyAuraName == SPELL_AURA_MOD_DISARM_RANGED); if (!bad) kept.push_back(c); } w.q.auras = kept; }
                 uint32 many = pick(3) ? pick(7) : 0;
                 for (uint32 k = 0; k < many; ++k) {
                     auto& list = s && s->SpellFamilyName && kin.count(s->SpellFamilyName) && pick(3) ? kin[s->SpellFamilyName] : fit; SpellInfo const* t = list[pick(uint32(list.size()))]; bool bad = false;
@@ -372,7 +412,7 @@ static void run(uint32 count, char const* path, std::string what) {
 
 int main(int argc, char** argv) {
     dbcDir = argv[1]; sqlDir = argv[2]; loadStores();
-    sScalingStatDistributionStore.Load("ScalingStatDistribution.dbc", ScalingStatDistributionfmt); sScalingStatValuesStore.Load("ScalingStatValues.dbc", ScalingStatValuesfmt); sGemPropertiesStore.Load("GemProperties.dbc", GemPropertiesEntryfmt); sSpellItemEnchantmentConditionStore.Load("SpellItemEnchantmentCondition.dbc", SpellItemEnchantmentConditionfmt);
+    sScalingStatDistributionStore.Load("ScalingStatDistribution.dbc", ScalingStatDistributionfmt); sScalingStatValuesStore.Load("ScalingStatValues.dbc", ScalingStatValuesfmt); sGemPropertiesStore.Load("GemProperties.dbc", GemPropertiesEntryfmt); sItemSetStore.Load("ItemSet.dbc", ItemSetEntryfmt); sSpellItemEnchantmentConditionStore.Load("SpellItemEnchantmentCondition.dbc", SpellItemEnchantmentConditionfmt);
     { auto& s = sScalingStatValuesStore; std::vector<ScalingStatValuesEntry*> v; for (auto r : s) { if (v.size() <= r->Level) v.resize(r->Level + 1); v[r->Level] = r; } s.rows = v; }
     sItemRandomSuffixStore.Load("ItemRandomSuffix.dbc", ItemRandomSuffixfmt); sItemRandomPropertiesStore.Load("ItemRandomProperties.dbc", ItemRandomPropertiesfmt); sChrClassesStore.Load("ChrClasses.dbc", ChrClassesEntryfmt);
     sGtCombatRatingsStore.Load("gtCombatRatings.dbc", GtCombatRatingsfmt); sGtChanceToMeleeCritBaseStore.Load("gtChanceToMeleeCritBase.dbc", GtChanceToMeleeCritBasefmt); sGtChanceToMeleeCritStore.Load("gtChanceToMeleeCrit.dbc", GtChanceToMeleeCritfmt); sGtChanceToSpellCritBaseStore.Load("gtChanceToSpellCritBase.dbc", GtChanceToSpellCritBasefmt);

@@ -1,0 +1,170 @@
+/// Spells that find their own targets by what these are: the nearest of a kind, all of a kind around,
+/// and things. The table of conditions says which kind; this looks for them.
+///
+/// Ported from AzerothCore's `Spell.cpp`, `SpellEffects.cpp` and `ConditionMgr.cpp` (GPL-2.0-or-later).
+/// Not ported: looks of a thing changed by a spell (art kits), what a script does to a thing's own
+/// targets, and conditions about vehicles' passengers.
+namespace game
+
+/// As far as anyone is looked for.
+priv const SEEK_MOST: f32 = 100.0
+priv const ON_THING: u32 = 0x800
+priv const DEED_SENDS: u32 = 61
+priv const DEED_WORKS: u32 = 86
+priv const DEED_OPENS: u32 = 33
+
+/// Whether `v` meets a list of conditions, every one of some group; `by` is who casts.
+pub fn World.suits(w: World, v: Option<Who>, by: Who, needs: Vec<content.Need>, data: content.Content) -> bool {
+    let map = w.place_of(by).0
+    w.any_group(needs, { x => if x.of_npc { w.is_met(.Some(by), v, map, x, data) } else { w.is_met(v, .Some(by), map, x, data) } })
+}
+/// Each group of conditions is judged at its first.
+priv fn World.any_group(w: World, needs: Vec<content.Need>, holds: content.Need -> bool) -> bool {
+    let _ = w.now_ms
+    for n in 0..needs.len() {
+        let group = needs[n].group
+        let earlier = false
+        for m in 0..n { if needs[m].group == group { earlier = true } }
+        if earlier { continue }
+        let all = true
+        for x in needs { if x.group == group && all && !holds(x) { all = false } }
+        if all { return true }
+    }
+    needs.is_empty()
+}
+
+/// Which of a spell's effects may go to `v`, a bit each.
+pub fn World.sought(w: World, u: Who, v: Who, sp: content.Spell, data: content.Content) -> u32 {
+    let .Some(list) = data.seeks.targets.get_view(sp.id) else { return 7 }
+    let m = 7u32
+    for s in list { if !w.suits(.Some(v), u, s.needs, data) { m &= ~s.effects } }
+    m
+}
+priv fn seek_for(spell: u32, n: u64, data: content.Content) -> Option<view content.Seek> from { data } {
+    let .Some(list) = data.seeks.targets.get_view(spell) else { return .None }
+    for i in 0..list.len() { if list[i].effects & (1u32 << n.to_u32()) != 0 { return list.get_view(i) } }
+    .None
+}
+
+/// Why a cast isn't allowed now, by the tables' conditions.
+pub fn World.unfit_cast(w: World, u: Who, v: Option<Who>, sp: content.Spell, data: content.Content) -> Option<u8> {
+    let .Some(needs) = data.seeks.casts.get_view(sp.id) else { return .None }
+    let map = w.place_of(u).0
+    if w.any_group(needs, { x => if x.of_npc { w.is_met(v, .Some(u), map, x, data) } else { w.is_met(.Some(u), v, map, x, data) } }) { return .None }
+    .Some(data.seeks.refusals.lookup(sp.id) ?? (if needs.any({ x => x.of_npc }) { content.FAIL_BAD_TARGETS } else { content.FAIL_CASTER_AURASTATE }))
+}
+
+/// How far an effect that takes the nearest looks.
+priv fn seek_reach(sp: content.Spell) -> f32 { std.num.min(std.num.max(sp.range.most[0], sp.range.most[1]), SEEK_MOST) }
+
+/// The nearest that each effect looks for, where it looks for one, and the place that one of them gives.
+pub fn World.nearest_for(w: World, u: Who, sp: content.Spell, data: content.Content) -> ([Option<Who>; 3], Option<engine.Vec3>) {
+    let none: Option<Who> = .None
+    let out: [Option<Who>; 3] = [none, none, none]
+    let spot: Option<engine.Vec3> = .None
+    if !seeks_nearest(sp) { return (out, spot) }
+    for n in 0..3u64 {
+        let e = sp.effects[n]
+        if e.kind == 0 { continue }
+        for t in [e.target_a, e.target_b] {
+            let k = content.target_kind(t)
+            if k.choice != 3 || k.object == 5 { continue }
+            let here = w.place_of(u)
+            let best: Option<Who> = .None
+            let far = seek_reach(sp)
+            for v in w.nearby(here.0, here.1, far) {
+                if v == u || !w.lives(v) && !sp.has(content.ATTR2_ALLOW_DEAD_TARGET) || w.sought(u, v, sp, data) & (1u32 << n.to_u32()) == 0 { continue }
+                if k.who == 2 && !w.feelings(u, v, data).0 || k.who >= 3 && !w.feelings(u, v, data).1 { continue }
+                let d = ground.apart(w.place_of(v).1, here.1)
+                if d < far || best is .None { best = .Some(v); far = d }
+            }
+            if k.object == 3 { out[n] = best } else if best is .Some(v) { spot = .Some(w.place_of(v).1) } else { for x in w.things_for(u, sp, n, t, 0, data) { spot = .Some(engine.Vec3 { x: x.place.x, y: x.place.y, z: x.place.z }); break } }
+        }
+    }
+    (out, spot)
+}
+priv fn seeks_nearest(sp: content.Spell) -> bool { sp.effects.any({ e => e.kind != 0 && (content.target_kind(e.target_a).choice == 3 || content.target_kind(e.target_b).choice == 3) }) }
+priv fn seeks_things(sp: content.Spell) -> bool { sp.effects.any({ e => e.kind != 0 && ([e.target_a, e.target_b]).any({ t => let k = content.target_kind(t); k.object == 5 || k.object == 6 }) }) }
+
+/// The things that one target of an effect means, the nearest first.
+priv fn World.things_for(w: World, u: Who, sp: content.Spell, n: u64, target: u32, aimed: u64, data: content.Content) -> Vec<content.Thing> {
+    let k = content.target_kind(target)
+    if k.from == 2 && k.choice == 1 { return if w.thing_of(aimed, data) is .Some(t) { [t] } else { [] } }
+    let here = w.place_of(u)
+    let seek = seek_for(sp.id, n, data)
+    if k.choice == 3 {
+        if seek is .None {
+            // Without a word on which, it is the fire or the altar that the spell needs.
+            return if sp.focus != 0 && w.hearth_near(here.0, here.1, sp.focus, data) is .Some(t) { [t] } else { [] }
+        }
+        for t in w.things_near(here.0, here.1, seek_reach(sp), 0, data) { if w.suits_thing(t, u, seek, data) { return [t] } }
+        return []
+    }
+    if !k.is_area() { return [] }
+    let r = radius(sp, sp.effects[n], w.level_of(u), Auras.new())
+    [t for t in w.things_near(here.0, here.1, r, 0, data) if w.suits_thing(t, u, seek, data)]
+}
+/// Conditions that a thing can meet: which it is, and what is told of its caster.
+priv fn World.suits_thing(w: World, t: content.Thing, by: Who, seek: Option<view content.Seek>, data: content.Content) -> bool {
+    let .Some(s) = seek else { return true }
+    let map = w.place_of(by).0
+    w.any_group(s.needs, { x =>
+        if x.of_npc { w.is_met(.Some(by), .None, map, x, data) } else {
+            (match x.kind { 0 => true, 26 | 19 => x.a & 1 != 0, 31 => x.a == 5 && (x.b == 0 || x.b == t.kind) && (x.c == 0 || x.c == t.id), 32 => x.a & 0x20 != 0, 22 => ground.land(map) == x.a, _ => false }) != x.not
+        }
+    })
+}
+/// What serves as a fire, an altar and the like close by.
+pub fn World.hearth_near(w: World, map: u32, at: engine.Vec3, focus: u32, data: content.Content) -> Option<content.Thing> {
+    for t in w.things_near(map, at, 40.0, 0, data) {
+        if data.things.kinds.get_view(t.kind) is .Some(k) && k.kind == FOCUS && k.data[0] == focus && near(at.x, at.y, t.place.x, t.place.y, std.num.max(k.data[1], 10).to_f32()) { return .Some(t) }
+    }
+    .None
+}
+
+/// What a spell does to things: events begun over them, doors worked, and what their scripts make of it.
+pub fn World.reach_things(mut w: World, u: Who, sp: content.Spell, c: Cast, data: content.Content) {
+    if !seeks_things(sp) { return }
+    let hit: Vec<(content.Thing, u32)> = []
+    for n in 0..3u64 {
+        let e = sp.effects[n]
+        // Locks are for `crafts.blood`.
+        if e.kind == 0 || e.kind == DEED_OPENS { continue }
+        for target in [e.target_a, e.target_b] {
+            let k = content.target_kind(target)
+            if k.object != 5 && k.object != 6 { continue }
+            for t in w.things_for(u, sp, n, target, if c.targets.mask & ON_THING != 0 { c.targets.thing } else { 0 }, data) {
+                let bit = 1u32 << n.to_u32()
+                let id = thing_guid(t)
+                if hit.find_index({ x => thing_guid(x.0) == id }) is .Some(i) { hit[i].1 |= bit } else { hit.push((t, bit)) }
+            }
+        }
+    }
+    let by = w.guid_of(u)
+    for x in hit {
+        for n in 0..3u64 { if x.1 & (1u32 << n.to_u32()) != 0 { w.thing_deed(u, x.0, sp, n, data) } }
+        w.hear_spell_on(x.0, SPELL_HIT, by, 0, 0, sp.id, data)
+    }
+}
+
+priv fn World.thing_deed(mut w: World, u: Who, t: content.Thing, sp: content.Spell, n: u64, data: content.Content) {
+    let e = sp.effects[n]
+    let by = w.guid_of(u)
+    let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
+    match e.kind {
+        DEED_SENDS => if e.misc > 0 { w.start_event(e.misc.to_u32(), by, thing_guid(t), t.place.map, data) }
+        DEED_WORKS => match e.misc {
+            5 | 8 => if u is .One(i) { w.do_thing(i, t, k, data) } else if k.kind < 2 { w.work_thing(t, k, by, data) }
+            9 | 11 | 12 => w.work_thing(t, k, by, data)
+            10 | 13 | 18 => { let _ = w.rest_thing(t, k, data) }
+            15 => w.take_thing(t, 0, data)
+            _ => ()
+        }
+        _ => ()
+    }
+}
+
+/// Whether somebody dead would be fair game if they lived, for spells that are cast at corpses.
+pub fn World.was_foe(w: World, u: Who, v: Who, data: content.Content) -> bool {
+    if u is .One(i) && v is .Beast(k) && w.creatures[k].mode == .Dead { w.thinks_of(i, w.creatures[k].faction, data) <= NEUTRAL && w.regard(i, w.creatures[k].faction, data) <= NEUTRAL } else { false }
+}
