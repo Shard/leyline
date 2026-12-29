@@ -55,6 +55,13 @@ Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts t
 
 A mod may also reach into the game client. Put a `client.lua` beside its other files, and install the addon in `client/AddOns/Leyline` (`tools/play` does that for you). The server sends that file to everyone who has the addon, and again whenever it changes, so an edit shows in every client within seconds. The two halves talk with `world.send(player, text)` and `server.send(text)`. `examples/mods/kill-race` shows a window with everyone's kills. The addon runs whatever Lua the server sends, with the powers of any other addon: install it for servers you trust.
 
+A mod may decide things too, not only hear of them. Two ways:
+
+- **From Lua**, by rules the world keeps by itself: `world.spare(player, seconds)` lets nothing hurt someone, `world.push(player, "left", speed, up)` sends them flying, `world.set_rate` changes what kills and quests give. `examples/mods/dodge-roll` is a dodge roll in thirty lines, client and server.
+- **In Blood**, as a plugin: put `.blood` files in the mod's folder, of the namespace `game`, and give what you want to be asked before it happens (damage, a cast, a player's death, every step) as `pub fn <folder>() -> Plugin`. All of `game/` is there to use. `examples/mods/second-wind` is one, with its tests.
+
+Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` builds one with them each time you save, tries it, and puts it into the running server: the world, everyone's connections and what plugins noted in `w.notes` carry over, with a pause of about a second. Code that doesn't compile or doesn't start never gets there. On its own, `kill -HUP` makes a running server become whatever build now lies in its place.
+
 ## The parts
 
 | | |
