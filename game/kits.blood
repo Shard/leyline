@@ -32,7 +32,7 @@ priv const DISPEL_MECHANIC: u32 = 108
 
 // Refusals.
 priv const FIZZLE: u8 = 33
-priv const NO_PET: u8 = 84
+const NO_PET: u8 = 84
 priv const HAS_SUMMON: u8 = 7
 priv const TOTEMS_WANTED: u8 = 131
 priv const WRONG_FOOD: u8 = 135
@@ -154,6 +154,7 @@ pub fn World.kit_refuses(mut w: World, u: Who, sp: content.Spell, v: Option<Who>
         if kind.pocket == 0 { return .Some(NO_POCKETS) }
         if w.creatures[k].picked { return .Some(NOT_READY) }
     }
+    if u is .Beast(k) && w.creatures[k].keep.sort == PET && w.beast_refuses(k, sp, data) is .Some(why) { return .Some(why) }
     if u is .One(i) {
         if w.knight_refuses(i, sp, v, data) is .Some(why) { return .Some(why) }
         // Nothing calls a companion that isn't there, or a second one.
@@ -162,8 +163,10 @@ pub fn World.kit_refuses(mut w: World, u: Who, sp: content.Spell, v: Option<Who>
             if w.pet(i) is .Some(k) && w.lives(.Beast(k)) { return .Some(HAS_SUMMON) }
             if !w.players[i].c.pets.any({ p => p.health > 0 }) { w.tell_untamable(i, if w.players[i].c.pets.is_empty() { TAME_NO_PET } else { TAME_DEAD }); return .Some(NO_WORD) }
         }
+        // Only a master of beasts calls one of the rarer kinds.
+        if sp.id == 883 && !w.players[i].c.pets.is_empty() && data.kinds.get_view(w.players[i].c.pets[0].entry) is .Some(kind) && kind.type_flags & EXOTIC != 0 && !w.players[i].magic.auras.has(TAMES_EXOTIC) { w.tell_untamable(i, 10); return .Some(NO_WORD) }
         if sp.id == 982 && !w.players[i].c.pets.any({ p => p.health == 0 }) { return .Some(NO_PET) }
-        if (sp.first == 136 || sp.id == 2641 || sp.id == 6991) && !(w.pet(i) is .Some(k) && w.lives(.Beast(k))) { return .Some(NO_PET) }
+        if (sp.id == 2641 || sp.id == 6991) && !(w.pet(i) is .Some(k) && w.lives(.Beast(k))) { return .Some(NO_PET) }
         if sp.id == 6991 && w.food_for(i, c.targets.item, data) == 0 { return .Some(WRONG_FOOD) }
         if sp.first == 1535 && w.totem(i, 1).is_none() { return .Some(TOTEMS_WANTED) }
     }
@@ -360,6 +363,42 @@ pub fn World.makes_out(w: World, k: u64, i: u64) -> bool {
     // Thirty points, five for each level, and a third of a yard for each point.
     let points = 30 + (c.level.to_i32() - 1) * 5 + c.magic.auras.total(SEES_STEALTH) - a.total(content.AURA_MOD_STEALTH) - a.total(STEALTH_LEVEL)
     d <= points.to_f32() * 0.3 + reach
+}
+/// Which kinds of being unseen auras of a kind are about, a bit each.
+pub fn Auras.shades(a: Auras, kind: u32) -> u32 {
+    if !a.has(kind) { return 0 }
+    let m = 0u32
+    for x in a.list { for p in x.parts { if p.kind == kind && p.misc >= 0 && p.misc < 32 { m |= 1u32 << p.misc.to_u32() } } }
+    m
+}
+/// Those that one can see through, by being so oneself or otherwise.
+pub fn Auras.senses(a: Auras) -> u32 { a.shades(content.AURA_MOD_INVISIBILITY_DETECT) | a.shades(content.AURA_MOD_INVISIBILITY) }
+/// Whether player `i` doesn't see another for all that they are there: by stealth, by being invisible, or
+/// by being so themselves.
+pub fn World.is_hidden_from(w: World, q: Player, i: u64) -> bool {
+    let a = q.magic.auras
+    let p = w.players[i]
+    let mine = p.magic.auras
+    let sneaks = a.has(content.AURA_MOD_STEALTH)
+    if !sneaks && !a.has(content.AURA_MOD_INVISIBILITY) && !mine.has(content.AURA_MOD_INVISIBILITY) { return false }
+    // One's own see one always, and so does whoever put a mark there.
+    if w.group_of(p.guid) is .Some(g) && w.group_of(q.guid) == Option.Some(g) { return false }
+    if a.has(content.AURA_MOD_STALKED) && a.list.any({ x => x.caster == p.guid && x.parts.any({ y => y.kind == content.AURA_MOD_STALKED }) }) { return false }
+    if a.shades(content.AURA_MOD_INVISIBILITY) & ~mine.senses() != 0 || mine.shades(content.AURA_MOD_INVISIBILITY) & ~a.senses() != 0 { return true }
+    if !sneaks { return false }
+    if !p.is_alive() { return true }
+    let d = ground.apart(p.at(), q.at())
+    if d < BODY { return false }
+    if std.f32.cos(facing(p.move_.x, p.move_.y, q.move_.x, q.move_.y) - p.move_.o) < 0.0 { return true }
+    if mine.any_part(SEES_THROUGH_STEALTH, { _, y => y.misc == 0 }) { return false }
+    // As for creatures, and nobody sees further than thirty yards.
+    let points = 30 + (p.c.level.to_i32() - 1) * 5 + mine.total(SEES_STEALTH) - a.total(content.AURA_MOD_STEALTH) - a.total(STEALTH_LEVEL)
+    d > std.num.min(points.to_f32() * 0.3 + BODY, 30.0)
+}
+priv const BODY: f32 = 1.5
+/// Something changed about who sees whom: everyone looks again.
+pub fn World.reveals(mut w: World, sp: content.Spell) {
+    for e in sp.effects { match e.aura { content.AURA_MOD_STEALTH | content.AURA_MOD_INVISIBILITY | content.AURA_MOD_INVISIBILITY_DETECT | SEES_STEALTH | SEES_THROUGH_STEALTH => { for q in mut w.players { q.look_at_ms = 0 }; return }, _ => () } }
 }
 /// What auras add to how far a creature notices someone.
 pub fn World.wariness(w: World, k: u64, i: u64) -> f32 { (w.creatures[k].magic.auras.total(NOTICED_FROM) + w.players[i].magic.auras.total(152)).to_f32() }
@@ -573,12 +612,18 @@ priv fn World.kit_script(mut w: World, u: Who, v: Who, to: u64, sp: content.Spel
             c.targets.ground = Spot { ship: 0, at: w.creatures[k].at() }
             let _ = w.begin_cast(u, move c, data)
         }
-        6201 => if u is .One(i) { let r = std.num.clamp(sp.rank.to_u64(), 1, HEALTHSTONES.len()); let _ = w.give_item(i, HEALTHSTONES[r - 1], 1, .Made, data) }
+        6201 => if u is .One(i) { let r = std.num.clamp(sp.rank.to_u64(), 1, HEALTHSTONES.len()); let _ = w.give_item(i, w.healthstone(i, r, data), 1, .Made, data) }
         _ => if !w.talent_script(u, sp, data) && !w.crown_lands(u, v, sp, n, data) { w.spell_steps(sp, n, u, v, data) }
     }
 }
 priv const NOVAS: [u32; 9] = [8349, 8502, 8503, 11306, 11307, 25535, 25537, 61650, 61654]
-priv const HEALTHSTONES: [u32; 8] = [5512, 5511, 5509, 5510, 9421, 22103, 36889, 36892]
+/// By the rank of the spell, and of the talent for better ones.
+priv const HEALTHSTONES: [[u32; 3]; 8] = [[5512, 19004, 19005], [5511, 19006, 19007], [5509, 19008, 19009], [5510, 19010, 19011], [9421, 19012, 19013], [22103, 22104, 22105], [36889, 36890, 36891], [36892, 36893, 36894]]
+fn World.healthstone(w: World, i: u64, rank: u64, data: content.Content) -> u32 {
+    let better = 0u64
+    for x in w.players[i].magic.auras.list { if x.first == 18692 { better = std.num.min(data.spells.rank(x.spell).to_u64(), 2) } }
+    HEALTHSTONES[rank - 1][better]
+}
 
 
 /// Is elsewhere at once, straight ahead as far as nothing is in the way.
