@@ -42,6 +42,8 @@ function pidsOf(names: string): string[] {
 }
 
 const letters = (n: number) => String.fromCharCode(97 + Math.floor(n / 26), 97 + (n % 26));
+/** No name may have one letter three times running, as "Raid" and "dd" would. */
+const named = (kind: string, n: number) => { const s = kind + letters(n); return /(.)\1\1/i.test(s) ? `${kind}o${letters(n)}` : s; };
 const players: any[] = [];
 let kills = 0, swings = 0, walks = 0, deaths = 0, going = true;
 
@@ -52,7 +54,7 @@ let casts = 0;
 
 async function enter(n: number) {
   const c = await sdk.connect({ baseUrl: BASE, token: `versus-${crypto.randomUUID()}`, secret: SECRET, account: `${process.env.ACCOUNTS ?? "VERSUS"}${n + 1}` });
-  const name = `${RAID ? "Raid" : "Vers"}${letters(n)}`;
+  const name = named(RAID ? "Raid" : "Vers", n);
   await c.createSession({ character: name, race: 1, class: RAID && n % 2 ? 4 : 1 });
   c.events.on("SMSG_SPELL_GO", (e: any) => { if (e.data.casterGuid === c.state.self.guid) casts++; });
   c.events.on("SMSG_ATTACKERSTATEUPDATE", (e: any) => { if (e.data.attackerGuid === c.state.self.guid) swings++; });
@@ -97,7 +99,7 @@ async function raiders(many: number) {
   await Promise.allSettled(players.map((c) => c.logout()));
   await nap(1000);
   for (let n = 0; n < many; n++) {
-    const at = round(n), name = `Raid${letters(n)}`;
+    const at = round(n), name = named("Raid", n);
     const r = await fetch(`${BASE}/place`, { method: "POST", headers: { authorization: `Bearer ${SECRET}`, "content-type": "application/json" },
       body: JSON.stringify({ account: `${process.env.ACCOUNTS ?? "VERSUS"}${n + 1}`, character: name, place: { level: 80, maxSkills: true, position: { map: 0, zone: 1519, o: 0, ...at } } }) });
     if (r.ok) { if (n === 0) console.error(await r.text()); continue; }
