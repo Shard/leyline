@@ -4,10 +4,14 @@
 //   tools/sweep [--ids 33,783] [--levels 1-20] [--zone NAME|NUMBER] [--group world] [--jobs 8]
 //               [--against TABLE] [--out TABLE] [--again]
 //
+//   tools/sweep --honest 20 [--levels 1-10] [--zone ...] [--ids ...]
+//
 // The table goes to out/sweep/table.tsv (a part of the world to out/sweep/part.tsv): quest, level, lowest
 // level, zone, group, outcome (ok, fail, or ac for what can't be done on AzerothCore either), reason, by
 // what means it went, short cuts taken, title. `--against` says what changed since another table;
 // `--again` plays what failed in that table's place. Build first: tools/dev blood build sweep.main -o out/sweep.bin
+// `--honest N` plays N of them (0: all) the long way instead, three times each on dice of their own: walking,
+// fighting and dying as a player would, with no owner's word (sweep/honest.blood); to out/sweep/honest.tsv.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -34,8 +38,45 @@ if (group) quests = quests.filter(q => q.group === group);
 const read = (f: string) => new Map(readFileSync(f, "utf8").trim().split("\n").map(l => [+l.split("\t")[0]!, l] as const));
 const old = flag("against") ? read(flag("against")!) : undefined;
 if (process.argv.includes("--again") && old) quests = quests.filter(q => old.get(q.id)?.split("\t")[5] === "fail");
+if (flag("honest") !== undefined) { await honest(Number(flag("honest"))); process.exit(0); }
 // Neighbours together, so that a process needs little ground.
 quests.sort((a, b) => a.map - b.map || a.x - b.x || a.y - b.y || a.id - b.id);
+
+/** A few quests from every zone in turn, always the same ones; three characters for each. Of those the sweep can do. */
+async function honest(most: number): Promise<void> {
+  const [low, high] = levels ? [levels[0]!, levels[1] ?? levels[0]!] : [1, 10];
+  const mixed = (n: number) => Math.imul(n ^ n >>> 7, 0x9E3779B1) >>> 0;
+  const zones = new Map<string, Quest[]>();
+  if (!existsSync("out/sweep/table.tsv")) { console.error("needs out/sweep/table.tsv: run tools/sweep first"); process.exit(2); }
+  const easy = read("out/sweep/table.tsv"), can = (id: number) => easy.get(id)?.split("\t")[5] === "ok";
+  for (const q of quests) if (ids || can(q.id) && q.group === "world" && +q.zone > 0 && q.level >= low && q.level <= high) zones.set(q.zone, [...(zones.get(q.zone) ?? []), q]);
+  for (const l of zones.values()) l.sort((a, b) => mixed(a.id) - mixed(b.id));
+  const order = [...zones].sort((a, b) => +a[0] - +b[0]).map(z => z[1]), picked: Quest[] = [];
+  for (let n = 0; order.some(l => l[n]); n++) for (const l of order) if (l[n]) picked.push(l[n]!);
+  if (most) picked.length = Math.min(picked.length, most);
+  const todo = [1, 2, 3].flatMap(seed => Array.from({ length: Math.ceil(picked.length / 10) }, (_, k) => ({ seed, ids: picked.slice(k * 10, k * 10 + 10).map(q => q.id) })));
+  const got: string[] = [];
+  await Promise.all(Array.from({ length: jobs }, async () => {
+    for (let t; (t = todo.shift()); ) {
+      const p = Bun.spawn(["nice", ...base, "honest", String(t.seed), ...t.ids.map(String)], { stdout: "pipe", stderr: "pipe" });
+      const text = await new Response(p.stdout).text();
+      got.push(...text.trim().split("\n").filter(l => l));
+      if (await p.exited !== 0) got.push(...t.ids.filter(i => !text.includes(`${i}\t`)).map(i => [i, 0, 0, 0, 0, t!.seed, "gave up", "crash", 0, 0, 0].join("\t")));
+    }
+  }));
+  const table = got.map(l => l.split("\t")).sort((a, b) => +a[0]! - +b[0]! || +a[5]! - +b[5]!);
+  mkdirSync("out/sweep", { recursive: true });
+  writeFileSync("out/sweep/honest.tsv", table.map(c => [...c, easy.get(+c[0]!)?.split("\t")[5] ?? "?"].join("\t")).join("\n") + "\n");
+  if (picked.length <= 40) for (const q of picked) {
+    const mine = table.filter(c => +c[0]! === q.id);
+    console.log(`${String(q.id).padStart(6)} L${String(q.level).padEnd(3)}${q.name.slice(0, 20).padEnd(21)}${(easy.get(q.id)?.split("\t")[5] ?? "?").padEnd(6)}${mine.map(c => (c[6] === "done" ? `${(+c[8]! / 60).toFixed(0)} min${+c[9]! ? `, died ${c[9]}` : ""}` : c[7]!).slice(0, 34).padEnd(36)).join("")}`);
+  }
+  const tried = table.filter(c => c[6] !== "not tried"), done = table.filter(c => c[6] === "done");
+  console.log(`${picked.length} quests three times each: ${done.length} of ${tried.length} done, ${table.length - tried.length} not tried; ${picked.filter(q => table.some(c => +c[0]! === q.id && c[6] === "done")).length} quests done by somebody`);
+  const m = new Map<string, number>();
+  for (const c of table) if (c[6] !== "done") m.set(`${c[6]}: ${c[7]}`, (m.get(`${c[6]}: ${c[7]}`) ?? 0) + 1);
+  for (const [k, n] of [...m].sort((a, b) => b[1] - a[1])) console.log(`  ${n} ${k}`);
+}
 
 const rows = new Map<number, string>();
 const queue: number[][] = [];

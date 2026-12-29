@@ -23,6 +23,10 @@ pub struct Play {
     pub friend: u64 = 0
     /// What wakes them, if they fall asleep on the way.
     pub wakes: u32 = 0
+    /// A kind that is waited for, and not fended off.
+    pub wants: u32 = 0
+    /// Those who have given what they had to give; others come first.
+    pub spent: Vec<u64> = []
     /// The last one killed.
     pub corpse: u64 = 0
     /// How deep it is in getting one thing for another.
@@ -54,6 +58,7 @@ pub fn Play.listen(mut p: Play, c: content.Content) {
         let out = std.mem.take(mut p.w.out)
         if out.is_empty() { return }
         let moved = false
+        p.ear.watches = p.loud
         for o in out {
             if o.sid != SID && !o.to.contains(SID) { continue }
             match o.packet.op {
@@ -62,6 +67,8 @@ pub fn Play.listen(mut p: Play, c: content.Content) {
                 _ => ()
             }
         }
+        let seen = std.mem.take(mut p.ear.seen)
+        if p.loud { for x in seen { let whose = if p.w.by_guid.lookup(x.0) is .Some(k) { p.w.creatures[k].kind } else { 0 }; p.tell("    (at ${p.w.now_ms / 100}: $whose casts ${x.1})") } }
         if !moved { return }
         p.w.receive(c, SID, 0x0DC, [])
     }
@@ -103,16 +110,18 @@ pub fn Play.beside(mut p: Play, c: content.Content, k: u64) needs { nav.Ways, na
     p.send(c, 0x13D, hands.guid_body(p.w.creatures[k].guid))
 }
 
+priv const UNTOUCHED: u32 = 0x102
 /// The nearest living creature of a kind.
 pub fn Play.near_one(p: Play, kind: u32, reach: f32) -> Option<u64> {
-    let best = (0u64, reach)
+    let best = (0u64, reach * 5.0)
     let found = false
     let at = p.at()
     for u in p.w.nearby(p.map(), at, reach) {
         let game.Who.Beast(k) = u else { continue }
         let v = p.w.creatures[k]
         if v.kind != kind && v.entry() != kind || v.hidden || v.health == 0 || !p.w.lives(u) { continue }
-        let d = ground.apart(v.at(), at)
+        // One of them may be set apart for a scene, and struck by nobody.
+        let d = ground.apart(v.at(), at) + if p.spent.contains(v.guid) { reach } else { 0.0 } + if v.flags & UNTOUCHED != 0 { reach * 2.0 } else { 0.0 }
         if !found || d < best.1 || d == best.1 && v.guid < p.w.creatures[best.0].guid { best = (k, d); found = true }
     }
     if found { .Some(best.0) } else { .None }
@@ -120,6 +129,9 @@ pub fn Play.near_one(p: Play, kind: u32, reach: f32) -> Option<u64> {
 
 /// Goes to a creature of a kind: one that is near, or else where they stand.
 pub fn Play.find(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> Option<u64> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if p.near_one(kind, 90.0) is .Some(k) { p.beside(c, k); return .Some(k) }
+    // Who was called may be anywhere on the map.
+    if !a.spawns.contains(kind) { for k in 0..p.w.creatures.len() { let v = p.w.creatures[k]; if v.kind == kind && v.spawn == 0 && v.home.map == p.map() && !v.hidden && p.w.lives(.Beast(k)) { let at = v.at(); let map = p.map(); p.go(c, spot(map, at)); p.run(c, 500); break } } }
     if p.near_one(kind, 90.0) is .Some(k) { p.beside(c, k); return .Some(k) }
     for n in near_first(p, [(i, c.spawns[i.to_u64()].place) for i in list_of(a.spawns, kind)], c) {
         let s = c.spawns[n.to_u64()]
@@ -178,25 +190,35 @@ priv fn near_first(p: Play, list: Vec<(u32, content.Place)>, c: content.Content)
 
 /// Goes to a thing of a kind, and gives its id.
 pub fn Play.find_thing(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> Option<u64> needs { nav.Ways, nav.Detour, std.sys.Fs } {
-    if p.thing_here(c, kind) is .Some(g) { return .Some(g) }
+    if p.thing_here(c, kind, true) is .Some(g) { return .Some(g) }
+    if !a.things.contains(kind) && p.w.placed.find_index({ x => x.thing.kind == kind && x.thing.place.map == p.map() }) is .Some(n) { let at = p.w.placed[n].thing.place; p.go(c, at); p.run(c, 500); if p.thing_here(c, kind, true) is .Some(g) { return .Some(g) } }
     let known = near_first(p, [(i, c.things.all[i.to_u64()].place) for i in list_of(a.things, kind)], c)
     for n in near_first(p, [(i, c.things.all[i.to_u64()].place) for i in list_of(a.late, kind)], c) { known.push(n) }
     for n in known {
         let t = c.things.all[n.to_u64()]
         p.go(c, t.place)
         p.run(c, 500)
-        if p.thing_here(c, kind) is .Some(g) { return .Some(g) }
+        if p.thing_here(c, kind, true) is .Some(g) { return .Some(g) }
     }
-    .None
+    p.thing_here(c, kind, false)
 }
-pub fn Play.thing_here(mut p: Play, c: content.Content, kind: u32) -> Option<u64> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+/// The nearest in sight of a kind; `shut` passes over doors that are open already, which nobody can open again.
+pub fn Play.thing_here(mut p: Play, c: content.Content, kind: u32, shut: bool) -> Option<u64> needs { nav.Ways, nav.Detour, std.sys.Fs } {
     for t in p.w.things_near(p.map(), p.at(), 60.0, kind, c) {
         let g = game.thing_guid(t)
         if !p.w.players[p.me()].seen.contains(g) { continue }
+        if shut && c.things.kinds.get_view(kind) is .Some(o) && o.kind == 0 && p.w.thing_state(t) != 1 { continue }
         p.go(c, t.place)
         return .Some(g)
     }
     .None
+}
+
+/// Goes to war with those of a creature's side whom one may only strike then, as a client's list of standings lets one.
+pub fn Play.declare(mut p: Play, c: content.Content, k: u64) {
+    if p.w.may_attack(p.me(), k, c) { return }
+    let .Some(f) = c.factions.lookup(p.w.creatures[k].faction) else { return }
+    for r in c.reputations { if r.faction == f.faction { let b = wire.Packet.new(0); b.u32(r.list); b.u8(1); p.send(c, 0x125, b.body.into_vec()) } }
 }
 
 /// Kills a creature with the owner's word. False when it lives on.
@@ -208,6 +230,18 @@ pub fn Play.kill(mut p: Play, c: content.Content, k: u64) -> bool needs { nav.Wa
     let dead = p.w.creatures[k].guid != guid || !p.w.lives(.Beast(k))
     p.run(c, STEP_MS)
     dead
+}
+
+/// Throws away all of an item.
+pub fn Play.throw_away(mut p: Play, c: content.Content, item: u32) {
+    for _n in 0..8 {
+        let me = p.me()
+        let .Some(k) = p.w.players[me].c.items.find_index({ h => h.entry == item }) else { return }
+        let slot = p.w.players[me].c.items[k].slot
+        let at: Vec<u8> = if slot < 256 { [255u8, slot.to_u8()] } else { [(slot >> 8).to_u8(), (slot & 255).to_u8()] }
+        for _z in 0..4 { at.push(0) }
+        p.send(c, 0x111, at)
+    }
 }
 
 /// Takes one kind of item out of a corpse or a chest that is open. True when it was there.
@@ -224,12 +258,17 @@ pub fn Play.take(mut p: Play, c: content.Content, item: u32) -> bool {
 
 /// Uses something carried, on a unit or a thing (their ids), or on the ground underfoot. Waits for the cast. False when it failed.
 pub fn Play.use_item(mut p: Play, c: content.Content, a: Atlas, item: u32, on: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    // What it takes may have to be fetched from elsewhere.
+    let map = p.map()
+    let stood = p.at()
+    if c.spells.get(a.tool_of.lookup(item) ?? 0) is .Some(sp) { for r in sp.reagents { if r.0 != 0 && r.1 != 0 && !p.obtain(c, a, r.0, r.1) { return false } } }
+    if p.map() != map || ground.apart(p.at(), stood) > 3.0 { p.go(c, spot(map, stood)); p.run(c, 500) }
     let i = p.me()
     let .Some(n) = p.w.players[i].c.items.find_index { h => h.entry == item && !p.w.players[i].c.is_banked(h.slot) } else { return false }
     let h = p.w.players[i].c.items[n].clone()
     let spell = a.tool_of.lookup(item) ?? 0
     if on == 0 && c.spells.get(spell) is .Some(sp) && sp.focus != 0 && !p.w.focus_near(i, sp.focus, c) {
-        for k in list_of(a.hearths, sp.focus) { if p.find_thing(c, a, k) is .Some(_) { break } }
+        for k in list_of(a.hearths, sp.focus) { if p.find_thing(c, a, k) is .Some(_) && p.w.focus_near(i, sp.focus, c) { break } }
     }
     let b = wire.Packet.new(0)
     if h.slot < 256 { b.u8(255); b.u8(h.slot.to_u8()) } else { b.u8((h.slot >> 8).to_u8()); b.u8((h.slot & 255).to_u8()) }
@@ -244,18 +283,29 @@ pub fn Play.use_spell(mut p: Play, c: content.Content, spell: u32, on: u64) -> b
     hands.put_targets(mut b, p.w, c, SID, spell, on)
     p.cast(c, 0x12E, b.body.into_vec(), spell)
 }
+/// Lets time go by; on guard, with nobody else striking them.
+priv fn Play.stay(mut p: Play, c: content.Content, ms: u64, guard: bool) needs { nav.Ways, nav.Detour, std.sys.Fs } { if !guard { p.run(c, ms); return }; let until = p.w.now_ms + ms; while p.w.now_ms < until { p.run(c, std.num.min(until - p.w.now_ms, 300)); p.fend(c) } }
 priv fn Play.cast(mut p: Play, c: content.Content, op: u32, body: Vec<u8>, spell: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let ms = if c.spells.get(spell) is .Some(sp) { std.num.max(sp.cast_ms ?? 0, 0).to_u64() } else { 0 }
+    // The first time in peace: whoever comes may be the very one the spell calls. Cut short, again and on guard.
+    let cut = false
     for n in 0..2 {
         p.fend(c)
         p.ear.cast_failed = .None; p.ear.went = false
         p.send(c, op, body.clone())
         p.tell("casts $spell for ${ms / 1000} s: ${if p.ear.cast_failed is .Some(w) { "refused $w" } else if p.w.players[p.me()].magic.cast is .Some(_) { "begun" } else if p.ear.went { "went" } else { "no word" }}")
-        if p.ear.cast_failed is .Some(_) { if n == 0 { p.say(c, ".cool"); p.run(c, 1500); continue }; return false }
-        p.run(c, ms + 200)
+        if p.ear.cast_failed is .Some(_) { if n == 0 { p.say(c, ".cool"); p.run(c, 1500); continue }; return cut }
+        p.stay(c, ms + 200, cut)
         if p.ear.cast_failed is .Some(w) { p.tell("refused $w at the end"); continue }
         // What it does may take a moment: something flies, or is channeled.
-        if p.w.players[p.me()].magic.cast is .Some(x) { let left = std.num.min(std.num.max(x.ends_ms, p.w.now_ms) - p.w.now_ms, 60_000); p.run(c, left + 200) }
+        if p.w.players[p.me()].magic.cast is .Some(x) {
+            let left = std.num.min(std.num.max(x.ends_ms, p.w.now_ms) - p.w.now_ms, 60_000)
+            if cut { p.stay(c, left + 200, true); return true }
+            let until = p.w.now_ms + left
+            while p.w.now_ms < until && p.w.players[p.me()].magic.cast.is_some() { p.run(c, 200) }
+            if n == 0 && p.w.now_ms + 400 < until { p.tell("cut short"); cut = true; p.say(c, ".cool"); p.run(c, 1500); continue }
+            p.run(c, 200)
+        }
         return true
     }
     false
@@ -276,7 +326,7 @@ pub fn Play.fend(mut p: Play, c: content.Content) {
     let friend = p.friend
     for _n in 0..6 {
         let foe: Option<u64> = .None
-        for k32 in p.w.active { let k = k32.to_u64(); let v = p.w.creatures[k]; if v.mode == .Fight && v.guid != friend && (v.target == mine || friend != 0 && v.target == friend) && p.w.may_attack(p.me(), k, c) { foe = .Some(k); break } }
+        for k32 in p.w.active { let k = k32.to_u64(); let v = p.w.creatures[k]; if v.mode == .Fight && v.guid != friend && v.kind != p.wants && (v.target == mine || friend != 0 && v.target == friend) && p.w.may_attack(p.me(), k, c) { foe = .Some(k); break } }
         let .Some(k) = foe else { return }
         let guid = p.w.creatures[k].guid
         p.send(c, 0x13D, hands.guid_body(guid))
@@ -303,7 +353,8 @@ pub fn Play.watch(mut p: Play, c: content.Content, aim: Aim, had: u32, ms: u64) 
         if p.failed() { return false }
         p.run(c, 500)
         p.fend(c)
-        if p.w.by_guid.lookup(p.friend) is .Some(k) && p.w.creatures[k].home.map == p.map() { let at = p.w.creatures[k].at(); if ground.apart(at, p.at()) > 15.0 && p.w.creatures[k].mode != .Gone { p.go(c, spot(p.map(), at)) } }
+        // Who is rooted to the spot stays there.
+        if !p.w.under(.One(p.me()), content.AURA_MOD_ROOT) && p.w.by_guid.lookup(p.friend) is .Some(k) && p.w.creatures[k].home.map == p.map() { let at = p.w.creatures[k].at(); if ground.apart(at, p.at()) > 15.0 && p.w.creatures[k].mode != .Gone { p.go(c, spot(p.map(), at)) } }
     }
     p.have(aim) > had
 }
@@ -355,6 +406,9 @@ pub fn Play.freshen(mut p: Play, c: content.Content) needs { nav.Ways, nav.Detou
         if v.spawn == 0 || v.home.map != map || ground.apart(engine.Vec3 { x: v.home.x, y: v.home.y, z: v.home.z }, at) > 150.0 || v.mode == .Rest && v.guid != p.friend { continue }
         p.w.respawn(k, c)
     }
+    let gone = [g for g in p.w.used.keys_view() if p.w.used.get_view(g) is .Some(u) && u.gone]
+    gone.sort()
+    for g in gone { if p.w.thing_of(g, c) is .Some(t) { p.w.bring_thing(t, c) } }
     p.w.used.clear()
     p.w.scarce.clear()
     p.say(c, ".cool")

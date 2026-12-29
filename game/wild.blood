@@ -1,0 +1,93 @@
+/// Whoever a player's spell calls without their being the player's own: the foe a summoning stone lets
+/// loose, the friend a flare brings. They keep their own faction, level and mind.
+/// From AzerothCore (GPLv2+): Spells/SpellEffects.cpp (`EffectSummonType`), Spells/Spell.cpp (where a
+/// destination lies) and Entities/Creature/TemporarySummon.cpp (whose faction it is).
+namespace game
+
+/// Kinds of summoning (`SummonProperties`): what the table calls their control and their type.
+priv const OF_THE_WILD: u32 = 0
+priv const OF_ONES_SIDE: u32 = 1
+priv const OF_NEITHER: u32 = 5
+priv const AS_GUARDIAN: u32 = 0x200
+priv const GUARDIANS: u32 = 2
+/// Creature flags: one that only sets things off, and stays where it was put.
+priv const TRIGGERS: u32 = 0x80
+priv const IN_ONES_COLOURS: u32 = 0x1000
+
+/// Calls whom a player's spell summons if they are to be nobody's. False when they are the player's own.
+pub fn World.call_wild(mut w: World, i: u64, v: Who, sp: content.Spell, n: u64, spot: Option<engine.Vec3>, data: content.Content) -> bool {
+    let e = sp.effects[n]
+    let how = data.kits.summonings.lookup(e.misc_b.to_u32()) ?? content.Summoning { control: 9, sort: 0, slot: 0 }
+    if how.control != OF_THE_WILD && how.control != OF_ONES_SIDE && how.control != OF_NEITHER || how.flags & AS_GUARDIAN != 0 && !(how.sort == GUARDIANS) || e.misc <= 0 { return false }
+    // Pets, guardians, totems and small companions are somebody's; but a guardian who has a script lives by it.
+    let guardian = how.control == OF_ONES_SIDE && how.sort == GUARDIANS && sp.family == 0 && data.kinds.get_view(e.misc.to_u32()) is .Some(k) && k.ai == "SmartAI"
+    if !guardian && how.sort != 0 && (how.sort < 7 || how.sort > 10) { return false }
+    // The classes' own banners and zones stay with whoever set them up.
+    if how.control == OF_ONES_SIDE && sp.family != 0 { return false }
+    if w.sends_back(i, sp, e.misc, data) { return true }
+    let kind = e.misc.to_u32()
+    let ms = std.num.max(sp.duration_ms[0], 0).to_u64()
+    let many = if by_number(e.misc_b) { w.worth(.One(i), sp, n, data) } else { 1 }
+    let me = w.players[i].guid
+    let sides = how.control == OF_ONES_SIDE || how.flags & IN_ONES_COLOURS != 0 || how.sort >= 9 && data.rides.of_kind.contains(kind)
+    let first = w.where_called(i, v, sp, e, spot, data)
+    for k in 0..std.num.clamp(many, 1, 20) {
+        let at = first
+        if k > 0 { let p = w.near_to(first.map, engine.Vec3 { x: first.x, y: first.y, z: first.z }, std.num.max(e.radius.max, 1.0)); at.x = p.x; at.y = p.y; at.z = p.z }
+        let .Some(b) = w.summon(kind, at, me, if ms > 0 { TIMED } else { UNTIL_DEAD }, ms, data) else { return true }
+        w.creatures[b].stay.sided = how.control == OF_ONES_SIDE
+        if guardian {
+            let level = w.level_of(.One(i))
+            w.takes_after(b, w.players[i].fields[U_FACTIONTEMPLATE], level, e.misc_b, data)
+            w.show(b, [(U_FACTIONTEMPLATE, w.creatures[b].faction), (U_LEVEL, level), (U_HEALTH, w.creatures[b].health), (U_MAXHEALTH, w.creatures[b].max_health)])
+            // They come along until their script has them go elsewhere.
+            if w.creatures[b].mind.order is .None && !(data.kinds.get_view(kind) is .Some(k) && k.flags_extra & TRIGGERS != 0) { w.creatures[b].mind.order = .Follow(me, 2.0, 1.5707964) }
+        }
+        if sides { w.creatures[b].faction = w.players[i].fields[U_FACTIONTEMPLATE]; w.show(b, [(U_FACTIONTEMPLATE, w.creatures[b].faction)]) }
+    }
+    true
+}
+
+priv const PLACE: u32 = 2
+/// Whether an effect is meant for a place rather than for somebody.
+pub fn aims_at_place(e: content.SpellEffect) -> bool { content.target_kind(e.target_a).object == PLACE || content.target_kind(e.target_b).object == PLACE }
+
+/// Where whom or what an effect calls comes to stand.
+pub fn World.where_called(mut w: World, i: u64, v: Who, sp: content.Spell, e: content.SpellEffect, spot: Option<engine.Vec3>, data: content.Content) -> content.Place {
+    // The place may be named second, after whom it is measured from.
+    let way = if content.target_kind(e.target_a).object == PLACE { e.target_a } else { e.target_b }
+    let map = w.players[i].c.map
+    let o = w.players[i].move_.o
+    let far = e.radius.max
+    // Ahead, behind, to the right, to the left, and the quarters between, as seen by the caster.
+    let turn: Option<f32> = match way {
+        32 | 44 => .Some(0.7853982), 47 => .Some(0.0), 48 => .Some(3.1415927), 49 => .Some(-1.5707964), 50 => .Some(1.5707964)
+        41 => .Some(-0.7853982), 42 => .Some(-2.3561945), 43 => .Some(2.3561945), _ => .None
+    }
+    if turn is .Some(t) { return w.at_side(i, t, std.num.max(if way == 32 { 1.0 } else if far == 0.0 { 3.0 } else { far }, 1.5)) }
+    if way == 17 { for n in 0..3u32 { if data.spells.places.lookup(sp.id << 2 | n) is .Some(p) { if p.map == ground.land(map) { return content.Place { map: map, ..p } } } } }
+    let here = w.players[i].at()
+    let at = if way == 18 || way == 72 || way == 73 { here } else { spot ?? w.place_of(v).1 }
+    if way == 72 || way == 73 || way == 86 || e.target_b == 86 { at = w.near_to(map, at, std.num.max(far, 1.0)) }
+    content.Place { map: map, x: at.x, y: at.y, z: at.z, o: o }
+}
+
+/// Somewhere on the ground around a point, no farther than that.
+priv fn World.near_to(mut w: World, map: u32, at: engine.Vec3, far: f32) -> engine.Vec3 {
+    let turn = a_part(mut w.rng) * 6.2831855
+    let r = far * std.f32.sqrt(a_part(mut w.rng))
+    let to = engine.Vec3 { x: at.x + std.f32.cos(turn) * r, y: at.y + std.f32.sin(turn) * r, z: at.z }
+    w.ground.ask(map, to.x, to.y, 0.0)
+    let .Some(z) = w.ground.floor(map, engine.Vec3 { x: to.x, y: to.y, z: to.z + 2.0 }) else { return at }
+    to.z = z
+    if std.f32.abs(z - at.z) > 6.0 || !w.ground.sees(map, eyes(at), eyes(to)) { return at }
+    to
+}
+priv fn a_part(mut dice: engine.Rng) -> f32 { (dice.next() >> 40).to_f32() / 16777216.0 }
+
+/// Whom a spell means that is for its caster's master: for one who was only called to somebody's side, that is who called them.
+pub fn World.heeds(w: World, u: Who) -> Option<Who> {
+    let m = w.master_of(u)
+    if m != u { return .Some(m) }
+    if u is .Beast(k) && w.creatures[k].stay.sided { w.who(w.creatures[k].stay.by) } else { .None }
+}

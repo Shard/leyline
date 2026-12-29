@@ -45,7 +45,7 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 
 ## Which quests can be done
 
-`tools/sweep` plays every quest in the world, each by a character who may have it, with the messages a client sends, and writes what came of it to `out/sweep/table.tsv`. It takes half a minute with eight processes; `--levels 1-20`, `--zone NAME`, `--group world` or `--ids 33,783` play a part of it in seconds. `--against TABLE` says what changed since an older table, and `out/sweep.bin out/content DATA tell ID` tells what was tried for one quest. Build it with `tools/dev blood build sweep.main -o out/sweep.bin`.
+`tools/sweep` plays every quest in the world, each by a character who may have it, with the messages a client sends, and writes what came of it to `out/sweep/table.tsv`. It takes four minutes with eight processes; `--levels 1-20`, `--zone NAME`, `--group world` or `--ids 33,783` play a part of it in seconds. `--against TABLE` says what changed since an older table, and `out/sweep.bin out/content DATA tell ID` tells what was tried for one quest. Build it with `tools/dev blood build sweep.main -o out/sweep.bin`.
 
 - `ok` with `-` for marks: somebody offered it, every goal was met by the game's own means, somebody took it back and paid, and the next quest was offered if the same one gives it.
 - `ok` with marks: something was given instead. `given:luck` it drops, but not often enough to wait for all of it; `given:rare` it is in a table, but never dropped; `given:craft`, `fish`, `skin`, `dust`, `ore`, `herb`, `pocket` a trade makes or finds it; `given:quest N` it comes from that quest; `given:price` what a vendor asks for; `skill` and `standing` were raised; `again:N` the quest before was handed in once more to set something off.
@@ -53,6 +53,8 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 - `ac`: it can't be done on AzerothCore either: switched off, nobody gives or takes it, its event never comes, or it wants something that no table and no script there mentions.
 
 All rows take some things for granted: the character is put next to whoever it needs, kills with the owner's `.kill`, is healed ten times a second and gets up where it fell, has a level and the quests before this one given, and what it killed or emptied is back at once. So a pass doesn't say that a way there can be walked, that a fight can be won or is worth it, or what a second player near by would see. A failure says that the sweep found no way; it plans from the tables (`sweep/ways.blood`), and there may be one that it doesn't know.
+
+`tools/sweep --honest 20` asks the other question of a few quests, or of all in the levels given with `--honest 0`: can somebody of the quest's level, with what quests before it pay, do it by walking and fighting? From the moment the quest is taken there is no owner's word; they go where the marks on the map say, along the server's own paths, fight with four or five spells of their class, eat, die and run back, three times over with another class and other dice. It gives up after an hour or six deaths and says why. The player in it is a poor one: it opens on whatever is nearest, runs from nothing, takes no boat, lift or flight and doesn't use a quest's item, so its failures point at places to look at and are no verdict; what it does is real.
 
 ## Mods
 
