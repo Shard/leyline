@@ -85,9 +85,25 @@ A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.js
 
 ## What it can't do yet
 
-All ten classes have their spells and talents to level 80, tested against made-up spells rather than fights; what gear and auras make of a character, of a swing and of a spell's cast time, power, reach, critical strikes and damage comes out as AzerothCore's own functions have it, on the same dice, and so does what sets off which aura, what the scripts of items and sets do then, what an immunity keeps off and takes off, whom a creature turns to and what a fall does. Glyphs, a second set of talents, the stable, the dungeon finder, Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp are missing. Dungeons from Deadmines to Outland, Molten Core, Onyxia's Lair and Zul'Gurub run their bosses' scripts; Northrend's and the other raids follow only what AzerothCore's tables say. Of the C++ scripts that quests hang on, most of levels 1 to 20 are here and few of the rest; `tools/sweep` says which quests wait for one. Ground that was loaded stays loaded, about 3 GB for the whole world. Each ported file says at its top what was left out.
+Missing altogether:
 
-`spike/` is a trial, not an integration: WrathBench runs on a clock that stands still while the model thinks.
+- **The dungeon finder**, glyphs, a second set of talents, and the hunters' stable.
+- **Phasing**: places that change for you alone as a story goes on. About 115 quests wait for it, most of them in Northrend.
+- **Battlegrounds**: Alterac Valley, Strand of the Ancients, Isle of Conquest, and Wintergrasp. Warsong Gulch, Arathi Basin, Eye of the Storm and the arenas are here.
+
+There, but only as far as AzerothCore's tables go, without what its scripts add, so bosses there are simpler than they should be:
+
+- **Raids**: all but Molten Core, Onyxia's Lair and Zul'Gurub.
+- **Dungeons**: Old Hillsbrad and the Black Morass, and in Northrend all but Utgarde Keep, Utgarde Pinnacle, the Nexus and the Oculus. The rest of the dungeons, up to Magisters' Terrace, have their scripts.
+
+And to know before you rely on it:
+
+- **Quests**: `tools/sweep` finds a way through 89 of 100 in the open world: 99 of 100 up to level 20, 95 up to 40, 77 from 71 on. It proves the quest's logic, not that it plays well.
+- **Classes**: all ten have their spells and talents to level 80. What gear and auras make of a character, a swing or a spell, what sets off which aura, immunities, threat and falls come out as AzerothCore's own functions have them, on the same dice. What single spells do by scripts of their own is only partly here.
+- **Memory**: ground that was loaded stays loaded, about 3 GB for the whole world.
+- **Time**: nobody has run it for weeks with many players yet.
+
+Each ported file says at its top what was left out. `spike/` is a trial of WrathBench on a clock that stands still while the model thinks, not an integration.
 
 ## Working on it
 
