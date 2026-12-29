@@ -1,0 +1,156 @@
+/// Immunities, and what goes when one comes.
+///
+/// Ported from AzerothCore's `Unit::IsImmunedToSpell`, `IsImmunedToSpellEffect`, `IsImmunedToDamage`,
+/// `IsImmunedToAuraPeriodicTick`, `HasSchoolImmunityForMask`, `IgnoresSchoolImmunityFromFriendlyCaster` and
+/// `SpellInfo::ApplyAllSpellImmunitiesTo` (GPL-2.0-or-later). Which immunity a part of a spell gives is in
+/// `content/wards.blood`. Not ported: a creature's lists of single spells it is immune to, and what
+/// a paladin's Guarded by the Light does against General Vezax.
+namespace game
+
+const HARMFUL_SCHOOLS: u32 = 267
+const HARMLESS_SCHOOLS: u32 = 40
+const WARDS_OF_MANY: u32 = 147
+const SPIRIT_OF_REDEMPTION: u32 = 176
+pub const MECHANICAL: u32 = 0x100
+
+/// Spells that give mana even under General Vezax's Aura of Despair, whose two auras keep nothing else off.
+priv fn gives_mana(spell: u32) -> bool { match spell { 16666 | 27869 | 30824 | 31786 | 31930 | 34075 | 34720 | 47755 | 54425 | 57319 | 63337 | 63375 | 64372 | 68285 => true, _ => false } }
+/// Whether auras keep off a mechanic. Such parts carry in `mask` which mechanics, states and effects.
+pub fn Auras.wards_mechanic(a: Auras, m: u32) -> bool {
+    if m == 0 || m > 31 || !a.has(content.AURA_MECHANIC_IMMUNITY) && !a.has(WARDS_OF_MANY) { return false }
+    a.any_part(content.AURA_MECHANIC_IMMUNITY) { _, p => p.mask[0] >> m & 1 != 0 } || a.any_part(WARDS_OF_MANY) { _, p => p.mask[0] >> m & 1 != 0 }
+}
+priv fn Auras.wards_state(a: Auras, state: u32, manna: bool) -> bool {
+    a.any_part(content.AURA_STATE_IMMUNITY) { x, p => p.misc.to_u32() == state && (x.spell != 64848 || manna) } || a.any_part(WARDS_OF_MANY) { _, p => content.Ward { states: p.mask[1] }.keeps_off(state) }
+}
+priv fn Auras.wards_effect(a: Auras, effect: u32, manna: bool) -> bool {
+    a.any_part(content.AURA_EFFECT_IMMUNITY) { x, p => p.misc.to_u32() == effect && (x.spell != 62692 || manna) } || a.any_part(WARDS_OF_MANY) { _, p => content.Ward { effects: p.mask[2] }.undoes(effect) }
+}
+/// Schools that one kind of immunity covers against `by`, a friend's spell or a foe's. Friends reach through those
+/// that aren't for them as well, and what frees one from an immunity gets through it.
+priv fn schools_shut(spells: content.Spells, va: Auras, kind: u32, by: content.Spell, friendly: bool, pierced: bool, own: bool = true) -> u32 {
+    if !va.has(kind) { return 0 }
+    let m = 0u32
+    for x in va.list {
+        for p in x.parts {
+            if p.kind != kind || p.misc.to_u32() & by.school == 0 || !own && x.spell == by.id { continue }
+            if spells.get(x.spell) is .Some(w) { if friendly && !w.has(content.ATTR1_IMMUNITY_TO_ALL) || pierced && by.pierces(w) { continue } }
+            m |= p.misc.to_u32()
+        }
+    }
+    m
+}
+
+/// Whether a spell does nothing at all to the target. `friendly` is whether a friend casts it.
+pub fn is_immune(spells: content.Spells, sp: content.Spell, v: Actor, va: Auras, friendly: bool) -> bool {
+    if !v.is_player {
+        // What a creature is made of counts even for spells that nothing else keeps off.
+        if sp.is_custom(content.CUSTOM_BYPASS_IMMUNITY) { return false }
+        if sp.mechanic != 0 && v.immune >> sp.mechanic & 1 != 0 { return true }
+        let all = true
+        for i in 0..3u64 { if sp.effects[i].kind != 0 && !by_nature(sp.effects[i], v) { all = false } }
+        if all { return true }
+    }
+    if sp.has(content.ATTR0_NO_IMMUNITIES) && !va.has(SPIRIT_OF_REDEMPTION) { return false }
+    if sp.dispel != 0 && va.any_part(content.AURA_DISPEL_IMMUNITY, { _, p => p.misc.to_u32() == sp.dispel }) { return true }
+    if sp.dispel != 0 && sp.dispel < 16 && v.shuts >> sp.dispel & 1 != 0 { return true }
+    if va.wards_mechanic(sp.mechanic) { return true }
+    let all = true
+    for i in 0..3u64 {
+        if sp.effects[i].kind == 0 { continue }
+        if !is_immune_to_effect(sp, i, v, va, friendly) { all = false; break }
+        // Immune to one effect of a disguise is immune to all.
+        if sp.has_aura(content.AURA_TRANSFORM) { return true }
+    }
+    if all { return true }
+    is_shut_out(spells, sp, v, va, friendly)
+}
+/// What a kind of creature is immune to; machines aren't healed.
+priv fn by_nature(e: content.SpellEffect, v: Actor) -> bool { e.mechanic != 0 && v.immune >> e.mechanic & 1 != 0 || v.kind == MECHANICAL && e.kind == content.EFFECT_HEAL }
+pub fn is_immune_to_effect(sp: content.Spell, i: u64, v: Actor, va: Auras, friendly: bool) -> bool {
+    let e = sp.effects[i]
+    if e.kind != 0 && !v.is_player && by_nature(e, v) { return true }
+    if e.kind == 0 || sp.has(content.ATTR4_OWNER_POWER_SCALING) || sp.has(content.ATTR0_NO_IMMUNITIES) && !va.has(SPIRIT_OF_REDEMPTION) { return false }
+    let manna = e.misc == 0 && !gives_mana(sp.id)
+    if v.shuts != 0 && v.shuts & content.effect_bit(e.kind) != 0 { return true }
+    if va.wards_effect(e.kind, manna) || va.wards_mechanic(e.mechanic) { return true }
+    if sp.has(content.ATTR3_ALWAYS_HIT) || e.aura == 0 { return false }
+    v.shuts != 0 && v.shuts & content.state_bit(e.aura) != 0 || va.wards_state(e.aura, manna) || !sp.has(content.ATTR2_NO_SCHOOL_IMMUNITIES) && (!friendly || sp.has(content.ATTR1_IMMUNITY_TO_ALL)) && va.any_part(HARMFUL_SCHOOLS) { _, p => p.misc.to_u32() & sp.school != 0 }
+}
+/// Whether a foe's spell does nothing for what its effects are, asked after `is_immune`: some do all or nothing.
+pub fn is_spared(spells: content.Spells, sp: content.Spell, v: Actor, va: Auras, friendly: bool) -> bool {
+    let bypass = !v.is_player && sp.is_custom(content.CUSTOM_BYPASS_IMMUNITY)
+    if !bypass && !sp.has(content.ATTR4_NO_PARTIAL_IMMUNITY) || sp.has(content.ATTR0_NO_IMMUNITIES) && !va.has(SPIRIT_OF_REDEMPTION) { return false }
+    let any = false
+    let all = true
+    for i in 0..3u64 {
+        if sp.effects[i].kind == 0 { continue }
+        any = true
+        if !is_immune_to_effect(sp, i, v, va, friendly) { all = false; break }
+        if sp.has(content.ATTR4_NO_PARTIAL_IMMUNITY) { return true }
+    }
+    any && all || is_shut_out(spells, sp, v, va, friendly)
+}
+priv fn is_shut_out(spells: content.Spells, sp: content.Spell, v: Actor, va: Auras, friendly: bool) -> bool {
+    if sp.has(content.ATTR2_NO_SCHOOL_IMMUNITIES) || sp.school == 0 { return false }
+    let shut = if friendly { 0 } else { v.immune_schools }
+    shut |= schools_shut(spells, va, content.AURA_SCHOOL_IMMUNITY, sp, friendly, true, false)
+    sp.school & ~shut == 0
+}
+/// Whether a spell's damage does nothing, though the rest of it may.
+pub fn is_unharmed(spells: content.Spells, sp: content.Spell, v: Actor, va: Auras, friendly: bool) -> bool {
+    if sp.school == 0 || sp.has(content.ATTR0_NO_IMMUNITIES) || sp.has(content.ATTR2_NO_SCHOOL_IMMUNITIES) { return false }
+    sp.school & ~(schools_shut(spells, va, content.AURA_SCHOOL_IMMUNITY, sp, friendly, true) | if friendly { 0 } else { v.immune_schools }) == 0
+        || va.has(HARMLESS_SCHOOLS) && sp.school & ~schools_shut(spells, va, HARMLESS_SCHOOLS, sp, friendly, true) == 0
+}
+/// Whether the ticks of what is on already do nothing, but for damage.
+pub fn is_untouched(spells: content.Spells, sp: content.Spell, v: Actor, va: Auras, friendly: bool) -> bool {
+    if sp.school == 0 || sp.has(content.ATTR0_NO_IMMUNITIES) || sp.has(content.ATTR2_NO_SCHOOL_IMMUNITIES) { return false }
+    sp.school & ~(schools_shut(spells, va, content.AURA_SCHOOL_IMMUNITY, sp, friendly, false) | if friendly { 0 } else { v.immune_schools }) == 0
+}
+/// Whether a plain blow or a fall of these schools does nothing: one immunity must cover them all.
+pub fn is_shielded(va: Auras, v: Actor, schools: u32) -> bool {
+    if schools == 0 { return false }
+    v.immune_schools & schools == schools && schools & (schools - 1) == 0 || va.shield(schools)
+}
+pub fn Auras.shield(a: Auras, schools: u32) -> bool {
+    a.any_part(content.AURA_SCHOOL_IMMUNITY, { _, p => p.misc.to_u32() & schools == schools }) || a.any_part(HARMLESS_SCHOOLS, { _, p => p.misc.to_u32() & schools == schools })
+}
+
+/// Whether a spell does damage and nothing else.
+pub fn only_harms(sp: content.Spell) -> bool {
+    for e in sp.effects {
+        match e.kind { 0 | content.EFFECT_SCHOOL_DAMAGE | content.EFFECT_HEALTH_LEECH | content.EFFECT_POWER_DRAIN | content.EFFECT_POWER_BURN | content.EFFECT_NORMALIZED_WEAPON_DMG | content.EFFECT_WEAPON_PERCENT_DAMAGE => (), _ => return false }
+    }
+    true
+}
+
+/// Whether an immunity that comes takes off an aura that is there; `kinds` are its parts' and `good` says that it helps.
+pub fn sheds(sp: content.Spell, effects: u32, o: content.Spell, kinds: [u32; 3], good: bool) -> bool {
+    if !sp.has(content.ATTR1_IMMUNITY_PURGES_EFFECT) { return false }
+    // Two of the ways take the immunity itself off too, if it is of that kind.
+    let own = o.id == sp.id
+    for k in 0..3u64 {
+        if effects >> k.to_u32() & 1 == 0 { continue }
+        let w = sp.effects[k].ward(sp.id)
+        if w.schools & o.school != 0 && !own && !good && sp.is_positive() && o.may_go() { return true }
+        if !own && w.mechanics.to_u64() & o.mechanics(7) != 0 || w.dispel != 0 && o.dispel == w.dispel { return true }
+        if w.state != 0 && !own && (kinds[0] == w.state || kinds[1] == w.state || kinds[2] == w.state) { return true }
+        if w.states != 0 && o.may_go() { for e in o.effects { if e.aura != 0 && w.keeps_off(e.aura) { return true } } }
+        // A flag is dropped, though it helps.
+        if w.schools != 0 && (w.schools == 1 || sp.has(content.ATTR2_FAIL_ON_ALL_TARGETS_IMMUNE)) && o.aura_interrupts & LOST_AT_IMMUNITY != 0 { return true }
+    }
+    false
+}
+const LOST_AT_IMMUNITY: u32 = 0x10_0000
+/// An immunity has come: what it protects from goes.
+pub fn World.shed_by(mut w: World, v: Who, sp: content.Spell, effects: u32, data: content.Content) {
+    if !sp.has(content.ATTR1_IMMUNITY_PURGES_EFFECT) { return }
+    let gone: Vec<(u32, u64)> = []
+    for x in w.auras_of(v).list {
+        let .Some(o) = data.spells.get(x.spell) else { continue }
+        if sheds(sp, effects, o, [x.parts[0].kind, x.parts[1].kind, x.parts[2].kind], x.positive) { gone.push((x.spell, x.caster)) }
+    }
+    if gone.is_empty() { return }
+    w.take_auras(v, { x => gone.any { g => g.0 == x.spell && g.1 == x.caster } }, data)
+}

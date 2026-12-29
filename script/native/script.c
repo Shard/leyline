@@ -517,7 +517,11 @@ static const char prelude[] =
   "local function xpcall(f, handler) return handled(handler, pcall(f)) end\n"
   "local function call(f, ...) return f(...) end\n"
   "local function enter() finish(call(begin())) end\n"
-  "local function query(name) return function(...) ask(name, ...) return answer() end end\n"
+  // One that is a command as well: what was answered goes with the command, in front of its arguments.
+  "local function query(name, act)\n"
+  "  if not act then return function(...) ask(name, ...) return answer() end end\n"
+  "  return function(...) ask(name, ...) local got = answer() if got ~= nil then act(got, ...) end return got end\n"
+  "end\n"
   "return enter, pcall, xpcall, query\n";
 
 static void new_runner(Runtime* rt) {
@@ -702,7 +706,7 @@ static void add_host(lua_State* L, const uint8_t* names, int query) {
       if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -2); lua_pushvalue(L, -2); lua_rawset(L, 1); }
       lua_pushlstring(L, dot + 1, n - (size_t)(dot + 1 - name));
     } else lua_pushlstring(L, name, n);
-    if (query) { lua_pushvalue(L, 2); lua_pushlstring(L, name, n); lua_call(L, 1, 1); }
+    if (query) { lua_pushvalue(L, 2); lua_pushlstring(L, name, n); lua_pushvalue(L, -3); lua_rawget(L, -5); lua_call(L, 2, 1); }
     else { lua_pushlstring(L, name, n); lua_pushcclosure(L, l_command, 1); }
     lua_rawset(L, -3); lua_settop(L, 2);
   }

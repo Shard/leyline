@@ -3,7 +3,7 @@
 ///
 /// Statuses, limits and what a ledge is follow wrath-mcp's `WbManager.cpp` (MIT) and its
 /// `PROTOCOL.md`. Doors are in `doors.blood`.
-/// Not covered: flying, ships, vehicles, and walking on past the end of the mesh to an edge.
+/// Not covered: flying, ships and vehicles.
 namespace door
 
 priv const FORWARD: u32 = 1
@@ -32,11 +32,14 @@ priv const HOLD: f32 = 1.6
 priv const GRAVITY: f32 = 19.29110527
 priv const TERMINAL: f32 = 60.148003
 priv const LEAP: f32 = 7.955547
+/// Ground is felt for in steps this long: over them a ledge is as high as it is steep.
+priv const LOOK: f32 = 1.6666667
 
 /// The air between a ledge and its foot, or a jump: where it began and will end.
-@derive(Copy)
+@derive(Copy, keep.Keep)
 priv struct Arc { from: engine.Vec3, to: engine.Vec3, began_ms: u64, took_ms: u64, up: f32, speed: f32, jump: bool }
 
+@derive(keep.Keep)
 pub struct Walk {
     pub active: bool = false
     /// The client was told it can't move.
@@ -62,12 +65,15 @@ pub struct Walk {
     /// Places near the way that do something, and which of them it is in.
     near: Vec<u32> = []
     inside: Vec<u32> = []
+    /// On a flight master's beast a moment ago.
+    aloft: bool = false
     arc: Option<Arc> = .None
     /// Doors near the way, which may shut while one walks.
     leaves: Vec<Leaf> = []
 }
 
 /// A way as planned: its points, and the stretches that are straight lines through water.
+@derive(keep.Keep)
 priv struct Way { points: Vec<engine.Vec3>, rise: u64, dive: u64, whole: bool, goal: engine.Vec3 }
 
 priv fn turn(a: engine.Vec3, b: engine.Vec3) -> f32 { let o = std.f32.atan2(b.y - a.y, b.x - a.x); if o < 0.0 { o + 6.2831855 } else { o } }
@@ -171,7 +177,7 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     if d.agents[k].walk.active { d.halt(k, mut w, data, if held is .Some(h) { h } else { "superseded" }) }
     d.next_move += 1
     d.agents[k].walk.id = d.next_move
-    if !w.players[i].is_alive() && !w.players[i].c.ghost { return d.refuse(k, i, "interrupted", w, { _j => () }) }
+    if !w.players[i].is_alive() && !w.players[i].c.ghost { return d.refuse(k, i, "rooted", w, { _j => () }) }
     if held is .Some(h) { return d.refuse(k, i, h, w, { _j => () }) }
     if d.agents[k].walk.arc.is_some() { return d.refuse(k, i, "falling", w, { _j => () }) }
     if f.yes("fly") { return d.refuse(k, i, "cannot_fly", w, { _j => () }) }
@@ -207,6 +213,7 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
             if bars.len() == had { way = move other; break }
         }
     }
+    if !way.arrives() { over_edge(mut w, map, want, run, mut way) }
     if !way.arrives() { let last = way.points[way.points.len() - 1]; return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", last) }) }
     if ledge(w, map, way, force) is .Some(n) {
         let a = way.points[n - 1]
@@ -247,7 +254,7 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     let o = turn(from, points[1])
     if flat(from, points[1]) < 0.01 { o = w.players[i].move_.o }
     let a = Walk {
-        active: true, rooted: false, id: d.next_move, at: from, z: from.z, o: o, swims: swims, rise: rise, dive: dive, length: length, eta_ms: ms.to_u64(), last_ms: w.now_ms, beat_ms: w.now_ms, told_ms: w.now_ms
+        active: true, rooted: false, aloft: false, id: d.next_move, at: from, z: from.z, o: o, swims: swims, rise: rise, dive: dive, length: length, eta_ms: ms.to_u64(), last_ms: w.now_ms, beat_ms: w.now_ms, told_ms: w.now_ms
         want: want, near: move near, inside: move inside, points: move points, leaves: move leaves
     }
     d.agents[k].walk = a
@@ -260,6 +267,73 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
     r.field_str("action", "move_to"); r.field_u64("moveId", d.next_move); number(mut r, "pathLength", length); r.field_u64("etaMs", ms.to_u64())
     done(move r)
 }
+
+/// Where the mesh ends above what was asked for, a client's character walks on to the edge and falls:
+/// the ground is followed towards the goal until it drops away, the fall until it lands, and from
+/// there a way on is looked for. Changes `y` only when all of that leads there, with no other ledge.
+priv fn over_edge(mut w: game.World, map: u32, want: engine.Vec3, run: f32, mut y: Way) needs { nav.Ways } {
+    let from = y.points[y.points.len() - 1]
+    let far = flat(from, want)
+    if want.z >= from.z - LEDGE || far < 0.01 || run < 0.01 { return }
+    let points = y.points.clone()
+    let edge = from
+    let along: f32 = 0.0
+    let foot: Option<engine.Vec3> = .None
+    while foot.is_none() {
+        if along >= std.num.min(far, SNAP) { return }
+        along = std.num.min(along + LOOK, std.num.min(far, SNAP))
+        let p = along_line(from, want, along, edge.z)
+        let .Some(h) = under(w, map, p) else { return }
+        if !w.ground.sees(map, above(edge), p) { return }
+        p.z = h
+        if is_ledge(edge, p) { if h > edge.z { return }; foot = .Some(p) } else {
+            if !w.ground.sees(map, above(edge), above(p)) { return }
+            points.push(p); edge = p
+        }
+    }
+    let left = std.num.max(along - LOOK, 0.0)
+    // Through the air at a run, down to where the ground meets it.
+    let land = foot ?? return
+    let last = edge
+    let t = along
+    loop {
+        let s = (t - left) / run
+        let down = if s * GRAVITY <= TERMINAL { GRAVITY * s * s / 2.0 } else { TERMINAL * TERMINAL / (2.0 * GRAVITY) + (s - TERMINAL / GRAVITY) * TERMINAL }
+        let p = along_line(from, want, t, edge.z - down - 1.0)
+        if !w.ground.sees(map, above(last), above(p)) { break }
+        let .Some(h) = under(w, map, along_line(from, want, t, p.z)) else { break }
+        let met = h >= p.z
+        land = engine.Vec3 { x: p.x, y: p.y, z: h }
+        if met || t >= far { break }
+        last = p
+        t = std.num.min(t + LOOK, far)
+    }
+    // Nobody stands on a face that steep: on down it, to the first that holds.
+    while t < far {
+        t = std.num.min(t + LOOK, far)
+        let p = along_line(from, want, t, land.z)
+        let .Some(h) = under(w, map, p) else { break }
+        if !w.ground.sees(map, above(land), p) { break }
+        p.z = h
+        if h > land.z || !is_ledge(land, p) { break }
+        land = p
+    }
+    // A short drop onto level ground is a step off the edge.
+    if !is_ledge(edge, land) { land = foot ?? return }
+    points.push(land)
+    let on = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
+    if ground.apart(land, want) > 1.5 {
+        if lead(mut w, map, land, want, false, false, [], mut on) != 0 || !on.arrives() { return }
+        for n in 1..on.points.len() { points.push(on.points[n]) }
+    }
+    let all = Way { points: move points, rise: y.rise, dive: 0xFFFF_FFFF, whole: true, goal: on.goal }
+    if ledges(w, map, all, false).len() == 1 { y = move all }
+}
+
+/// A yard over `z`, `t` yards along the line between two points.
+priv fn along_line(a: engine.Vec3, b: engine.Vec3, t: f32, z: f32) -> engine.Vec3 { let p = between(a, b, t / flat(a, b)); p.z = z + 1.0; p }
+/// The first surface below a point.
+priv fn under(w: game.World, map: u32, p: engine.Vec3) -> Option<f32> { w.ground.floor(map, engine.Vec3 { x: p.x, y: p.y, z: p.z - 2.0 }) }
 
 /// Whether a way comes near enough to what was asked for: as near as the mesh comes will do.
 priv fn Way.arrives(y: Way) -> bool {
@@ -346,14 +420,28 @@ priv fn lead(mut w: game.World, map: u32, from: engine.Vec3, want: engine.Vec3, 
     0
 }
 
+/// A flight ends some yards over its landing place, and the client drops from there by itself.
+pub fn Door.come_down(mut d: Door, k: u64, mut w: game.World, data: content.Content) {
+    let .Some(i) = w.player_of(d.agents[k].sid) else { return }
+    let was = d.agents[k].walk.aloft
+    d.agents[k].walk.aloft = w.players[i].ride.is_some()
+    if !was || d.agents[k].walk.aloft || d.agents[k].walk.active { return }
+    let at = w.players[i].at()
+    let o = w.players[i].move_.o
+    let .Some(h) = w.ground.floor(w.players[i].c.map, at) else { return }
+    if at.z - h < 0.1 || at.z - h > 10.0 { return }
+    d.send_move(k, mut w, data, 0x0C9, 0, engine.Vec3 { x: at.x, y: at.y, z: h }, o, .None)
+    d.emit(k, "WB_SELF_MOVE", 0xFF09, wall_ms(w), { j => j.field_str("opcode", "MSG_MOVE_FALL_LAND"); j.field_str("cause", "taxi_landing"); place(mut j, "pos", at.x, at.y, h, .Some(o)); number(mut j, "fromZ", at.z) })
+}
+
 /// Takes a walk or a jump as far as the time since the last step allows.
 pub fn Door.step_walk(mut d: Door, k: u64, mut w: game.World, data: content.Content) {
     let sid = d.agents[k].sid
     if d.agents[k].walk.arc is .Some(arc) && arc.jump { d.step_jump(k, arc, mut w, data); return }
     if !d.agents[k].walk.active { return }
     let .Some(i) = w.player_of(sid) else { return }
-    if !w.players[i].is_alive() && !w.players[i].c.ghost || w.players[i].ride.is_some() { d.halt(k, mut w, data, "interrupted"); return }
     if held_by(w, i, d.agents[k].walk.rooted) is .Some(h) { d.halt(k, mut w, data, h); return }
+    if !w.players[i].is_alive() && !w.players[i].c.ghost || w.players[i].ride.is_some() { d.halt(k, mut w, data, "interrupted"); return }
     let map = w.players[i].c.map
     let run = w.players[i].speeds()[1]
     let now = w.now_ms

@@ -1,0 +1,173 @@
+/// Putting a character that is at rest into a prepared state: a level, a place, spells, quests,
+/// things. For whoever runs the server, to begin a trial from the middle; nobody who plays gets here.
+///
+/// The names are those of WrathBench's scenarios (`infra/fixtures/scenarios.ts`), so that one of
+/// them can be sent as it is; what it says beyond these is passed over.
+namespace game
+
+@derive(std.Json)
+pub struct Spot4 { pub map: u32, pub x: f32, pub y: f32, pub z: f32, pub o: f32 = 0.0, pub zone: u32 = 0 }
+/// A quest in the log with its first goals counted so far.
+@derive(std.Json)
+pub struct Half { pub quest: u32, pub mobcount: Vec<u32> = [], pub complete: bool = false }
+@derive(std.Json)
+pub struct Quests3 { pub inProgress: Vec<u32> = [], pub rewarded: Vec<u32> = [], pub counted: Vec<Half> = [] }
+/// As many as fit but for some places left free.
+@derive(std.Json)
+pub struct Fill { pub leave: u32 = 0 }
+/// Something given: into the bags, or at `slot` when it is to be worn (0 to 18, bags at 19 to 22).
+@derive(std.Json)
+pub struct Gift { pub entry: u32, pub count: u32 = 1, pub fill: Option<Fill> = .None, pub slot: Option<u32> = .None }
+
+/// What isn't said stays as it was.
+@derive(std.Json)
+pub struct Placement {
+    pub level: u32 = 0
+    pub xp: Option<u32> = .None
+    pub money: Option<u32> = .None
+    pub position: Option<Spot4> = .None
+    pub homebind: Option<Spot4> = .None
+    pub spells: Vec<u32> = []
+    pub quests: Option<Quests3> = .None
+    pub clearQuests: bool = false
+    /// These flight points and no others.
+    pub taxiNodes: Option<Vec<u32>> = .None
+    pub achievements: Vec<u32> = []
+    /// When those were earned, in Unix time; now when it isn't said.
+    pub achievedAt: u32 = 0
+    /// Talents by the spell of the rank, in place of those there were.
+    pub talents: Option<Vec<u32>> = .None
+    pub talentSpells: Vec<u32> = []
+    /// Weapon and class skills at the level's best; and more of them to learn, at their best too.
+    pub maxSkills: bool = false
+    pub skills: Vec<u32> = []
+    pub riding: u32 = 0
+    pub keys: Vec<u32> = []
+    pub items: Vec<Gift> = []
+    /// Leaves nothing in the bags or worn before the gifts come.
+    pub clearItems: bool = false
+}
+
+/// Whoever visits for a moment to be given things has a connection nobody else has.
+priv const A_VISIT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const WEAPONS: u32 = 6
+priv const OF_A_CLASS: u32 = 7
+priv const ON_HORSEBACK: u32 = 762
+
+priv fn sane(p: Spot4) -> bool { Movement.at(content.Place { map: p.map, x: p.x, y: p.y, z: p.z, o: p.o }).is_sane() && p.map < 0x1_0000 }
+
+/// Does as `p` says to the character of that name on `account`, who must not be in the world. Says
+/// what is wrong, having changed nothing, or what couldn't be given; empty when all went well.
+pub fn World.place_at_rest(mut w: World, account: str, name: str, p: Placement, data: content.Content) -> Result<Vec<str>, str> {
+    let id = 0u32
+    for c in w.characters.values_view() { if c.account == account && c.name == name { id = c.id } }
+    if id == 0 { return .Err("character_not_found") }
+    if w.players.any({ q => q.c.id == id }) { return .Err("character_in_world") }
+    if p.level > TOP_LEVEL { return .Err("invalid_level") }
+    if p.position is .Some(at) && !sane(at) || p.homebind is .Some(at) && !sane(at) { return .Err("invalid_position") }
+    let c = w.characters.get_cloned(id) ?? return .Err("character_not_found")
+    let amiss: Vec<str> = []
+
+    if p.level != 0 { c.level = p.level }
+    if p.xp is .Some(n) { c.xp = n }
+    if p.money is .Some(n) { c.money = n }
+    if p.position is .Some(at) {
+        c.map = at.map; c.zone = at.zone
+        c.put(at.x, at.y, at.z, at.o)
+        // Alive, on foot, and nowhere else.
+        c.ghost = false; c.corpse = []; c.flight = []; c.cabin = []; c.back = []
+    }
+    if p.homebind is .Some(at) { c.home = [at.map, at.zone, at.x.to_bits(), at.y.to_bits(), at.z.to_bits()] }
+    if p.taxiNodes is .Some(list) { c.perches = []; for n in list { let _ = c.learn_perch(n) } }
+    let now = if p.achievedAt != 0 { p.achievedAt } else { w.clock_s().to_u32() }
+    c.deeds.done.retain { e => !p.achievements.contains(e.id) }
+    for n in p.achievements { if !c.deeds.has(n) { let at = place_in(c.deeds.done, n, { x => x.id }).0; let e = Earning { id: n, at_s: now }; c.deeds.done.insert(at, e) catch { std.NotFound { .. } => c.deeds.done.push(e) } } }
+    if p.clearQuests { c.quests.taken = []; c.quests.done = []; c.quests.today = []; c.quests.this_week = []; c.quests.this_month = [] }
+    if p.quests is .Some(q) {
+        for n in q.rewarded { if !c.quests.was_done(n) { c.quests.done.push(n); c.quests.done.sort() } }
+        for h in q.counted { c.quests.taken.retain { t => t.id != h.quest } }
+    }
+    if p.talents is .Some(list) {
+        c.talents = []
+        for spell in list {
+            let found = false
+            for t in data.kits.talents.keys_view() { let id = t; if data.kits.talents.lookup(id) is .Some(x) { for r in 0..5u64 { if spell != 0 && x.ranks[r] == spell { c.talents.push(Chosen { id: id, rank: r.to_u32() }); found = true } } } }
+            if !found { amiss.push("talent $spell") }
+        }
+    }
+    let most = c.level * 5
+    for n in p.skills { c.skills.retain { k => k.id != n }; c.skills.push(Known { id: n, value: most, max: most, step: 0 }) }
+    if p.maxSkills || p.level != 0 {
+        for k in mut c.skills {
+            let kind = data.trades.skill_kinds.lookup(k.id) ?? 0
+            if k.step != 0 || k.max <= 1 || kind != WEAPONS && kind != OF_A_CLASS { continue }
+            k.max = most
+            k.value = if p.maxSkills { most } else { std.num.min(k.value, most) }
+        }
+    }
+    if p.riding != 0 { c.skills.retain { k => k.id != ON_HORSEBACK }; c.skills.push(Known { id: ON_HORSEBACK, value: p.riding, max: p.riding, step: p.riding / 75 }) }
+    if p.clearItems { c.items = [] }
+    c.first = false
+    w.characters.insert(id, c)
+
+    // The rest is given as in play: they come in for no time at all, and nobody is told.
+    let before = std.mem.take(mut w.out)
+    w.connect(A_VISIT, account)
+    w.enter(A_VISIT, data, id.to_u64())
+    if w.player_of(A_VISIT) is .Some(i) {
+        for s in p.spells { w.teach(i, s, data) }
+        for s in p.talentSpells { w.teach(i, s, data) }
+        if p.quests is .Some(q) {
+            for n in q.inProgress { if !w.take_half(i, Half { quest: n }, data) { amiss.push("quest $n") } }
+            for h in q.counted { if !w.take_half(i, h, data) { amiss.push("quest ${h.quest}") } }
+        }
+        for k in p.keys { if w.players[i].c.count(k) == 0 && !w.give_item(i, k, 1, .Bought, data) { amiss.push("item $k") } }
+        for g in p.items { if !w.gift(i, g, data) { amiss.push("item ${g.entry}") } }
+        w.reckon(.One(i), data)
+        let s = w.players[i].stats
+        w.players[i].heal(s.health)
+        // Rested: rage and runic power are gone, the rest is full.
+        w.players[i].set_power(s.full_power())
+    }
+    w.disconnect(A_VISIT)
+    w.out = move before
+    w.unsaved = true
+    .Ok(move amiss)
+}
+
+/// Into the log whatever the quest asks for first, as far along as `h` says.
+priv fn World.take_half(mut w: World, i: u64, h: Half, data: content.Content) -> bool {
+    let .Some(q) = data.quests.all.get_view(h.quest) else { return false }
+    if w.players[i].c.quests.find(h.quest).is_some() { return true }
+    let s = w.seeker(i, data)
+    if !w.players[i].c.quests.accept(q, s) { return false }
+    let .Some(n) = w.players[i].c.quests.find(h.quest) else { return false }
+    for k in 0..std.num.min(h.mobcount.len(), 4) { w.players[i].c.quests.taken[n].counts[k] = std.num.min(h.mobcount[k], 0xFFFF) }
+    if h.complete { w.players[i].c.quests.taken[n].state = .Ready }
+    w.players[i].show_quests()
+    true
+}
+
+priv fn World.gift(mut w: World, i: u64, g: Gift, data: content.Content) -> bool {
+    if g.fill is .Some(f) {
+        // Stack after stack; then as many are taken off as places have to be free.
+        let .Some(it) = data.items.lookup(g.entry) else { return false }
+        for _n in 0..200u32 { if w.players[i].c.free_places(it, data) <= f.leave.to_u64() || !w.give_item(i, g.entry, std.num.max(it.stack, 1), .Bought, data) { break } }
+        return true
+    }
+    let last = w.next_item
+    if !w.give_item(i, g.entry, std.num.max(g.count, 1), .Bought, data) { return false }
+    let .Some(to) = g.slot else { return true }
+    let at: Option<u32> = .None
+    for h in w.players[i].c.items { if h.id > last && h.entry == g.entry { at = .Some(h.slot) } }
+    let .Some(from) = at else { return false }
+    w.swap(i, from, to, data)
+    if w.players[i].c.item_at(to) is .Some(n) { w.players[i].c.items[n].entry == g.entry } else { false }
+}
+
+/// How many more stacks of such an item have a place.
+priv fn Character.free_places(c: Character, it: content.Item, data: content.Content) -> u64 {
+    let n: u64 = 0
+    for s in c.spots(it, false, data) { if c.item_at(s).is_none() { n += 1 } }
+    n
+}

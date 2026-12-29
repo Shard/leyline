@@ -1,46 +1,43 @@
-/// How somebody without a client walks up to a creature, strikes it, plays spells one after the other and takes
-/// what it leaves: what a trial's fighters do, and the sweep's player who does a quest the long way.
-/// It sends what a client would send. Whom to fight, and what else there is to do, is the caller's to say.
-namespace player
+/// Fighters that play themselves: who they are, how they come into the world, and what they do a
+/// tenth of a second at a time. They fight, heal, keep the distance a shot needs and follow a leader.
+namespace hands
 
+/// A few players alike.
+@derive(std.Json)
+pub struct Troop {
+    pub count: u64 = 1
+    pub race: u8 = 1
+    pub class: u8 = 1
+    pub level: u32 = 1
+    pub commands: Vec<str> = []
+    /// Spells in the order they are tried, each in turn.
+    pub harm: Vec<u32> = []
+    pub mend: Vec<u32> = []
+    /// How near they go to what they fight.
+    pub reach: f32 = 3.0
+    /// Pages of talents, filled from the top one after the other for as long as there are points.
+    pub trees: Vec<u32> = []
+    /// Cast on themselves before it begins: stances, auras, blessings, a pet.
+    pub wears: Vec<u32> = []
+}
+
+@derive(keep.Keep)
 pub struct Fighter {
     pub sid: u64, pub prey: u64, pub prey_at: u64, pub at: engine.Vec3, pub way: Vec<engine.Vec3>, pub swinging: bool, pub give_up_ms: u64
     pub harm: Vec<u32>, pub mend: Vec<u32>, pub reach: f32, pub turn: u64, pub cast_ms: u64, pub shunned: Vec<u64>, pub kills: u64, pub falls: u64, pub tried: Vec<Tried>
     /// Plays its spells in earnest: tries again the one that came too soon, and keeps the distance a shot needs.
     pub keen: bool
+    /// Gets up at once where it fell.
+    pub rises: bool = true
 }
 
-priv const RUN: f32 = 0.7
+/// Yards in a tenth of a second.
+pub const RUN: f32 = 0.7
 priv const NEAR: f32 = 90.0
-
-
-priv fn put_packed(mut b: std.bytes.Bytes, g: u64) {
-    let ids: Vec<u8> = []
-    let mask: u8 = 0
-    for i in 0..8u64 { let v = (g >> (i * 8) & 255).to_u8(); if v != 0 { mask |= 1u8 << i.to_u8(); ids.push(v) } }
-    b.push_byte(mask)
-    for v in ids { b.push_byte(v) }
-}
-pub fn guid_body(g: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u64_le(g); b.into_vec() }
-
-/// Tells the server where one is, on the way or standing.
-pub fn walk(mut w: game.World, c: content.Content, f: Fighter, guid: u64, o: f32, going: bool) {
-    let p = std.bytes.Bytes.new()
-    put_packed(mut p, guid)
-    p.push_u32_le(if going { 1 } else { 0 }); p.push_u16_le(0); p.push_u32_le((w.now_ms & 0xFFFF_FFFF).to_u32())
-    for v in [f.at.x, f.at.y, f.at.z, o] { p.push_u32_le(v.to_bits()) }
-    p.push_u32_le(0)
-    w.receive(c, f.sid, if going { game.MSG_MOVE_HEARTBEAT.to_u32() } else { 0xB7 }, p.into_vec())
-}
-pub fn cast(mut w: game.World, c: content.Content, sid: u64, spell: u32, at: u64) {
-    let p = std.bytes.Bytes.new()
-    p.push_byte(1); p.push_u32_le(spell); p.push_byte(0); p.push_u32_le(2)
-    put_packed(mut p, at)
-    w.receive(c, sid, 0x12E, p.into_vec())
-}
 
 /// What became of the spells they tried: how often each went off or was begun, and was refused, and the
 /// last reason for that. One that isn't known is dropped without a word, as by AzerothCore: 255.
+@derive(Copy, keep.Keep)
 pub struct Tried { pub spell: u32, pub went: u64, pub refused: u64, pub why: u8 }
 pub fn count_cast(mut all: Vec<Tried>, w: game.World, sid: u64, spell: u32, from: u64) {
     let why: Option<u8> = .Some(255)
@@ -55,7 +52,7 @@ pub fn count_cast(mut all: Vec<Tried>, w: game.World, sid: u64, spell: u32, from
 }
 
 /// Whether the last cast was refused because one is still under way.
-priv fn too_soon(w: game.World, sid: u64, from: u64) -> bool {
+pub fn too_soon(w: game.World, sid: u64, from: u64) -> bool {
     for n in from..w.out.len() { let b = w.out[n].packet.body.view_of(); if w.out[n].sid == sid && w.out[n].packet.op == 0x130 && b.len() > 5 && b[5] == 105 { return true } }
     false
 }
@@ -74,18 +71,33 @@ pub fn pick(w: game.World, f: Fighter, i: u64, c: content.Content) -> Option<(u6
     v
 }
 
-/// A tenth of a second's run along the way one is on.
-pub fn steps(mut f: Fighter, mut w: game.World, c: content.Content, guid: u64, o: f32) {
-    let to = f.way[0]
-    let left = ground.apart(f.at, to)
-    if left <= RUN { f.at = to; let _ = f.way.remove(0) ?? to } else {
-        let s = RUN / left
-        f.at = engine.Vec3 { x: f.at.x + (to.x - f.at.x) * s, y: f.at.y + (to.y - f.at.y) * s, z: f.at.z + (to.z - f.at.z) * s }
+/// One fighter's turn, ten times a second. `lead` is what the first of a group fights.
+pub fn act(mut f: Fighter, mut w: game.World, c: content.Content, lead: Option<(u64, u64)>, first: bool) needs { nav.Ways } {
+    let .Some(i) = w.player_of(f.sid) else { return }
+    if !w.players[i].is_alive() { if !f.rises { return }; w.players[i].c.ghost = true; w.revive(i, 1.0); f.prey = 0; f.falls += 1; return }
+    if w.now_ms >= f.cast_ms && f.mend.len() > 0 {
+        let worst = 0.9f32
+        let who: u64 = 0
+        for p in w.players {
+            if p.c.map != w.players[i].c.map || !p.is_alive() { continue }
+            let h = p.fields[game.U_HEALTH].to_f32() / std.num.max(p.stats.health, 1).to_f32()
+            if h < worst { worst = h; who = p.guid }
+        }
+        if who != 0 { let n = w.out.len(); let x = f.mend[f.turn % f.mend.len()]; cast(mut w, c, f.sid, x, who); count_cast(mut f.tried, w, f.sid, x, n); f.turn += 1; f.cast_ms = w.now_ms + 1600 }
     }
-    walk(mut w, c, f, guid, o, true)
+    if f.prey == 0 {
+        let m = w.players[i].move_
+        f.at = engine.Vec3 { x: m.x, y: m.y, z: m.z }
+        f.swinging = false
+        f.way = []
+        let v = if first { pick(w, f, i, c) } else { lead }
+        if v is .Some(x) { f.prey = x.0; f.prey_at = x.1; f.give_up_ms = w.now_ms + 60000; w.receive(c, f.sid, 0x13D, guid_body(x.0)) }
+        return
+    }
+    strike(mut f, mut w, c, i, first)
 }
 
-/// A turn against the one chosen, ten times a second: up to it, at it, and through its pockets. `first` is whoever takes what it leaves.
+/// A turn against the one chosen: up to it, at it, and through its pockets. `first` is whoever takes what it leaves.
 pub fn strike(mut f: Fighter, mut w: game.World, c: content.Content, i: u64, first: bool) needs { nav.Ways } {
     let guid = w.players[i].guid
     let k = f.prey_at
@@ -110,22 +122,23 @@ pub fn strike(mut f: Fighter, mut w: game.World, c: content.Content, i: u64, fir
         let k = 14.0 / std.f32.max(d, 0.5)
         let back = if d < 0.5 { engine.Vec3 { x: p.x + 14.0, y: p.y, z: p.z } } else { engine.Vec3 { x: p.x + (f.at.x - p.x) * k, y: p.y + (f.at.y - p.y) * k, z: f.at.z } }
         let way = w.ground.route(w.players[i].c.map, f.at, back)
-        if !way.is_empty() { f.at = way[way.len() - 1]; walk(mut w, c, f, guid, o, true); f.swinging = false }
+        if !way.is_empty() { f.at = way[way.len() - 1]; walk(mut w, c, f.sid, guid, f.at, o, true); f.swinging = false }
     }
     if d > f.reach {
         if f.way.is_empty() { f.way = w.ground.route(w.players[i].c.map, f.at, p); if f.way.is_empty() { f.way = [p] } }
-        steps(mut f, mut w, c, guid, o)
+        let _ = along(mut f.at, mut f.way, RUN)
+        walk(mut w, c, f.sid, guid, f.at, o, true)
         f.swinging = false
         return
     }
     if !f.swinging {
         f.way = []
-        walk(mut w, c, f, guid, o, false)
+        walk(mut w, c, f.sid, guid, f.at, o, false)
         w.receive(c, f.sid, game.CMSG_ATTACKSWING.to_u32(), guid_body(f.prey))
         f.swinging = true
     }
     if w.now_ms >= f.cast_ms && f.harm.len() > 0 {
-        walk(mut w, c, f, guid, o, false)
+        walk(mut w, c, f.sid, guid, f.at, o, false)
         let n = w.out.len()
         let x = f.harm[f.turn % f.harm.len()]
         cast(mut w, c, f.sid, x, f.prey)
@@ -134,4 +147,22 @@ pub fn strike(mut f: Fighter, mut w: game.World, c: content.Content, i: u64, fir
         f.turn += 1
         f.cast_ms = w.now_ms + 1600
     }
+}
+
+/// Brings one of a troop into the world: its level, spells and talents, but not yet its commands and what it wears.
+pub fn recruit(mut w: game.World, c: content.Content, sid: u64, t: Troop) -> Fighter {
+    come_in(mut w, c, sid, "$sid", letters(sid), t.race, t.class)
+    if t.level > 1 { let now = if w.player_of(sid) is .Some(i) { w.players[i].c.level } else { 1u32 }; if t.level > now { say(mut w, c, sid, ".levelup ${t.level - now}") }; say(mut w, c, sid, ".learnall") }
+    for tree in t.trees { study(mut w, c, sid, tree) }
+    // Trainers teach the higher ranks of what talents gave.
+    if !t.trees.is_empty() { say(mut w, c, sid, ".learnall") }
+    if t.level > 1 { practise(mut w, c, sid) }
+    let f = fighter(sid, t.harm, t.mend, t.reach)
+    f.keen = !t.trees.is_empty()
+    f
+}
+
+/// One who has nothing to fight yet.
+pub fn fighter(sid: u64, harm: Vec<u32>, mend: Vec<u32>, reach: f32) -> Fighter {
+    Fighter { sid: sid, prey: 0, prey_at: 0, at: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, way: [], swinging: false, give_up_ms: 0, harm: harm.clone(), mend: mend.clone(), reach: reach, turn: 0, cast_ms: 0, shunned: [], kills: 0, falls: 0, tried: [], keen: false }
 }

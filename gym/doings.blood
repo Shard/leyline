@@ -1,0 +1,373 @@
+/// What one does with people and things: talking to them, using them, and looting. The same tools in
+/// every task, though only the long ones have a use for them.
+namespace gym
+
+/// How near one goes to somebody to talk to, and to a thing to use it.
+priv const NEAR_ENOUGH: f64 = 3.5
+/// Of all that lies about so near to a corpse, everything is looted in one go.
+priv const SWEEP: f32 = 12.0
+priv const BAGS_FULL: str = "Your bags are full. Talk to a merchant and choose \"sell\" to be rid of the junk."
+priv const LOOT_FROM: f32 = 60.0
+
+/// A lesson of a trainer: its spell, whether it can be had now, and what it costs in copper.
+@derive(Copy, keep.Keep)
+pub struct Offer { pub spell: u32, pub state: u8, pub cost: u32 }
+
+pub fn Stage.item(s: Stage, id: u32) -> str {
+    let .Some(it) = s.c.items.lookup(id) else { return "item $id" }
+    let r = s.c.item_row(it)
+    let at: Option<u64> = try r.col("name")
+    if at is .Some(n) { r.text(n) } else { "item $id" }
+}
+pub fn low(t: str) -> str { std.text.ascii_lower_str(t) }
+pub fn copper(n: u32) -> str { if n < 100 { "$n copper" } else { "${n / 100} silver${if n % 100 > 0 { " ${n % 100} copper" } else { "" }}" } }
+priv fn unquoted(t: str) -> str { t.replace("\"", "").trim() }
+
+// ---- Quests
+
+/// How far one is with each thing a quest wants, as the client's list of quests has it.
+pub fn Episode.goals_of(e: Episode, s: Stage, id: u32) -> Vec<str> {
+    let v: Vec<str> = []
+    let c = e.w.players[e.me()].c
+    let .Some(n) = c.quests.find(id) else { return v }
+    let .Some(q) = s.c.quests.all.get_view(id) else { return v }
+    for g in 0..4u64 {
+        let what = q.goals[g]
+        if what.1 == 0 { continue }
+        let name = if !q.goal_texts[g].is_empty() { q.goal_texts[g].clone() } else if what.0 > 0 { if s.c.kinds.get_view(what.0.to_u32()) is .Some(k) { k.name.clone() } else { "" } } else if s.c.things.kinds.get_view((0 - what.0).to_u32()) is .Some(k) { k.name.clone() } else { "" }
+        v.push("${c.quests.taken[n].counts[g]} of ${what.1} $name")
+    }
+    for x in q.items { if x.1 != 0 { v.push("${std.num.min(c.count(x.0), x.1)} of ${x.1} ${s.item(x.0)}") } }
+    v
+}
+
+/// Where the client's map marks what a quest still wants, or where to hand it in: the middle of each mark.
+priv fn Episode.marked(e: Episode, s: Stage, id: u32, done: bool) -> str {
+    let map = e.w.players[e.me()].c.map
+    let v: Vec<str> = []
+    if s.c.quests.areas.get_view(id) is .Some(list) {
+        for a in list {
+            if (a.goal < 0) != done || a.map != map || a.points.is_empty() || v.len() == 3 { continue }
+            let x = 0i64
+            let y = 0i64
+            for p in a.points { x += p.0.to_i64(); y += p.1.to_i64() }
+            let n = a.points.len().to_i64()
+            let away = !e.within(engine.Vec3 { x: (x / n).to_f32(), y: (y / n).to_f32(), z: 0.0 })
+            let t = "(${x / n}, ${y / n})${if away { ", outside the area of this task" } else { "" }}"
+            if !v.contains(t) { v.push(t) }
+        }
+    }
+    std.text.join(v, " and ")
+}
+
+pub fn Episode.quest_lines(e: Episode, s: Stage) -> Vec<str> {
+    let v: Vec<str> = []
+    for t in e.w.players[e.me()].c.quests.taken {
+        let .Some(q) = s.c.quests.all.get_view(t.id) else { continue }
+        let done = t.state == .Ready
+        let far = std.text.join(e.goals_of(s, t.id), ", ")
+        let at = e.marked(s, t.id, done)
+        v.push("- ${q.title}: ${if done { "done, to be handed in" } else if t.state == .Failed { "failed" } else if far.is_empty() { q.objectives.clone() } else { far }}${if at.is_empty() { "" } else if done { " at $at" } else { ", marked on your map around $at" }}")
+    }
+    v
+}
+
+/// The mark over somebody's head.
+pub fn Episode.mark_of(mut e: Episode, s: Stage, guid: u64) -> str {
+    e.listen(s)
+    e.w.receive(s.c, ME, 0x182, hands.guid_body(guid))
+    let mark = 0u32
+    for o in e.w.out { if o.sid == ME && o.packet.op == 0x183 { let b = o.packet.body.view_of(); if b.len() > 8 { mark = b[8].to_u32() } } }
+    e.listen(s)
+    match mark { game.MARK_OFFER | game.MARK_LOW_OFFER => ", has a quest for you", game.MARK_READY => ", waits for you to hand in a quest", _ => "" }
+}
+
+// ---- Talking
+
+priv fn Episode.quest_ask(mut e: Episode, s: Stage, op: u32, npc: u64, quest: u32, more: Option<u32>) {
+    let b = wire.Packet.new(0)
+    b.u64(npc); b.u32(quest)
+    if more is .Some(x) { b.u32(x) }
+    e.w.receive(s.c, ME, op, b.body.into_vec())
+    e.listen(s)
+}
+
+pub fn Episode.talk(mut e: Episode, s: Stage, what: str, choose: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if what.is_empty() { return "Say whom to talk to. ${e.those_near(s)}" }
+    let g = match e.find(s, what) { .Ok(g) => g, .Err(why) => return why }
+    let name = e.name(s, g)
+    if g == e.guid() { return "Name somebody else to talk to." }
+    if e.w.player(g).is_some() { return "$name has nothing to say." }
+    if e.beast(g) is .Some(k) {
+        if e.w.creatures[k].mode == .Dead { return "$name is dead. Use loot to search it." }
+        if e.w.may_attack(e.me(), k, s.c) { return "$name won't talk to you." }
+    }
+    let came = e.walk(s, g, e.at(), name, NEAR_ENOUGH)
+    if !came.0 { return came.1 }
+    e.ear = hands.Ear {}
+    e.lessons = []
+    e.w.receive(s.c, ME, 0x17B, hands.guid_body(g))
+    e.listen(s)
+    if e.beast(g) is .Some(k) && s.c.kinds.get_view(e.w.creatures[k].kind) is .Some(x) { if x.npc_flags & 0x10 != 0 { e.w.receive(s.c, ME, 0x1B0, hands.guid_body(g)); e.listen(s) } }
+    let quests: Vec<u32> = if e.ear.window is .Some(w) { w.quests.clone() } else { [] }
+    for list in [e.ear.offered.clone(), e.ear.asked.clone(), e.ear.payable.clone()] { for q in list { if !quests.contains(q) { quests.push(q) } } }
+    let lines: Vec<hands.Line> = if e.ear.window is .Some(w) { w.lines.clone() } else { [] }
+    let want = low(unquoted(choose))
+    if want.starts_with("sell") && e.is_merchant(s, g) { return e.sell(s, g, unquoted(want.replace("sell", ""))) }
+    if want.is_empty() { return e.told_by(s, g, quests, lines) }
+    for id in quests {
+        let .Some(q) = s.c.quests.all.get_view(id) else { continue }
+        let title = low(q.title)
+        // A reward may be named after the title.
+        if want != title && !title.contains(want) && !want.starts_with(title) { continue }
+        let reward = if want.starts_with(title) { unquoted(want.replace(title, "").replace(":", " ")) } else { "" }
+        return if e.w.players[e.me()].c.quests.find(id).is_some() || q.method == 0 { e.hand_in(s, g, id, reward) } else { e.take_quest(s, g, id) }
+    }
+    for x in e.lessons.clone() {
+        if low(s.spell(x.spell)) != want { continue }
+        if x.state != game.LESSON_OPEN { return "You can't learn ${s.spell(x.spell)} now." }
+        if e.w.players[e.me()].c.money < x.cost { return "${s.spell(x.spell)} costs ${copper(x.cost)}, and you have ${copper(e.w.players[e.me()].c.money)}. Loot what you kill to get more." }
+        let b = wire.Packet.new(0)
+        b.u64(g); b.u32(x.spell)
+        e.w.receive(s.c, ME, 0x1B2, b.body.into_vec())
+        e.listen(s)
+        e.learn_kit(s)
+        return if e.w.players[e.me()].c.spells.any({ k => s.spell(k) == s.spell(x.spell) }) { "You have learned ${s.spell(x.spell)}." } else { "$name doesn't teach you that." }
+    }
+    for l in lines {
+        if !low(l.text).contains(want) { continue }
+        let b = wire.Packet.new(0)
+        b.u64(g); b.u32(if e.ear.window is .Some(w) { w.menu } else { 0 }); b.u32(l.id)
+        if l.coded { b.text("") }
+        e.ear = hands.Ear {}
+        e.w.receive(s.c, ME, 0x17C, b.body.into_vec())
+        e.listen(s)
+        return if e.ear.window is .Some(w) { e.told_by(s, g, w.quests, w.lines) } else { "You choose \"${l.text}\"." }
+    }
+    "$name has nothing called \"$choose\". ${e.told_by(s, g, quests, lines)}"
+}
+
+/// What somebody has for the player.
+priv fn Episode.told_by(e: Episode, s: Stage, g: u64, quests: Vec<u32>, lines: Vec<hands.Line>) -> str {
+    let name = e.name(s, g)
+    let v: Vec<str> = []
+    for id in quests {
+        let .Some(q) = s.c.quests.all.get_view(id) else { continue }
+        let how = if e.w.players[e.me()].c.quests.find(id) is .Some(n) { if e.w.players[e.me()].c.quests.taken[n].state == .Ready { "done, can be handed in" } else { "not done yet" } } else { "a quest to take: ${q.objectives}" }
+        v.push("- ${q.title}: $how")
+    }
+    let known = 0u32
+    for x in e.lessons { if x.state == game.LESSON_OPEN { v.push("- ${s.spell(x.spell)}: a spell to learn for ${copper(x.cost)}") } else { known += 1 } }
+    for l in lines { v.push("- ${l.text}") }
+    if e.is_merchant(s, g) { v.push("- sell: gives away for money all the junk you carry; \"sell\" and a name gives away that") }
+    if v.is_empty() { return if known > 0 { "$name can't teach you anything yet." } else { "$name has nothing for you." } }
+    "$name has this for you; talk again and choose one by its name:\n${std.text.join(v, "\n")}"
+}
+
+priv fn Episode.is_merchant(e: Episode, s: Stage, g: u64) -> bool { e.beast(g) is .Some(k) && s.c.kinds.get_view(e.w.creatures[k].kind) is .Some(x) && x.npc_flags & 0x80 != 0 }
+/// Sells what carries a name, or without one everything that is of no use to anybody: what the client writes in grey.
+priv fn Episode.sell(mut e: Episode, s: Stage, npc: u64, what: str) -> str {
+    let i = e.me()
+    let sold: Vec<str> = []
+    for h in e.w.players[i].c.items.clone() {
+        if h.slot < 19 || e.w.players[i].c.is_banked(h.slot) { continue }
+        let .Some(it) = s.c.items.lookup(h.entry) else { continue }
+        if it.sell == 0 || if what.is_empty() { it.quality != 0 } else { !low(s.item(h.entry)).contains(what) } { continue }
+        let b = wire.Packet.new(0)
+        b.u64(npc); b.u64(game.ITEM_ID | h.id.to_u64()); b.u32(h.count)
+        e.w.receive(s.c, ME, 0x1A0, b.body.into_vec())
+        if !e.w.players[i].c.items.any({ x => x.id == h.id }) { sold.push(s.item(h.entry)) }
+    }
+    e.listen(s)
+    if sold.is_empty() { "You carry nothing like that to sell." } else { "You have sold ${std.text.join(sold, ", ")}." }
+}
+
+priv fn Episode.take_quest(mut e: Episode, s: Stage, npc: u64, id: u32) -> str {
+    e.quest_ask(s, 0x189, npc, id, .Some(0))
+    let title = if s.c.quests.all.get_view(id) is .Some(q) { q.title.clone() } else { "" }
+    if e.w.players[e.me()].c.quests.find(id).is_none() { return "You can't take \"$title\" now." }
+    let at = e.marked(s, id, e.w.players[e.me()].c.quests.status_of(id, s.c.quests) == .Ready)
+    "You have taken \"$title\"${if at.is_empty() { "" } else { ", marked on your map around $at" }}."
+}
+
+priv fn Episode.hand_in(mut e: Episode, s: Stage, npc: u64, id: u32, reward: str) -> str {
+    let .Some(q) = s.c.quests.all.get_view(id) else { return "" }
+    let i = e.me()
+    if q.method != 0 && e.w.players[i].c.quests.status_of(id, s.c.quests) != .Ready { return "\"${q.title}\" isn't done yet: ${std.text.join(e.goals_of(s, id), ", ")}." }
+    let names: Vec<str> = []
+    for x in q.choices { if x.0 != 0 { names.push(s.item(x.0)) } }
+    let pick = 0u64
+    if names.len() > 1 {
+        let .Some(n) = names.find_index({ x => !reward.is_empty() && low(x).contains(reward) }) else { return "\"${q.title}\" gives one thing of your choice: ${std.text.join(names, ", ")}. Choose \"${q.title}: ${names[0]}\", or another." }
+        pick = n
+    }
+    e.quest_ask(s, 0x18A, npc, id, .None)
+    e.quest_ask(s, 0x18C, npc, id, .None)
+    e.ear.full = false
+    e.quest_ask(s, 0x18E, npc, id, .Some(pick.to_u32()))
+    if e.ear.paid.contains(id) { "You have handed in \"${q.title}\"." } else if e.ear.full { BAGS_FULL } else { "You can't hand in \"${q.title}\" here." }
+}
+
+// ---- Looting
+
+/// Everything out of what is open.
+priv fn Episode.take_all(mut e: Episode, s: Stage, guid: u64, lots: u64) {
+    e.w.receive(s.c, ME, game.CMSG_LOOT_MONEY.to_u32(), [])
+    for n in 0..std.num.min(lots, 16) { e.w.receive(s.c, ME, game.CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [n.to_u8()]) }
+    e.w.receive(s.c, ME, game.CMSG_LOOT_RELEASE.to_u32(), hands.guid_body(guid))
+    e.listen(s)
+}
+/// A corpse that shows there is something in it for the player.
+pub fn Episode.has_loot(e: Episode, s: Stage, k: u64) -> bool {
+    let c = e.w.creatures[k]
+    c.mode == .Dead && s.c.kinds.get_view(c.kind) is .Some(x) && c.marks(x, e.guid()) & 1 != 0
+}
+
+pub fn Episode.loot(mut e: Episode, s: Stage, what: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let all = [x for x in e.in_view() if e.has_loot(s, x.2)]
+    let g = 0u64
+    if what.is_empty() {
+        for x in all { if x.0 <= (LOOT_FROM * 10.0).to_u64() { g = x.1; break } }
+        if g == 0 { return "There is nothing to loot near you." }
+    } else {
+        match e.find(s, what) { .Ok(x) => g = x, .Err(why) => return why }
+        // By name the living come first; here the dead do.
+        if !all.any({ x => x.1 == g }) { let t = low(what); for x in all { if low(e.name(s, x.1)).contains(t) { g = x.1; break } } }
+        let name = e.name(s, g)
+        let .Some(k) = e.beast(g) else { return "$name can't be looted." }
+        if e.w.creatures[k].mode != .Dead { return "$name isn't dead." }
+        if !e.has_loot(s, k) { return "There is nothing on $name for you." }
+    }
+    e.meet(g)
+    let done: Vec<str> = []
+    while g != 0 {
+        let came = e.walk(s, g, e.at(), e.name(s, g), NEAR_ENOUGH)
+        if !came.0 { return if done.is_empty() { came.1 } else { "You have looted ${std.text.join(done, ", ")}. ${came.1}" } }
+        e.w.receive(s.c, ME, game.CMSG_LOOT.to_u32(), hands.guid_body(g))
+        let lots = if e.w.by_guid.lookup(g) is .Some(k) { e.w.creatures[k].loot.lots.len() } else { 0 }
+        e.ear.full = false
+        e.take_all(s, g, lots)
+        done.push(e.name(s, g))
+        for _n in 0..5 { e.beat(s) }
+        if e.ear.full { return BAGS_FULL }
+        if e.woke { break }
+        g = 0
+        for x in e.in_view() { if x.0 <= (SWEEP * 10.0).to_u64() && e.has_loot(s, x.2) && done.len() < 6 { e.meet(x.1); if !done.contains(e.name(s, x.1)) { g = x.1; break } } }
+    }
+    "You have looted ${std.text.join(done, ", ")}."
+}
+
+// ---- Using
+
+/// Things in view that one can use, the nearest first: what holds something, gives quests or starts something.
+pub fn Episode.things_in_view(e: Episode, s: Stage) -> Vec<content.Thing> {
+    let p = e.w.players[e.me()]
+    [t for t in e.w.things_near(p.c.map, e.at(), 100.0, 0, s.c) if p.seen.contains(game.thing_guid(t)) && s.c.things.kinds.get_view(t.kind) is .Some(k) && (k.kind == 2 || k.kind == 3 || k.kind == 10) && !k.name.is_empty()]
+}
+/// Whether it sparkles, as what a quest wants does.
+pub fn Episode.sparkles(e: Episode, s: Stage, t: content.Thing) -> bool {
+    let i = e.me()
+    s.c.things.kinds.get_view(t.kind) is .Some(k) && game.shine(k, e.w.players[i].c.quests, e.w.seeker(i, s.c), s.c) != 0
+}
+
+pub fn Episode.use_it(mut e: Episode, s: Stage, what: str, on: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let t = low(unquoted(what))
+    if t.is_empty() { return "Say what to use: something you carry, or a thing in view." }
+    let i = e.me()
+    let best: Option<u64> = .None
+    for n in 0..e.w.players[i].c.items.len() {
+        let h = e.w.players[i].c.items[n]
+        if e.w.players[i].c.is_banked(h.slot) || !low(s.item(h.entry)).contains(t) { continue }
+        // What is worn already comes last.
+        if best is .Some(b) && e.w.players[i].c.items[b].slot >= 19 { continue }
+        best = .Some(n)
+    }
+    // What a quest has one gather often is called as that which it is gathered from.
+    if best is .Some(n) { if e.is_of_use(s, n) { return e.use_item(s, n, on) } }
+    let near: Option<content.Thing> = .None
+    for x in e.things_in_view(s) {
+        if s.c.things.kinds.get_view(x.kind) is .Some(k) { if low(k.name).contains(t) { if near.is_none() || e.sparkles(s, x) { near = .Some(x); if e.sparkles(s, x) { break } } } }
+    }
+    let .Some(x) = near else {
+        if best is .Some(n) { return e.use_item(s, n, on) }
+        return "You carry nothing called \"$what\", and there is no such thing near you."
+    }
+    e.use_thing(s, x)
+}
+
+/// Whether something carried can be put on or has a spell to use.
+priv fn Episode.is_of_use(e: Episode, s: Stage, n: u64) -> bool {
+    let h = e.w.players[e.me()].c.items[n]
+    let .Some(it) = s.c.items.lookup(h.entry) else { return false }
+    it.slot != 0 && h.slot >= 19 || s.c.uses(it).any({ u => u.trigger == 0 || u.trigger == 5 })
+}
+
+priv fn Episode.use_item(mut e: Episode, s: Stage, n: u64, on: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let i = e.me()
+    let h = e.w.players[i].c.items[n].clone()
+    let name = s.item(h.entry)
+    let .Some(it) = s.c.items.lookup(h.entry) else { return "You can't use $name." }
+    let spell = 0u32
+    for u in s.c.uses(it) { if u.trigger == 0 || u.trigger == 5 { spell = u.spell; break } }
+    let place = if h.slot < 256 { [255u8, h.slot.to_u8()] } else { [(h.slot >> 8).to_u8(), (h.slot & 255).to_u8()] }
+    if it.slot != 0 && h.slot >= 19 {
+        e.w.receive(s.c, ME, 0x10A, place.to_vec())
+        e.listen(s)
+        let worn = e.w.players[i].c.items.any { x => x.id == h.id && x.slot < 19 }
+        return if worn { "You have put on $name." } else { "You can't wear $name." }
+    }
+    if spell == 0 { return if h.slot < 19 { "You wear $name already." } else { "$name can't be used by itself." } }
+    let to = 0u64
+    if !on.is_empty() { match e.find(s, on) { .Ok(g) => to = if g == e.guid() { 0 } else { g }, .Err(why) => return why } }
+    e.let_go(s)
+    let b = wire.Packet.new(0)
+    b.u8(place[0]); b.u8(place[1]); b.u8(1); b.u32(spell); b.u64(game.ITEM_ID | h.id.to_u64()); b.u32(0); b.u8(0)
+    hands.put_targets(mut b, e.w, s.c, ME, spell, to)
+    e.casting = spell
+    e.refused = .None
+    e.went = false
+    e.w.receive(s.c, ME, 0x0AB, b.body.into_vec())
+    e.see_through(s, spell)
+    if e.refused is .Some(why) { return e.why_not(s, spell, why).replace(s.spell(spell), name) }
+    // Food and drink go on until one gets up.
+    if e.w.players[i].magic.auras.has(content.AURA_MOD_REGEN) || e.w.players[i].magic.auras.has(content.AURA_MOD_POWER_REGEN) { return "You sit down with $name. Wait until you are whole; it stops when you move or fight." }
+    "You have used $name."
+}
+
+/// Lets a spell under way come to its end.
+priv fn Episode.see_through(mut e: Episode, s: Stage, spell: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    e.listen(s)
+    let i = e.me()
+    while e.goes_on() && e.w.players[i].magic.cast is .Some(x) { if x.spell != spell { break }; e.beat(s) }
+}
+
+priv fn Episode.use_thing(mut e: Episode, s: Stage, t: content.Thing) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(k) = s.c.things.kinds.get_view(t.kind) else { return "" }
+    let g = game.thing_guid(t)
+    if k.kind == 2 { return e.talk(s, k.name, "") }
+    let came = e.walk(s, g, e.at(), k.name, NEAR_ENOUGH)
+    if !came.0 { return came.1 }
+    let i = e.me()
+    e.refused = .None
+    e.went = false
+    let lock = if k.kind == 3 { k.data[0] } else { 0u32 }
+    let opener = 0u32
+    if lock != 0 && s.c.trades.locks.lookup(lock) is .Some(ways) {
+        for x in ways { if x.kind == 2 && opener == 0 { for id in e.w.players[i].c.spells { if s.c.spells.get(id) is .Some(sp) { if sp.effects.any({ y => y.kind == 33 && y.misc.to_i64() == x.with.to_i64() }) { opener = id; break } } } } }
+        if opener == 0 { return "You don't know how to open ${k.name}." }
+    }
+    if opener != 0 {
+        let b = wire.Packet.new(0)
+        b.u8(1); b.u32(opener); b.u8(0)
+        hands.put_targets(mut b, e.w, s.c, ME, opener, g)
+        e.casting = opener
+        e.w.receive(s.c, ME, 0x12E, b.body.into_vec())
+        e.see_through(s, opener)
+        if e.refused is .Some(why) { return e.why_not(s, opener, why).replace(s.spell(opener), k.name) }
+    } else {
+        e.w.receive(s.c, ME, 0x0B1, hands.guid_body(g))
+        e.beat(s)
+    }
+    if e.w.players[i].looting == g { let lots = if e.w.used.get_view(g) is .Some(u) { u.loot.lots.len() } else { 0 }; e.ear.full = false; e.take_all(s, g, lots); if e.ear.full { return BAGS_FULL }; return "You have emptied ${k.name}." }
+    "You have used ${k.name}."
+}

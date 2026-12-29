@@ -13,16 +13,20 @@ priv fn told(mut w: game.World) -> Vec<str> {
     v
 }
 
+priv fn with_ann(c: content.Content) -> game.World {
+    let w = game.World.new(1, 1_000_000_000, "")
+    w.ground = ground.Ground.level()
+    let ch = game.Character { id: 7, account: "A", name: "Ann", race: 1, class: 1, gender: 0, skin: 0, face: 0, hair: 0, hair_color: 0, facial: 0, level: 1, xp: 0, money: 0, map: 0, zone: 1, place: [0, 0, 0, 0], health: 50, power: 0, first: false, played_s: 0, buttons: [], items: [] }
+    w.restore_characters([ch])
+    w.connect(1, "A")
+    w.receive(c, 1, 0x3D, [7, 0, 0, 0, 0, 0, 0, 0])
+    w
+}
+
 test "a client that says hello gets each mod's code whole, and again when it changes" {
     provide { script.Lua, nav.Ways.None } {
         let c = content.Content.blank()
-        let w = game.World.new(1, 1_000_000_000, "")
-        w.ground = ground.Ground.level()
-        let ch = game.Character { id: 7, account: "A", name: "Ann", race: 1, class: 1, gender: 0, skin: 0, face: 0, hair: 0, hair_color: 0, facial: 0, level: 1, xp: 0, money: 0, map: 0, zone: 1, place: [0, 0, 0, 0], health: 1, power: 0, first: false, played_s: 0, buttons: [], items: [] }
-        w.restore_characters([ch])
-        w.connect(1, "A")
-        w.receive(c, 1, 0x3D, [7, 0, 0, 0, 0, 0, 0, 0])
-        assert w.players.len() == 1
+        let w = with_ann(c)
         let h = Host.new()
         let files: Vec<(str, str)> = [("main.lua", "on('client', function(p, text) world.send(p, 'you said ' .. text) end)")]
         assert h.put("race", files, "") == "mod race: loaded"
@@ -46,5 +50,236 @@ test "a client that says hello gets each mod's code whole, and again when it cha
         h.put_client("race", "x = 1")
         h.hear(mut w, c)
         assert told(mut w).is_empty()
+    }
+}
+
+/// A wolf (5) and a smith who talks to nobody (6), and Ann, who stands in the middle.
+priv fn yard() -> content.Content {
+    let c = content.Content.blank()
+    for e in [5u32, 6] { let k = content.Kind.plain(e, 1); k.name = if e == 5 { "Wolf" } else { "Smith" }; k.min_level = 3; k.max_level = 3; c.kinds.insert(e, k) }
+    for l in 1..4u32 { c.creature_levels.insert(content.pair(1, l), content.CreatureLevel { health: [100, 100, 100], mana: 0, armor: 0, power: 0, damage: [1.0, 1.0, 1.0] }) }
+    c.put_spawn(1, 6, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+    c
+}
+/// Lets time pass, and gives what mods logged meanwhile.
+priv fn live(mut h: Host, mut w: game.World, c: content.Content, ms: u64) -> Vec<str> needs { script.Lua, nav.Ways } {
+    for _n in 0..ms / 50 { let t = w.now_ms + 50; w.step(c, t); h.hear(mut w, c) }
+    [x.replace("mod m: ", "") for x in h.said()]
+}
+priv fn put_one(mut h: Host, name: str, code: str) -> str needs { script.Lua } { h.put(name, [("main.lua", code.clone())], "") }
+/// Runs code once in a mod of its own, and gives what it logged.
+priv fn once(mut h: Host, mut w: game.World, c: content.Content, code: str) -> Vec<str> needs { script.Lua, nav.Ways } {
+    let _ = put_one(mut h, "once", "on('start', function() $code end)")
+    let v = [x.replace("mod once: ", "") for x in live(mut h, mut w, c, 50)]
+    v
+}
+
+test "a mod makes a creature, asks about it, and it goes when its time is up" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        assert put_one(mut h, "m", """
+            local wolf
+            on("start", function()
+              wolf = world.spawn(5, {map = 0, x = 10, y = 0, z = 0}, 2)
+              log(tostring(world.name(wolf)))
+            end)
+            on("second", function()
+              if not world.name(wolf) then return end
+              local near = world.creatures(7, 50)
+              log(#near .. " " .. world.name(near[1]) .. " " .. world.name(near[2]) .. " " .. tostring(near[2] == wolf) .. " " .. world.level(wolf) .. " " .. world.entry(wolf)
+                .. " " .. world.distance(7, wolf) .. " " .. #world.creatures(7, 50, 5) .. " " .. #world.creatures(7, 5) .. " " .. world.health(wolf) .. " " .. world.position(wolf).x)
+            end)
+            on("creature_gone", function(who) log("gone " .. tostring(who == wolf)) end)
+            """) == "mod m: loaded"
+        let said = live(mut h, mut w, c, 1200)
+        assert said[0] == "nil" && said[1] == "2 Smith Wolf true 3 5 10 1 1 100 10"
+        let after = live(mut h, mut w, c, 2000)
+        assert after[after.len() - 1] == "gone true"
+        assert once(mut h, mut w, c, "world.spawn(99, 7)")[0] == "mods: world.spawn: there is no creature 99"
+    }
+}
+
+test "a creature fights whom a mod says, and the mod hears of the fight and of its end" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let _ = put_one(mut h, "m", """
+            on("start", function()
+              state.wolf = world.spawn(5, {map = 0, x = 4, y = 0, z = 0})
+              world.set_max_health(state.wolf, 5000) world.set_health(state.wolf, 4000) world.set_size(state.wolf, 2)
+              world.attack(state.wolf, 7) world.speak(state.wolf, "Grr, $$n!", "yell", 7)
+            end)
+            on("creature_fight", function(who, foe) log("fights " .. foe .. " " .. world.health(who) .. "/" .. world.max_health(who) .. " " .. tostring(world.fights(who)) .. " " .. tostring(world.target(who))) world.calm(who) end)
+            on("creature_calm", function() log("calm") end)
+            on("creature_death", function(who, by) log("dead by " .. tostring(by) .. " " .. world.health(who)) end)
+            on("kill", function(player, entry, name, who) log("kill " .. name .. " " .. tostring(who == state.wolf)) end)
+            """)
+        w.out.clear()
+        assert live(mut h, mut w, c, 100) == ["fights 7 4000/5000 true 7", "calm"]
+        assert w.out.any { o => o.packet.op == 0x96 && o.packet.body.clone().into_str_lossy().contains("Grr, Ann!") }
+        assert !w.is_fighting(.Beast(w.creatures.len() - 1))
+        let _ = put_one(mut h, "n", "on('chat', function() for _, k in ipairs(world.creatures(7, 50, 5)) do world.hurt(k, 5000, 7) end end)")
+        w.report("chat", 7, [])
+        assert live(mut h, mut w, c, 100) == ["fights 7 0/5000 false nil", "kill Wolf true", "dead by 7 0"]
+        // Someone whom nothing hurts now.
+        let had = w.players[0].fields[game.U_HEALTH]
+        let _ = once(mut h, mut w, c, "world.spare(7, 5) world.hurt(7, 10)")
+        assert w.players[0].fields[game.U_HEALTH] == had
+        assert once(mut h, mut w, c, "world.hurt(7, 'much')") == ["world.hurt(unit, amount, [by]) was given something it can't use"]
+    }
+}
+
+test "a mod's own window: its text, its lines, and what was picked" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let _ = put_one(mut h, "m", """
+            on("start", function() for _, k in ipairs(world.creatures(7, 50, 6)) do world.talks(k, true) end end)
+            on("talk", function(player, who) world.menu(player, who, "Well, $$N?", {"Sword", "Nothing"}) end)
+            on("pick", function(player, who, line)
+              log("picked " .. line)
+              if line == 1 then world.menu(player, who, "None left.") end
+            end)
+            """)
+        let _ = live(mut h, mut w, c, 500)
+        let smith = w.creatures[0].guid
+        let hello = wire.Packet.new(0)
+        hello.u64(smith)
+        w.out.clear()
+        w.receive(c, 1, 0x17B, hello.body.clone().into_vec())
+        assert !w.out.any({ o => o.packet.op == 0x17D })
+        let _ = live(mut h, mut w, c, 50)
+        let shown: Vec<u8> = []
+        for o in w.out { if o.packet.op == 0x17D { shown = o.packet.body.clone().into_vec() } }
+        assert str.from_utf8_lossy(shown.clone()).contains("Sword")
+        let id = std.bytes.load_u32_le(shown, 12)
+        let ask = wire.Packet.new(0)
+        ask.u32(id); ask.u64(smith)
+        w.receive(c, 1, 0x17F, ask.body.clone().into_vec())
+        assert w.out.any { o => o.packet.op == 0x180 && o.packet.body.clone().into_str_lossy().contains("Well, $$N?") }
+        for line in 0..2u32 {
+            let p = wire.Packet.new(0)
+            p.u64(smith); p.u32(std.bytes.load_u32_le(shown, 8)); p.u32(line)
+            w.out.clear()
+            w.receive(c, 1, 0x17C, p.body.clone().into_vec())
+            assert live(mut h, mut w, c, 50) == ["picked ${line + 1}"]
+            assert w.out.any({ o => o.packet.op == 0x17E }) == (line == 1)
+        }
+    }
+}
+
+test "new code starts without what the old made, and leaves other mods as they are" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let code = "on('start', function() log('start') world.spawn(5, 7) world.set_rate('xp', 2) end) on('creature_gone', function() log('gone') end)"
+        let _ = put_one(mut h, "m", code)
+        let _ = put_one(mut h, "other", "on('start', function() log('again') world.spawn(5, 7) world.set_rate('quest', 3) world.set_rate('xp', 5) end)")
+        assert live(mut h, mut w, c, 100) == ["start", "mod other: again"] && w.xp_rate == 5.0
+        let _ = put_one(mut h, "m", "$code ")
+        assert live(mut h, mut w, c, 100) == ["start"] && w.xp_rate == 2.0 && w.quest_rate == 3.0
+        assert w.creatures.count({ k => k.kind == 5 && k.mode != .Gone }) == 2
+        let _ = h.drop("m")
+        let _ = live(mut h, mut w, c, 100)
+        assert w.xp_rate == 5.0 && w.creatures.count({ k => k.kind == 5 && k.mode != .Gone }) == 1
+        // After a new build of the server nothing is left of mods that aren't there.
+        let g = Host.new()
+        let _ = put_one(mut g, "m", "x = 1")
+        let _ = live(mut g, mut w, c, 100)
+        assert w.named.is_empty() && w.creatures.count({ k => k.kind == 5 && k.mode != .Gone }) == 0
+    }
+}
+
+test "a mod sends a creature somewhere, stuns and roots, and gives and takes auras" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        // An effect that puts an aura on whom it is cast on: stun, root, and 5 health every second.
+        c.spells = content.made_spells([(game.PLAIN_STUN, [(28, 1), (71, 6), (95, 12), (86, 1), (40, 3), (208, 0)]), (game.PLAIN_ROOT, [(28, 1), (71, 6), (95, 26), (86, 1), (40, 3), (208, 0)]), (77, [(28, 1), (71, 6), (95, 4), (86, 1), (40, 3), (208, 0)])], "", "")?
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let _ = put_one(mut h, "m", """
+            on("start", function() state.wolf = world.spawn(5, {map = 0, x = 4, y = 0, z = 0}) world.move(state.wolf, {map = 0, x = 11, y = 0, z = 0}, true) end)
+            on("creature_arrived", function(who) log("came to " .. world.position(who).x) world.stun(who, 2) end)
+            """)
+        assert live(mut h, mut w, c, 1500) == ["came to 11"]
+        let k = w.creatures.len() - 1
+        assert w.creatures[k].magic.flags & 0x4_0000 != 0
+        let _ = live(mut h, mut w, c, 2000)
+        assert w.creatures[k].magic.flags == 0
+        assert once(mut h, mut w, c, "world.root(7, 1) world.give_aura(7, 77, 1)").is_empty() && w.players[0].held
+        assert once(mut h, mut w, c, "log(world.aura(7, 77) .. ' ' .. tostring(world.aura(7, 5))) world.take_aura(7, 77)") == ["1 nil"] && !w.players[0].magic.auras.has_spell(77)
+        let _ = live(mut h, mut w, c, 1200)
+        assert !w.players[0].held
+        assert once(mut h, mut w, c, "world.cast(7, 77, nil, true)").is_empty() && w.players[0].magic.auras.has_spell(77)
+        assert once(mut h, mut w, c, "world.cast(7, 78)").len() == 1
+    }
+}
+
+test "whatever a mod passes to whatever function, the world goes on" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        for _l in 1..81 { c.xp.push(400) }
+        c.factions.insert(1, content.Faction { faction: 1, ours: 1, friendly: 1, hostile: 0, enemies: [0u32; 4], friends: [0u32; 4] })
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let calls = ""
+        for x in deeds() { calls = "$calls ${x.name()}," }
+        for x in questions() { calls = "$calls ${x.name()}," }
+        // Every function with every pair of odd things after someone, and someone after them.
+        let _ = put_one(mut h, "m", """
+            local all = { $calls }
+            local n = 0
+            on("second", function()
+              local wolf = world.spawn(5, 7, 30)
+              local odd = { -1, 0, 1, 0.5, 7, 5, 4294967295, 4294967296, 1e300, -1e300, 0/0, 1/0, "", "x", "yell", "xp", "ffffffffffffffff", true, {}, { 1, 2 }, { "a" }, wolf, { map = 0, x = 1e30, y = 0, z = 0 }, { map = 0, x = 5, y = 5, z = 0 } }
+              for _ = 1, 40 do
+                n = n + 1
+                local f = all[n % #all + 1]
+                for _, who in ipairs({ 7, wolf, -1, "x" }) do
+                  for i, a in ipairs(odd) do pcall(f, who, a, odd[(i + n) % #odd + 1], odd[(i * 3 + n) % #odd + 1], odd[(i * 7 + n) % #odd + 1]) end
+                end
+              end
+            end)
+            """)
+        for _n in 0..60 { let _ = live(mut h, mut w, c, 1000); if w.players.is_empty() { break }; w.out.clear() }
+        assert w.now_ms > 30000 && h.mods.has("m")
+    }
+}
+
+test "a mod calls its own things by their names, and another's by that mod's name before it" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let beast = content.FIRST_OWN + 1
+        let boon = content.FIRST_OWN_SPELL + 77
+        let k = content.Kind.plain(beast, 1)
+        k.name = "Beast"; k.min_level = 1; k.max_level = 1
+        c.kinds.insert(beast, k)
+        c.items.insert(beast, content.Item.plain(beast, 1))
+        c.spells = content.made_spells([(boon, [(28, 1), (71, 6), (95, 4), (86, 1), (40, 3), (208, 0)])], "", "")?
+        c.own.names.insert(content.own_name(content.OWN_CREATURE, "once", "beast"), beast)
+        c.own.names.insert(content.own_name(content.OWN_ITEM, "other", "thing"), beast)
+        c.own.names.insert(content.own_name(content.OWN_SPELL, "other", "boon"), boon)
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        // It is there once the handler is done.
+        let _ = put_one(mut h, "once", "on('start', function() state.b = world.spawn('beast', 7) end) on('second', function() log(world.name(state.b) .. ' ' .. #world.creatures(7, 50, 'beast') .. ' ' .. world.number('creature', 'beast')) end)")
+        assert live(mut h, mut w, c, 1100).contains("mod once: Beast 1 $beast")
+        assert once(mut h, mut w, c, "world.give_item(7, 'other:thing', 2) world.learn(7, 'other:boon') world.give_aura(7, 'other:boon', 5)").is_empty()
+        assert w.players[0].c.count(beast) == 2 && w.players[0].c.spells.contains(boon) && w.players[0].magic.auras.has_spell(boon)
+        assert once(mut h, mut w, c, "log(world.items(7, 'other:thing') .. tostring(world.aura(7, 'other:boon')) .. tostring(world.number('item', 'thing'))) world.unlearn(7, 'other:boon')") == ["21nil"]
+        assert !w.players[0].c.spells.contains(boon)
+        assert once(mut h, mut w, c, "world.give_item(7, 'thing', 1)").len() == 1
     }
 }

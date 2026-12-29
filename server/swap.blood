@@ -1,0 +1,94 @@
+/// Taking up a new build of the server while people play.
+///
+/// On a hang-up signal the server writes down the whole world with everyone's connections, and
+/// becomes whatever program now lies where it was started from: the same process, so no socket
+/// closes. The new one reads that back and goes on from the same moment. A build whose types differ
+/// still reads all they have in common (see `keep`). If anything is wrong with the new program the
+/// system refuses to start it and the old one simply goes on.
+namespace server
+
+@derive(keep.Keep)
+priv struct Socket { fd: i32, agent: bool, sid: u64, gate: Option<auth.Gate>, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes }
+
+@derive(keep.Keep)
+priv struct Carry {
+    began_ns: u64
+    world: std.bytes.Bytes
+    door: std.bytes.Bytes
+    sockets: Vec<Socket>
+    next_sid: u64
+    started_ns: u64
+    doors: [i32; 3]
+    states: Map<str, str>
+}
+
+priv extern service Exec { fn become(path: std.ffi.CStr, carry: std.ffi.CStr, fds: [i32]) -> i32 = "ley_become"; }
+
+/// Does not return if it works.
+fn Host.swap(mut h: Host, doors: [i32; 3]) needs { script.Lua, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Exec } {
+    let began = std.sys.Clock.now()
+    for s in h.mods.save() { h.mod_states.insert(s.0.clone(), s.1.clone()) }
+    let sockets: Vec<Socket> = []
+    let fds: Vec<i32> = [d for d in doors if d >= 0]
+    let fd_list = h.conns.keys_view().to_vec()
+    for i in 0..fd_list.len() {
+        let fd = fd_list[i]
+        let .Some(c) = h.conns.get_view(fd) else { continue }
+        if c.closing { continue }
+        match c.talk {
+            .World { gate, sid } => { sockets.push(Socket { fd, agent: false, sid, gate: .Some(gate.clone()), inbox: c.inbox.clone(), outbox: c.outbox.clone() }); fds.push(fd) }
+            .Agent => { sockets.push(Socket { fd, agent: true, sid: 0, gate: .None, inbox: c.inbox.clone(), outbox: c.outbox.clone() }); fds.push(fd) }
+            // Someone at the login screen: their client asks again.
+            .Login(_) => {}
+        }
+    }
+    let carry = keep.pack(Carry { began_ns: began, world: h.world.pack(), door: h.door.pack(), sockets: move sockets, next_sid: h.next_sid, started_ns: h.started_ns, doors, states: h.mod_states.clone() })
+    let file = "${h.set.state}/carry.bin"
+    if (try std.sys.Fs.write_atomic(file, carry.view_of())) is .Err(e) { say("leyline: can't write $file, so the old build goes on"); return }
+    provide { std.mem.Arena } {
+        let (path, name) = try { (std.ffi.CStr.from_str(h.binary)?, std.ffi.CStr.from_str(file)?) } catch { std.Malformed { .. } => { say("leyline: a path with a zero in it"); return } }
+        let why = Exec.become(path, name, fds.view_of())
+        say("leyline: ${h.binary} can't be started (error $why), so the old build goes on")
+    }
+    let _ = try std.sys.Fs.remove(file)
+}
+
+/// What the build before this one left, if it did.
+fn carried() -> Option<Carry> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let file = setting("LEYLINE_CARRY", "")
+    if file.is_empty() { return .None }
+    let .Ok(bytes) = try std.sys.Fs.read(file) else { say("leyline: $file is gone; starting afresh"); return .None }
+    let _ = try std.sys.Fs.remove(file)
+    let r = keep.Reader.new()
+    let c: Option<Carry> = try { .Some(keep.unpack<Carry>(bytes.view_of(), mut r)?) } catch { std.Malformed { .. } => .None }
+    if c.is_none() { say("leyline: the build before this one left nothing that can be read; starting afresh") }
+    c
+}
+
+/// Goes on where the build before left off. Without this everyone starts from what was saved.
+fn Host.take_over(mut h: Host, move c: Carry, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let r = keep.Reader.new()
+    let q = keep.Reader.new()
+    let world: Option<game.World> = try { .Some(game.World.unpack(c.world.view_of(), mut r)?) } catch { std.Malformed { .. } => .None }
+    let door_ok = try { h.door.take_over(c.door.view_of(), mut q)?; true } catch { std.Malformed { .. } => false }
+    let .Some(w) = move world else { say("leyline: the world before can't be read; everyone starts from what was saved"); return }
+    if !door_ok { say("leyline: the agents before can't be read; they have to come again") }
+    // Its ground is this build's, which has none yet: it is asked for as everyone stands on it.
+    w.ground = std.mem.replace(mut h.world.ground, ground.Ground.new())
+    h.world = move w
+    h.next_sid = c.next_sid
+    h.started_ns = c.started_ns
+    h.mod_states = c.states.clone()
+    let n = 0u64
+    for s in c.sockets {
+        if s.agent && !door_ok { continue }
+        let talk = if s.agent { Talk.Agent } else if s.gate is .Some(g) { Talk.World { gate: g.clone(), sid: s.sid } } else { continue }
+        if !s.agent && h.world.session(s.sid).is_some() { h.sockets.insert(s.sid, s.fd) }
+        h.conns.insert(s.fd, Conn { talk: move talk, inbox: s.inbox.clone(), outbox: s.outbox.clone(), closing: false })
+        let _ = watch(mut poll, s.fd, (s.fd + 1).to_u64(), true, !s.outbox.is_empty())
+        n += 1
+    }
+    for x in r.lost { say("leyline: $x: what the old build had there means nothing to this one; it starts anew") }
+    for x in q.lost { say("leyline: $x: what the old build had there means nothing to this one; it starts anew") }
+    say("leyline: took over ${h.world.players.len()} players and $n connections in ${(std.sys.Clock.now() - c.began_ns) / 1_000_000} ms")
+}

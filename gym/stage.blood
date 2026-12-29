@@ -1,0 +1,123 @@
+/// What all worlds of one process share and never change: the tables, the names a client knows, and
+/// how a character of a class and level is put together from them.
+namespace gym
+
+pub struct Stage {
+    pub c: content.Content
+    /// AzerothCore's data directory, for ground.
+    pub data: str
+    /// Spells' names, which the client has in its own table.
+    pub spells: Map<u32, str>
+    /// Kinds of creature a duel may be against; see `duel.blood`.
+    pub foes: Vec<u32> = []
+}
+
+pub fn Stage.open(tables: str, data: str) -> Stage needs { std.sys.Fs } fails { std.sys.IoError, content.BadContent } {
+    let names: Map<u32, str> = Map.new()
+    let d = content.Dbc.new(std.sys.Fs.read("$data/dbc/Spell.dbc")?)?
+    for i in 0..d.rows { let n = d.text(i, 136); if !n.is_empty() { names.insert(d.u32(i, 0), n) } }
+    let s = Stage { c: content.load(tables, "$data/dbc")?, data: data.clone(), spells: move names }
+    s.foes = foes_of(s.c)
+    s
+}
+pub fn Stage.spell(s: Stage, id: u32) -> str { s.spells.get_cloned(id) ?? "spell $id" }
+
+pub fn class_name(class: u32) -> str {
+    match class { 1 => "warrior", 2 => "paladin", 3 => "hunter", 4 => "rogue", 5 => "priest", 6 => "death knight", 7 => "shaman", 8 => "mage", 9 => "warlock", 11 => "druid", _ => "adventurer" }
+}
+pub fn race_name(race: u32) -> str {
+    match race { 1 => "human", 2 => "orc", 3 => "dwarf", 4 => "night elf", 5 => "undead", 6 => "tauren", 7 => "gnome", 8 => "troll", 10 => "blood elf", 11 => "draenei", _ => "stranger" }
+}
+pub fn power_name(kind: u32) -> str { match kind { 0 => "mana", 1 => "rage", 2 => "focus", 3 => "energy", 6 => "runic power", _ => "power" } }
+/// A creature's kind, as the client's tooltip has it.
+pub fn beast_name(kind: u32) -> str { match kind { 1 => "beast", 2 => "dragonkin", 3 => "demon", 4 => "elemental", 5 => "giant", 6 => "undead", 7 => "humanoid", 8 => "critter", 9 => "mechanical", 11 => "totem", _ => "creature" } }
+
+/// The heaviest armor a class wears at a level: cloth is 1, plate 4.
+priv fn heaviest(class: u32, level: u32) -> u8 { match class { 1 | 2 => if level < 40 { 3 } else { 4 }, 3 | 7 => if level < 40 { 2 } else { 3 }, 4 | 11 => 2, _ => 1 } }
+
+/// The best plain thing that vendors sell for one place on the body, or zero: what somebody of that level would
+/// have bought. Of two as good the one with the lower number, so that it is always the same.
+priv fn Stage.wares(s: Stage, wares: Vec<u32>, level: u32, class: u32, slot: u8, kind: u8, sort: Option<u8>) -> u32 {
+    let best: (f32, u32) = (0.0, 0)
+    for id in wares {
+        let .Some(it) = s.c.items.lookup(id) else { continue }
+        if it.slot != slot || it.class != kind || it.level > level || it.item_level > level + 6 || it.quality > 1 || it.skill.0 != 0 { continue }
+        if it.classes >> (class - 1) & 1 == 0 || sort is .Some(x) && it.subclass != x { continue }
+        if kind == 4 && slot != 16 && (it.subclass == 0 || it.subclass > heaviest(class, level)) { continue }
+        let worth = if kind == 4 { it.armor.to_f32() } else { (it.min + it.max) * 1000.0 / std.num.max(it.delay, 1).to_f32() }
+        if worth > best.0 || worth == best.0 && id < best.1 { best = (worth, id) }
+    }
+    best.1
+}
+
+/// Puts plain bought clothes and a weapon of the sort they began with on a character.
+pub fn dress(mut w: game.World, s: Stage, sid: u64) {
+    let .Some(i) = w.player_of(sid) else { return }
+    let class = w.players[i].c.class
+    let level = w.players[i].c.level
+    let wares: Set<u32> = Set.new()
+    for list in s.c.npcs.wares.values_view() { for x in list { if x.cost == 0 { let _ = wares.insert(x.item) } } }
+    let all: Vec<u32> = wares.items_view().to_vec()
+    all.sort()
+    let get: Vec<u32> = []
+    for slot in [5u8, 7, 8, 10, 6, 9, 3, 16] {
+        let id = s.wares(all, level, class, slot, 4, .None)
+        if id != 0 { get.push(id) }
+    }
+    // Weapons and shields of the sorts they hold already, which they know how to use.
+    for at in 15..18u32 {
+        let .Some(n) = w.players[i].c.item_at(at) else { continue }
+        let .Some(it) = s.c.items.lookup(w.players[i].c.items[n].entry) else { continue }
+        let id = s.wares(all, level, class, it.slot, it.class, .Some(it.subclass))
+        if id != 0 { get.push(id) }
+    }
+    for id in get {
+        if w.players[i].c.items.any({ h => h.entry == id }) { continue }
+        hands.say(mut w, s.c, sid, ".additem $id")
+        let .Some(n) = w.players[i].c.items.find_index { h => h.entry == id } else { continue }
+        let at = w.players[i].c.items[n].slot
+        w.receive(s.c, sid, 0x10A, if at < 256 { [255u8, at.to_u8()] } else { [(at >> 8).to_u8(), (at & 255).to_u8()] })
+    }
+}
+
+/// The highest rank of a spell, by its first, that trainers teach up to a level; zero for none.
+pub fn Stage.best_rank(s: Stage, first: u32, race: u32, class: u32, level: u32) -> u32 {
+    let best: (u32, u32) = (0, 0)
+    if s.c.spells.lessons.get_view(class) is .Some(list) { for l in list { if l.level <= level && s.c.spells.first(l.spell) == first && s.c.spells.suits(l.spell, race, class) && s.c.spells.rank(l.spell) > best.0 { best = (s.c.spells.rank(l.spell), l.spell) } } }
+    best.1
+}
+
+/// Brings a character into the world at a level, with the best rank it can have of each spell it is to
+/// have, clothes and practice; gives the spells. Nobody else is near where it begins.
+pub fn put_together(mut w: game.World, s: Stage, sid: u64, name: str, race: u8, class: u8, level: u32, kit: [u32]) -> Vec<u32> {
+    if s.c.starts.get_view(content.pair(race.to_u32(), class.to_u32())) is .Some(at) { clear_of_life(mut w, at.place.map, at.place.x, at.place.y) }
+    hands.come_in(mut w, s.c, sid, "gym$sid", name, race, class)
+    let .Some(i) = w.player_of(sid) else { return [] }
+    let now = w.players[i].c.level
+    if level > now { hands.say(mut w, s.c, sid, ".levelup ${level - now}") }
+    let v: Vec<u32> = []
+    for first in kit {
+        let id = s.best_rank(first, race.to_u32(), class.to_u32(), level)
+        // What one begins with or a quest gives has no trainer.
+        if id == 0 && (w.players[i].c.spells.contains(first) || s.c.spells.get(first) is .Some(sp) && sp.level <= level && sp.level > 1) { id = first }
+        if id == 0 { continue }
+        hands.say(mut w, s.c, sid, ".learn $id")
+        v.push(id)
+    }
+    dress(mut w, s, sid)
+    hands.practise(mut w, s.c, sid)
+    make_ready(mut w, s, sid)
+    v
+}
+/// Whole and rested, but with no rage: that comes from fighting.
+pub fn make_ready(mut w: game.World, s: Stage, sid: u64) {
+    hands.say(mut w, s.c, sid, ".heal")
+    if w.player_of(sid) is .Some(i) { if w.players[i].stats.power == 1 { w.players[i].set_power(0) } }
+}
+
+/// Keeps creatures from waking about a place: their cells count as awake already.
+pub fn clear_of_life(mut w: game.World, map: u32, x: f32, y: f32) {
+    let cx = content.cell_index(x)
+    let cy = content.cell_index(y)
+    for a in std.num.max(cx, 6) - 6..std.num.min(cx + 7, 1024) { for b in std.num.max(cy, 6) - 6..std.num.min(cy + 7, 1024) { let _ = w.woken.insert(content.cell_of(map, a, b)) } }
+}

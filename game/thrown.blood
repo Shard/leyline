@@ -1,0 +1,99 @@
+/// Being knocked back, and charging. A player's own client does the flying and says where it came down; a creature
+/// follows a bow over the ground, as far as nothing stands in its way.
+///
+/// Ported from AzerothCore's `Spell::EffectKnockBack`, `Unit::KnockbackFrom`, `MotionMaster::MoveKnockbackFrom`
+/// `MoveSpline::init_spline`, `Spell::EffectCharge` and `PointMovementGenerator` (GPL-2.0-or-later). Who is immune is in `wards.blood`. Not ported: throwing one
+/// who is frightened or confused, or whom another drives.
+namespace game
+
+const FALLS_AT: f32 = 19.291105
+const NOT_THROWN: u32 = 0x4000_0000
+const RULES_A_HALL: u32 = 0x1000_0000
+
+/// Whether an effect is meant for creatures of a certain kind, which are thrown whatever they are.
+priv fn names_whom(e: content.SpellEffect) -> bool { is_by_entry(e.target_a) || is_by_entry(e.target_b) }
+priv fn is_by_entry(target: u32) -> bool { match target { 7 | 8 | 38 | 40 | 46 | 60 => true, _ => false } }
+/// Bosses, giants and what is ridden stand where they are.
+priv fn World.stands_firm(w: World, v: Who, data: content.Content) -> bool {
+    if w.seat_of(w.guid_of(v)).is_some() { return true }
+    let k = match v { .One(i) => return w.players[i].ride.is_some(), .Beast(k) => k }
+    let c = w.creatures[k]
+    let .Some(o) = data.kinds.get_view(c.kind) else { return true }
+    o.kind == GIANT || o.kind != WILD && w.carriage(c.guid).is_some() || o.type_flags & BOSS_MOB != 0 && c.keep.sort != PET || o.flags_extra & (NOT_THROWN | RULES_A_HALL) != 0
+}
+const GIANT: u32 = 5
+const WILD: u32 = 1
+
+/// An effect throws `v` away from where it comes from.
+pub fn World.throws(mut w: World, me: Who, v: Who, sp: content.Spell, n: u64, f: Flight, data: content.Content) {
+    let e = sp.effects[n]
+    if !names_whom(e) && w.stands_firm(v, data) || w.under(v, content.AURA_MOD_ROOT) { return }
+    w.break_cast(v, INTERRUPTED, data)
+    let speed = e.misc.to_f32() * 0.1
+    let up = w.worth(me, sp, n, data).to_f32() * 0.1
+    if speed <= 0.1 && up <= 0.1 { return }
+    let from = f.from ?? w.place_of(me).1
+    let at = w.place_of(v).1
+    let way = if std.f32.abs(at.x - from.x) < 0.001 && std.f32.abs(at.y - from.y) < 0.001 { under_one(mut w.rng) * 6.2831855 } else { facing(from.x, from.y, at.x, at.y) }
+    match v {
+        .One(i) => if w.players[i].magic.flags & (FLEEING | CONFUSED) == 0 { w.push(i, way, speed, up) }
+        .Beast(k) => w.hurl(k, way, speed, up)
+    }
+}
+/// A creature flies in a bow: as long as it takes to rise and fall again, or until something stops it.
+priv fn World.hurl(mut w: World, k: u64, way: f32, speed: f32, up: f32) {
+    if speed <= 0.1 || up <= 0.0 || w.creatures[k].on != 0 || w.creatures[k].driver != 0 || w.creatures[k].mode == .Home { return }
+    let _ = w.follow(k)
+    let at = w.creatures[k].at()
+    let far = 2.0 * up / FALLS_AT * speed
+    let line = w.straight(w.creatures[k].home.map, at, engine.Vec3 { x: at.x + std.f32.cos(way) * far, y: at.y + std.f32.sin(way) * far, z: at.z }, 1.0)
+    let end = line[line.len() - 1]
+    if ground.apart(at, end) < 0.1 { return }
+    w.next_path += 1
+    let p = Path.new([at, end], speed, w.now_ms, w.next_path)
+    p.bow = bow(up, p.took_ms)
+    p.held = w.creatures[k].o
+    let guid = w.creatures[k].guid
+    w.around(guid, p.packet(guid), false)
+    w.creatures[k].path = .Some(p)
+}
+/// How sharply clients bend a way that rises as high as `up` yards a second carry, in so long.
+pub fn bow(up: f32, took_ms: u64) -> f32 { let s = took_ms.to_f32() / 1000.0; up * up / (2.0 * FALLS_AT) * 8.0 / (s * s) }
+/// While it flies or charges it goes nowhere else.
+pub fn Creature.is_thrown(c: Creature, now_ms: u64) -> bool { if c.path is .Some(p) { (p.bow > 0.0 || p.rushes) && !p.is_over(now_ms) } else { false } }
+
+/// Runs at a foe, straight up to it. What the same spell sets off, a stun mostly, strikes as the run begins, and
+/// from where it begins: those spells ask for as much room as the charge. So this comes after the spell's other effects.
+pub fn World.charge(mut w: World, u: Who, v: Who, sp: content.Spell, data: content.Content) {
+    let from = w.place_of(u)
+    let to = w.place_of(v).1
+    let way = w.straight(from.0, from.1, to, 3.0)
+    cut(mut way, std.num.max(w.reach_of(v), 1.0) + 0.5)
+    let took = 0u64
+    if way.len() >= 2 {
+        if u is .Beast(k) { if w.creatures[k].on != 0 || w.creatures[k].driver != 0 || w.creatures[k].mode == .Home { return } }
+        w.next_path += 1
+        let p = Path.new(move way, if sp.speed > 0.0 { sp.speed } else { CHARGE_SPEED }, w.now_ms, w.next_path)
+        p.rushes = true
+        took = p.took_ms
+        let guid = w.guid_of(u)
+        w.around(guid, p.packet(guid), true)
+        match u {
+            .One(i) => {
+                let at = p.end()
+                w.players[i].move_.x = at.x; w.players[i].move_.y = at.y; w.players[i].move_.z = at.z
+                w.players[i].move_.o = facing(from.1.x, from.1.y, to.x, to.y)
+                w.players[i].fall_z = at.z
+            }
+            .Beast(k) => w.creatures[k].path = .Some(p)
+        }
+    }
+    // Whoever charges what they have picked fights it, once they are there.
+    let .One(i) = u else { return }
+    let g = w.guid_of(v)
+    if sp.has(content.ATTR0_CANCELS_AUTO_ATTACK) || sp.is_positive() || w.players[i].target != g { return }
+    w.attack(i, g, data)
+    w.players[i].swing_ms = std.num.max(w.players[i].swing_ms, w.now_ms + took)
+    w.players[i].off_ms = std.num.max(w.players[i].off_ms, w.now_ms + took)
+}
+const CHARGE_SPEED: f32 = 42.0

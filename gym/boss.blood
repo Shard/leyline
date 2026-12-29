@@ -1,0 +1,240 @@
+/// A boss: the model is one of a party of five before one of the first bosses of the Deadmines, and
+/// the other four play themselves.
+///
+/// The seed chooses the boss, how many of its guards are with it, the party's level, which of the five
+/// the model is, and the dice. Everybody else down there is left out. The four know their trade but
+/// not the fight, and are too weak to do it without the fifth.
+namespace gym
+
+priv const BOSS_CALLS: u32 = 80
+priv const BOSS_SECONDS: u64 = 300
+/// How far from the boss the party begins.
+priv const START: f32 = 30.0
+priv const DEADMINES: u32 = 36
+/// How long the others give the model before one of them begins.
+priv const PATIENCE_MS: u64 = 10_000
+
+/// The five, in the order they are named. `above` is by how much the party's level is above the least
+/// when the model has this seat: some are harder to fill than others. `kit` is for the model, `harm` and `mend` are for who plays by itself.
+priv struct Seat { name: str, trade: str, race: u8, class: u8, kit: Vec<u32>, wears: Vec<u32>, harm: Vec<u32>, mend: Vec<u32>, reach: f32, above: u32 = 1 }
+priv const TANK: u64 = 0
+priv const HEALER: u64 = 1
+priv fn seats() -> Vec<Seat> {
+    [
+        Seat { name: "Brannoc", trade: "tank", race: 1, class: 1, kit: [7386, 355, 78, 6343, 1160, 6673], wears: [71], harm: [7386, 78], mend: [], reach: 3.0, above: 2 }
+        Seat { name: "Ilsa", trade: "healer", race: 1, class: 5, kit: [2050, 2054, 139, 17, 585, 589], wears: [], harm: [], mend: [2050, 139], reach: 22.0, above: 0 }
+        Seat { name: "Corwin", trade: "damage", race: 1, class: 4, kit: [1752, 2098, 1776, 5277, 5171, 1766], wears: [], harm: [1752, 1752, 2098], mend: [], reach: 3.0 }
+        Seat { name: "Maud", trade: "damage", race: 1, class: 8, kit: [133, 116, 2136, 122, 168], wears: [], harm: [133], mend: [], reach: 24.0, above: 2 }
+        Seat { name: "Odo", trade: "damage", race: 1, class: 9, kit: [686, 172, 348, 980, 687], wears: [], harm: [172, 686, 686], mend: [], reach: 24.0 }
+    ]
+}
+
+/// The least level of the party for a boss, which goes up to two higher, where it stands, who may stand with it, and where the party comes from.
+@derive(Copy)
+priv struct Lair { boss: u32, level: u32, x: f32, y: f32, z: f32, guard: u32, most: u64, from: engine.Vec3 }
+priv fn lairs() -> Vec<Lair> {
+    [
+        Lair { boss: 644, level: 21, x: -192.9, y: -448.2, z: 54.4, guard: 1725, most: 2, from: engine.Vec3 { x: -182.3, y: -410.3, z: 55.6 } }
+        Lair { boss: 642, level: 23, x: -289.5, y: -513.0, z: 49.7, guard: 641, most: 0, from: engine.Vec3 { x: -285.0, y: -483.0, z: 49.5 } }
+        Lair { boss: 1763, level: 16, x: -177.4, y: -574.5, z: 19.3, guard: 1731, most: 1, from: engine.Vec3 { x: -207.0, y: -560.0, z: 19.3 } }
+    ]
+}
+/// Whoever sits in the shredder and goes on when it breaks.
+priv const SHREDDER: u32 = 642
+priv const SNEED: u32 = 643
+
+/// Which seat the model has, the party's level, and the boss.
+pub fn boss_draw(seed: u64) -> (u64, u32, u64) {
+    let r = mixed_up(seed)
+    let seat = below(mut r, seats().len())
+    let l = below(mut r, lairs().len())
+    (seat, lairs()[l].level + seats()[seat].above + below(mut r, 3).to_u32(), l)
+}
+
+/// The ranks somebody has of spells named by their first.
+priv fn Stage.ranks_in(s: Stage, kit: [u32], firsts: [u32]) -> Vec<u32> { [match kit.find_index({ x => s.c.spells.first(x) == f }) { .Some(n) => kit[n], .None => f } for f in firsts] }
+
+/// A party ready at the dungeon's door, made once for each seat and level.
+pub fn Host.party(mut h: Host, seat: u64, level: u32) -> Episode needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let key = "boss $seat $level"
+    if h.ready.get_cloned_str(key) is .Some(e) { return e }
+    let e = Episode { w: game.World.new(1, 1_700_000_000, ""), task: .Boss, seat: seat }
+    h.lend(mut e)
+    e.w.commands = true
+    e.w.keeps_seasons = false
+    let all = seats()
+    // The model is always the first to come, so that it is the same player in every task.
+    let order: Vec<u64> = [seat]
+    for n in 0..all.len() { if n != seat { order.push(n) } }
+    for k in 0..order.len() {
+        let t = all[order[k]]
+        let sid = ME + k
+        let kit = put_together(mut e.w, h.s, sid, t.name, t.race, t.class, level, t.kit)
+        for x in t.wears { hands.say(mut e.w, h.s.c, sid, ".learn $x"); if e.w.player_of(sid) is .Some(i) { let g = e.w.players[i].guid; hands.cast(mut e.w, h.s.c, sid, x, g) } }
+        if k == 0 { e.kit = kit; continue }
+        let f = hands.fighter(sid, h.s.ranks_in(kit, t.harm), h.s.ranks_in(kit, t.mend), t.reach)
+        f.rises = false
+        f.keen = true
+        e.team.push(f)
+        e.trades.push(order[k])
+        hands.join(mut e.w, h.s.c, ME, sid, t.name)
+    }
+    hands.wait(mut e.w, h.s.c, h.s.data, 500)
+    // A dungeon's copy wakes all of its spawns when it opens: this one, the first, is to have none.
+    for at in [(-150.0f32, -400.0f32), (-200.0, -600.0), (-50.0, -800.0)] { clear_of_life(mut e.w, DEADMINES | 1 << 16, at.0, at.1) }
+    for sid in ME..ME + order.len() { hands.say(mut e.w, h.s.c, sid, ".go -16.4 -383.07 61.78 $DEADMINES 1.86") }
+    hands.wait(mut e.w, h.s.c, h.s.data, 1500)
+    h.lend(mut e)
+    h.ready.insert(key, e.clone())
+    e
+}
+
+/// Where one stands who is to stand near `by`: at `at` if one can walk there straight, or else right there.
+priv fn beside(mut w: game.World, map: u32, by: engine.Vec3, at: engine.Vec3) -> engine.Vec3 needs { nav.Ways } {
+    let to = at
+    to.z = w.ground.floor(map, engine.Vec3 { x: at.x, y: at.y, z: by.z + 2.0 }) ?? by.z
+    let way = w.ground.route(map, by, to)
+    if std.f32.abs(to.z - by.z) > 3.0 || way.is_empty() || far_of(way) > ground.apart(by, to) * 1.3 { by } else { to }
+}
+
+pub fn Episode.begin_boss(mut e: Episode, s: Stage, seed: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let r = mixed_up(seed)
+    let d = boss_draw(seed)
+    for _n in 0..3 { let _ = r.next() }
+    let l = lairs()[d.2]
+    let map = e.w.players[e.me()].c.map
+    e.w.rng = engine.Rng.new(r.next())
+    fetch(mut e.w, s, l.from, map)
+    let to = engine.Vec3 { x: l.x, y: l.y, z: l.z }
+    // On the way there, as far off as a spell reaches.
+    let from = l.from
+    let way = e.w.ground.plan(map, l.from, to).points
+    while way.len() > 1 && ground.apart(from, to) > START { let _ = hands.along(mut from, mut way, 1.0) }
+    let o = game.facing(from.x, from.y, l.x, l.y)
+    for k in 0..e.team.len() + 1 {
+        // Side by side, the one who has to go first a little ahead.
+        let trade = if k == 0 { e.seat } else { e.trades[k - 1] }
+        let side = (trade.to_f32() - 2.0) * 2.0
+        let ahead: f32 = if trade == TANK { 3.0 } else { 0.0 }
+        let at = beside(mut e.w, map, from, engine.Vec3 { x: from.x - std.f32.sin(o) * side + std.f32.cos(o) * ahead, y: from.y + std.f32.cos(o) * side + std.f32.sin(o) * ahead, z: from.z })
+        hands.say(mut e.w, s.c, ME + k, ".go ${at.x} ${at.y} ${at.z} $DEADMINES $o")
+        make_ready(mut e.w, s, ME + k)
+    }
+    let back = game.facing(l.x, l.y, from.x, from.y)
+    if e.w.summon(l.boss, content.Place { map: map, x: l.x, y: l.y, z: l.z, o: back }, 0, game.TILL_DISMISSED, 0, s.c) is .Some(k) { e.foe = e.w.creatures[k].guid }
+    let guards = below(mut r, l.most + 1)
+    for n in 0..guards {
+        let side: f32 = if n == 0 { 6.0 } else { -6.0 }
+        let at = beside(mut e.w, map, to, engine.Vec3 { x: to.x - std.f32.sin(back) * side, y: to.y + std.f32.cos(back) * side, z: to.z })
+        let _ = e.w.summon(l.guard, content.Place { map: map, x: at.x, y: at.y, z: at.z, o: back }, 0, game.TILL_DISMISSED, 0, s.c)
+    }
+    e.w.commands = false
+    e.middle = engine.Vec3 { x: (l.x + from.x) / 2.0, y: (l.y + from.y) / 2.0, z: l.z }
+    e.radius = 45.0
+    e.calls_most = BOSS_CALLS
+    e.start(s, BOSS_SECONDS)
+}
+
+/// Who a member of the party goes for: guards before the boss.
+priv fn Episode.first_foe(e: Episode, s: Stage, fighting: bool) -> Option<(u64, u64)> {
+    let i = e.me()
+    let best: Option<(u32, u64, u64)> = .None
+    for k in 0..e.w.creatures.len() {
+        let c = e.w.creatures[k]
+        if c.mode == .Dead || c.mode == .Gone || c.mode == .Home || fighting && c.mode != .Fight || !e.w.may_attack(i, k, s.c) || !e.within(c.at()) { continue }
+        if best is .Some(b) { if (c.max_health, c.guid) >= (b.0, b.1) { continue } }
+        best = .Some((c.max_health, c.guid, k))
+    }
+    if best is .Some(b) { .Some((b.1, b.2)) } else { .None }
+}
+
+/// The other four, for a tenth of a second.
+pub fn Episode.party_beat(mut e: Episode, s: Stage) needs { nav.Ways } {
+    if e.team.is_empty() { return }
+    let begun = e.first_foe(s, true)
+    // The tank begins; if that is the model, they wait for it.
+    let lead: Option<(u64, u64)> = if begun.is_some() { begun } else if e.seat != TANK && e.w.now_ms - e.began_ms > PATIENCE_MS { e.first_foe(s, false) } else { .None }
+    // With the model as the tank they fight what it fights, as far as that is in the fight.
+    if e.seat == TANK && begun.is_some() && e.beast(e.prey) is .Some(k) { if e.w.creatures[k].mode == .Fight { lead = .Some((e.prey, k)) } }
+    for n in 0..e.team.len() {
+        let sid = e.team[n].sid
+        let .Some(i) = e.w.player_of(sid) else { continue }
+        if !e.w.players[i].is_alive() { continue }
+        let c = e.w.players[i].magic.auras.control()
+        if c.stunned || c.fleeing || c.confused { continue }
+        let tank = e.trades[n] == TANK
+        if begun.is_none() && !tank { continue }
+        let to = lead
+        if tank {
+            // Whoever is after somebody else is called back.
+            let mine = e.w.players[i].guid
+            for k in 0..e.w.creatures.len() {
+                let v = e.w.creatures[k]
+                if v.mode != .Fight || v.target == mine || v.target == 0 || !e.within(v.at()) || !e.w.may_attack(i, k, s.c) { continue }
+                to = .Some((v.guid, k))
+                if s.c.spells.get(355) is .Some(sp) { if e.w.players[i].magic.waits.left(sp, e.w.now_ms) == 0 && ground.apart(v.at(), e.w.players[i].at()) < 25.0 { let g = v.guid; hands.cast(mut e.w, s.c, sid, 355, g) } }
+                break
+            }
+        }
+        let .Some(t) = to else { continue }
+        e.team[n].at = e.w.players[i].at()
+        if e.team[n].prey != t.0 {
+            e.team[n].prey = t.0; e.team[n].prey_at = t.1
+            e.team[n].swinging = false; e.team[n].way = []
+            e.w.receive(s.c, sid, 0x13D, hands.guid_body(t.0))
+        }
+        hands.act(mut e.team[n], mut e.w, s.c, .None, false)
+    }
+    // The one who sat in the shredder goes on.
+    if e.boss_kind() == SHREDDER && e.fallen(e.foe) {
+        for k in 0..e.w.creatures.len() { if e.w.creatures[k].kind == SNEED { e.foe = e.w.creatures[k].guid; break } }
+    }
+}
+priv fn Episode.boss_kind(e: Episode) -> u32 { if e.w.by_guid.lookup(e.foe) is .Some(k) { e.w.creatures[k].kind } else { 0 } }
+priv fn Episode.fallen(e: Episode, guid: u64) -> bool { if e.w.by_guid.lookup(guid) is .Some(k) { e.w.creatures[k].mode == .Dead } else { false } }
+
+pub fn Episode.boss_won(e: Episode) -> bool { e.alive() && e.boss_kind() != SHREDDER && e.fallen(e.foe) }
+
+/// What each of the party is called and does, but for the player.
+priv fn Episode.others(e: Episode) -> str {
+    let all = seats()
+    std.text.join(["${all[n].name} (${class_name(all[n].class.to_u32())}, ${all[n].trade})" for n in e.trades], ", ")
+}
+pub fn Episode.boss_goal(e: Episode, s: Stage) -> str {
+    let k = e.beast(e.foe) ?? 0
+    let c = e.w.creatures[k]
+    let more = if c.kind == SHREDDER { " and then Sneed, who sits in it" } else { "" }
+    let part = match e.seat {
+        TANK => "You are its tank: keep the enemies busy with you, away from the others. The others wait until you begin, and fight what you fight."
+        HEALER => "You are its healer: keep the others alive, the tank above all."
+        _ => "You are there to do damage: kill what the tank fights, and don't draw it to you."
+    }
+    let begins = if e.seat == TANK { "" } else { " The tank begins after ${PATIENCE_MS / 1000} s, or when somebody has." }
+    "You are in a dungeon with a party of five. Kill ${e.name(s, e.foe)}, a level ${c.level} elite$more, and stay alive. The more of the party live, the better. $part$begins The others: ${e.others()}. You have $BOSS_SECONDS seconds of game time and $BOSS_CALLS calls; time only passes while you act or wait."
+}
+
+pub fn Episode.is_tank(e: Episode) -> bool { e.task == .Boss && e.seat == TANK }
+
+/// How the others are, in one line.
+pub fn Episode.party_line(e: Episode) -> str {
+    let t: Vec<str> = []
+    for f in e.team {
+        let .Some(i) = e.w.player_of(f.sid) else { continue }
+        let p = e.w.players[i]
+        t.push("${p.c.name} ${if p.is_alive() { "${std.num.max(p.fields[game.U_HEALTH].to_u64() * 100 / std.num.max(p.stats.health, 1).to_u64(), 1)}%" } else { "dead" }}")
+    }
+    "Party: ${std.text.join(t, ", ")}."
+}
+
+/// A win is worth 0.6 and 0.1 more for each of the others who live; anything else up to 0.3, for what
+/// the boss has lost as it stands in the end. Whoever only watched the other four gets nothing.
+pub fn Episode.boss_score(e: Episode) -> Vec<(str, f64)> {
+    let live: f64 = 0.0
+    for f in e.team { if e.w.player_of(f.sid) is .Some(i) { if e.w.players[i].is_alive() { live += 1.0 } } }
+    let lost = 0.0f64
+    if e.w.by_guid.lookup(e.foe) is .Some(k) { let c = e.w.creatures[k]; lost = if c.mode == .Dead { 1.0 } else { 1.0 - c.health.to_f64() / std.num.max(c.max_health, 1).to_f64() } }
+    // The shredder is half of it, and Sneed the other.
+    if e.boss_kind() == SHREDDER { lost = lost / 2.0 } else if e.boss_kind() == SNEED { lost = 0.5 + lost / 2.0 }
+    let won = e.boss_won()
+    [("score", if !e.acted { 0.0 } else if won { 0.6 + 0.1 * live } else { 0.3 * lost }), ("won", if won { 1.0 } else { 0.0 }), ("others_alive", live), ("boss_health_lost", lost)]
+}

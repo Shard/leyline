@@ -1,0 +1,149 @@
+/// The game as a place to train language models: many small worlds in one program, played by naming
+/// a tool and getting text back.
+///
+///   gym CONTENT DATA
+///   gym CONTENT DATA prove TASK [COUNT]    shows that nothing but seed and calls decides an episode
+///
+/// It reads one JSON request a line and answers each with one line, in order. No port, no clock, no
+/// threads: run one process for each core. All worlds of a process share the tables and the ground.
+///
+///   {"op": "new", "task": "duel", "seed": 7}             a new episode, with an `id`
+///                                                        "levels" may have a "level" to reach, 3 or 5
+///   {"op": "call", "id": 1, "tool": "wait", "args": {}}  one tool call
+///   {"op": "many", "all": [...]}                         several requests in one; the answers in `all`
+///   {"op": "close", "id": 1}                             forgets an episode
+///
+/// An answer has `text` for the model, `done`, and for people and trainers `score` from 0 to 1 with the
+/// `parts` it comes from; or `error` when the request itself makes no sense.
+namespace gym
+
+pub struct Host {
+    pub s: Stage
+    /// The ground of whichever world has its turn; see `Host.lend`.
+    ground: ground.Ground
+    /// Characters made once, to copy.
+    pub ready: Map<str, Episode>
+    pub running: Map<u64, Episode>
+    next: u64
+}
+pub fn Host.new(move s: Stage) -> Host { Host { s: move s, ground: ground.Ground.new(), ready: Map.new(), running: Map.new(), next: 0 } }
+
+/// Gives an episode's world the ground, or takes it back. It is by far the most there is of a world and
+/// never changes, so that one is enough for all.
+pub fn Host.lend(mut h: Host, mut e: Episode) { let own = std.mem.replace(mut h.ground, ground.Ground.new()); h.ground = std.mem.replace(mut e.w.ground, move own) }
+
+/// `goal` is the level to be reached in "levels", 3 or 5.
+pub fn Host.begin(mut h: Host, task: str, seed: u64, goal: u32) -> Option<(Episode, str)> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let e = match task {
+        "duel" => { let d = duel_draw(seed); h.duelist(d.0, d.1) }
+        "boss" => { let d = boss_draw(seed); h.party(d.0, d.1) }
+        "levels" => h.newcomer(levels_draw(seed))
+        _ => return .None
+    }
+    h.lend(mut e)
+    let goal = match e.task {
+        .Duel => { e.begin_duel(h.s, seed); e.duel_goal(h.s) }
+        .Boss => { e.begin_boss(h.s, seed); e.boss_goal(h.s) }
+        .Levels => { e.goal = goal; e.begin_levels(h.s, seed); e.levels_goal() }
+    }
+    let around = e.look(h.s)
+    let text = e.report(h.s, "$goal\n$around")
+    h.lend(mut e)
+    .Some((move e, text))
+}
+
+priv fn wrong(why: str) -> str { let j = std.json.Writer.new(); j.begin_object(); j.field_str("error", why); j.end_object(); j.finish() }
+/// The score, and then its parts.
+pub fn Episode.score(e: Episode, s: Stage) -> Vec<(str, f64)> { match e.task { .Duel => e.duel_score(), .Boss => e.boss_score(), .Levels => e.levels_score(s) } }
+
+priv fn rounded(v: f64) -> f64 { std.f64.round(v * 10000.0) / 10000.0 }
+priv fn answer_of(s: Stage, id: u64, e: Episode, text: str) -> str {
+    let parts = e.score(s)
+    let j = std.json.Writer.new()
+    j.begin_object()
+    j.field_u64("id", id); j.field_str("text", text); j.field_bool("done", !e.goes_on())
+    j.field_f64("score", rounded(parts[0].1))
+    j.key("parts"); j.begin_object()
+    for n in 1..parts.len() { j.field_f64(parts[n].0, rounded(parts[n].1)) }
+    j.field_u64("calls", e.calls.to_u64()); j.field_f64("seconds", (e.w.now_ms - e.began_ms).to_f64() / 1000.0)
+    j.end_object(); j.end_object()
+    j.finish()
+}
+
+priv fn field_u64(n: std.json.DocNode, name: str) -> Option<u64> { if n.get(name) is .Some(v) { v.as_u64() } else { .None } }
+priv fn field_text(n: std.json.DocNode, name: str) -> str { if n.get(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn Host.one(mut h: Host, n: std.json.DocNode, deep: bool) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if !n.is_object() { return wrong("a request is an object") }
+    match field_text(n, "op") {
+        "new" => {
+            let .Some(seed) = field_u64(n, "seed") else { return wrong("new needs a seed: a whole number from 0") }
+            let task = field_text(n, "task")
+            let goal = field_u64(n, "level") ?? 5
+            if goal != 3 && goal != 5 { return wrong("the level to be reached is 3 or 5") }
+            let .Some(b) = h.begin(task, seed, goal.to_u32()) else { return wrong("no task called \"$task\"; there are duel, boss and levels") }
+            let (e, text) = move b
+            h.next += 1
+            let id = h.next
+            let said = answer_of(h.s, id, e, text)
+            h.running.insert(id, move e)
+            said
+        }
+        "call" => {
+            let id = field_u64(n, "id") ?? 0
+            let .Some(e) = h.running.remove(id) else { return wrong("no episode $id") }
+            let args = if n.get("args") is .Some(a) { Args.of(a.raw_bytes()) } else { Args.of([]) }
+            h.lend(mut e)
+            let text = e.call(h.s, field_text(n, "tool"), args)
+            h.lend(mut e)
+            let said = answer_of(h.s, id, e, text)
+            h.running.insert(id, move e)
+            said
+        }
+        "close" => { let id = field_u64(n, "id") ?? 0; if h.running.remove(id).is_some() { "{\"id\":$id}" } else { wrong("no episode $id") } }
+        "many" => {
+            if deep { return wrong("many can't hold another many") }
+            let .Some(all) = n.get("all") else { return wrong("many needs a list, all") }
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"all\":[")
+            for i in 0..all.len() { if i > 0 { b.push_byte(',') }; if all.at(i) is .Some(x) { b.push_str(h.one(x, true)) } }
+            b.push_str("]}")
+            b.into_str_lossy()
+        }
+        _ => wrong("op is new, call, many or close")
+    }
+}
+
+pub fn Host.answer(mut h: Host, line: [u8]) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let d: Option<std.json.Doc> = try std.json.Doc.parse_bytes(line)
+    let .Some(d) = d else { return wrong("not JSON") }
+    h.one(d.root(), false)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, content.BadContent } {
+    let a = std.os.args()
+    if a.len() < 2 || a.len() > 2 && (a[2] != "prove" || a.len() == 3) { std.sys.Stdio.eprintln("usage: gym CONTENT DATA [prove TASK [COUNT]]"); return 2 }
+    let s = Stage.open(a[0], a[1])?
+    provide { nav.Detour, nav.Ways.Mesh } {
+        if a.len() > 2 {
+            let count = if a.len() > 4 { std.num.parse_u64(a[4]) ?? 60 } else { 60 }
+            let (why, calls) = prove(move s, a[3], count)
+            if why is .Some(w) { std.sys.Stdio.eprintln("gym: $w"); return 1 }
+            std.sys.Stdio.write_out("gym: $count episodes of ${a[3]} with $calls calls come out the same alone, taking turns, and packed in between\n")?
+            return 0
+        }
+        let h = Host.new(move s)
+        let had = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut had)? > 0 {
+            let from = 0u64
+            while true {
+                let end = std.bytes.find_byte(had, from, had.len(), '\n')
+                if end >= had.len() { break }
+                if end > from { std.sys.Stdio.write_out("${h.answer(had.view_of()[from..end])}\n")? }
+                from = end + 1
+            }
+            if from > 0 { let rest = had.view_of()[from..had.len()].to_vec(); had = std.bytes.Bytes.from_vec(move rest) }
+        }
+    }
+    0
+}
