@@ -99,7 +99,7 @@ There, but only as far as AzerothCore's tables go, without what its scripts add,
 And to know before you rely on it:
 
 - **Quests**: `tools/sweep` finds a way through 89 of 100 in the open world: 99 of 100 up to level 20, 95 up to 40, 77 from 71 on. It proves the quest's logic, not that it plays well.
-- **Classes**: all ten have their spells and talents to level 80. What gear and auras make of a character, a swing or a spell, what sets off which aura, immunities, threat and falls come out as AzerothCore's own functions have them, on the same dice. What single spells do by scripts of their own is only partly here.
+- **Classes**: all ten have their spells and talents to level 80. What gear and auras make of a character, a swing or a spell, what sets off which aura, immunities, threat and falls come out as AzerothCore's own functions have them, on the same dice, and so does how surely a companion strikes and what it resists. AzerothCore's scripts for class spells are ported and tested one by one, not compared: known to be missing are glyphs, creatures and players who take a player under their will, and what Sentry Totem shows its shaman.
 - **Memory**: ground that was loaded stays loaded, about 3 GB for the whole world.
 - **Time**: nobody has run it for weeks with many players yet.
 
