@@ -1,22 +1,85 @@
 #!/usr/bin/env python3
 """Kills a process that saves without end, again and again, and looks at the file with SQLite's own library:
-every row must be of one and the same save, and never of an older one than before.   tools/crash [ROUNDS]"""
-import os, pathlib, random, signal, sqlite3, subprocess, sys, tempfile, time
+every row must be of one and the same save, and never of an older one than before.
+
+Then tells a server to stop, and another to become a new build of itself, while a mod's things are being
+worked into the tables: it has to do as it is told, and to keep what its player just got.
+
+  tools/crash [ROUNDS]     both; 0 for the servers alone"""
+import json, os, pathlib, random, shutil, signal, socket, sqlite3, subprocess, sys, tempfile, time, urllib.request
 ROWS, rounds = 300, int(sys.argv[1]) if len(sys.argv) > 1 else 40
-lab = pathlib.Path(__file__).resolve().parent.parent / 'out/lab'
-with tempfile.TemporaryDirectory() as d:
-    path, last, saves = f'{d}/world.db', 0, []
-    for n in range(rounds):
-        p = subprocess.Popen([lab, 'keep', path, str(ROWS)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        time.sleep(random.uniform(.1, .9))
-        if p.poll() is not None: sys.exit(f'round {n}: it stopped by itself: {p.stdout.read().decode()[:500]}')
-        p.send_signal(signal.SIGKILL); p.wait()
-        if n % 2: continue   # every other time its own reader is the first to see the file
-        db = sqlite3.connect(path)
-        ok = db.execute('PRAGMA integrity_check').fetchone()[0]
-        seen = {int(b.strip()) for b, in db.execute('SELECT body FROM characters')}
-        count = db.execute('SELECT count(*) FROM characters').fetchone()[0]
-        db.close()
-        if ok != 'ok' or len(seen) != 1 or count != ROWS or min(seen) < last: sys.exit(f'round {n}: {ok}, {count} rows of saves {sorted(seen)}, after {last}')
-        saves.append(min(seen) - last); last = min(seen)
-    print(f'saving: killed {rounds} times in the middle of {last} saves of {ROWS} rows, and each file was whole')
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+lab = ROOT / 'out/lab'
+def saving():
+    with tempfile.TemporaryDirectory() as d:
+        path, last, saves = f'{d}/world.db', 0, []
+        for n in range(rounds):
+            p = subprocess.Popen([lab, 'keep', path, str(ROWS)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            time.sleep(random.uniform(.1, .9))
+            if p.poll() is not None: sys.exit(f'round {n}: it stopped by itself: {p.stdout.read().decode()[:500]}')
+            p.send_signal(signal.SIGKILL); p.wait()
+            if n % 2: continue   # every other time its own reader is the first to see the file
+            db = sqlite3.connect(path)
+            ok = db.execute('PRAGMA integrity_check').fetchone()[0]
+            seen = {int(b.strip()) for b, in db.execute('SELECT body FROM characters')}
+            count = db.execute('SELECT count(*) FROM characters').fetchone()[0]
+            db.close()
+            if ok != 'ok' or len(seen) != 1 or count != ROWS or min(seen) < last: sys.exit(f'round {n}: {ok}, {count} rows of saves {sorted(seen)}, after {last}')
+            saves.append(min(seen) - last); last = min(seen)
+        print(f'saving: killed {rounds} times in the middle of {last} saves of {ROWS} rows, and each file was whole')
+
+
+SECRET = 'crash-only-0123456789-0123456789-0123'
+def told(sig):
+    """What went wrong with a server that got this signal in the middle of it, or nothing."""
+    env = dict(os.environ)
+    if (ROOT / '.env').exists():
+        for line in (ROOT / '.env').read_text().splitlines():
+            if '=' in line and not line.startswith('#'): k, v = line.split('=', 1); env.setdefault(k.removeprefix('export ').strip(), v.strip().strip('"\''))
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d); (d / 'mods.d/m').mkdir(parents=True); shutil.copy(ROOT / 'out/leyline', d / 'leyline')
+        free = [socket.create_server(('127.0.0.1', 0)) for _ in range(3)]; ports = [x.getsockname()[1] for x in free]
+        for x in free: x.close()
+        env.update(LEYLINE_LOGIN_PORT=str(ports[0]), LEYLINE_WORLD_PORT=str(ports[1]), LEYLINE_MODULE_PORT=str(ports[2]), LEYLINE_MODULE_SECRET=SECRET, LEYLINE_CLOCK='', LEYLINE_SAVE='sqlite',
+                   LEYLINE_STATE=str(d / 'state'), LEYLINE_MODS=str(d / 'mods.d'), LEYLINE_COMMANDS='1')
+        def door(path, body=None):
+            r = urllib.request.Request(f'http://127.0.0.1:{ports[2]}{path}', None if body is None else json.dumps(body).encode(), {'Authorization': f'Bearer {SECRET}', 'Content-Type': 'application/json'})
+            return json.loads(urllib.request.urlopen(r, timeout=10).read())
+        def up():
+            try: return door('/health')['ok']
+            except OSError: return False
+        def until(what, seconds=20):
+            end = time.time() + seconds
+            while time.time() < end:
+                if what(): return True
+                time.sleep(.002)
+            return False
+        log = d / 'log'; said = lambda: log.read_text(errors='replace')
+        p = subprocess.Popen([d / 'leyline', 'serve'], env=env, cwd=ROOT, stdout=log.open('w'), stderr=subprocess.STDOUT)
+        try:
+            if not until(lambda: up() or p.poll() is not None) or p.poll() is not None: return f'it never began: {said()[-500:]}'
+            me = {'token': 'crash-' + 'x' * 32}
+            door('/session', {**me, 'account': 'CRASH', 'character': 'Keeper', 'race': 1, 'class': 1, 'allowGm': True})
+            (d / 'mods.d/m/a.json').write_text('{ "creatures": { "6": { "HealthModifier": 1.5 } } }')
+            if not until((d / 'state/content').exists): return f'the mod was never read: {said()[-500:]}'
+            door('/action', {**me, 'action': 'say', 'type': 'say', 'text': '.money 1234'})
+            if 'the tables have' in said(): return 'the tables were done before the signal, so this tried nothing'
+            p.send_signal(sig)
+            if sig == signal.SIGHUP:
+                if not until(lambda: 'took over 1 players' in said() or p.poll() is not None) or p.poll() is not None: return f'it ended with {p.poll()} instead of becoming the new build'
+                if not until(up): return 'the new build answers nobody'
+            elif not until(lambda: p.poll() is not None): return 'it goes on'
+            elif p.returncode: return f'it ended with {p.returncode}, not 0'
+            db = sqlite3.connect(d / 'state/world.db'); has = [json.loads(b)['money'] for b, in db.execute('SELECT body FROM characters')]; db.close()
+            return '' if has == [1234] else f'the player had 1234 copper, and kept {has}'
+        finally:
+            # This very process and no other, whatever became of it.
+            if p.poll() is None: p.kill()
+            p.wait()
+
+if rounds: saving()
+env_file = (ROOT / '.env').read_text() if (ROOT / '.env').exists() else ''
+if not (ROOT / 'out/content/creature.tsv').exists() or not ('LEYLINE_DATA' in os.environ or 'LEYLINE_DATA=' in env_file): print('SKIPPED: signals to a server (no .env, or tools/content has not run)'); sys.exit()
+bad = [f'{name}: {why}' for name, sig in [('swap', signal.SIGHUP), ('stop', signal.SIGTERM)] if (why := told(sig))]
+if bad: sys.exit('signals while a mod is worked in: ' + '; '.join(bad))
+print('signals: a server swapped and one stopped while a mod was worked in, and both kept what their player had')
