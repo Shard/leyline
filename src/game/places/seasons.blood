@@ -1,0 +1,92 @@
+/// The calendar's events, as the world lives through them.
+///
+/// Ported from AzerothCore's `GameEventMgr.cpp` (GPL-2.0-or-later). Not ported: what
+/// `src/content/seasons.blood` leaves out, announcements and world states.
+namespace game
+
+priv const EVERY_MS: u64 = 10_000
+
+pub fn World.is_season(w: World, id: u32) -> bool { w.seasons.contains(id) }
+
+/// Whether the calendar lets a spawn or thing be there now.
+pub fn World.in_season(w: World, key: u64, data: content.Content) -> bool {
+    let .Some(list) = data.seasons.of.get_view(key) else { return true }
+    let comes = false
+    let waits = false
+    for e in list {
+        if e < 0 { if w.seasons.contains((0 - e).to_u32()) { return false } } else { waits = true; if w.seasons.contains(e.to_u32()) { comes = true } }
+    }
+    comes || !waits
+}
+
+/// Starts and ends events when their time comes.
+pub fn World.turn_seasons(mut w: World, data: content.Content) {
+    if w.now_ms < w.seasons_ms || !w.keeps_seasons { return }
+    w.seasons_ms = w.now_ms + EVERY_MS
+    let now = w.clock_s().to_i64()
+    for s in data.seasons.all {
+        let on = s.is_on(now)
+        if on == w.seasons.contains(s.id) { continue }
+        if on { let _ = w.seasons.insert(s.id) } else { let _ = w.seasons.remove(s.id) }
+        w.season_turned(s.id, data)
+    }
+    let page = day_numbers(w.clock_s(), w.zone_s)
+    if page == w.page { return }
+    w.page = move page
+    for i in 0..w.players.len() { w.turn_page(i, data) }
+}
+
+/// A new day for a player, or their first look at this one: what may be done again.
+pub fn World.turn_page(mut w: World, i: u64, data: content.Content) {
+    let now = w.clock_s()
+    let turned = w.players[i].c.quests.turn_page(day_numbers(now, w.zone_s))
+    let had = w.players[i].c.quests.feasts.len()
+    w.players[i].c.quests.feasts.retain { f => !is_over(f, now.to_i64(), data) }
+    if turned || had != w.players[i].c.quests.feasts.len() { w.players[i].show_quests(); w.players[i].givers_stale = true }
+}
+/// Whether a yearly quest's event began again since it was done.
+priv fn is_over(f: Feast, now: i64, data: content.Content) -> bool {
+    let .Some(e) = data.quests.yearly.lookup(f.quest) else { return true }
+    for s in data.seasons.all { if s.id == e { return if s.since(now) is .Some(from) { from > f.at_s.to_i64() } else { false } } }
+    false
+}
+
+/// What an event makes of a spawn besides what it always is.
+pub fn World.season_roles(w: World, spawn: u32, data: content.Content) -> u32 {
+    let r = 0u32
+    for x in data.seasons.roles { if x.1 == spawn && w.seasons.contains(x.0) { r |= x.2 } }
+    r
+}
+
+priv fn World.season_turned(mut w: World, id: u32, data: content.Content) {
+    // Where nobody has been, all is as it should be when they come.
+    let maps = [m for m in w.lots.keys_view()]
+    maps.sort()
+    for p in data.seasons.pools {
+        if p.0.abs().to_u32() != id { continue }
+        for map in maps { if data.pools.all[p.1].map == .Some(ground.land(map)) { w.season_pool(map, p.1, (p.0 > 0) == w.seasons.contains(id), data) } }
+    }
+    for i in 0..w.players.len() { w.players[i].givers_stale = true; w.turn_page(i, data) }
+    for x in data.seasons.roles {
+        if x.0 != id { continue }
+        for k in 0..w.creatures.len() {
+            if w.creatures[k].spawn != x.1 || w.creatures[k].mode == .Gone { continue }
+            w.creatures[k].roles = if w.seasons.contains(id) { w.creatures[k].roles | x.2 } else if data.kinds.get_view(w.creatures[k].kind) is .Some(o) { o.npc_flags } else { 0 }
+            let r = w.creatures[k].roles
+            w.show(k, [(U_NPC_FLAGS, r)])
+        }
+    }
+    let .Some(list) = data.seasons.members.get_view(id) else { return }
+    for key in list {
+        let base = if key >> 32 == content.POOL_THING { data.things.all[key & 0xFFFF_FFFF].place.map } else { data.spawns[key & 0xFFFF_FFFF].place.map }
+        for map in maps { if ground.land(map) == base { if w.is_chosen(map, key, data) { w.bring(map, key, data) } else { w.withdraw(map, key, data) } } }
+    }
+}
+
+/// The quests someone offers only now.
+pub fn World.season_quests(w: World, entry: u32, is_object: bool, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let list = if is_object { data.seasons.object_starts.get_view(entry) } else { data.seasons.starts.get_view(entry) }
+    if list is .Some(l) { for x in l { if w.seasons.contains(x.0) && !v.contains(x.1) { v.push(x.1) } } }
+    v
+}

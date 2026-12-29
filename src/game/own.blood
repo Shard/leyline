@@ -1,0 +1,165 @@
+/// The tables change under a running world: a mod's creatures, items, spells or quests are new,
+/// different or gone (`src/content/own.blood`), and whoever is in the world finds them so at once.
+///
+/// What a character has of a mod that is gone stays with it, asleep: an item keeps its place in the
+/// bags and does nothing, a quest its place in the log, a spell its place in the book, and all wake
+/// when the mod is back. Only auras are lost. Creatures of a kind that is gone leave the world.
+namespace game
+
+/// Takes up tables that changed. `data` has them already.
+pub fn World.take_tables(mut w: World, data: content.Content) {
+    let odd: Vec<u64> = []
+    for k in w.own.keys_view() { if data.own.marks.lookup(k) != w.own.lookup(k) { odd.push(k) } }
+    for k in data.own.marks.keys_view() { if !w.own.contains(k) { odd.push(k) } }
+    if odd.is_empty() { return }
+    odd.sort()
+    w.own = data.own.marks.clone()
+    w.renew_spawns(changed_of(odd, content.OWN_SPAWN), data)
+    let kinds = changed_of(odd, content.OWN_CREATURE)
+    if !kinds.is_empty() { w.renew_kinds(kinds, data) }
+    let spells = changed_of(odd, content.OWN_SPELL)
+    if !spells.is_empty() { w.renew_spells(spells, data) }
+    let items = changed_of(odd, content.OWN_ITEM)
+    let quests = changed_of(odd, content.OWN_QUEST)
+    // Clients keep what they once asked for, so they are told of all that is different now.
+    for i in 0..w.players.len() {
+        let sid = w.players[i].sid
+        for x in items.items_view() { w.send(sid, item_answer(x, data)) }
+        for x in kinds.items_view() { w.send(sid, creature_answer(x, data)) }
+        let s = w.seeker(i, data)
+        for x in quests.items_view() { if data.quests.all.get_view(x) is .Some(q) { w.send(sid, quest_answer(q, s, data.quests)) } }
+        if !quests.is_empty() { w.count_quests(i, data); w.players[i].show_quests() }
+        w.players[i].givers_stale = true
+        w.show_things(i, data)
+        w.reckon(.One(i), data)
+    }
+}
+priv fn changed_of(odd: Vec<u64>, sort: u32) -> Set<u32> { let s: Set<u32> = Set.new(); for k in odd { if k >> 32 == sort.to_u64() { let _ = s.insert((k & 0xFFFF_FFFF).to_u32()) } }; s }
+
+/// Every creature there is, by its place in the list.
+priv fn World.all_creatures(w: World) -> Vec<u64> { let v = w.by_guid.values(); v.sort(); [k for k in v if k < w.creatures.len()] }
+
+/// Takes a creature out of the world for good.
+priv fn World.erase(mut w: World, k: u64, data: content.Content) {
+    // It isn't to come back as its spawn's.
+    w.creatures[k].spawn = 0
+    let guid = w.creatures[k].guid
+    if w.creatures[k].mode != .Gone { w.dismiss(k, 0, data) }
+    w.creatures[k].mode = .Gone
+    if w.by_guid.lookup(guid) != .Some(k) { return }
+    w.forget(k)
+    w.active.retain { x => x.to_u64() != k }
+}
+
+priv fn World.renew_spawns(mut w: World, changed: Set<u32>, data: content.Content) {
+    let old = std.mem.replace(mut w.own_spawns, Map.new())
+    let n = data.spawns.len()
+    while n > 1 && data.spawns[n - 1].id >= content.FIRST_OWN_SPAWN { n -= 1; w.own_spawns.insert(n.to_u32(), data.spawns[n].id) }
+    if old.is_empty() && w.own_spawns.is_empty() && changed.is_empty() { return }
+    // By map and place in the list: who is there already.
+    let there: Set<u64> = Set.new()
+    for k in w.all_creatures() {
+        let s = w.creatures[k].spawn
+        let map = w.creatures[k].home.map
+        if old.lookup(s) is .Some(id) {
+            let to = data.spawn_of(id)
+            // In a dungeon it is known by its place among all there, which may be another now.
+            let .Some(at) = to else { w.erase(k, data); continue }
+            if map > 0xFFFF || changed.contains(id) { w.erase(k, data); continue }
+            w.creatures[k].spawn = at.to_u32()
+            let _ = there.insert(map.to_u64() << 32 | at)
+        } else if s != 0 && s.to_u64() < data.spawns.len() && changed.contains(data.spawns[s.to_u64()].id) && w.creatures[k].mode != .Gone && w.creatures[k].mode != .Dead {
+            // One of the game's own that is elsewhere now.
+            let guid = w.creatures[k].guid
+            w.dismiss(k, 0, data)
+            w.respawn(k, data)
+            for p in mut w.players { if p.seen.remove(guid) { p.look_at_ms = 0 } }
+        }
+    }
+    let new = w.own_spawns.keys_view().to_vec()
+    new.sort()
+    for at in new {
+        let s = data.spawns[at.to_u64()]
+        let maps: Vec<u32> = [s.place.map]
+        for c in w.copies { if ground.land(c.map) == s.place.map { maps.push(c.map) } }
+        for map in maps {
+            if there.contains(map.to_u64() << 32 | at.to_u64()) || !w.woken.contains(content.cell(map, s.place.x, s.place.y)) { continue }
+            w.wake_spawn(at, map, data)
+            for p in mut w.players { if p.c.map == map { p.look_at_ms = 0 } }
+        }
+    }
+}
+
+priv fn World.renew_kinds(mut w: World, changed: Set<u32>, data: content.Content) {
+    for k in w.all_creatures() {
+        let kind = w.creatures[k].kind
+        if !changed.contains(kind) { continue }
+        if !data.kinds.contains(kind) { w.erase(k, data); continue }
+        if w.creatures[k].mode != .Gone && w.creatures[k].mode != .Dead { w.take_after(k, data) }
+    }
+}
+/// Makes a creature what its kind says now, where it stands and with what is left of its health; a
+/// fight goes on. One that is dead comes back so by itself.
+priv fn World.take_after(mut w: World, k: u64, data: content.Content) {
+    let was = w.creatures[k]
+    let at = was.spawn.to_u64()
+    let kind = was.kind
+    let guid = was.guid
+    let part = was.health.to_f32() / std.num.max(was.max_health, 1).to_f32()
+    let old_ai = was.mind.begun
+    let s = if at < data.spawns.len() { data.spawns[at] } else { content.Spawn.none() }
+    let .Some(n) = Creature.of(content.Spawn { kind: kind, place: was.home, ..s }, 0, data, mut w.rng, w.now_ms) else { return }
+    let .Some(o) = data.kinds.get_view(kind) else { return }
+    let c = w.creatures[k].clone()
+    c.level = n.level; c.display = n.display; c.shown = n.shown; c.size = n.size; c.gender = n.gender; c.radius = n.radius; c.reach = n.reach; c.run = n.run
+    c.max_health = n.max_health; c.health = std.num.max((n.max_health.to_f32() * part).to_u32(), 1); c.max_mana = n.max_mana; c.mana = std.num.min(c.mana, n.max_mana)
+    c.armor = n.armor; c.min = n.min; c.max = n.max; c.weapons = n.weapons; c.faction = n.faction; c.flags = n.flags; c.flags2 = n.flags2; c.roles = n.roles
+    c.bytes1 = n.bytes1; c.bytes2 = n.bytes2; c.emote = n.emote; c.mount = n.mount; c.attack_ms = n.attack_ms; c.power = n.power; c.heals = n.heals
+    w.creatures[k] = c
+    if w.has_own_window(guid) { w.creatures[k].roles |= NPC_GOSSIP }
+    if at != 0 { w.creatures[k].roles |= w.season_roles(at.to_u32(), data) }
+    w.creatures[k].mind.wary = is_wary(o, o.faction, data)
+    if old_ai && w.creatures[k].mode == .Rest && w.creatures[k].mind.summons.is_empty() { w.creatures[k].mind = Mind.new(o); w.begin_mind(k, data) }
+    // Whoever sees it sees it anew.
+    for p in mut w.players { if p.seen.remove(guid) { p.look_at_ms = 0; p.givers_stale = true } }
+}
+
+priv fn World.renew_spells(mut w: World, changed: Set<u32>, data: content.Content) {
+    let gone: Set<u32> = Set.new()
+    for x in changed.items_view() { if !data.spells.contains(x) { let _ = gone.insert(x) } }
+    let all: Vec<Who> = [Who.One(i) for i in 0..w.players.len()]
+    for k in w.all_creatures() { if !w.creatures[k].magic.auras.list.is_empty() || w.creatures[k].magic.cast.is_some() { all.push(.Beast(k)) } }
+    for u in all {
+        if w.casts_one_of(u, changed) { w.break_cast(u, INTERRUPTED, data) }
+        if !gone.is_empty() { w.take_auras(u, { x => gone.contains(x.spell) }, data) }
+    }
+    for i in 0..w.players.len() {
+        let sid = w.players[i].sid
+        for s in w.players[i].c.spells.clone() {
+            if !changed.contains(s) || s < content.FIRST_OWN_SPELL { continue }
+            if gone.contains(s) { w.send(sid, removed_spell(s)); continue }
+            w.send(sid, learned_spell(s))
+            // One that is always on is put on anew; others go on as they were cast.
+            if data.spells.get(s) is .Some(sp) && sp.is_passive() { w.drop_own(i, s, data); w.apply_own(i, s, data) }
+        }
+    }
+}
+priv fn World.casts_one_of(w: World, u: Who, some: Set<u32>) -> bool {
+    match u { .One(i) => if w.players[i].magic.cast is .Some(c) { some.contains(c.spell) } else { false }, .Beast(k) => if w.creatures[k].magic.cast is .Some(c) { some.contains(c.spell) } else { false } }
+}
+
+/// A client counts how long a spell has to wait by its own files, so it is told when a mod says otherwise.
+pub fn World.tell_own_wait(mut w: World, i: u64, sp: content.Spell, data: content.Content) {
+    if !data.own.marks.contains(content.own_key(content.OWN_SPELL, sp.id)) { return }
+    let now = w.now_ms
+    for x in w.players[i].magic.waits.list { if x.spell == sp.id && x.ends_ms > now { let sid = w.players[i].sid; let p = spell_cooldowns(w.players[i].guid, 0, [(sp.id, std.num.min(x.ends_ms - now, 0x7FFF_FFFF).to_u32())]); w.send(sid, p); return } }
+}
+
+/// The mod's spell in the book that its client shows as this one of its own.
+pub fn Character.own_shown_as(c: Character, spell: u32) -> Option<u32> { for s in c.spells { if s >= content.FIRST_OWN_SPELL && content.shown_spell(s) == spell { return .Some(s) } }; .None }
+
+/// Takes a spell out of the book again.
+pub fn World.unteach(mut w: World, i: u64, spell: u32, data: content.Content) {
+    if !w.players[i].c.spells.contains(spell) { return }
+    if data.spells.contains(spell) { w.unlearn(i, spell, data) } else { w.players[i].c.spells.retain { s => s != spell } }
+}

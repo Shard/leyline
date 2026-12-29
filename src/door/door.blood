@@ -1,0 +1,916 @@
+/// The door agents come in by: WrathBench's module protocol, spoken by the world's own server.
+///
+/// A program asks over HTTP for a character to enter the world and to do things there, and hears
+/// what a game client would hear as JSON over a WebSocket. Each session is an ordinary player of the
+/// world, so nothing here can do what a client's own messages couldn't.
+///
+/// The protocol is wrath-mcp's (`module/PROTOCOL.md`), and much of this follows its
+/// `WbManager.cpp` (MIT). This package opens no socket and reads no clock; `server` does both.
+namespace door
+
+/// The account of whoever names none.
+priv const HOUSE: str = "RUNNER"
+priv const SECRET_LEAST: u64 = 32
+priv const RETELL_MS: u64 = 3000
+priv const LEASES_MOST: u64 = 1024
+priv const EARS_MOST: u64 = 4
+/// Session ids of the door's own players; those of game clients count up from one.
+priv const FIRST_SID: u64 = 1 << 32
+
+/// What lets one program use one token: an account, and in time a character.
+@derive(keep.Keep)
+priv struct Lease { token: str, secret: str, account: str, gm: bool, logins: u64, used: u64, since_ms: u64, character: str, bucket: f64 = 0.0, filled_ms: Option<u64> = .None }
+
+/// What the holder of the secret allows of everyone else; zero is no limit.
+pub struct Rules {
+    /// The accounts that may be played, all when there are none here.
+    pub accounts: Vec<str> = []
+    /// Requests a lease may make a second, and at once.
+    pub rate: u64 = 0
+    pub burst: u64 = 40
+    /// Connections in all, and those of one lease.
+    pub lines: u64 = 4096
+    pub lines_each: u64 = 0
+}
+/// How long a line has for its first request that shows a secret, and may be silent after that.
+priv const KNOCK_MS: u64 = 10_000
+priv const IDLE_MS: u64 = 60_000
+
+/// A connection: plain requests, or a listener to the token it named.
+@derive(keep.Keep)
+priv struct Line { token: str = "", listens: bool = false, boss: bool = false
+    /// Whether it ever showed a secret, whose it was, and when it last did or began.
+    known: bool = false, holder: str = "", heard_ms: u64 = 0
+}
+
+/// One player who is driven through the door.
+@derive(keep.Keep)
+pub struct Agent {
+    pub sid: u64
+    pub token: str
+    pub account: str
+    pub name: str
+    pub guid: u64
+    pub race: u32
+    pub class: u32
+    pub gm: bool
+    /// Number of the next event.
+    pub seq: u64 = 0
+    /// Lines that listen, and while some are told everything again, those alone.
+    ears: Vec<u64>
+    only: Vec<u64> = []
+    /// Lines that asked to be told everything again, and when that was last done.
+    asking: Vec<u64> = []
+    retold_ms: Option<u64> = .None
+    pub seen: Seen
+    pub entered: bool = false
+    /// What the last list of characters and the last tries to make and to enter one said.
+    list: Vec<(u64, str, u32, u32)> = []
+    made: u8 = 0
+    /// Takes everything as soon as the loot opens.
+    greedy: bool = false
+    casts: u8 = 0
+    /// Where it was when it was last told of its surroundings.
+    spot: [u32; 3] = [0xFFFF_FFFFu32, 0, 0]
+    zone: u32 = 0xFFFF_FFFF
+    ways_out: str = "?"
+    look_ms: u64 = 0
+    pub walk: Walk
+    /// Whether the world went back to a moment this one was in, and nobody plays it yet.
+    left_over: bool = false
+}
+
+/// A wish to move a held clock until a time, or until something happens after event `seq`.
+@derive(keep.Keep)
+pub struct Wish { peer: u64, stay: bool, token: str, pub until_ms: u64, pub on_event: bool, seq: u64 }
+
+pub struct Door {
+    secret: str
+    shapes: Map<u32, Shape>
+    odd: Map<u32, str>
+    fields: Fields
+    pub lore: Lore
+    leases: Map<str, Lease>
+    pub agents: Vec<Agent>
+    seats: Map<u64, u64>
+    lines: Map<u64, Line>
+    next_sid: u64
+    /// What to write to which line, in order, and the lines that end after it.
+    pub out: Vec<(u64, std.bytes.Bytes)>
+    pub ending: Vec<u64>
+    /// Game clients whose account an agent took over.
+    pub evicted: Vec<u64>
+    pub wishes: Vec<Wish>
+    /// The world's time stands still but for wishes.
+    pub held: bool
+    pub build: str
+    /// Messages that agents are not told of, by number.
+    dropped: Map<u32, u64>
+    next_move: u64
+    /// Requests that wait, within the same moment, for the ground they are about.
+    later: Vec<(u64, bool, str, Vec<u8>)>
+    /// Whether someone came in, or came somewhere else, since `is_new` last asked.
+    came: bool
+    /// Moments the operator had kept, by name, with who played in them.
+    kept: Map<str, Kept> = []
+    pub rules: Rules = Rules {}
+    /// Time as it passes outside, whatever the world's clock does.
+    pub real_ms: u64 = 0
+}
+
+@derive(keep.Keep)
+priv struct Kept { moment: game.Moment, agents: Vec<Agent> }
+/// How many moments are kept at most: each is a copy of all that lives.
+priv const KEPT_MOST: u64 = 16
+
+/// Whether a secret is long enough to stand between the world and whoever asks.
+pub fn is_strong(secret: str) -> bool { secret.len() >= SECRET_LEAST }
+
+/// A door for whoever knows `secret`; nobody does when it isn't strong.
+pub fn Door.new(secret: str, held: bool, move lore: Lore) -> Door {
+    Door {
+        secret: secret.clone(), shapes: shapes(), odd: odd_names(), fields: fields(), lore: move lore, leases: Map.new(), agents: [], seats: Map.new(), lines: Map.new(), next_sid: FIRST_SID
+        out: [], ending: [], evicted: [], wishes: [], held: held, build: "leyline", dropped: Map.new(), next_move: 0, came: false, later: []
+    }
+}
+
+pub fn Door.is_new(mut d: Door) -> bool { let was = d.came; d.came = false; was }
+
+/// The world's time in milliseconds since 1970.
+pub fn wall_ms(w: game.World) -> u64 { w.epoch_s * 1000 + w.now_ms }
+
+priv fn same(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+// ---- Replies
+
+priv struct Reply { status: u64, body: std.bytes.Bytes }
+
+priv fn good() -> std.json.Writer { let j = std.json.Writer.new(); j.begin_object(); j.field_bool("ok", true); j }
+priv fn done(move j: std.json.Writer) -> Reply { let x = move j; x.end_object(); Reply { status: 200, body: x.finish_bytes() } }
+priv fn fine(action: str) -> Reply { let j = good(); j.field_str("action", action); done(move j) }
+priv fn no(status: u64, why: str) -> Reply { no_with(status, why, []) }
+priv fn no_with(status: u64, why: str, more: [(str, str)]) -> Reply {
+    let j = std.json.Writer.new()
+    j.begin_object(); j.field_bool("ok", false); j.field_str("error", why)
+    for m in more { j.field_str(m.0, m.1) }
+    j.end_object()
+    Reply { status: status, body: j.finish_bytes() }
+}
+priv fn lacks(action: str, why: str, param: str) -> Reply { no_with(400, why, [("action", action.clone()), ("param", param.clone())]) }
+
+// ---- Requests' bodies
+
+/// The fields of a request, of whatever kind they are; a body that is no object has none.
+pub struct Fact { doc: std.json.Doc }
+pub fn Fact.new(body: [u8]) -> Fact { let d: Option<std.json.Doc> = try std.json.Doc.parse_bytes(body); Fact { doc: d ?? std.json.Doc.new() } }
+pub fn Fact.has(f: Fact, name: str) -> bool { if f.doc.is_empty() { return false }; f.doc.root().get(name) is .Some(n) && !n.is_null() }
+pub fn Fact.text(f: Fact, name: str) -> str {
+    if f.doc.is_empty() { return "" }
+    let .Some(n) = f.doc.root().get(name) else { return "" }
+    if n.is_str() { n.as_str() ?? "" } else if n.is_null() { "" } else { std.bytes.Bytes.from_vec(n.raw_bytes().to_vec()).into_str_lossy() }
+}
+pub fn Fact.num(f: Fact, name: str) -> f64 { if f.doc.is_empty() { return 0.0 }; if f.doc.root().get(name) is .Some(n) { n.as_f64() ?? 0.0 } else { 0.0 } }
+pub fn Fact.int(f: Fact, name: str, other: i64) -> i64 {
+    if f.doc.is_empty() { return other }
+    let .Some(n) = f.doc.root().get(name) else { return other }
+    let v = n.as_f64() ?? return other
+    std.num.clamp(v, -9.0e15, 9.0e15).to_i64()
+}
+pub fn Fact.u32(f: Fact, name: str) -> u32 { (f.int(name, 0) & 0xFFFF_FFFF).to_u32() }
+pub fn Fact.u8(f: Fact, name: str) -> u8 { (f.int(name, 0) & 255).to_u8() }
+pub fn Fact.yes(f: Fact, name: str) -> bool { f.text(name) == "true" }
+/// An id: digits in a text, as every id here travels.
+pub fn Fact.guid(f: Fact, name: str) -> Option<u64> { let t = f.text(name); if t.is_empty() { return .Some(0) }; let v: Option<u64> = try std.num.parse_u64(t); v }
+
+// ---- Lines
+
+/// A new line. False when there are too many already, or too many that never said who they are.
+pub fn Door.open(mut d: Door, peer: u64) -> bool {
+    if d.rules.lines > 0 {
+        let strange: u64 = 0
+        if d.lines.len() * 2 >= d.rules.lines { for l in d.lines.values_view() { if !l.known { strange += 1 } } }
+        if d.lines.len() >= d.rules.lines || strange * 2 >= d.rules.lines { return false }
+    }
+    d.lines.insert(peer, Line { heard_ms: d.real_ms })
+    true
+}
+
+/// Ends the lines that were silent too long. Says when to look again, if there is anything to watch.
+pub fn Door.watch(mut d: Door) -> Option<u64> {
+    let next: Option<u64> = .None
+    for p in d.lines.keys_view() {
+        let .Some(l) = d.lines.get_view(p) else { continue }
+        // One that listens has nothing to say, and one that waits for the world is owed an answer.
+        if l.listens || d.wishes.any({ x => x.peer == p }) || d.later.any({ x => x.0 == p }) { continue }
+        let end = l.heard_ms + if l.known { IDLE_MS } else { KNOCK_MS }
+        if d.real_ms >= end { if !d.ending.contains(p) { d.ending.push(p) }; continue }
+        next = .Some(std.num.min(next ?? end, end))
+    }
+    next
+}
+
+/// Whether a lease may ask for one more thing now.
+priv fn Door.may_ask(mut d: Door, token: str) -> bool {
+    if d.rules.rate == 0 { return true }
+    let .Some(i) = d.leases.index_of_opt(token) else { return true }
+    let rate = d.rules.rate.to_f64()
+    let most = std.num.max(d.rules.burst, 1).to_f64()
+    let now = d.real_ms
+    let ok = false
+    d.leases.with_value_mut(i) { l =>
+        l.bucket = if l.filled_ms is .Some(t) { std.num.min(l.bucket + (now - std.num.min(t, now)).to_f64() * rate / 1000.0, most) } else { most }
+        l.filled_ms = .Some(now)
+        if l.bucket >= 1.0 { l.bucket -= 1.0; ok = true }
+    }
+    ok
+}
+
+pub fn Door.shut(mut d: Door, peer: u64) {
+    let _ = d.lines.remove(peer)
+    for a in mut d.agents { a.ears.retain { e => e != peer } }
+    d.wishes.retain { x => x.peer != peer }
+}
+
+/// Who a request comes from: the operator, the holder of one lease, or nobody.
+priv enum Caller { Boss, Holder { token: str }, Nobody }
+
+priv fn Door.caller(d: Door, bearer: str) -> Caller {
+    if bearer.is_empty() { return .Nobody }
+    if is_strong(d.secret) && same(bearer, d.secret) { return .Boss }
+    for l in d.leases.values_view() { if same(bearer, l.secret) { return .Holder { token: l.token.clone() } } }
+    .Nobody
+}
+
+priv fn Door.reply(mut d: Door, peer: u64, r: Reply, stay: bool) { d.out.push((peer, answer(r.status, r.body, stay))); if !stay { d.ending.push(peer) } }
+
+/// What a line sent, as far as it has come. `seed` is fresh and random.
+pub fn Door.hear(mut d: Door, peer: u64, mut inbox: std.bytes.Bytes, mut w: game.World, data: content.Content, seed: [u8; 32]) needs { nav.Ways } {
+    loop {
+        if d.ending.contains(peer) { return }
+        let .Some(line) = d.lines.get_view(peer) else { return }
+        if line.listens {
+            match said(mut inbox) {
+                .Wait => return
+                .End => { d.out.push((peer, frame(8, []))); d.ending.push(peer) }
+                .Ping { body } => d.out.push((peer, frame(10, body)))
+                .Nothing => ()
+            }
+            continue
+        }
+        match move request(mut inbox) {
+            .Wait => return
+            .Bad { status, why } => d.reply(peer, no(status, why), false)
+            .Got { it } => d.route(peer, it, mut w, data, seed)
+        }
+        continue
+    }
+}
+
+priv fn Door.route(mut d: Door, peer: u64, r: Request, mut w: game.World, data: content.Content, seed: [u8; 32]) needs { nav.Ways } {
+    let who = d.caller(r.bearer)
+    if who is .Nobody { d.reply(peer, no(401, "unauthorized"), false); return }
+    let holds = if who is .Holder { token } { token.clone() } else { "" }
+    let boss = who is .Boss
+    let what = "${r.method} ${r.path}"
+    if !boss && d.rules.lines_each > 0 {
+        let n: u64 = 1
+        for p in d.lines.keys_view() { if p != peer && d.lines.get_view(p) is .Some(l) && l.holder == holds { n += 1 } }
+        if n > d.rules.lines_each { d.reply(peer, no(429, "connection_limit"), false); return }
+    }
+    if d.lines.index_of_opt(peer) is .Some(i) { let now = d.real_ms; d.lines.with_value_mut(i) { l => l.known = true; l.holder = holds.clone(); l.heard_ms = now } }
+    if !boss && match what { "GET /events" | "POST /action" | "POST /session" | "DELETE /session" => true, _ => false } && !d.may_ask(holds) { d.reply(peer, no(429, "rate_limited"), r.stay); return }
+    if !boss && match what { "POST /lease" | "DELETE /lease" | "POST /characters" | "POST /character-delete" | "POST /place" | "POST /moment" | "POST /moment/back" => true, _ => false } { d.reply(peer, no(403, "operator_only"), r.stay); return }
+    if what == "GET /events" { d.listen(peer, r, holds, boss, mut w, data); return }
+    if what == "GET /health" { d.reply(peer, d.health(boss, w), r.stay); return }
+    let f = Fact.new(r.body)
+    let known = match what { "POST /lease" | "DELETE /lease" | "POST /session" | "DELETE /session" | "POST /characters" | "POST /character-delete" | "POST /action" | "POST /advance" | "POST /place" | "POST /moment" | "POST /moment/back" => true, _ => false }
+    if !known { d.reply(peer, no(404, "not_found"), r.stay); return }
+    if what == "POST /moment" || what == "POST /moment/back" {
+        d.drain(mut w, data)
+        let a = if what == "POST /moment" { d.keep_moment(f, mut w) } else { d.back_to(f, mut w) }
+        d.reply(peer, a, r.stay)
+        return
+    }
+    if what == "POST /place" { d.drain(mut w, data); let a = d.place(r.body, mut w, data); d.reply(peer, a, r.stay); return }
+    let token = f.text("token")
+    if token.is_empty() { d.reply(peer, if what == "POST /action" { lacks(f.text("action"), "missing_token", "token") } else { no(400, "missing_token") }, r.stay); return }
+    if !boss && holds != token { d.reply(peer, no(403, "token_mismatch"), r.stay); return }
+    // Whatever the world still had to say comes before what this request makes it say.
+    d.drain(mut w, data)
+    if what == "POST /action" && f.text("action") == "move_to" && d.wants_ground(token, f, mut w, data) { d.later.push((peer, r.stay, token.clone(), r.body.clone())); return }
+    let a = match what {
+        "POST /lease" => d.lease(token, f, seed)
+        "DELETE /lease" => { let had = d.leases.remove(token).is_some(); let j = good(); j.field_str("token", token); j.field_bool("released", had); done(move j) }
+        "POST /session" => d.enter(token, f, boss, mut w, data)
+        "DELETE /session" => if d.agents.find_index({ a => a.token == token }) is .Some(k) { d.dismiss(k, mut w); done(good()) } else { no(404, "no_session") }
+        "POST /characters" => d.roster(token, f, mut w, data)
+        "POST /character-delete" => d.erase(token, f, mut w, data)
+        "POST /advance" => {
+            if !d.held { no(409, "clock_not_held") } else if d.agents.find_index({ a => a.token == token }) is .Some(k) {
+                let until = f.int("untilMs", 0)
+                if until <= 0 { no_with(400, "invalid_until", [("param", "untilMs")]) } else {
+                    // Answered when the time has passed.
+                    d.wishes.push(Wish { peer: peer, stay: r.stay, token: token.clone(), until_ms: until.to_u64(), on_event: f.yes("stopOnEvent"), seq: if f.has("sinceSeq") { (std.num.max(f.int("sinceSeq", 0), -1) + 1).to_u64() } else { d.agents[k].seq } })
+                    return
+                }
+            } else { no(404, "no_session") }
+        }
+        _ => d.act(token, f, mut w, data)
+    }
+    d.reply(peer, a, r.stay)
+    d.drain(mut w, data)
+}
+
+/// Asks for the ground about a walk. True when some of it isn't there yet.
+priv fn Door.wants_ground(d: Door, token: str, f: Fact, mut w: game.World, data: content.Content) -> bool {
+    let .Some(k) = d.agents.find_index({ a => a.token == token }) else { return false }
+    let .Some(i) = w.player_of(d.agents[k].sid) else { return false }
+    let from = body_at(w, i).0
+    let x = f.num("x").to_f32()
+    let y = f.num("y").to_f32()
+    let dx = x - from.x
+    let dy = y - from.y
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    if !(far <= 260.0) { return false }
+    w.ground.ask(w.players[i].c.map, (x + from.x) / 2.0, (y + from.y) / 2.0, far / 2.0 + 40.0)
+    for l in doors_near(w, data, w.players[i].c.map, (x + from.x) / 2.0, (y + from.y) / 2.0, far / 2.0 + DOORS_NEAR) { w.ground.sight.ask_look(l.look) }
+    !w.ground.wanted.is_empty() || !w.ground.sight.wanted.is_empty()
+}
+
+pub fn Door.waits(d: Door) -> bool { !d.later.is_empty() }
+/// Goes on with what waited for ground, now that it has been fetched.
+pub fn Door.resume(mut d: Door, mut w: game.World, data: content.Content) needs { nav.Ways } {
+    for x in std.mem.take(mut d.later) {
+        if !d.lines.contains(x.0) { continue }
+        let a = d.act(x.2, Fact.new(x.3), mut w, data)
+        d.reply(x.0, a, x.1)
+    }
+    d.drain(mut w, data)
+}
+
+/// Ends a wish: the world has come as far as it asked, or something happened.
+pub fn Door.granted(mut d: Door, x: Wish, w: game.World) {
+    let k = d.agents.find_index { a => a.token == x.token }
+    let j = good()
+    j.field_u64("nowMs", wall_ms(w)); j.field_str("reason", if d.stirred(x) { "event" } else { "until" })
+    // The last event sent before this, for one who reads them on another connection.
+    j.field_u64("seq", if k is .Some(i) && d.agents[i].seq > 0 { d.agents[i].seq - 1 } else { 0 })
+    d.reply(x.peer, done(move j), x.stay)
+}
+/// Whether what a wish waits for has happened: an event for that session, or its end.
+pub fn Door.stirred(d: Door, x: Wish) -> bool { x.on_event && if d.agents.find_index({ a => a.token == x.token }) is .Some(k) { d.agents[k].seq != x.seq } else { true } }
+
+priv fn Door.health(d: Door, boss: bool, w: game.World) -> Reply {
+    let total: u64 = 0
+    for n in d.dropped.values_view() { total += n }
+    let j = good()
+    j.field_str("module", "mod-wrathbench"); j.field_bool("worldStopped", false); j.field_bool("worldLoaded", true)
+    j.field_u64("sessions", if boss { d.agents.len() } else { 0 })
+    if boss {
+        j.field_u64("leases", d.leases.len())
+        j.key("limits"); j.begin_object()
+        for x in [("actionRate", d.rules.rate), ("actionBurst", d.rules.burst), ("eventsSubscribersPerToken", EARS_MOST), ("leases", LEASES_MOST), ("connections", d.rules.lines), ("connectionsPerPeer", 0u64), ("connectionsPerLease", d.rules.lines_each), ("eventsBacklogBytes", 16_000_000)] { j.field_u64(x.0, x.1) }
+        j.end_object()
+    }
+    j.field_u64("droppedPackets", if boss { total } else { 0 }); j.field_u64("droppedPacketsLive", if boss { total } else { 0 })
+    if boss {
+        let all: Vec<(u64, u32)> = []
+        for op in d.dropped.keys_view() { all.push((d.dropped.lookup(op) ?? 0, op)) }
+        all.sort_by_key { x => std.u64.MAX - x.0 }
+        j.key("droppedByOpcode"); j.begin_object()
+        for i in 0..std.num.min(all.len(), 30) { j.field_u64("0x${hex3(all[i].1)}", all[i].0) }
+        j.end_object()
+    }
+    j.field_str("build", d.build); j.field_u64("startedAtMs", w.epoch_s * 1000); j.field_u64("uptimeMs", w.now_ms); j.field_u64("protocol", 1)
+    // Beyond the protocol: the world's clock, and whether it runs by itself.
+    j.key("clock"); j.begin_object(); j.field_bool("held", d.held); j.field_u64("nowMs", wall_ms(w)); j.end_object()
+    done(move j)
+}
+priv fn hex3(v: u32) -> str { let s = ""; for k in [8u32, 4, 0] { let n = v >> k & 15; s.push("0123456789ABCDEF"[n.to_u64()..n.to_u64() + 1]) }; s }
+
+/// An account's name as accounts are kept; nothing when no account could have it.
+priv fn account_of(f: Fact) -> Option<str> {
+    let raw = f.text("account")
+    if raw.is_empty() { return .Some(HOUSE) }
+    if raw.len() > 16 { return .None }
+    let b = std.bytes.Bytes.new()
+    for i in 0..raw.len() { let c = std.text.ascii_upper(raw.byte(i)); if !(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return .None }; b.push_byte(c) }
+    .Some(b.into_str_lossy())
+}
+priv fn Door.permits(d: Door, account: str) -> bool { d.rules.accounts.is_empty() || d.rules.accounts.contains(account) }
+priv fn weak(token: str) -> Option<Reply> {
+    if token.len() >= SECRET_LEAST { return .None }
+    let j = std.json.Writer.new()
+    j.begin_object(); j.field_bool("ok", false); j.field_str("error", "weak_token"); j.field_u64("received", token.len()); j.field_u64("minimum", SECRET_LEAST); j.field_str("hint", "use a random token of at least 32 characters"); j.end_object()
+    .Some(Reply { status: 400, body: j.finish_bytes() })
+}
+
+priv fn Door.lease(mut d: Door, token: str, f: Fact, seed: [u8; 32]) -> Reply {
+    if weak(token) is .Some(r) { return r }
+    let .Some(account) = account_of(f) else { return no(400, "unknown_account") }
+    if !d.permits(account) { return no(403, "account_not_permitted") }
+    let logins = f.int("loginsPerHour", 0)
+    if logins < 0 || logins > 0xFFFF_FFFF { return no(400, "invalid_logins_per_hour") }
+    let old = d.leases.get_cloned(token)
+    if old.is_none() && d.leases.len() >= LEASES_MOST { let j = std.json.Writer.new(); j.begin_object(); j.field_bool("ok", false); j.field_str("error", "lease_limit"); j.field_u64("limit", LEASES_MOST); j.end_object(); return Reply { status: 429, body: j.finish_bytes() } }
+    let l = Lease { token: token.clone(), secret: std.enc.hex_32(seed), account: account.clone(), gm: f.yes("allowGm"), logins: logins.to_u64(), used: 0, since_ms: 0, character: "" }
+    if old is .Some(o) { l.bucket = o.bucket; l.filled_ms = o.filled_ms; l.used = o.used; l.since_ms = o.since_ms; if o.account == account { l.character = o.character.clone() } }
+    // An opt-in given or taken back holds at once.
+    for a in mut d.agents { if a.token == token { a.gm = l.gm } }
+    let j = good()
+    j.field_str("token", token); j.field_str("account", account); j.field_str("secret", l.secret); j.field_bool("allowGm", l.gm); j.field_u64("loginsPerHour", l.logins)
+    if !l.character.is_empty() { j.field_str("character", l.character) }
+    d.leases.insert(token.clone(), l)
+    done(move j)
+}
+
+priv fn Door.seat(mut d: Door) { d.seats.clear(); for i in 0..d.agents.len() { d.seats.insert(d.agents[i].sid, i) } }
+
+/// Ends a session: its character is kept and leaves the world.
+priv fn Door.dismiss(mut d: Door, k: u64, mut w: game.World) {
+    let sid = d.agents[k].sid
+    w.disconnect(sid)
+    let _: Option<Agent> = try d.agents.swap_remove(k)
+    d.seat()
+}
+
+/// Frees an account of whoever plays on it now.
+priv fn Door.clear_account(mut d: Door, account: str, mut w: game.World) {
+    while d.agents.find_index({ a => a.account == account }) is .Some(k) { d.dismiss(k, mut w) }
+    while w.sessions.find_index({ s => s.account == account }) is .Some(k) { let sid = w.sessions[k].sid; w.disconnect(sid); d.evicted.push(sid) }
+}
+
+priv fn name_body(name: str, more: [u8]) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_str(name); b.push_byte(0); b.push_bytes(more); b.into_vec() }
+
+/// Sends one message for a session, and hears the answers right away.
+priv fn Door.ask(mut d: Door, sid: u64, op: u32, move body: Vec<u8>, mut w: game.World, data: content.Content) { w.receive(data, sid, op, move body); d.drain(mut w, data) }
+
+priv fn Door.enter(mut d: Door, token: str, f: Fact, boss: bool, mut w: game.World, data: content.Content) -> Reply {
+    if weak(token) is .Some(r) { return r }
+    let .Some(asked) = account_of(f) else { return no(400, "unknown_account") }
+    let account = asked.clone()
+    let gm = f.yes("allowGm")
+    let name = f.text("character")
+    let tidy = game.proper(name) ?? name.clone()
+    if !boss {
+        let .Some(l) = d.leases.get_cloned(token) else { return no(401, "unauthorized") }
+        if f.has("account") && asked != l.account { return no(403, "account_not_leased") }
+        account = l.account.clone()
+        gm = l.gm
+        if !name.is_empty() && !l.character.is_empty() && l.character != tidy { return no_with(409, "character_bound", [("bound", l.character)]) }
+    }
+    if !d.permits(account) { return no(403, "account_not_permitted") }
+    if name.is_empty() { return no(400, "missing_character") }
+    if d.agents.find_index({ a => a.token == token }) is .Some(k) {
+        if d.agents[k].account == account && d.agents[k].name == tidy && w.player_of(d.agents[k].sid).is_some() {
+            d.agents[k].gm = gm
+            let r = d.entered(k)
+            d.tell_state(k, false, w)
+            return r
+        }
+    }
+    // The character is there already, in a world that went back to a moment: whoever comes for it goes on as it.
+    if d.agents.find_index({ a => a.left_over && a.account == account && a.name == tidy }) is .Some(k) {
+        if d.agents[k].token != token { while d.agents.find_index({ a => a.token == token }) is .Some(n) { d.dismiss(n, mut w) } }
+        if d.agents.find_index({ a => a.left_over && a.account == account && a.name == tidy }) is .Some(k) {
+            d.agents[k].left_over = false
+            d.agents[k].token = token.clone()
+            d.agents[k].gm = gm
+            d.agents[k].ears = [p for p in d.lines.keys_view() if d.lines.get_view(p) is .Some(l) && l.listens && l.token == token]
+            d.agents[k].asking = d.agents[k].ears.clone()
+            d.came = true
+            return d.entered(k)
+        }
+    }
+    if !boss && d.leases.get_cloned(token) is .Some(l) {
+        let x = l.clone()
+        if x.since_ms == 0 || w.now_ms >= x.since_ms + 3_600_000 { x.since_ms = std.num.max(w.now_ms, 1); x.used = 0 }
+        if x.logins > 0 && x.used >= x.logins { return no(429, "login_limit") }
+        x.used += 1
+        d.leases.insert(token.clone(), x)
+    }
+    while d.agents.find_index({ a => a.token == token }) is .Some(k) { d.dismiss(k, mut w) }
+    d.clear_account(account, mut w)
+    d.next_sid += 1
+    let sid = d.next_sid
+    let ears: Vec<u64> = []
+    for p in d.lines.keys_view() { if d.lines.get_view(p) is .Some(l) && l.listens && l.token == token { ears.push(p) } }
+    d.agents.push(Agent { sid: sid, token: token.clone(), account: account.clone(), name: tidy.clone(), guid: 0, race: 0, class: 0, gm: gm, ears: move ears, seen: Seen {}, walk: Walk {} })
+    d.seat()
+    let k = d.agents.len() - 1
+    w.connect(sid, account)
+    d.ask(sid, 0x037, [], mut w, data)
+    let row = d.agents[k].list.find_index { c => c.1 == tidy }
+    if row.is_none() {
+        let race = f.int("race", 0)
+        let class = f.int("class", 0)
+        if race < 1 || race > 11 || class < 1 || class > 11 { d.dismiss(k, mut w); return no(400, "invalid_race_class") }
+        d.ask(sid, 0x036, name_body(name, [race.to_u8(), class.to_u8(), f.u8("gender"), 0, 0, 0, 0, 0, 0]), mut w, data)
+        let code = d.agents[k].made
+        if code != 0x2F { d.dismiss(k, mut w); return no(502, "char_create_failed_code_$code") }
+        d.ask(sid, 0x037, [], mut w, data)
+        row = d.agents[k].list.find_index { c => c.1 == tidy }
+    }
+    let .Some(i) = row else { d.dismiss(k, mut w); return no(502, "character_missing_after_create") }
+    let c = d.agents[k].list[i].clone()
+    d.agents[k].guid = c.0; d.agents[k].race = c.2; d.agents[k].class = c.3
+    d.ask(sid, 0x03D, guid_body(c.0), mut w, data)
+    if !d.agents[k].entered { d.dismiss(k, mut w); return no(502, "login_failed") }
+    if d.leases.get_cloned(token) is .Some(l) { let x = l.clone(); x.character = tidy.clone(); d.leases.insert(token.clone(), x) }
+    d.came = true
+    d.entered(k)
+}
+
+// ---- Moments
+
+/// Keeps the world as it is now, under a name.
+priv fn Door.keep_moment(mut d: Door, f: Fact, mut w: game.World) -> Reply {
+    let name = f.text("name")
+    if name.is_empty() || name.len() > 64 { return no_with(400, "invalid_name", [("param", "name")]) }
+    if !d.kept.contains(name) && d.kept.len() >= KEPT_MOST { return no(409, "too_many_moments") }
+    d.kept.insert(name.clone(), Kept { moment: w.moment(), agents: d.agents.clone() })
+    let j = good()
+    j.field_str("name", name); j.field_u64("nowMs", wall_ms(w)); j.field_u64("sessions", d.agents.len())
+    done(move j)
+}
+
+/// Takes the world back to a moment. Time goes back with it, so this is for a held clock, and best for
+/// programs that begin anew: each opens a session on its account, as ever, and goes on as the character
+/// that stands there. One who still listens is told everything again. Game clients can't follow.
+priv fn Door.back_to(mut d: Door, f: Fact, mut w: game.World) -> Reply {
+    if !d.held { return no(409, "clock_not_held") }
+    let name = f.text("name")
+    let .Some(m) = d.kept.get_view(name) else { return no(404, "no_moment") }
+    for s in w.sessions { if s.sid < FIRST_SID { d.evicted.push(s.sid) } }
+    w.go_back(m.moment)
+    let was = std.mem.replace(mut d.agents, m.agents.clone())
+    d.seat()
+    for a in mut d.agents {
+        a.ears = []; a.only = []; a.asking = []; a.retold_ms = .None; a.left_over = true
+        // Events go on counting from where the listener is.
+        if was.find_index({ b => b.token == a.token && b.name == a.name }) is .Some(k) && !was[k].left_over { a.left_over = false; a.ears = was[k].ears.clone(); a.asking = a.ears.clone(); a.seq = std.num.max(a.seq, was[k].seq) }
+    }
+    for s in w.sessions.clone() { if s.sid < FIRST_SID { w.disconnect(s.sid) } }
+    for x in std.mem.take(mut d.wishes) { d.reply(x.peer, no(409, "went_back"), x.stay) }
+    for x in std.mem.take(mut d.later) { d.reply(x.0, no(409, "went_back"), x.1) }
+    d.came = true
+    let j = good()
+    j.field_str("name", name); j.field_u64("nowMs", wall_ms(w)); j.field_u64("sessions", d.agents.len())
+    done(move j)
+}
+
+priv fn Door.entered(d: Door, k: u64) -> Reply {
+    let j = good()
+    j.field_str("account", d.agents[k].account); j.field_str("character", d.agents[k].name); id(mut j, "guid", d.agents[k].guid); j.field_bool("inWorld", true)
+    done(move j)
+}
+
+/// Opens the account for a moment at the character screen; the reply says why when it can't be.
+priv fn Door.peek(mut d: Door, token: str, f: Fact, mut w: game.World) -> Result<u64, Reply> {
+    if d.agents.any({ a => a.token == token }) { return .Err(no(409, "token_in_use")) }
+    let .Some(account) = account_of(f) else { return .Err(no(400, "unknown_account")) }
+    if !d.permits(account) { return .Err(no(403, "account_not_permitted")) }
+    if d.agents.any({ a => a.account == account }) { return .Err(no(409, "account_owned_by_other_token")) }
+    if w.sessions.any({ s => s.account == account }) { return .Err(no(400, "account_in_use")) }
+    d.next_sid += 1
+    w.connect(d.next_sid, account)
+    .Ok(d.next_sid)
+}
+/// One question at the character screen, and its answer.
+priv fn once(mut w: game.World, data: content.Content, sid: u64, op: u32, move body: Vec<u8>, want: u16) -> Vec<u8> {
+    let before = std.mem.take(mut w.out)
+    w.receive(data, sid, op, move body)
+    let got: Vec<u8> = []
+    for o in std.mem.replace(mut w.out, move before) {
+        if o.sid != sid { w.out.push(o.clone()) } else if o.packet.op == want { got = o.packet.body.view_of().to_vec() }
+    }
+    got
+}
+
+priv fn Door.roster(mut d: Door, token: str, f: Fact, mut w: game.World, data: content.Content) -> Reply {
+    match move d.peek(token, f, mut w) {
+        .Err(r) => r
+        .Ok(sid) => {
+            let r = wire.Reader.new(once(mut w, data, sid, 0x037, [], 0x03B))
+            w.disconnect(sid)
+            let j = good()
+            j.key("enum"); j.begin_object()
+            let none: Vec<u32> = []
+            let ok = if d.shapes.get_view(0x03B) is .Some(s) { try { s.write(mut r, mut j, d.lore, data, mut none)?; true } catch { wire.Short {} => false } } else { false }
+            if !ok { return no(502, "bad_list") }
+            j.end_object()
+            done(move j)
+        }
+    }
+}
+
+priv fn Door.erase(mut d: Door, token: str, f: Fact, mut w: game.World, data: content.Content) -> Reply {
+    let name = f.text("character")
+    if name.is_empty() { return no(400, "missing_character") }
+    let tidy = game.proper(name) ?? name.clone()
+    match move d.peek(token, f, mut w) {
+        .Err(r) => r
+        .Ok(sid) => {
+            let r = wire.Reader.new(once(mut w, data, sid, 0x037, [], 0x03B))
+            let list: Vec<(u64, str, u32, u32)> = try { roster_of(mut r)? } catch { wire.Short {} => [] }
+            let code: u8 = 0
+            if list.find_index({ c => c.1 == tidy }) is .Some(i) { let b = once(mut w, data, sid, 0x038, guid_body(list[i].0), 0x03C); if b.len() > 0 { code = b[0] } }
+            w.disconnect(sid)
+            if code == 0 { return no(400, "character_not_found") }
+            if code != 0x47 { return no(502, "char_delete_failed_code_$code") }
+            let j = good()
+            j.field_str("character", tidy); j.field_bool("deleted", true)
+            done(move j)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Placing { pub account: str = "", pub character: str = "", pub place: game.Placement }
+
+/// A character that is at rest put into a prepared state; see `src/game/placing.blood`.
+priv fn Door.place(mut d: Door, body: [u8], mut w: game.World, data: content.Content) -> Reply {
+    let asked: Option<Placing> = try std.json.decode<Placing>(std.bytes.Bytes.from_vec(body.to_vec()).into_str_lossy())
+    let .Some(a) = asked else { return no(400, "invalid_place") }
+    let account = shouted(a.account)
+    if !d.permits(account) { return no(403, "account_not_permitted") }
+    match w.place_at_rest(account, game.proper(a.character) ?? a.character.clone(), a.place, data) {
+        .Err(why) => no(if why == "character_in_world" { 409 } else { 400 }, why)
+        .Ok(amiss) => {
+            let j = good()
+            j.key("notGiven"); j.begin_array(); for x in amiss { j.str(x) }; j.end_array()
+            done(move j)
+        }
+    }
+}
+
+/// Ids, names, races and classes from a list of characters.
+priv fn roster_of(mut r: wire.Reader) -> Vec<(u64, str, u32, u32)> fails { wire.Short } {
+    let v: Vec<(u64, str, u32, u32)> = []
+    for _i in 0..r.u8()? { let g = r.u64()?; let n = r.text()?; let race = r.u8()?.to_u32(); let class = r.u8()?.to_u32(); v.push((g, n, race, class)); let _ = r.bytes(1 + 5 + 1 + 8 + 12 + 12 + 1 + 12 + 207)? }
+    v
+}
+
+// ---- Listening
+
+priv fn Door.listen(mut d: Door, peer: u64, r: Request, holds: str, boss: bool, mut w: game.World, data: content.Content) {
+    let token = asked(r.query, "token")
+    if token.is_empty() { d.reply(peer, no(400, "missing_token"), r.stay); return }
+    if !boss && holds != token { d.reply(peer, no(401, "unauthorized"), false); return }
+    if r.upgrade.is_empty() { d.reply(peer, no(400, "upgrade_required"), r.stay); return }
+    if !boss {
+        let n: u64 = 0
+        for l in d.lines.values_view() { if l.listens && !l.boss && l.token == token { n += 1 } }
+        if n >= EARS_MOST { d.reply(peer, no(429, "subscriber_limit"), false); return }
+    }
+    d.lines.insert(peer, Line { token: token.clone(), listens: true, boss: boss, known: true, holder: holds.clone(), heard_ms: d.real_ms })
+    d.out.push((peer, handshake(r.upgrade)))
+    d.drain(mut w, data)
+    let .Some(k) = d.agents.find_index({ a => a.token == token }) else { return }
+    d.agents[k].ears.push(peer)
+    if w.player_of(d.agents[k].sid).is_none() { return }
+    if asked(r.query, "replay") != "1" { d.tell_state(k, false, w); return }
+    d.agents[k].asking.push(peer)
+}
+
+/// Tells everything a client holds to those who asked for it, and to them alone: all that asked
+/// since the last time at once, and not too often, for it is a lot.
+pub fn Door.retell(mut d: Door, mut w: game.World, data: content.Content) {
+    for k in 0..d.agents.len() {
+        if d.agents[k].asking.is_empty() || !d.held && d.agents[k].retold_ms is .Some(t) && w.now_ms < t + RETELL_MS { continue }
+        let sid = d.agents[k].sid
+        if w.player_of(sid) is .Some(i) && w.players[i].away { continue }
+        let asking = std.mem.take(mut d.agents[k].asking)
+        // Whoever has gone since is owed nothing.
+        asking.retain { p => d.lines.contains(p) }
+        if asking.is_empty() { continue }
+        d.drain(mut w, data)
+        d.agents[k].retold_ms = .Some(w.now_ms)
+        d.agents[k].only = asking
+        d.tell_state(k, true, w)
+        w.retell(sid, data)
+        d.drain(mut w, data)
+        let n = if w.player_of(sid) is .Some(i) { w.players[i].seen.len() } else { 0 }
+        d.tell_flight(k, w)
+        d.emit(k, "WB_REPLAY_DONE", 0xFF0B, wall_ms(w), { j => j.field_u64("objects", n) })
+        d.agents[k].only = []
+        d.agents[k].ways_out = "?"
+        d.agents[k].look_ms = 0
+    }
+}
+
+/// One of the door's own events.
+pub fn Door.emit(mut d: Door, k: u64, name: str, op: u32, ts: u64, fill: (mut std.json.Writer) -> ()) {
+    let j = opening(d.agents[k].seq, name, op, ts)
+    fill(mut j)
+    d.post(k, move j)
+}
+/// An event up to where its own fields begin.
+priv fn opening(seq: u64, name: str, op: u32, ts: u64) -> std.json.Writer {
+    let j = std.json.Writer.with_capacity(256)
+    j.begin_object(); j.field_u64("seq", seq); j.field_str("opcode", name); j.field_u64("opcodeId", op.to_u64()); j.field_u64("ts", ts); j.key("data"); j.begin_object()
+    j
+}
+pub fn Door.post(mut d: Door, k: u64, move j: std.json.Writer) {
+    let x = move j
+    x.end_object(); x.end_object()
+    d.agents[k].seq += 1
+    let to = if d.agents[k].only.is_empty() { d.agents[k].ears.clone() } else { d.agents[k].only.clone() }
+    if to.is_empty() { return }
+    let b = frame(1, x.view_of())
+    for i in 1..to.len() { d.out.push((to[i], b.clone())) }
+    d.out.push((to[0], b))
+}
+
+/// The zone and the area someone stands in: the building's part, if they are in one that has a name,
+/// else the ground's. The zone is the area itself when it is no part of one.
+/// Follows AzerothCore's `Map::GetAreaId` (GPL-2.0-or-later).
+priv fn Door.where_is(d: Door, w: game.World, i: u64) -> (u32, u32) {
+    let map = w.players[i].c.map
+    let at = w.players[i].at()
+    let area: u32 = 0
+    if w.ground.sight.place(ground.land(map), (at.x, at.y, at.z)) is .Some(p) {
+        let h = w.ground.height(map, at.x, at.y) ?? -100000.0
+        if at.z >= p.floor - 0.05 && (at.z < h - 0.05 || p.floor > h) { area = d.lore.hall(p) }
+    }
+    if area == 0 { area = w.ground.area(map, at.x, at.y) }
+    if area == 0 { area = d.lore.linked(ground.land(map)) }
+    let zone = d.lore.zone(area)
+    (if zone == 0 { area } else { zone }, area)
+}
+
+priv fn Door.write_area(d: Door, mut j: std.json.Writer, map: u32, zone: u32, area: u32) {
+    d.lore.map(mut j, map, "mapName", "instanceType")
+    j.field_u64("zoneId", zone.to_u64()); j.field_str("zoneName", d.lore.area(zone)); j.field_u64("areaId", area.to_u64()); j.field_str("areaName", d.lore.area(area))
+}
+
+priv fn Door.tell_state(mut d: Door, k: u64, again: bool, w: game.World) {
+    let .Some(i) = w.player_of(d.agents[k].sid) else { return }
+    let m = w.players[i].move_
+    let map = ground.land(w.players[i].c.map)
+    let at = d.where_is(w, i)
+    let j = opening(d.agents[k].seq, "WB_SESSION_STATE", 0xFF03, wall_ms(w))
+    j.field_str("character", d.agents[k].name); id(mut j, "guid", d.agents[k].guid); j.field_bool("inWorld", true); j.field_u64("map", map.to_u64())
+    number(mut j, "x", m.x); number(mut j, "y", m.y); number(mut j, "z", m.z); number(mut j, "o", m.o); j.field_u64("level", w.players[i].c.level.to_u64())
+    d.write_area(mut j, map, at.0, at.1)
+    if again { j.field_bool("replay", true) }
+    d.post(k, move j)
+}
+priv fn Door.tell_flight(mut d: Door, k: u64, w: game.World) { d.emit(k, "WB_FLIGHT_STATE", 0xFF0C, wall_ms(w), { j => j.field_bool("canFly", false); j.field_bool("airborne", false) }) }
+
+// ---- What the world says
+
+/// Turns what the world has said to the door's players into events, and answers what a client
+/// answers by itself; what is for others stays.
+pub fn Door.drain(mut d: Door, mut w: game.World, data: content.Content) {
+    if d.agents.is_empty() { return }
+    let kept: Vec<game.Out> = []
+    // Answers bring answers, but not for long.
+    for _round in 0..32u64 {
+        if w.out.is_empty() { break }
+        for o in move std.mem.take(mut w.out) {
+            if o.to.is_empty() { if d.seats.lookup(o.sid) is .Some(k) { d.told(k, o.packet, mut w, data) } else { kept.push(o) }; continue }
+            let rest: Vec<u64> = []
+            for sid in o.to { if d.seats.lookup(sid) is .Some(k) { d.told(k, o.packet, mut w, data) } else { rest.push(sid) } }
+            if !rest.is_empty() { kept.push(game.Out { sid: rest[0], to: move rest, packet: o.packet.clone() }) }
+        }
+        for k in 0..d.agents.len() {
+            if d.agents[k].seen.asks.is_empty() { continue }
+            let sid = d.agents[k].sid
+            for a in std.mem.take(mut d.agents[k].seen.asks) { w.receive(data, sid, a.0, a.1.clone()) }
+        }
+    }
+    for o in move std.mem.take(mut w.out) { kept.push(o) }
+    w.out = kept
+}
+
+/// One message to one of the door's players.
+priv fn Door.told(mut d: Door, k: u64, p: wire.Packet, mut w: game.World, data: content.Content) {
+    let op = p.op.to_u32()
+    let ts = wall_ms(w)
+    let seq = d.agents[k].seq
+    let short = false
+    let j: Option<std.json.Writer> = .None
+    if op == 0x0A9 {
+        let r = wire.Reader.new(p.body.view_of().to_vec())
+        let x = opening(seq, "SMSG_UPDATE_OBJECT", op, ts)
+        try { d.agents[k].seen.update(mut r, mut x, d.fields, d.lore)? } catch { wire.Short {} => short = true }
+        j = .Some(x)
+    } else if d.shapes.get_view(op) is .Some(s) {
+        let r = wire.Reader.new(p.body.view_of().to_vec())
+        let x = opening(seq, s.name, op, ts)
+        let items: Vec<u32> = []
+        try { s.write(mut r, mut x, d.lore, data, mut items)? } catch { wire.Short {} => short = true }
+        d.agents[k].seen.ask_items(items)
+        j = .Some(x)
+    } else if d.odd.get_view(op) is .Some(name) {
+        let r = wire.Reader.new(p.body.view_of().to_vec())
+        let x = opening(seq, name, op, ts)
+        let t = Told { me: d.agents[k].guid, race: d.agents[k].race, class: d.agents[k].class }
+        try { t.odd(op, mut r, mut x, d.lore, data)? } catch { wire.Short {} => short = true }
+        d.agents[k].seen.ask_items(t.items)
+        if t.refused { d.agents[k].greedy = false }
+        if t.loot is .Some(l) && d.agents[k].greedy {
+            d.agents[k].greedy = false
+            if l.2 { d.agents[k].seen.asks.push((0x15E, [])) }
+            for slot in l.1 { d.agents[k].seen.asks.push((0x108, [slot])) }
+            d.agents[k].seen.asks.push((0x15F, guid_body(l.0)))
+        }
+        j = .Some(x)
+    }
+    if short {
+        let name = if d.shapes.get_view(op) is .Some(s) { s.name.clone() } else if d.odd.get_cloned(op) is .Some(n) { n } else { "SMSG_UPDATE_OBJECT" }
+        let x = opening(seq, name, op, ts)
+        x.field_bool("decodeError", true)
+        j = .Some(x)
+    }
+    if j is .Some(x) { d.post(k, move x) } else { let n = d.dropped.lookup(op) ?? 0; d.dropped.insert(op, n + 1) }
+    d.react(k, op, p, mut w)
+}
+
+/// What a client does by itself when it hears something.
+priv fn Door.react(mut d: Door, k: u64, op: u32, p: wire.Packet, mut w: game.World) {
+    let r = wire.Reader.new(if match op { 0x03A | 0x03B | 0x390 | 0x0AA | 0x0E8 | 0x0EA | 0x0C7 | 0x378 => true, _ => false } { p.body.view_of().to_vec() } else { [] })
+    try {
+        match op {
+            0x03A => d.agents[k].made = r.u8()?
+            0x03B => d.agents[k].list = roster_of(mut r)?
+            0x236 => { d.agents[k].entered = true; d.tell_flight(k, w) }
+            0x390 => { let b = std.bytes.Bytes.new(); b.push_u32_le(r.u32()?); b.push_u32_le((w.now_ms & 0xFFFF_FFFF).to_u32()); d.agents[k].seen.asks.push((0x391, b.into_vec())) }
+            0x0AA => { let _ = d.agents[k].seen.known.remove(r.u64()?) }
+            0x0E8 => if r.packed()? == d.agents[k].guid { d.agents[k].walk.rooted = true }
+            0x0EA => if r.packed()? == d.agents[k].guid { d.agents[k].walk.rooted = false }
+            0x0C7 => if r.packed()? == d.agents[k].guid {
+                let count = r.u32()?
+                let q = wire.Packet.new(0x0C7)
+                q.packed(d.agents[k].guid); q.u32(count); q.u32((w.now_ms & 0xFFFF_FFFF).to_u32())
+                d.agents[k].seen.asks.push((0x0C7, q.body.view_of().to_vec()))
+                d.end_walk(k, "teleported", w)
+                d.came = true
+            }
+            0x03E => { d.came = true; d.end_walk(k, "transferred", w); d.agents[k].walk.rooted = false; d.agents[k].seen.forget(); d.tell_flight(k, w); d.agents[k].seen.asks.push((0x0DC, [])) }
+            // Its body is somewhere now, which the client's map shows.
+            0x378 => if r.u32()? != 0xFFFF_FFFF { d.agents[k].seen.asks.push((0x216, [])) }
+            _ => ()
+        }
+    } catch { wire.Short {} => w.cut_short += 1 }
+}
+
+// ---- Time
+
+/// After the world moved on: walks go further, and each player learns where it is.
+pub fn Door.tick(mut d: Door, mut w: game.World, data: content.Content) needs { nav.Ways } {
+    if d.agents.is_empty() { return }
+    d.drain(mut w, data)
+    for k in 0..d.agents.len() {
+        let sid = d.agents[k].sid
+        let .Some(i) = w.player_of(sid) else { continue }
+        if w.players[i].away { continue }
+        d.come_down(k, mut w, data)
+        d.step_walk(k, mut w, data)
+        let .Some(i) = w.player_of(sid) else { continue }
+        if w.players[i].away { continue }
+        d.look_about(k, i, mut w, data)
+    }
+    d.drain(mut w, data)
+}
+
+/// The place's names, and the ways out that are in sight.
+priv fn Door.look_about(mut d: Door, k: u64, i: u64, mut w: game.World, data: content.Content) {
+    if w.now_ms < d.agents[k].look_ms { return }
+    d.agents[k].look_ms = w.now_ms + 250
+    let map = w.players[i].c.map
+    let at = d.where_is(w, i)
+    let spot = [map, at.0, at.1]
+    let ts = wall_ms(w)
+    if spot != d.agents[k].spot && (at.1 != 0 || w.ground.has_mesh(map)) {
+        d.agents[k].spot = spot
+        let j = opening(d.agents[k].seq, "WB_AREA", 0xFF07, ts)
+        j.field_u64("mapId", ground.land(map).to_u64()); d.write_area(mut j, ground.land(map), at.0, at.1)
+        d.post(k, move j)
+        // The client says so itself when it comes to another zone.
+        if at.0 != d.agents[k].zone { d.agents[k].zone = at.0; let b = std.bytes.Bytes.new(); b.push_u32_le(at.0); d.agents[k].seen.asks.push((0x1F4, b.into_vec())) }
+    }
+    let x = w.players[i].move_.x
+    let y = w.players[i].move_.y
+    let near: Vec<(u32, u32)> = []
+    for t in data.places.doors.keys_view() {
+        let .Some(g) = data.places.triggers.get_view(t) else { continue }
+        if g.place.map != ground.land(map) || !game.near(x, y, g.place.x, g.place.y, 90.0) { continue }
+        if data.places.doors.lookup(t) is .Some(to) && to.map != ground.land(map) { near.push((t, to.map)) }
+    }
+    near.sort_by_key { n => n.0 }
+    let key = "$map:"
+    for n in near { key.push("${n.0},") }
+    if key == d.agents[k].ways_out { return }
+    d.agents[k].ways_out = key
+    let j = opening(d.agents[k].seq, "WB_PORTALS", 0xFF0A, ts)
+    j.field_u64("mapId", ground.land(map).to_u64()); j.key("portals"); j.begin_array()
+    for n in near {
+        let .Some(g) = data.places.triggers.get_view(n.0) else { continue }
+        j.begin_object(); j.field_u64("triggerId", n.0.to_u64()); number(mut j, "x", g.place.x); number(mut j, "y", g.place.y); number(mut j, "z", g.place.z); j.field_u64("toMap", n.1.to_u64()); d.lore.map(mut j, n.1, "toMapName", "toInstanceType"); j.end_object()
+    }
+    j.end_array()
+    d.post(k, move j)
+}
+priv fn shouted(s: str) -> str { let b = std.bytes.Bytes.new(); for i in 0..s.len() { b.push_byte(std.text.ascii_upper(s.byte(i))) }; b.into_str_lossy() }

@@ -263,7 +263,7 @@ async function death() {
 /** Nothing that is asked for, however wrong, stops the server. */
 async function rubbish() {
   const c = await made("rubbish", 1, 8, 20);
-  const src = readFileSync(`${ROOT}/door/acts.blood`, "utf8");
+  const src = readFileSync(`${ROOT}/src/door/acts.blood`, "utf8");
   const acts = [...src.split('const ACTS: str = r"')[1]!.split('\n"')[0]!.matchAll(/^([a-z_]+) /gm)].map((m) => m[1]!)
     .concat("say", "move_to", "stop", "face", "jump", "cast_spell", "use_item", "interact", "gossip_select", "quest_abandon", "talent_tree", "learn_preview_talents", "raw");
   const raws = [...src.split('const RAW: str = r"')[1]!.split('\n"')[0]!.matchAll(/ ([A-Z_]+)$/gm)].map((m) => m[1]!);
