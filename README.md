@@ -2,7 +2,7 @@
 
 A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory. It aims to stand in for AzerothCore one proven piece at a time: for evals and training, for WrathPlus and mods, and later for servers that link together.
 
-You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds with a charter and share a bank, choose talents, fight beside a pet or a totem, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
+You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds with a charter and share a bank, choose talents, a second set of them too, put in glyphs, fight beside a pet or a totem, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
 
 ## Playing
 
@@ -87,7 +87,7 @@ A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.js
 
 Missing altogether:
 
-- **The dungeon finder**, a second set of talents, and the hunters' stable.
+- **The dungeon finder** and the hunters' stable.
 - **Phasing**: places that change for you alone as a story goes on. About 115 quests wait for it, most of them in Northrend.
 - **Battlegrounds**: Alterac Valley, Strand of the Ancients, Isle of Conquest, and Wintergrasp. Warsong Gulch, Arathi Basin, Eye of the Storm and the arenas are here.
 

@@ -165,6 +165,7 @@ This is version 1 of the API.
 - `skill(player, skill, value)`
 - `talent(player, talent, rank)`
 - `glyph(player, glyph, place)`
+- `talent_set(player, set)`: They changed to their other set of talents; `set` is 0 for the first.
 - `standing(player, faction, standing)`: What a faction thinks of them.
 - `achievement(player, id, name, points)`
 - `flight(player, from, to)`: They took a flight, between places of the taxi map.

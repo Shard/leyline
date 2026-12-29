@@ -3,7 +3,7 @@
 ///
 /// Ported from AzerothCore's `Player::LearnTalent`, `Player::resetTalents`, `Player::AddSpellMod`,
 /// `SkillHandler.cpp`, `Spell::DoTriggersOnSpellHit` and the `spell_*.cpp` scripts (GPL-2.0-or-later).
-/// Not ported: a second set of talents. Glyphs are in `glyphs.blood`, the talents of beasts in `beasts.blood`. What single classes' talents do is
+/// A second set of talents is in `two_sets.blood`. Glyphs are in `glyphs.blood`, the talents of beasts in `beasts.blood`. What single classes' talents do is
 /// in the files named after them.
 namespace game
 
@@ -36,12 +36,17 @@ pub fn Character.points_left(c: Character) -> u32 {
 /// Which talents a character has and how many points are left, as its client is told.
 pub fn talents_info(c: Character) -> wire.Packet {
     let p = wire.Packet.new(SMSG_TALENTS_INFO)
-    p.u8(0); p.u32(c.points_left()); p.u8(1); p.u8(0)
-    let n = std.num.min(c.talents.len(), 255)
-    p.u8(n.to_u8())
-    for k in 0..n { p.u32(c.talents[k].id); p.u8(c.talents[k].rank.to_u8()) }
-    p.u8(GLYPH_PLACES.to_u8())
-    for k in 0..GLYPH_PLACES { p.u16((c.glyph(k) & 0xFFFF).to_u16()) }
+    p.u8(0); p.u32(c.points_left()); p.u8(c.sets().to_u8()); p.u8(c.in_use.to_u8())
+    for s in 0..c.sets() {
+        let mine = s == c.in_use
+        let list = if mine { c.talents } else { c.other[0].talents }
+        let glyphs = if mine { c.glyphs } else { c.other[0].glyphs }
+        let n = std.num.min(list.len(), 255)
+        p.u8(n.to_u8())
+        for k in 0..n { p.u32(list[k].id); p.u8(list[k].rank.to_u8()) }
+        p.u8(GLYPH_PLACES.to_u8())
+        for k in 0..GLYPH_PLACES { p.u16((if k < glyphs.len() { glyphs[k] & 0xFFFF } else { 0 }).to_u16()) }
+    }
     p
 }
 pub fn World.show_talents(mut w: World, i: u64) {
@@ -67,36 +72,48 @@ pub fn World.learn_talent(mut w: World, i: u64, id: u32, rank: u32, data: conten
     let .Some(sp) = data.spells.get(spell) else { return false }
     if had > 0 { w.drop_talent(i, t.ranks[(had - 1).to_u64()], data) }
     if at is .Some(n) { w.players[i].c.talents[n].rank = rank } else { w.players[i].c.talents.push(Chosen { id: id, rank: rank }) }
-    let sid = w.players[i].sid
-    if t.in_book && !sp.is_passive() && !sp.has_effect(content.EFFECT_LEARN_SPELL) { w.teach(i, spell, data) } else { w.send(sid, learned_spell(spell)); w.take_up(i, sp, data) }
+    w.comes_by(i, sp, t.in_book, data)
     w.reckon(.One(i), data)
     if w.players[i].c.class == 3 || w.players[i].c.class == 9 { if w.pet(i) is .Some(k) { w.fit(k, i, data) } }
     w.report("talent", w.players[i].guid, [.Num(id.to_f64()), .Num(rank.to_f64())])
     true
 }
 
+/// A talent's spell is theirs: in the book, or at work by itself.
+pub fn World.comes_by(mut w: World, i: u64, sp: content.Spell, in_book: bool, data: content.Content) {
+    let sid = w.players[i].sid
+    if in_book && !sp.is_passive() && !sp.has_effect(content.EFFECT_LEARN_SPELL) { w.teach(i, sp.id, data) } else { w.send(sid, learned_spell(sp.id)); w.take_up(i, sp, data) }
+}
 /// What a talent that isn't a spell to cast gives by itself.
-priv fn World.take_up(mut w: World, i: u64, sp: content.Spell, data: content.Content) {
+pub fn World.take_up(mut w: World, i: u64, sp: content.Spell, data: content.Content) {
     if sp.has_effect(content.EFFECT_LEARN_SPELL) { for e in sp.effects { if e.kind == content.EFFECT_LEARN_SPELL && e.trigger != 0 { w.teach(i, e.trigger, data) } } }
     if sp.is_passive() || sp.has(NOT_SHOWN) && sp.stances != 0 { w.apply_own(i, sp.id, data) }
 }
 priv const NOT_SHOWN: u32 = 7
 
-priv fn World.drop_talent(mut w: World, i: u64, spell: u32, data: content.Content) {
+/// What a talent left on its owner goes.
+pub fn World.talent_sheds(mut w: World, i: u64, spell: u32, data: content.Content) {
     let .Some(sp) = data.spells.get(spell) else { return }
     let me = w.players[i].guid
     w.take_auras(.One(i), { x => x.spell == spell && x.caster == me || sp.effects.any({ e => e.trigger != 0 && e.trigger == x.spell }) }, data)
-    for e in sp.effects { if e.kind == content.EFFECT_LEARN_SPELL && e.trigger != 0 { w.unlearn(i, e.trigger, data) } }
     if w.players[i].linked && data.spells.pet_auras.contains(spell << 2) { w.players[i].linked = false; w.tend_pet_auras(i, data) }
+}
+pub fn World.drop_talent(mut w: World, i: u64, spell: u32, data: content.Content) {
+    let .Some(sp) = data.spells.get(spell) else { return }
+    w.talent_sheds(i, spell, data)
+    for e in sp.effects { if e.kind == content.EFFECT_LEARN_SPELL && e.trigger != 0 { w.unlearn(i, e.trigger, data) } }
     if w.players[i].c.spells.contains(spell) { w.unlearn(i, spell, data) } else { let sid = w.players[i].sid; w.send(sid, removed_spell(spell)) }
 }
 
-/// Takes a spell and its higher ranks out of a player's book.
+/// Takes a spell and its higher ranks out of a player's book, and what builds on it. Those that a talent
+/// gave come back with the talent.
 pub fn World.unlearn(mut w: World, i: u64, spell: u32, data: content.Content) {
     let first = data.spells.first(spell)
-    let gone = [s for s in w.players[i].c.spells if s == spell || data.spells.first(s) == first && data.spells.rank(s) >= data.spells.rank(spell)]
+    let sleeps = data.spells.is_of_talent(first)
+    let gone = [s for s in w.players[i].c.spells if s == spell || data.spells.first(s) == first && data.spells.rank(s) >= data.spells.rank(spell) || sleeps && data.spells.required.get_cloned(s) is .Some(r) && r.contains(first)]
     let sid = w.players[i].sid
     w.players[i].c.spells.retain { s => !gone.contains(s) }
+    if sleeps { for s in gone { if !w.players[i].c.asleep.contains(s) { w.players[i].c.asleep.push(s) } } }
     w.take_auras(.One(i), { x => gone.contains(x.spell) && (x.passive || x.parts[0].kind == content.AURA_MOD_SHAPESHIFT) }, data)
     for s in gone { w.send(sid, removed_spell(s)) }
 }
@@ -105,6 +122,13 @@ pub fn World.unlearn(mut w: World, i: u64, spell: u32, data: content.Content) {
 pub fn Character.talent_spells(c: Character, data: content.Content) -> Vec<u32> {
     let v: Vec<u32> = []
     for t in c.talents { if data.kits.talents.lookup(t.id) is .Some(x) && t.rank < 5 && x.ranks[t.rank.to_u64()] != 0 && !c.spells.contains(x.ranks[t.rank.to_u64()]) { v.push(x.ranks[t.rank.to_u64()]) } }
+    v
+}
+
+/// The spells of all of them at the rank they have, in the book or not.
+pub fn Character.talent_ranks(c: Character, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for t in c.talents { if data.kits.talents.lookup(t.id) is .Some(x) && t.rank < 5 && x.ranks[t.rank.to_u64()] != 0 { v.push(x.ranks[t.rank.to_u64()]) } }
     v
 }
 
@@ -129,7 +153,7 @@ pub fn World.wipe_talents(mut w: World, i: u64, free: bool, data: content.Conten
         w.players[i].c.wipe_cost = cost
         w.players[i].c.wiped_s = w.clock_s()
     }
-    if w.players[i].c.class == 3 || w.players[i].c.class == 9 { w.put_pet_by(i, false) }
+    w.put_pet_by(i, false)
     let had = std.mem.replace(mut w.players[i].c.talents, [])
     for t in had { if data.kits.talents.lookup(t.id) is .Some(x) && t.rank < 5 { w.drop_talent(i, x.ranks[t.rank.to_u64()], data) } }
     w.reckon(.One(i), data)
@@ -137,7 +161,7 @@ pub fn World.wipe_talents(mut w: World, i: u64, free: bool, data: content.Conten
     if !w.players[i].has_two_hands() { w.lower_off_hand(i, data) }
     true
 }
-priv fn World.lower_off_hand(mut w: World, i: u64, data: content.Content) {
+pub fn World.lower_off_hand(mut w: World, i: u64, data: content.Content) {
     let .Some(n) = w.players[i].c.item_at(16) else { return }
     let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return }
     if it.slot != 13 && it.slot != 22 && it.slot != 21 { return }
