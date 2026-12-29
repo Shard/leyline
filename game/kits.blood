@@ -7,7 +7,7 @@
 ///
 /// Ported from AzerothCore's `Unit.cpp`, `SpellAuras.cpp`, `SpellAuraEffects.cpp`,
 /// `SpellEffects.cpp`, `Player.cpp`, `Object.cpp` and `scripts/Spells/` (GPL-2.0-or-later).
-/// Not ported: glyphs, set bonuses, seeing through another's eyes, and rituals that
+/// Not ported: glyphs, and rituals that
 /// take several casters.
 namespace game
 
@@ -349,20 +349,10 @@ pub fn Player.falls_slowly(p: Player) -> bool { p.floats & (MOVE_FEATHER | MOVE_
 // ---- Being noticed
 
 priv const FAIL_BUSY: u8 = 105
-/// Whether a creature makes out a stealthed player from where it stands.
+/// Whether a creature makes out a player from where it stands.
 pub fn World.makes_out(w: World, k: u64, i: u64) -> bool {
-    let a = w.players[i].magic.auras
-    if !a.has(content.AURA_MOD_STEALTH) { return true }
     let c = w.creatures[k]
-    let d = ground.apart(c.at(), w.players[i].at())
-    let reach = c.reach * c.size
-    if d < reach { return true }
-    let gap = facing(c.x, c.y, w.players[i].move_.x, w.players[i].move_.y) - c.o
-    if std.f32.cos(gap) < 0.0 { return false }
-    if c.magic.auras.any_part(SEES_THROUGH_STEALTH, { _, p => p.misc == 0 }) { return true }
-    // Thirty points, five for each level, and a third of a yard for each point.
-    let points = 30 + (c.level.to_i32() - 1) * 5 + c.magic.auras.total(SEES_STEALTH) - a.total(content.AURA_MOD_STEALTH) - a.total(STEALTH_LEVEL)
-    d <= points.to_f32() * 0.3 + reach
+    !overlooks(Watcher { is_player: false, alive: true, level: c.level, reach: c.reach * c.size, at: c.at(), o: c.o }, c.magic.auras, w.players[i].at(), w.players[i].magic.auras)
 }
 /// Which kinds of being unseen auras of a kind are about, a bit each.
 pub fn Auras.shades(a: Auras, kind: u32) -> u32 {
@@ -373,27 +363,54 @@ pub fn Auras.shades(a: Auras, kind: u32) -> u32 {
 }
 /// Those that one can see through, by being so oneself or otherwise.
 pub fn Auras.senses(a: Auras) -> u32 { a.shades(content.AURA_MOD_INVISIBILITY_DETECT) | a.shades(content.AURA_MOD_INVISIBILITY) }
+
+/// Someone who may notice another: who they are, how far their body reaches, where they stand and look.
+@derive(Copy)
+pub struct Watcher { pub is_player: bool, pub alive: bool, pub level: u32, pub reach: f32, pub at: engine.Vec3, pub o: f32 }
+/// Whether a watcher under auras `mine` doesn't notice someone under auras `a` who is at `there`.
+pub fn overlooks(e: Watcher, mine: Auras, there: engine.Vec3, a: Auras) -> bool {
+    let unseen = a.has(content.AURA_MOD_INVISIBILITY)
+    if unseen || mine.has(content.AURA_MOD_INVISIBILITY) {
+        let theirs = a.shades(content.AURA_MOD_INVISIBILITY)
+        if theirs & ~mine.senses() != 0 { return true }
+        // Whoever is invisible sees only what could see them, but for a creature that always is.
+        let always = !e.is_player && mine.list.any({ x => x.max_ms == -1 && x.parts.any({ p => p.kind == content.AURA_MOD_INVISIBILITY }) })
+        if !always && mine.shades(content.AURA_MOD_INVISIBILITY) & ~a.senses() != 0 { return true }
+        for t in 0i32..32 {
+            if theirs >> t.to_u32() & 1 == 0 { continue }
+            let hides = a.sum(content.AURA_MOD_INVISIBILITY) { _, p => p.misc == t }
+            if hides != 0 && mine.sum(content.AURA_MOD_INVISIBILITY, { _, p => p.misc == t }) != 0 { continue }
+            if mine.sum(content.AURA_MOD_INVISIBILITY_DETECT, { _, p => p.misc == t }) < hides { return true }
+        }
+    }
+    if !a.has(content.AURA_MOD_STEALTH) { return false }
+    if e.is_player && !e.alive { return true }
+    let d = ground.apart(e.at, there)
+    if d < e.reach { return false }
+    if std.f32.cos(facing(e.at.x, e.at.y, there.x, there.y) - e.o) < 0.0 { return true }
+    let kinds = a.shades(content.AURA_MOD_STEALTH)
+    for t in 0i32..2 {
+        if kinds >> t.to_u32() & 1 == 0 { continue }
+        if mine.any_part(SEES_THROUGH_STEALTH, { _, p => p.misc == t }) { return false }
+        // Thirty points, five for each level, and a third of a yard for each point; no player sees further than thirty yards.
+        let points = 30 + (e.level.to_i32() - 1) * 5 + mine.sum(SEES_STEALTH, { _, p => p.misc == t }) - a.sum(content.AURA_MOD_STEALTH, { _, p => p.misc == t }) - a.sum(STEALTH_LEVEL, { _, p => p.misc == t })
+        let far = points.to_f32() * 0.3 + e.reach
+        if e.is_player { far = std.num.min(far, 30.0) }
+        if d > far { return true }
+    }
+    false
+}
 /// Whether player `i` doesn't see another for all that they are there: by stealth, by being invisible, or
 /// by being so themselves.
 pub fn World.is_hidden_from(w: World, q: Player, i: u64) -> bool {
     let a = q.magic.auras
     let p = w.players[i]
     let mine = p.magic.auras
-    let sneaks = a.has(content.AURA_MOD_STEALTH)
-    if !sneaks && !a.has(content.AURA_MOD_INVISIBILITY) && !mine.has(content.AURA_MOD_INVISIBILITY) { return false }
+    if !a.has(content.AURA_MOD_STEALTH) && !a.has(content.AURA_MOD_INVISIBILITY) && !mine.has(content.AURA_MOD_INVISIBILITY) { return false }
     // One's own see one always, and so does whoever put a mark there.
     if w.group_of(p.guid) is .Some(g) && w.group_of(q.guid) == Option.Some(g) { return false }
     if a.has(content.AURA_MOD_STALKED) && a.list.any({ x => x.caster == p.guid && x.parts.any({ y => y.kind == content.AURA_MOD_STALKED }) }) { return false }
-    if a.shades(content.AURA_MOD_INVISIBILITY) & ~mine.senses() != 0 || mine.shades(content.AURA_MOD_INVISIBILITY) & ~a.senses() != 0 { return true }
-    if !sneaks { return false }
-    if !p.is_alive() { return true }
-    let d = ground.apart(p.at(), q.at())
-    if d < BODY { return false }
-    if std.f32.cos(facing(p.move_.x, p.move_.y, q.move_.x, q.move_.y) - p.move_.o) < 0.0 { return true }
-    if mine.any_part(SEES_THROUGH_STEALTH, { _, y => y.misc == 0 }) { return false }
-    // As for creatures, and nobody sees further than thirty yards.
-    let points = 30 + (p.c.level.to_i32() - 1) * 5 + mine.total(SEES_STEALTH) - a.total(content.AURA_MOD_STEALTH) - a.total(STEALTH_LEVEL)
-    d > std.num.min(points.to_f32() * 0.3 + BODY, 30.0)
+    overlooks(Watcher { is_player: true, alive: p.is_alive(), level: p.c.level, reach: BODY, at: p.at(), o: p.move_.o }, mine, q.at(), a)
 }
 priv const BODY: f32 = 1.5
 /// Something changed about who sees whom: everyone looks again.

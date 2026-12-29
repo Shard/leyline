@@ -75,6 +75,7 @@ A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.js
 | `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
 | `wild/` | Makes mods at random and lets a world live with them, to find what a number can break. |
 | `trial/` | Plays a scenario and measures it. |
+| `feats/` | Casts every spell and talent of a class with the real tables and says what came of it. |
 | `sweep/` | Plays every quest and says which can be done. |
 | `gym/`, `python/` | Tasks for training language models (a duel, a boss, the first levels): a program that plays many small worlds over JSON lines, and the Python package for it, with a benchmark of its speed: see [python/README.md](python/README.md). |
 | `crowd/` | Fills a world with hunting players and measures what that costs. |
@@ -82,7 +83,7 @@ A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.js
 
 ## What it can't do yet
 
-All ten classes have their spells and talents to level 80, tested against made-up spells rather than fights; what gear and auras make of a character, of a swing and of a spell's cast time, power, reach, critical strikes and damage comes out as AzerothCore's own functions have it, on the same dice, and so does what sets off which aura, what the scripts of items and sets do then, what an immunity keeps off and takes off, whom a creature turns to and what a fall does. Glyphs, talents of pets, a second set of talents, the stable, the dungeon finder, Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp are missing. Dungeons from Deadmines to Outland, Molten Core, Onyxia's Lair and Zul'Gurub run their bosses' scripts; Northrend's and the other raids follow only what AzerothCore's tables say. Of the C++ scripts that quests hang on, most of levels 1 to 20 are here and few of the rest; `tools/sweep` says which quests wait for one. Ground that was loaded stays loaded, about 3 GB for the whole world. Each ported file says at its top what was left out.
+All ten classes have their spells and talents to level 80, tested against made-up spells rather than fights; what gear and auras make of a character, of a swing and of a spell's cast time, power, reach, critical strikes and damage comes out as AzerothCore's own functions have it, on the same dice, and so does what sets off which aura, what the scripts of items and sets do then, what an immunity keeps off and takes off, whom a creature turns to and what a fall does. Glyphs, a second set of talents, the stable, the dungeon finder, Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp are missing. Dungeons from Deadmines to Outland, Molten Core, Onyxia's Lair and Zul'Gurub run their bosses' scripts; Northrend's and the other raids follow only what AzerothCore's tables say. Of the C++ scripts that quests hang on, most of levels 1 to 20 are here and few of the rest; `tools/sweep` says which quests wait for one. Ground that was loaded stays loaded, about 3 GB for the whole world. Each ported file says at its top what was left out.
 
 `spike/` is a trial, not an integration: WrathBench runs on a clock that stands still while the model thinks.
 
