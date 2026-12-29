@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Mods with Blood code in them: builds a server that has them and puts it in the place of a running one.
+#
+#   tools/live [MODS [BINARY PIDFILE]]   builds now and again whenever a .blood file there is saved
+#   tools/live once [MODS ...]           builds once
+#   tools/live test [MODS]               runs the mods' own tests (*_tests.blood)
+#
+# MODS is mods.d by default. A folder dodge-roll in it gives `pub fn dodge_roll() -> Plugin` in the
+# namespace `game`. The source is copied to out/live, so nothing here changes. A build that doesn't
+# compile, or doesn't get through `leyline check`, never reaches the running server. (Lua mods need
+# none of this: the server reads them itself.)
+#
+# A change to code takes some five seconds. One to a `const` takes three times that, since the compiler
+# then looks at everything again; so keep a number you mean to play with in a function of its own.
+set -euo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+mode=watch; case "${1:-}" in once|test) mode=$1; shift;; esac
+mods=$(realpath "${1:-$root/mods.d}"); binary=${2:-}; pidfile=${3:-}
+copy="$root/out/live/$(basename "$root")-live"; mkdir -p "$copy/out"
+[[ -f "$root/.env" ]] && { set -a; . "$root/.env"; set +a; }
+
+bring() {
+  rsync -a --delete --exclude /out --exclude .git --exclude /mods.d --exclude /game/plugins --exclude /game/plugged.blood "$root/" "$copy/"
+  rm -rf "$copy/game/plugins"; mkdir -p "$copy/game/plugins"
+  local names=()
+  for d in "$mods"/*/; do
+    compgen -G "$d*.blood" >/dev/null || continue
+    local name; name=$(basename "$d"); names+=("${name//-/_}")
+    mkdir -p "$copy/game/plugins/$name"; cp "$d"*.blood "$copy/game/plugins/$name/"
+  done
+  {
+    echo '/// Written by tools/live.'; echo 'namespace game'; echo
+    echo "pub const PLUGGED: u32 = ${#names[@]}"
+    echo -n 'pub fn plugged(n: u32) -> Plugin { match n { '
+    for i in "${!names[@]}"; do echo -n "$i => ${names[$i]}(), "; done
+    echo '_ => Plugin {} } }'
+  } > "$copy/game/plugged.blood.new"
+  cmp -s "$copy/game/plugged.blood.new" "$copy/game/plugged.blood" || cp "$copy/game/plugged.blood.new" "$copy/game/plugged.blood"
+  rm "$copy/game/plugged.blood.new"
+  echo "live: ${#names[@]} plugins${names:+: ${names[*]}}"
+}
+
+name=leyline-live-$$
+trap 'docker kill "$name" >/dev/null 2>&1 || true' EXIT
+trap 'exit 130' INT TERM
+
+# One build, tried and put in place.
+build() {
+  local began=$EPOCHREALTIME out=out/leyline said
+  if ! said=$(LEYLINE_DEV_NAME=$name "$copy/tools/dev" blood build server.main -o "$out" 2>&1); then
+    # Stopped because something newer was saved.
+    [[ $mode != watch || "$(stamp)" == "$was" ]] || return 1
+    head -40 <<<"$said"; echo "live: it doesn't compile; the running server stays as it is"; return 1
+  fi
+  LEYLINE_CONTENT="${LEYLINE_CONTENT:-$root/out/content}" timeout 60 "$copy/$out" check >/dev/null || { echo "live: it compiles but doesn't run; the running server stays as it is"; return 1; }
+  if [[ -n "$binary" ]]; then
+    # Put in place whole: the running program keeps its own file open.
+    cp "$copy/$out" "$binary.new"; mv "$binary.new" "$binary"
+    kill -HUP "$(cat "$pidfile")"
+  fi
+  echo "live: in place after $(awk -v a="$EPOCHREALTIME" -v b="$began" 'BEGIN{printf "%.1f", a-b}') s"
+}
+
+stamp() { find "$mods" -name '*.blood' -printf '%p %T@ %s\n' 2>/dev/null | sort | cksum; }
+case $mode in
+  test) bring; exec "$copy/tools/dev" blood test game -k "$(basename "${2:-plugin}")" ;;
+  once) bring; build ;;
+  watch)
+    was=
+    while true; do
+      now=$(stamp)
+      if [[ "$now" != "$was" ]]; then
+        was=$now; bring
+        build & job=$!
+        # Something newer was saved: what is being built is no longer wanted.
+        while kill -0 $job 2>/dev/null; do
+          [[ "$(stamp)" == "$was" ]] || { docker kill "$name" >/dev/null 2>&1 || true; break; }
+          sleep 0.3
+        done
+        wait $job || true
+      fi
+      sleep 0.3
+    done ;;
+esac
