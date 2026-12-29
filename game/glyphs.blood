@@ -1,0 +1,99 @@
+/// Glyphs: which places are open at which level, how one gets into its place and out of it, and what the
+/// client is told of them. What they do beyond their auras' numbers is in `glyph_rules.blood`.
+///
+/// Ported from AzerothCore's `Player::InitGlyphsForLevel`, `_LoadGlyphAuras`, `Spell::EffectApplyGlyph` and
+/// `WorldSession::HandleRemoveGlyph` (GPL-2.0-or-later). One difference: a glyph that doesn't fit is refused
+/// as the cast begins, where AzerothCore lets the cast run and takes the item all the same.
+namespace game
+
+pub const GLYPH_PLACES: u64 = 6
+/// The level each place opens at, in the order the client counts them.
+priv const OPENS_AT: [u32; 6] = [15, 15, 50, 30, 70, 80]
+priv const WRONG_SORT: u8 = 175
+priv const THERE_ALREADY: u8 = 176
+priv const NOT_OPEN: u8 = 177
+
+/// The glyph in a place, or zero.
+pub fn Character.glyph(c: Character, k: u64) -> u32 { if k < c.glyphs.len() { c.glyphs[k] } else { 0 } }
+/// The spells of a character's glyphs.
+pub fn Character.glyph_spells(c: Character, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for g in c.glyphs { if g != 0 && data.kits.glyphs.lookup(g) is .Some(x) { v.push(x.spell) } }
+    v
+}
+priv fn Character.set_glyph(mut c: Character, k: u64, id: u32) {
+    while c.glyphs.len() < GLYPH_PLACES { c.glyphs.push(0) }
+    if k < GLYPH_PLACES { c.glyphs[k] = id }
+}
+
+/// The places, what is in them, and which are open.
+pub fn Player.show_glyphs(mut p: Player, data: content.Content) {
+    let open = 0u32
+    for k in 0..GLYPH_PLACES {
+        p.set(P_GLYPH_SLOTS_1 + k, if k < data.kits.glyph_places.len() { data.kits.glyph_places[k].0 } else { 0 })
+        p.set(P_GLYPHS_1 + k, p.c.glyph(k))
+        if p.c.level >= OPENS_AT[k] { open |= 1u32 << k.to_u32() }
+    }
+    p.set(P_GLYPHS_ENABLED, open)
+}
+
+/// Why a glyph can't go into a place, if so.
+pub fn World.glyph_refuses(w: World, i: u64, place: u32, id: u32, data: content.Content) -> Option<u8> {
+    let k = place.to_u64()
+    let .Some(g) = data.kits.glyphs.lookup(id) else { return .Some(WRONG_SORT) }
+    if w.bears(.One(i), g.spell, 0) { return .Some(THERE_ALREADY) }
+    if k >= GLYPH_PLACES || w.players[i].c.level < OPENS_AT[k] { return .Some(NOT_OPEN) }
+    if k < data.kits.glyph_places.len() && data.kits.glyph_places[k].1 != g.sort { return .Some(WRONG_SORT) }
+    .None
+}
+
+/// Puts a glyph into a place, over whatever is there.
+pub fn World.inscribe(mut w: World, i: u64, place: u32, id: u32, data: content.Content) {
+    if w.glyph_refuses(i, place, id, data).is_some() { return }
+    let .Some(g) = data.kits.glyphs.lookup(id) else { return }
+    let sid = w.players[i].sid
+    w.lift_glyph(i, w.players[i].c.glyph(place.to_u64()), data)
+    w.send(sid, learned_spell(g.spell))
+    w.players[i].c.set_glyph(place.to_u64(), id)
+    w.apply_own(i, g.spell, data)
+    w.glyphs_changed(i, data)
+    w.report("glyph", w.players[i].guid, [.Num(id.to_f64()), .Num(place.to_f64())])
+}
+/// Takes one out of its place, which breaks it.
+pub fn World.erase_glyph(mut w: World, i: u64, place: u32, data: content.Content) {
+    let k = place.to_u64()
+    let id = w.players[i].c.glyph(k)
+    if id == 0 { return }
+    w.lift_glyph(i, id, data)
+    w.players[i].c.set_glyph(k, 0)
+    w.glyphs_changed(i, data)
+}
+/// What a glyph gave goes, with whatever it set off.
+priv fn World.lift_glyph(mut w: World, i: u64, id: u32, data: content.Content) {
+    let .Some(g) = data.kits.glyphs.lookup(id) else { return }
+    let sid = w.players[i].sid
+    let me = w.players[i].guid
+    let brought: Vec<u32> = [glyph_brings(g.spell)]
+    if data.spells.get(g.spell) is .Some(sp) { for e in sp.effects { if e.is_aura() && e.trigger != 0 { brought.push(e.trigger) } } }
+    w.take_auras(.One(i), { x => x.spell == g.spell || x.caster == me && brought.contains(x.spell) }, data)
+    w.send(sid, removed_spell(g.spell))
+}
+priv fn World.glyphs_changed(mut w: World, i: u64, data: content.Content) {
+    w.players[i].show_glyphs(data)
+    w.reckon(.One(i), data)
+    if w.pet(i) is .Some(k) { w.fit(k, i, data) }
+    w.show_talents(i)
+}
+
+/// The auras of the glyphs a character has, as it comes into the world. One that is in the wrong place, or
+/// no glyph any more, is gone.
+pub fn World.wake_glyphs(mut w: World, i: u64, data: content.Content) {
+    for k in 0..w.players[i].c.glyphs.len() {
+        let id = w.players[i].c.glyphs[k]
+        if id == 0 { continue }
+        let .Some(g) = data.kits.glyphs.lookup(id) else { w.players[i].c.glyphs[k] = 0; continue }
+        if k < data.kits.glyph_places.len() && data.kits.glyph_places[k].1 != g.sort { w.players[i].c.glyphs[k] = 0; continue }
+        w.apply_own(i, g.spell, data)
+    }
+    w.players[i].show_glyphs(data)
+}
