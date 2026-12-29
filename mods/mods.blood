@@ -2,14 +2,8 @@
 ///
 /// The world runs first and notes what happened; mods hear of it afterwards, and what they ask for
 /// is carried out before the next step. So a world without mods is the same world, and a world
-/// with the same mods and messages is again the same.
+/// with the same mods and messages is again the same. What there is to hear, ask and do is listed in `api.blood`.
 namespace mods
-
-/// What mods can do. The first argument is a player unless said otherwise.
-priv const DOES: [str; 14] = ["world.say", "world.send", "world.announce", "world.teleport", "world.give_item", "world.take_item", "world.give_money", "world.give_xp", "world.heal", "world.hurt"
-    "world.set_rate", "world.push", "world.spare", "log"]
-/// What mods can ask.
-priv const ASKS: [str; 11] = ["world.clock", "world.players", "world.name", "world.level", "world.health", "world.money", "world.position", "world.items", "world.find", "os.time", "math.random"]
 
 /// News a mod's own command makes is heard too, but only this many times over in one step.
 priv const ECHOES: u32 = 8
@@ -18,8 +12,10 @@ pub struct Host {
     priv mods: script.Mods
     priv said: Vec<str>
     priv second: u64
-    /// Some mod came, went or changed: the world's settings go back to normal and mods start again.
-    priv changed: bool
+    /// Mods that came, went or changed: what they made, named and set goes, and they start again.
+    priv changed: Vec<str>
+    /// How much kills and quests give, by which mod and of what; the last of them counts.
+    priv rates: Vec<(str, str, f32)>
     /// The part of each mod that runs in clients, and the players whose client takes it.
     priv sent: Map<str, str>
     priv clients: Set<u64>
@@ -31,14 +27,14 @@ pub struct Host {
 priv const PREFIX: str = "LEY"
 priv const PIECE: u64 = 200
 
-pub fn Host.new() -> Host needs { script.Lua } { Host { mods: script.Mods.new(DOES, ASKS, script.Limits {}), said: [], second: 0, changed: false, sent: Map.new(), clients: Set.new(), fresh: [] } }
+pub fn Host.new() -> Host needs { script.Lua } { Host { mods: script.Mods.new([x.name() for x in deeds()], [x.name() for x in questions()], script.Limits {}), said: [], second: 0, changed: [], rates: [], sent: Map.new(), clients: Set.new(), fresh: [] } }
 
 /// Runs new code for a mod, over the old if there is any. Says how it went.
 pub fn Host.put(mut h: Host, name: str, files: [(str, str)], state: str) -> str needs { script.Lua } {
     let old = h.mods.has(name)
     try {
         if old { h.mods.reload(name, files)? } else { h.mods.load(name, files, state)? }
-        h.changed = true
+        h.changed.push(name.clone())
         if old { "mod $name: reloaded" } else { "mod $name: loaded" }
     } catch {
         script.BadMod.Failed(f) => { let more = if old { "; the old version runs on" } else { "" }; "mod $name: ${f.message}$more" }
@@ -46,7 +42,7 @@ pub fn Host.put(mut h: Host, name: str, files: [(str, str)], state: str) -> str 
     }
 }
 
-pub fn Host.drop(mut h: Host, name: str) -> str needs { script.Lua } { let _ = try h.mods.unload(name); h.changed = true; "mod $name: gone" }
+pub fn Host.drop(mut h: Host, name: str) -> str needs { script.Lua } { let _ = try h.mods.unload(name); h.changed.push(name.clone()); "mod $name: gone" }
 pub fn Host.names(h: Host) -> Vec<str> { h.mods.names().to_owned() }
 
 /// Each mod's `state`, to be kept and given back to `put` after a restart.
@@ -66,7 +62,7 @@ pub fn Host.said(mut h: Host) -> Vec<str> { std.mem.take(mut h.said) }
 
 /// Tells mods the news and carries out what they want.
 pub fn Host.hear(mut h: Host, mut w: game.World, data: content.Content) needs { script.Lua } {
-    if h.changed { h.changed = false; w.xp_rate = 1.0; w.quest_rate = 1.0; h.tell(mut w, data, "start", []) }
+    if !h.changed.is_empty() { h.start(mut w, data) }
     if h.mods.names().is_empty() { w.listened = false; w.news.clear(); return }
     w.listened = true
     if !h.fresh.is_empty() { h.update_clients(mut w, .None) }
@@ -79,11 +75,27 @@ pub fn Host.hear(mut h: Host, mut w: game.World, data: content.Content) needs { 
             if n.name == "addon" { h.hear_client(mut w, data, n.facts); continue }
             if n.name == "logout" && n.facts[0] is .Num(id) { let _ = h.clients.remove(id.to_u64()) }
             let args: Vec<script.Value> = []
-            for f in n.facts { args.push(match f { .Num(x) => script.Value.Num(x), .Text(s) => script.Value.Str(s.clone()) }) }
-            h.tell(mut w, data, n.name, args)
+            for f in n.facts { args.push(match f { .Num(x) => script.Value.Num(x), .Text(s) => script.Value.Str(s.clone()), .Nobody => script.Value.Nil }) }
+            if n.to.is_empty() { h.tell(mut w, data, n.name, args) } else { h.tell_one(mut w, data, n.to, n.name, args) }
         }
     }
     w.news.clear()
+}
+
+/// Clears away what mods left that changed or are gone, and lets the new ones start.
+priv fn Host.start(mut h: Host, mut w: game.World, data: content.Content) needs { script.Lua } {
+    let new = std.mem.take(mut h.changed)
+    // Also those of before a new build of the server that aren't here any more.
+    for m in w.namers() { if !h.mods.has(m) || new.contains(m) { w.disown(m, data) } }
+    h.rates.retain { r => !new.contains(r.0) }
+    h.set_rates(mut w)
+    w.listened = true
+    for m in h.mods.names().to_owned() { if new.contains(m) { h.tell_one(mut w, data, m, "start", []) } }
+}
+priv fn Host.set_rates(h: Host, mut w: game.World) {
+    w.xp_rate = 1.0
+    w.quest_rate = 1.0
+    for r in h.rates { if r.1 == "xp" { w.xp_rate = r.2 } else { w.quest_rate = r.2 } }
 }
 
 /// The code of a mod's `client.lua`, or nothing when it has none any more.
@@ -135,122 +147,292 @@ priv fn Host.hear_client(mut h: Host, mut w: game.World, data: content.Content, 
     h.tell_one(mut w, data, p.before, "client", [.Num(id), .Str(p.after.clone())])
 }
 
+/// What questions need besides the world, which they only read: dice of their own, the ids of
+/// creatures to come, and what is to be said of questions that make no sense.
+priv struct Asked { dice: engine.Rng, nth: u32, notes: Vec<str> }
+
 priv fn Host.tell(mut h: Host, mut w: game.World, data: content.Content, event: str, args: [script.Value]) needs { script.Lua } {
-    // Dice are thrown beforehand, since a question can only read the world.
-    let dice = w.rng.next()
-    let r = h.mods.fire(event, args, { what, about => answer(w, mut dice, what, about) })
-    h.settle(mut w, data, r)
+    let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [] }
+    let r = h.mods.fire(event, args, { what, about => answer(w, data, mut a, what, about) })
+    h.settle(mut w, data, r, a)
 }
 
 /// As `tell`, for one mod alone.
 priv fn Host.tell_one(mut h: Host, mut w: game.World, data: content.Content, name: str, event: str, args: [script.Value]) needs { script.Lua } {
-    let dice = w.rng.next()
-    let r = h.mods.fire_one(name, event, args, { what, about => answer(w, mut dice, what, about) })
-    h.settle(mut w, data, r)
+    let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [] }
+    let r = h.mods.fire_one(name, event, args, { what, about => answer(w, data, mut a, what, about) })
+    h.settle(mut w, data, r, a)
+    // A window closes when a line of it was taken, unless the mod opened another.
+    if event == "pick" && !r.commands.any({ c => c.name == "world.menu" }) && who(w, args, 0) is .Some(.One(i)) { let g = w.players[i].guid; w.shuts_window(g) }
 }
 
 /// Carries out what handlers asked for.
-priv fn Host.settle(mut h: Host, mut w: game.World, data: content.Content, r: script.Fired) {
+priv fn Host.settle(mut h: Host, mut w: game.World, data: content.Content, r: script.Fired, a: Asked) {
+    w.next_named = a.nth
+    for n in a.notes { h.said.push(n.clone()) }
     for f in r.failures { h.said.push("mod ${f.mod_name}: ${f.message}") }
-    for c in r.commands { if !act(mut h, mut w, data, c) { h.said.push("mod ${c.mod_name}: ${c.name} was given something it can't use") } }
+    for c in r.commands { if !act(mut h, mut w, data, c) { h.said.push("mod ${c.mod_name}: ${form(c.name)} was given something it can't use") } }
 }
+/// A function with its arguments, as authors are told it.
+priv fn form(name: str) -> str { for x in deeds() { if x.name() == name { return x.call.clone() } }; name.clone() }
 
+// ---- What Lua's values mean
+
+priv fn has(args: [script.Value], i: u64) -> bool { i < args.len() && args[i] != script.Value.Nil }
 priv fn num(args: [script.Value], i: u64) -> Option<f64> { if i < args.len() && args[i] is .Num(n) && n > -1.0e12 && n < 1.0e12 { .Some(n) } else { .None } }
 priv fn whole(args: [script.Value], i: u64) -> Option<u32> { let .Some(n) = num(args, i) else { return .None }; if n < 0.0 || n > 4294967295.0 { .None } else { .Some(n.to_u32()) } }
+priv fn flag(args: [script.Value], i: u64) -> bool { i < args.len() && args[i] == script.Value.Bool(true) }
 priv fn text(args: [script.Value], i: u64) -> str {
     if i >= args.len() { return "" }
-    match args[i] { .Str(s) => s.clone(), .Num(n) => "$n", .Bool(b) => "$b", _ => "" }
+    match args[i] { .Str(s) => s.clone(), .Num(n) => if n == std.f64.floor(n) && n > -1.0e15 && n < 1.0e15 { "${n.to_i64()}" } else { "$n" }, .Bool(b) => "$b", _ => "" }
 }
-priv fn who(w: game.World, args: [script.Value]) -> Option<u64> {
-    let .Some(id) = whole(args, 0) else { return .None }
-    w.players.find_index { p => p.guid == id.to_u64() }
+/// Seconds as milliseconds, up to a day.
+priv fn span(args: [script.Value], i: u64) -> Option<u32> { let .Some(s) = num(args, i) else { return .None }; if s < 0.0 || s > 86400.0 { .None } else { .Some((s * 1000.0).to_u32()) } }
+/// The id that names someone, there or not: a player's number or a creature's text.
+priv fn id_of(args: [script.Value], i: u64) -> Option<u64> {
+    if i >= args.len() { return .None }
+    match args[i] {
+        .Num(n) => if n >= 1.0 && n <= 4294967295.0 { .Some(n.to_u64()) } else { .None }
+        .Str(s) => {
+            if s.len() != 16 { return .None }
+            let v = 0u64
+            for k in 0..16u64 {
+                let b = std.text.ascii_lower(s.byte(k))
+                let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+                v = v << 4 | d.to_u64()
+            }
+            .Some(v)
+        }
+        _ => .None
+    }
 }
+priv fn who(w: game.World, args: [script.Value], i: u64) -> Option<game.Who> { let .Some(g) = id_of(args, i) else { return .None }; w.who(g) }
+priv fn as_value(guid: u64) -> script.Value { match game.fact_of(guid) { .Num(x) => .Num(x), .Text(s) => .Str(s.clone()), .Nobody => .Nil } }
 priv fn n(v: u32) -> script.Value { .Num(v.to_f64()) }
+priv fn list(all: Vec<u64>) -> script.Value { let v: Vec<(script.Value, script.Value)> = []; for i in 0..all.len() { v.push((script.Value.Num((i + 1).to_f64()), as_value(all[i]))) }; .Table(v) }
 
-priv fn answer(w: game.World, mut dice: u64, what: str, args: [script.Value]) -> script.Value {
+/// Where someone is, or what a table with `map`, `x`, `y` and `z` says.
+priv fn place(w: game.World, args: [script.Value], i: u64) -> Option<content.Place> {
+    if who(w, args, i) is .Some(u) {
+        let p = w.place_of(u)
+        return .Some(content.Place { map: p.0, x: p.1.x, y: p.1.y, z: p.1.z, o: match u { .One(k) => w.players[k].move_.o, .Beast(k) => w.creatures[k].o } })
+    }
+    if i >= args.len() { return .None }
+    let at = [args[i].field("map") ?? .Nil, args[i].field("x") ?? .Nil, args[i].field("y") ?? .Nil, args[i].field("z") ?? .Nil, args[i].field("o") ?? .Num(0.0), args[i].field("copy") ?? .Num(0.0)]
+    let (.Some(map), .Some(x), .Some(y), .Some(z)) = (whole(at, 0), num(at, 1), num(at, 2), num(at, 3)) else { return .None }
+    let copy = whole(at, 5) ?? 0
+    if map > 0xFFFF || copy > 0xFFFF { return .None }
+    sane(content.Place { map: copy << 16 | map, x: x.to_f32(), y: y.to_f32(), z: z.to_f32(), o: (num(at, 4) ?? 0.0).to_f32() })
+}
+priv fn sane(p: content.Place) -> Option<content.Place> { if game.Movement.at(p).is_sane() { .Some(p) } else { .None } }
+priv fn point(p: content.Place) -> engine.Vec3 { engine.Vec3 { x: p.x, y: p.y, z: p.z } }
+
+// ---- Questions
+
+/// How far off creatures may be asked for, and how many a mod may have in the world.
+priv const FAR: f64 = 200.0
+priv const MOST_MADE: u64 = 5000
+
+/// Everybody of a sort near a place, nearest first.
+priv fn those_near(w: game.World, at: content.Place, yards: f64, keep: (game.Who) -> bool) -> Vec<u64> {
+    let v: Vec<(f32, u64)> = []
+    for u in w.nearby(at.map, point(at), std.num.clamp(yards, 0.0, FAR).to_f32()) { if keep(u) { v.push((ground.apart(w.place_of(u).1, point(at)), w.guid_of(u))) } }
+    v.sort()
+    [x.1 for x in v]
+}
+
+priv fn answer(w: game.World, data: content.Content, mut a: Asked, what: str, args: [script.Value]) -> script.Value {
     match what {
-        "world.players" => { let v: Vec<(script.Value, script.Value)> = []; for i in 0..w.players.len() { v.push((script.Value.Num((i + 1).to_f64()), script.Value.Num(w.players[i].guid.to_f64()))) }; return .Table(v) }
+        "world.players" => {
+            if !has(args, 0) { return list([p.guid for p in w.players]) }
+            let .Some(at) = place(w, args, 0) else { return .Nil }
+            return list(those_near(w, at, num(args, 1) ?? FAR, { u => u is .One(_) }))
+        }
+        "world.creatures" => {
+            let .Some(at) = place(w, args, 0) else { return .Nil }
+            let kind = whole(args, 2)
+            return list(those_near(w, at, num(args, 1) ?? FAR, { u =>
+                if u is .Beast(k) {
+                    let c = w.creatures[k]
+                    // Those that nobody sees are left out, unless they are asked for.
+                    w.lives(u) && !c.hidden && (if kind is .Some(e) { c.entry() == e || c.kind == e } else { !c.is_spirit() && !(data.kinds.get_view(c.kind) is .Some(o) && o.flags_extra & 0x80 != 0) })
+                } else { false }
+            }))
+        }
+        "world.spawn" => {
+            let entry = whole(args, 0) ?? 0
+            if entry == 0 || !data.kinds.contains(entry) { a.notes.push("mods: world.spawn: there is no creature ${text(args, 0)}"); return .Nil }
+            if place(w, args, 1).is_none() || has(args, 2) && span(args, 2).is_none() { a.notes.push("mods: ${form("world.spawn")} was given something it can't use"); return .Nil }
+            if w.named.len() > MOST_MADE { a.notes.push("mods: world.spawn: there are $MOST_MADE already"); return .Nil }
+            return as_value(w.id_for(entry, mut a.nth))
+        }
+        "world.distance" => {
+            let (.Some(p), .Some(q)) = (place(w, args, 0), place(w, args, 1)) else { return .Nil }
+            return if p.map == q.map { .Num(ground.apart(point(p), point(q)).to_f64()) } else { .Nil }
+        }
         "world.find" => { let name = text(args, 0); for p in w.players { if p.c.name == name { return .Num(p.guid.to_f64()) } }; return .Nil }
-        // Seconds since the server first started, to the thousandth.
         "world.clock" => return .Num(w.now_ms.to_f64() / 1000.0)
         "os.time" => return .Num(w.clock_s().to_f64())
         "math.random" => {
             // As Lua's own: a fraction, or a whole number from 1 or from the first to the second.
-            dice = dice * 25214903917 % 281474976710656 + 11
-            let f = (dice % 1_000_000_007).to_f64() / 1_000_000_007.0
-            let .Some(a) = num(args, 0) else { return .Num(f) }
-            let low = if num(args, 1).is_some() { a } else { 1.0 }
-            let high = num(args, 1) ?? a
+            let f = (a.dice.next() % 1_000_000_007).to_f64() / 1_000_000_007.0
+            let .Some(first) = num(args, 0) else { return .Num(f) }
+            let low = if num(args, 1).is_some() { first } else { 1.0 }
+            let high = num(args, 1) ?? first
             return if high < low { .Nil } else { .Num(low + std.f64.floor(f * (high - low + 1.0))) }
         }
         _ => ()
     }
-    let .Some(i) = who(w, args) else { return .Nil }
-    let p = w.players[i]
+    let .Some(u) = who(w, args, 0) else { return .Nil }
     match what {
-        "world.name" => .Str(p.c.name.clone())
-        "world.level" => n(p.c.level)
-        "world.health" => n(p.fields[game.U_HEALTH])
-        "world.money" => n(p.c.money)
-        "world.items" => { if whole(args, 1) is .Some(e) { n(p.c.count(e)) } else { .Nil } }
-        "world.position" => .Table([(.Str("map"), n(ground.land(p.c.map))), (.Str("x"), .Num(p.move_.x.to_f64())), (.Str("y"), .Num(p.move_.y.to_f64())), (.Str("z"), .Num(p.move_.z.to_f64()))])
+        "world.name" => return match u { .One(i) => .Str(w.players[i].c.name.clone()), .Beast(k) => if data.kinds.get_view(w.creatures[k].kind) is .Some(o) { .Str(o.name.clone()) } else { .Nil } }
+        "world.level" => return n(w.level_of(u))
+        "world.health" => return n(w.health_of(u).0)
+        "world.max_health" => return n(w.health_of(u).1)
+        "world.position" => {
+            let .Some(p) = place(w, args, 0) else { return .Nil }
+            let v: Vec<(script.Value, script.Value)> = [(.Str("map"), n(ground.land(p.map))), (.Str("x"), .Num(p.x.to_f64())), (.Str("y"), .Num(p.y.to_f64())), (.Str("z"), .Num(p.z.to_f64())), (.Str("o"), .Num(p.o.to_f64()))]
+            if p.map > 0xFFFF { v.push((.Str("copy"), n(p.map >> 16))) }
+            return .Table(v)
+        }
+        "world.target" => return as_value(match u { .One(i) => w.players[i].target, .Beast(k) => w.creatures[k].target })
+        "world.fights" => return .Bool(w.is_fighting(u))
+        "world.aura" => { let m = w.stacks_on(u, whole(args, 1) ?? 0); return if m == 0 { .Nil } else { n(m) } }
+        "world.entry" => return if u is .Beast(k) { n(w.creatures[k].entry()) } else { .Nil }
+        _ => ()
+    }
+    let .One(i) = u else { return .Nil }
+    match what {
+        "world.money" => n(w.players[i].c.money)
+        "world.items" => { if whole(args, 1) is .Some(e) { n(w.players[i].c.count(e)) } else { .Nil } }
         _ => .Nil
     }
 }
 
-/// False when the arguments make no sense. A player who left meanwhile is no mistake.
+// ---- Commands
+
+/// False when the arguments make no sense. Someone who left or died meanwhile is no mistake.
 priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Command) -> bool {
+    let args = c.args
     match c.name {
-        "log" => { h.said.push("mod ${c.mod_name}: ${text(c.args, 0)}"); return true }
-        "world.announce" => { let s = text(c.args, 0); let to: Vec<u64> = []; for p in w.players { to.push(p.sid) }; for t in to { w.tell(t, s) }; return true }
+        "log" => { h.said.push("mod ${c.mod_name}: ${text(args, 0)}"); return true }
+        "world.announce" => { let s = text(args, 0); let to: Vec<u64> = []; for p in w.players { to.push(p.sid) }; for t in to { w.tell(t, s) }; return true }
         "world.set_rate" => {
-            let .Some(r) = num(c.args, 1) else { return false }
-            if r < 0.0 || r > 1000.0 { return false }
-            match text(c.args, 0) { "xp" => w.xp_rate = r.to_f32(), "quest" => w.quest_rate = r.to_f32(), _ => return false }
+            let (what, .Some(r)) = (text(args, 0), num(args, 1)) else { return false }
+            if r < 0.0 || r > 1000.0 || what != "xp" && what != "quest" { return false }
+            h.rates.retain { x => x.0 != c.mod_name || x.1 != what }
+            h.rates.push((c.mod_name.clone(), what, r.to_f32()))
+            h.set_rates(mut w)
+            return true
+        }
+        // Its id came as an answer, and stands before what the mod said.
+        "world.spawn" => {
+            let (.Some(g), .Some(at)) = (id_of(args, 0), place(w, args, 2)) else { return true }
+            return w.make_for(c.mod_name, g, at, (span(args, 3) ?? 300_000).to_u64(), data)
+        }
+        "world.watch" => { let .Some(g) = id_of(args, 0) else { return false }; w.name(g, c.mod_name); return true }
+        _ => ()
+    }
+    if id_of(args, 0).is_none() { return false }
+    let .Some(u) = who(w, args, 0) else { return true }
+    match c.name {
+        "world.heal" => {
+            let .Some(v) = whole(args, 1) else { return false }
+            match u { .One(i) => if w.players[i].is_alive() { w.players[i].heal(std.num.min(v, 1_000_000_000)) }, .Beast(k) => { let now = w.creatures[k].health; w.sets_health(k, now + std.num.min(v, 0xFFFF_FFFF - now)) } }
+            return true
+        }
+        "world.hurt" => {
+            let .Some(v) = whole(args, 1) else { return false }
+            if has(args, 2) && id_of(args, 2).is_none() { return false }
+            let by = who(w, args, 2)
+            w.takes_harm(u, by, v, data)
+            return true
+        }
+        "world.spare" => { let .Some(ms) = span(args, 1) else { return false }; let g = w.guid_of(u); w.spare(g, ms.to_u64()); return true }
+        "world.cast" => {
+            let .Some(spell) = whole(args, 1) else { return false }
+            if data.spells.get(spell).is_none() || has(args, 2) && id_of(args, 2).is_none() { return false }
+            let to = if has(args, 2) { if who(w, args, 2) is .Some(v) { w.guid_of(v) } else { return true } } else { w.guid_of(u) }
+            let _ = w.has_cast(u, spell, to, flag(args, 3), data)
+            return true
+        }
+        "world.give_aura" => {
+            let .Some(spell) = whole(args, 1) else { return false }
+            let ms = if has(args, 2) { span(args, 2) ?? return false } else { 0u32 }
+            if !(data.spells.get(spell) is .Some(sp) && sp.has_any_aura()) { return false }
+            let by = who(w, args, 3) ?? u
+            if w.lives(u) { w.give_aura(u, spell, by, data, ms.to_i32()) }
+            return true
+        }
+        "world.take_aura" => { let spell = whole(args, 1) ?? 0; if spell == 0 { return false }; w.strip_auras(u, spell, data); return true }
+        "world.stun" | "world.root" => {
+            let .Some(ms) = span(args, 1) else { return false }
+            let spell = if c.name == "world.stun" { game.PLAIN_STUN } else { game.PLAIN_ROOT }
+            if ms == 0 { w.strip_auras(u, spell, data) } else if w.lives(u) { w.give_aura(u, spell, u, data, ms.to_i32()) }
             return true
         }
         _ => ()
     }
-    if whole(c.args, 0).is_none() { return false }
-    let .Some(i) = who(w, c.args) else { return true }
+    match u { .One(i) => to_player(h, mut w, data, i, c), .Beast(k) => to_creature(mut w, data, k, c) }
+}
+
+priv fn to_creature(mut w: game.World, data: content.Content, k: u64, c: script.Command) -> bool {
+    let args = c.args
+    match c.name {
+        "world.despawn" => w.dismiss(k, 0, data)
+        "world.move" => { let .Some(at) = place(w, args, 1) else { return false }; if at.map == w.creatures[k].home.map && w.lives(.Beast(k)) { w.walks_to(k, point(at), at.o, flag(args, 2)) } }
+        "world.attack" => { if id_of(args, 1).is_none() { return false }; if who(w, args, 1) is .Some(v) { w.goes_for(k, v, data) } }
+        "world.calm" => w.calms(k, data)
+        "world.speak" => { let to = id_of(args, 3) ?? 0; return w.says_as(k, text(args, 2), text(args, 1), to, data) }
+        "world.set_health" => { let .Some(v) = whole(args, 1) else { return false }; w.sets_health(k, v) }
+        "world.set_max_health" => { let .Some(v) = whole(args, 1) else { return false }; w.sets_most(k, v) }
+        "world.set_size" => { let .Some(s) = num(args, 1) else { return false }; if s < 0.1 || s > 10.0 { return false }; w.resizes(k, s.to_f32()) }
+        "world.set_faction" => { let .Some(f) = whole(args, 1) else { return false }; if !data.factions.contains(f) { return false }; w.take_side(k, f, data) }
+        "world.talks" => w.lets_talk(k, flag(args, 1), c.mod_name, data)
+        _ => return false
+    }
+    true
+}
+
+priv fn to_player(h: Host, mut w: game.World, data: content.Content, i: u64, c: script.Command) -> bool {
+    let args = c.args
     let sid = w.players[i].sid
     match c.name {
         // To this mod's own code in the player's client.
-        "world.send" => { let s = text(c.args, 1); if h.clients.contains(w.players[i].guid) { w.tell_addon(i, PREFIX, "s${c.mod_name}\u{1}$s") }; return true }
-        "world.say" => { w.tell(sid, text(c.args, 1)); return true }
-        "world.heal" => { w.players[i].heal(whole(c.args, 1) ?? 0xFFFF); return true }
+        "world.send" => { let s = text(args, 1); if h.clients.contains(w.players[i].guid) { w.tell_addon(i, PREFIX, "s${c.mod_name}\u{1}$s") }; return true }
+        "world.say" => { w.tell(sid, text(args, 1)); return true }
         "world.teleport" => {
-            let at = (num(c.args, 1), num(c.args, 2), num(c.args, 3))
-            let (.Some(x), .Some(y), .Some(z)) = at else { return false }
-            let m = game.Movement.at(content.Place { map: w.players[i].c.map, x: x.to_f32(), y: y.to_f32(), z: z.to_f32(), o: w.players[i].move_.o })
-            if !m.is_sane() { return false }
-            w.move_to(i, content.Place { map: whole(c.args, 4) ?? w.players[i].c.map, x: m.x, y: m.y, z: m.z, o: m.o }, data)
-            return true
+            let o = w.players[i].move_.o
+            let to = if num(args, 1) is .Some(x) && num(args, 2) is .Some(y) && num(args, 3) is .Some(z) {
+                sane(content.Place { map: whole(args, 4) ?? w.players[i].c.map, x: x.to_f32(), y: y.to_f32(), z: z.to_f32(), o })
+            } else { place(w, args, 1) }
+            if to is .Some(p) { w.move_to(i, p, data); return true }
+            return id_of(args, 1).is_some()
         }
         // Which way as they face: "forward", "back", "left", "right" or an angle; yards a second, and upwards.
         "world.push" => {
-            let turn = match text(c.args, 1) { "forward" => 0.0f64, "back" => 3.1415927, "left" => 1.5707963, "right" => -1.5707963, _ => num(c.args, 1) ?? 0.0 }
-            let (.Some(speed), .Some(up)) = (num(c.args, 2), num(c.args, 3)) else { return false }
+            let turn = match text(args, 1) { "forward" => 0.0f64, "back" => 3.1415927, "left" => 1.5707963, "right" => -1.5707963, _ => num(args, 1) ?? 0.0 }
+            let (.Some(speed), .Some(up)) = (num(args, 2), num(args, 3)) else { return false }
             if speed < 0.0 || speed > 100.0 || up < 0.0 || up > 100.0 || turn < -100.0 || turn > 100.0 { return false }
             if w.players[i].is_alive() { w.push(i, w.players[i].move_.o + turn.to_f32(), speed.to_f32(), up.to_f32()) }
             return true
         }
-        // Nothing hurts them for so many seconds.
-        "world.spare" => {
-            let .Some(s) = num(c.args, 1) else { return false }
-            if s < 0.0 || s > 86400.0 { return false }
-            w.spare(w.players[i].guid, (s * 1000.0).to_u64())
+        "world.menu" => {
+            if id_of(args, 1).is_none() { return false }
+            let lines: Vec<str> = []
+            if has(args, 3) { if args[3] is .Table(t) { for x in t { if x.1 is .Str(s) { lines.push(s.clone()) } else { return false } } } else { return false } }
+            if lines.len() > 32 { return false }
+            if who(w, args, 1) is .Some(.Beast(k)) { w.shows_words(i, k, text(args, 2), lines, data) }
             return true
         }
         _ => ()
     }
-    let .Some(v) = whole(c.args, 1) else { return false }
+    let .Some(v) = whole(args, 1) else { return false }
     match c.name {
-        "world.give_item" => { let _ = w.give_item(i, v, std.num.clamp(whole(c.args, 2) ?? 1, 1, 1000), .Made, data) }
-        "world.take_item" => { if w.players[i].c.take(v, whole(c.args, 2) ?? 1) { w.show_things(i, data) } }
+        "world.give_item" => { let _ = w.give_item(i, v, std.num.clamp(whole(args, 2) ?? 1, 1, 1000), .Made, data) }
+        "world.take_item" => { if w.players[i].c.take(v, whole(args, 2) ?? 1) { w.show_things(i, data) } }
         "world.give_money" => w.give_money(i, v)
         "world.give_xp" => w.give_xp(i, std.num.min(v, 100_000_000), 0, data)
-        "world.hurt" => w.hurt_player(i, v)
         _ => return false
     }
     true
