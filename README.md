@@ -2,7 +2,9 @@
 
 A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built to use very little CPU and memory. It aims to stand in for AzerothCore one proven piece at a time: for evals and training, for WrathPlus and mods, and later for servers that link together.
 
-You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds with a charter and share a bank, choose talents, a second set of them too, put in glyphs, fight beside a pet or a totem, and change the rules with Lua while it runs. Much is still missing: see [what it can't do yet](#what-it-cant-do-yet).
+**This is an alpha.** Much is missing, and nobody has run a public server on it: see [what it can't do yet](#what-it-cant-do-yet).
+
+You can log in with a 3.3.5a client or WrathPlus, meet other players, talk, fight, die and come back, loot, trade, take and hand in quests, learn professions, send mail, use the auction house, fly and sail, group up, enter dungeons, found guilds with a charter and share a bank, choose talents, a second set of them too, put in glyphs, fight beside a pet or a totem, and change the rules with Lua while it runs.
 
 ## Playing
 
@@ -23,7 +25,7 @@ tools/play agent claude 17990  # an account without a window, for an agent to pl
 
 A 3.3.5a client logs in with `set realmlist "127.0.0.1:3725"` in its `realmlist.wtf`. To have `tools/play` open WrathPlus by itself, name it in `.env`: `LEYLINE_CLIENT=/path/to/wrathplus` and `LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"`.
 
-Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
+Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. `LEYLINE_LOGIN_PORT` (3725) and `LEYLINE_WORLD_PORT` (8086) are its ports, `LEYLINE_NAME` and `LEYLINE_MOTD` the realm's name and greeting, and `LEYLINE_PVP=1` makes it a realm where the two sides fight. `LEYLINE_STATE` and `LEYLINE_MODS` name other folders than `state` and `mods.d`. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
 ## How much it takes
 
@@ -55,54 +57,9 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 
 `POST /place {account, character, place}` puts a character who isn't in the world into a prepared state, for the holder of the secret: level, place, spells, talents, quests half done, things worn and carried. `place` is a scenario as WrathBench writes them (`game/placing.blood` lists what it may say), and the answer names what couldn't be given.
 
-`tools/wrathbench/run` plays WrathBench's own live test scripts against a Leyline it starts for that, from a clean copy, and says which pass. `tools/versus.ts` puts the same players on Leyline and on AzerothCore and measures what each server spends on them. `tools/soak HOURS` keeps one server up for days with players who come and go, and ends badly when it stops.
-
-## Scenarios, and making them fast
-
-`trial/scenarios` holds short files that say who is where, with what, and for how long: one player questing, forty in Molten Core. `tools/trial` plays them without a network, much faster than life, and says what each cost and one number for all that came of it. Keep a result (`tools/trial keep`), change something for speed, run it again: the cost should fall and the number stay. The rules are the same ones the server runs, so what is made faster there is faster for everyone.
-
-`raid` is the one to believe about raids: ten classes with their talents, stances, auras, pets and four or five spells each, on a pack of core hounds, which get up again unless all die at once, so the fight never ends. `lucifron` and `moltencore` are forty with a spell or two and no talents; they cost less than a tenth as much. Every scenario says how many casts were refused and names the spells that never went off, so that one that stopped doing its work shows.
-
-## Which quests can be done
-
-`tools/sweep` plays every quest in the world, each by a character who may have it, with the messages a client sends, and writes what came of it to `out/sweep/table.tsv`. It takes four minutes with eight processes; `--levels 1-20`, `--zone NAME`, `--group world` or `--ids 33,783` play a part of it in seconds. `--against TABLE` says what changed since an older table, and `out/sweep.bin out/content DATA tell ID` tells what was tried for one quest. Build it with `tools/dev blood build sweep.main -o out/sweep.bin`.
-
-- `ok` with `-` for marks: somebody offered it, every goal was met by the game's own means, somebody took it back and paid, and the next quest was offered if the same one gives it.
-- `ok` with marks: something was given instead. `given:luck` it drops, but not often enough to wait for all of it; `given:rare` it is in a table, but never dropped; `given:craft`, `fish`, `skin`, `dust`, `ore`, `herb`, `pocket` a trade makes or finds it; `given:quest N` it comes from that quest; `given:price` what a vendor asks for; `skill` and `standing` were raised; `again:N` the quest before was handed in once more to set something off.
-- `fail`: with how far it came and why. `script NAME` is a C++ script of AzerothCore that isn't here and has to do with it; it may not be the only thing missing.
-- `ac`: it can't be done on AzerothCore either: switched off, nobody gives or takes it, its event never comes, or it wants something that no table and no script there mentions.
-
-All rows take some things for granted: the character is put next to whoever it needs, kills with the owner's `.kill`, is healed ten times a second and gets up where it fell, has a level and the quests before this one given, and what it killed or emptied is back at once. So a pass doesn't say that a way there can be walked, that a fight can be won or is worth it, or what a second player near by would see. A failure says that the sweep found no way; it plans from the tables (`sweep/ways.blood`), and there may be one that it doesn't know.
-
-`tools/sweep --honest 20` asks the other question of a few quests, or of all in the levels given with `--honest 0`: can somebody of the quest's level, with what quests before it pay, do it by walking and fighting? From the moment the quest is taken there is no owner's word; they go where the marks on the map say, along the server's own paths, fight with four or five spells of their class, eat, die and run back, three times over with another class and other dice. It gives up after an hour or six deaths and says why. The player in it is a poor one: it opens on whatever is nearest, runs from nothing, takes no boat, lift or flight and doesn't use a quest's item, so its failures point at places to look at and are no verdict; what it does is real.
-
 ## Mods
 
 A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.json` files with creatures, items, spells and quests, plugins in Blood that decide rules as they are applied, and code for the players' own clients. Save a file, and the running game has the change a second or two later. **[MODDING.md](MODDING.md)** begins with a first mod and lists all there is; `examples/mods` has four to copy, and `tools/play test` runs their tests without a client.
-
-## The parts
-
-| | |
-|---|---|
-| `game/` | The rules. A world takes messages and time and gives packets: no files, sockets or clock, so the same input always gives the same world. |
-| `content/` | AzerothCore's tables and the client's, in memory. `tools/content` exports them to `out/`. |
-| `server/` | The one thread that owns the sockets, the files and the clock. |
-| `door/` | The door for agents: requests, events, and the walking that a client does itself. |
-| `store/` | What is kept, in a SQLite file: a save writes what changed, all of it or none. `tools/crash` kills it in the middle and checks. |
-| `ground/`, `terrain/`, `nav/`, `sight/`, `loader/` | Heights, routes over AzerothCore's navmesh through Detour, line of sight and floors; and the loading of all that. |
-| `wire/`, `auth/` | Packets, ciphers and the login server. |
-| `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
-| `modtest/` | Runs mods' own tests in worlds without a client. |
-| `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
-| `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
-| `wild/` | Makes mods at random and lets a world live with them, to find what a number can break. |
-| `monkey/` | Forty players who send everything a client can, sense and nonsense, and what must hold all the same. `tools/monkey` plays many worlds of it and shortens what went wrong; `tools/rubbish` does the like at a server's sockets. |
-| `trial/` | Plays a scenario and measures it. |
-| `feats/` | Casts every spell and talent of a class with the real tables and says what came of it, and with each glyph and without it what that changed. |
-| `sweep/` | Plays every quest and says which can be done. |
-| `gym/`, `python/` | Tasks for training language models (a duel, a boss, the first levels): a program that plays many small worlds over JSON lines, and the Python package for it, with a benchmark of its speed: see [python/README.md](python/README.md). |
-| `crowd/` | Fills a world with hunting players and measures what that costs. |
-| `oracle/`, `lab/` | AzerothCore's own code compiled to compare against, and our side of the comparison. |
 
 ## What it can't do yet
 
@@ -127,17 +84,14 @@ And to know before you rely on it:
 - **Clients**: all of it was tried with WrathPlus. Blizzard's own 3.3.5a client speaks the same protocol, but nobody has logged in with it yet.
 - **Time**: nobody has run it for weeks with many players yet.
 
-Each ported file says at its top what was left out. `spike/` is a trial of WrathBench on a clock that stands still while the model thinks, not an integration.
+Each ported file says at its top what was left out.
 
 ## Working on it
 
-`tools/dev` runs anything in the pinned toolchain.
-
-```sh
-tools/dev blood test     # the unit tests, no game data needed
-tools/check              # everything, with the comparisons if .env names the data
-```
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and check it, what lies where, and which tools measure and compare it. [AGENTS.md](AGENTS.md) has the rules the code keeps to, for people and for AI agents.
 
 ## Licence
 
-GPL-3.0-or-later (`LICENSE`), because parts are ported from AzerothCore. `third_party/` holds Detour (zlib licence), Lua (MIT) and two packages of Blood's own (MIT). No game data, or anything made from it, belongs in this repository.
+GPL-3.0-or-later ([LICENSE](LICENSE)), because much of it is ported from AzerothCore, which is GPL-2.0-or-later but for some files under the AGPL that Leyline doesn't use. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) says what comes from whom.
+
+Leyline has nothing to do with Blizzard Entertainment and isn't endorsed by them. World of Warcraft is their trademark. No game data, or anything made from it, is in this repository: you bring your own.
