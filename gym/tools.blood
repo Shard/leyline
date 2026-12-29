@@ -1,0 +1,408 @@
+/// What a player can do: the same few things in every task. Each moves the world on until it is done
+/// or something happens that wants an answer, and says in a sentence what came of it. One that can't
+/// be done says what to do instead.
+namespace gym
+
+/// How near one goes to strike.
+priv const STRIKE: f32 = 3.0
+/// The longest one call may walk, and wait.
+priv const WALK_MS: u64 = 30_000
+priv const WAIT_MOST: f64 = 30.0
+/// A spell that is ready so soon is waited for.
+priv const SOON_MS: u32 = 1500
+priv const NEEDS_UNIT: u32 = 0x11_018E
+
+/// What was asked for, however the model wrote it: numbers may come as text and text as numbers.
+pub struct Args { doc: std.json.Doc }
+pub fn Args.of(json: [u8]) -> Args { let d: Option<std.json.Doc> = try std.json.Doc.parse_bytes(json); Args { doc: d ?? std.json.Doc.new() } }
+pub fn Args.text(a: Args, name: str) -> str {
+    if a.doc.is_empty() || !a.doc.root().is_object() { return "" }
+    let .Some(n) = a.doc.root().get(name) else { return "" }
+    let t = if n.is_str() { n.as_str() ?? "" } else if n.is_null() { "" } else { std.bytes.Bytes.from_vec(n.raw_bytes().to_vec()).into_str_lossy() }
+    if t.len() > 200 { t[0..t.floor_char_boundary(200)].clone() } else { t.trim() }
+}
+pub fn Args.number(a: Args, name: str) -> Option<f64> { let v: Option<f64> = try std.num.parse_f64(a.text(name)); if v is .Some(x) { if x >= -1.0e9 && x <= 1.0e9 { return v } }; .None }
+
+pub fn Episode.call(mut e: Episode, s: Stage, tool: str, a: Args) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if !e.goes_on() { return "${e.over} The episode is over; nothing more can be done." }
+    e.calls += 1
+    e.woke = false
+    let said = match tool {
+        "look" => e.look(s)
+        "go" => e.go(s, a.text("to"), a.number("within"))
+        "attack" => e.attack(s, a.text("target"))
+        "cast" => e.cast(s, a.text("spell"), a.text("target"))
+        "wait" => e.wait(s, a.number("seconds") ?? 3.0)
+        "stop" => e.stop(s)
+        _ => "There is no tool \"$tool\". There are look, go, attack, cast, wait and stop."
+    }
+    // What a spell did at once may have settled it.
+    e.settle(s)
+    if e.goes_on() && e.calls >= e.calls_most { e.over = "That was the last call." }
+    e.report(s, said)
+}
+
+// ---- Whom and what
+
+/// Creatures in view, the nearest first.
+priv fn Episode.in_view(e: Episode) -> Vec<(u64, u64, u64)> {
+    let at = e.at()
+    let v: Vec<(u64, u64, u64)> = []
+    for g in e.w.players[e.me()].seen.items_view() { if e.beast(g) is .Some(k) { v.push(((ground.apart(e.w.creatures[k].at(), at) * 10.0).to_u64(), g, k)) } }
+    v.sort()
+    v
+}
+
+/// Whoever is meant by a name, a number or both; what to say when nobody is.
+priv fn Episode.find(mut e: Episode, s: Stage, what: str) -> Result<u64, str> {
+    let t = std.text.ascii_lower_str(what)
+    if t == "me" || t == "self" || t == "myself" || t == "you" || t == "player" { return .Ok(e.guid()) }
+    let all = e.in_view()
+    if t.is_empty() {
+        let now = e.w.players[e.me()].target
+        if all.any({ x => x.1 == now }) { return .Ok(now) }
+        return .Err("You have no target yet: name one. ${e.those_near(s)}")
+    }
+    let mark: Option<u64> = try t.find("#")
+    let digits = if mark is .Some(m) { t[m + 1..t.len()].trim().clone() } else { t.clone() }
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    if n is .Some(k) {
+        if k > 0 && k <= e.met.len() { let g = e.met[k - 1].guid; if all.any({ x => x.1 == g }) { return .Ok(g) } }
+        return .Err("You see nobody with the number $k. ${e.those_near(s)}")
+    }
+    // The living before the dead.
+    for dead in [false, true] {
+        for x in all {
+            if (e.w.creatures[x.2].mode == .Dead) != dead { continue }
+            if s.c.kinds.get_view(e.w.creatures[x.2].kind) is .Some(k) { if std.text.ascii_lower_str(k.name).contains(t) { e.meet(x.1); return .Ok(x.1) } }
+        }
+    }
+    .Err("You see nobody called \"$what\". ${e.those_near(s)}")
+}
+priv fn Episode.those_near(mut e: Episode, s: Stage) -> str {
+    let v: Vec<str> = []
+    for x in e.in_view() { if v.len() == 5 { break }; e.meet(x.1); v.push(e.name(s, x.1)) }
+    if v.is_empty() { "There is nobody near." } else { "Near you: ${std.text.join(v, ", ")}." }
+}
+
+/// The spell of the kit with a name, or what there is.
+priv fn Episode.spell_called(e: Episode, s: Stage, name: str) -> Result<u32, str> {
+    let t = std.text.ascii_lower_str(name)
+    let cut: Option<u64> = try t.find("(")
+    if cut is .Some(c) { t = t[0..c].trim().clone() }
+    for id in e.kit { if std.text.ascii_lower_str(s.spell(id)) == t { return .Ok(id) } }
+    .Err("You have no spell called \"$name\". You have ${std.text.join([s.spell(id) for id in e.kit], ", ")}.")
+}
+
+/// Why nobody moves by themselves just now, if they can't.
+priv fn Episode.held(e: Episode) -> Option<str> {
+    let c = e.w.players[e.me()].magic.auras.control()
+    if c.stunned { .Some("stunned") } else if c.fleeing || c.confused { .Some("out of control") } else if c.rooted { .Some("rooted") } else { .None }
+}
+
+// ---- Moving
+
+/// The player stands still, looking somewhere.
+priv fn Episode.stand(mut e: Episode, s: Stage, o: f32) { let at = e.at(); let g = e.guid(); e.walking = false; e.way = []; hands.walk(mut e.w, s.c, ME, g, at, o, false) }
+priv fn Episode.face(mut e: Episode, s: Stage, to: engine.Vec3) {
+    let at = e.at()
+    let o = game.facing(at.x, at.y, to.x, to.y)
+    let off = std.f32.abs(o - e.w.players[e.me()].move_.o)
+    if e.walking || off > 0.3 && off < 5.98 { e.stand(s, o) }
+}
+
+/// A tenth of a second's way towards a place. False when there is no way.
+priv fn Episode.stride(mut e: Episode, s: Stage, to: engine.Vec3) -> bool needs { nav.Ways } {
+    let i = e.me()
+    let at = e.at()
+    if e.way.is_empty() || ground.apart(to, e.way_to) > 1.5 {
+        let map = e.w.players[i].c.map
+        e.way = e.w.ground.plan(map, at, to).points
+        e.way_to = to
+        if e.way.len() < 2 { e.way = []; return false }
+    }
+    let far = e.w.players[i].speeds()[1] * 0.1
+    while far > 0.01 && !e.way.is_empty() { far = hands.along(mut at, mut e.way, far) }
+    let was = e.at()
+    if ground.apart(was, at) < 0.01 { return false }
+    let g = e.guid()
+    hands.walk(mut e.w, s.c, ME, g, at, game.facing(was.x, was.y, at.x, at.y), true)
+    e.walking = true
+    true
+}
+
+/// Whoever fights with a weapon stays by their foe and looks at it, as anybody would without being told.
+pub fn Episode.keep_at_it(mut e: Episode, s: Stage) needs { nav.Ways } {
+    if e.prey == 0 || !e.alive() { return }
+    let i = e.me()
+    let k = e.beast(e.prey)
+    if k is .Some(n) { if !e.w.may_attack(i, n, s.c) { k = .None } }
+    let .Some(k) = k else { e.prey = 0; if e.walking { let o = e.w.players[i].move_.o; e.stand(s, o) }; return }
+    if e.held().is_some() { return }
+    let to = e.w.creatures[k].at()
+    if e.w.players[i].magic.cast.is_none() && ground.apart(e.at(), to) > STRIKE + 0.5 && e.within(to) { let _ = e.stride(s, to) } else { e.face(s, to) }
+    if e.w.players[i].attacking != e.prey { let g = e.prey; e.w.receive(s.c, ME, game.CMSG_ATTACKSWING.to_u32(), hands.guid_body(g)) }
+}
+priv fn Episode.within(e: Episode, p: engine.Vec3) -> bool { game.near(p.x, p.y, e.middle.x, e.middle.y, e.radius) }
+
+/// Two numbers out of a text like "(-120, 45.5)".
+priv fn point_of(t: str) -> Option<(f32, f32)> {
+    let v: Vec<f64> = []
+    for part in t.replace("(", " ").replace(")", " ").replace(",", " ").replace(";", " ").split(" ") {
+        if part.trim().is_empty() { continue }
+        let n: Option<f64> = try std.num.parse_f64(part)
+        let .Some(x) = n else { return .None }
+        if !(x > -20000.0 && x < 20000.0) { return .None }
+        v.push(x)
+    }
+    if v.len() == 2 || v.len() == 3 { .Some((v[0].to_f32(), v[1].to_f32())) } else { .None }
+}
+
+priv fn Episode.go(mut e: Episode, s: Stage, what: str, within: Option<f64>) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if what.is_empty() { return "Say where to go: a name, or a point as \"x, y\"." }
+    if e.held() is .Some(h) { return "You can't move: you are $h." }
+    let who: u64 = 0
+    let to = e.at()
+    let name = what.clone()
+    if point_of(what) is .Some(p) {
+        let map = e.w.players[e.me()].c.map
+        to = engine.Vec3 { x: p.0, y: p.1, z: to.z }
+        to.z = e.w.ground.floor(map, engine.Vec3 { x: p.0, y: p.1, z: to.z + 20.0 }) ?? to.z
+        name = "(${std.f32.round(p.0).to_i64()}, ${std.f32.round(p.1).to_i64()})"
+        if !e.within(to) { return "$name is outside the area of this task: ${e.bounds()}." }
+    } else {
+        match e.find(s, what) { .Ok(g) => who = g, .Err(why) => return why }
+        name = e.name(s, who)
+        if who == e.guid() { return "You are where you are. Name somebody else, or a point as \"x, y\"." }
+    }
+    // One can't fight with a weapon and go elsewhere.
+    e.let_go(s)
+    let near = std.num.clamp((within ?? if who != 0 { 3.0f64 } else { 0.5 }).to_f32(), 0.5, 60.0)
+    let from = e.w.now_ms
+    let set_out = false
+    while e.goes_on() && e.w.now_ms - from < WALK_MS {
+        if who != 0 { if e.beast(who) is .Some(k) { to = e.w.creatures[k].at() } else { return "$name is gone." } }
+        if ground.apart(e.at(), to) <= near {
+            e.face(s, to)
+            return if set_out { "You are ${yards(e.at(), to)} from $name." } else { "You are ${yards(e.at(), to)} from $name already." }
+        }
+        if e.woke && set_out { e.halt(s); return "You stop ${yards(e.at(), to)} from $name, as something happened." }
+        if e.held() is .Some(h) { return "You stop ${yards(e.at(), to)} from $name: you are $h." }
+        if !e.within(to) { e.halt(s); return "$name is outside the area of this task: ${e.bounds()}." }
+        if !e.stride(s, to) { e.halt(s); return if set_out { "You can't get nearer to $name than ${yards(e.at(), to)}." } else { "There is no way to $name from here. Try another point." } }
+        set_out = true
+        e.beat(s)
+    }
+    e.halt(s)
+    if e.goes_on() { "You are still on your way, ${yards(e.at(), to)} from $name." } else { "" }
+}
+priv fn yards(a: engine.Vec3, b: engine.Vec3) -> str { let n = std.f32.round(ground.apart(a, b)).to_u64(); if n == 1 { "1 yard" } else { "$n yards" } }
+priv fn Episode.bounds(e: Episode) -> str { "it reaches ${e.radius.to_u64()} yards around (${std.f32.round(e.middle.x).to_i64()}, ${std.f32.round(e.middle.y).to_i64()})" }
+priv fn Episode.halt(mut e: Episode, s: Stage) { if e.walking { let o = e.w.players[e.me()].move_.o; e.stand(s, o) } }
+
+// ---- Fighting
+
+priv fn Episode.choose(mut e: Episode, s: Stage, guid: u64) { if e.w.players[e.me()].target != guid { e.w.receive(s.c, ME, 0x13D, hands.guid_body(guid)) } }
+/// Puts the weapon away and stands still.
+priv fn Episode.let_go(mut e: Episode, s: Stage) {
+    e.prey = 0
+    if e.w.players[e.me()].attacking != 0 { e.w.receive(s.c, ME, game.CMSG_ATTACKSTOP.to_u32(), []) }
+    if e.w.players[e.me()].magic.shooting.is_some() { e.w.receive(s.c, ME, game.CMSG_CANCEL_AUTO_REPEAT_SPELL.to_u32(), []) }
+    e.halt(s)
+}
+
+/// A living creature that may be fought, or why not.
+priv fn Episode.enemy(mut e: Episode, s: Stage, what: str) -> Result<u64, str> {
+    let g = match e.find(s, what) { .Ok(g) => g, .Err(why) => return .Err(why) }
+    let name = e.name(s, g)
+    let .Some(k) = e.beast(g) else { return .Err("You can't fight yourself. ${e.those_near(s)}") }
+    if e.w.creatures[k].mode == .Dead { return .Err("$name is dead already.") }
+    if !e.w.may_attack(e.me(), k, s.c) { return .Err("You can't attack $name.") }
+    .Ok(g)
+}
+
+priv fn Episode.attack(mut e: Episode, s: Stage, what: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let g = match e.enemy(s, what) { .Ok(g) => g, .Err(why) => return why }
+    let name = e.name(s, g)
+    if e.held() is .Some(h) { return "You can't attack now: you are $h." }
+    e.choose(s, g)
+    e.prey = g
+    e.way = []
+    let from = e.w.now_ms
+    while e.goes_on() && e.prey == g && e.w.now_ms - from < WALK_MS {
+        e.beat(s)
+        if e.beast(g) is .Some(k) { if ground.apart(e.at(), e.w.creatures[k].at()) <= STRIKE + 2.0 { return "You are at $name and strike at it until told otherwise." } }
+        if e.held() is .Some(h) { return "You are on your way to $name, but $h." }
+        if e.woke && e.w.now_ms - from > 200 { return "You are on your way to strike at $name." }
+    }
+    if e.prey == g { "You are still on your way to $name." } else { "" }
+}
+
+priv fn Episode.stop(mut e: Episode, s: Stage) -> str {
+    e.let_go(s)
+    "You stand still and strike at nobody."
+}
+
+priv fn Episode.wait(mut e: Episode, s: Stage, seconds: f64) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let ms = (std.num.clamp(seconds, 0.5, WAIT_MOST) * 1000.0).to_u64()
+    let from = e.w.now_ms
+    while e.goes_on() && e.w.now_ms - from < ms && !e.woke { e.beat(s) }
+    "You waited ${tenths(e.w.now_ms - from)} s."
+}
+
+/// Why the world refused a spell, and what to do about it.
+priv fn Episode.why_not(e: Episode, s: Stage, id: u32, why: u8) -> str {
+    let n = s.spell(id)
+    let power = if s.c.spells.get(id) is .Some(sp) { power_name(sp.power) } else { "power" }
+    match why {
+        content.FAIL_AFFECTING_COMBAT => "$n can only be used outside of a fight."
+        content.FAIL_BAD_TARGETS => "$n can't be used on that target."
+        content.FAIL_NOT_READY | 105 => "$n isn't ready yet. Wait a little, or use something else."
+        content.FAIL_NO_POWER => "You haven't enough $power for $n. Use something that costs less, or wait."
+        content.FAIL_OUT_OF_RANGE => "Your target is too far away for $n. Go nearer first."
+        content.FAIL_TOO_CLOSE => "Your target is too near for $n. Go farther away first."
+        content.FAIL_UNIT_NOT_INFRONT | content.FAIL_NOT_INFRONT => "You have to face your target for $n."
+        content.FAIL_NOT_BEHIND => "You have to stand behind your target for $n."
+        content.FAIL_LINE_OF_SIGHT => "Something is between you and your target. Go somewhere else first."
+        content.FAIL_TARGET_AURASTATE | content.FAIL_CASTER_AURASTATE => "$n can't be used just now: it needs something to have happened first."
+        content.FAIL_NO_COMBO_POINTS => "$n needs combo points on your target."
+        content.FAIL_ONLY_SHAPESHIFT | content.FAIL_NOT_SHAPESHIFT => "$n can't be used in the shape or stance you are in."
+        content.FAIL_ONLY_STEALTHED => "$n can only be used while you are hidden."
+        content.FAIL_EQUIPPED_ITEM_CLASS => "$n needs another weapon than yours."
+        content.FAIL_STUNNED => "You are stunned."
+        content.FAIL_SILENCED => "You are silenced."
+        content.FAIL_PACIFIED | content.FAIL_CONFUSED | content.FAIL_FLEEING => "You aren't in control of yourself."
+        content.FAIL_TARGETS_DEAD => "Your target is dead."
+        content.FAIL_REAGENTS => "You lack what $n uses up."
+        75 => "You have nothing to shoot with."
+        game.INTERRUPTED => "$n was interrupted."
+        _ => "$n can't be used now (reason $why)."
+    }
+}
+
+priv fn Episode.cast(mut e: Episode, s: Stage, name: str, what: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let id = match e.spell_called(s, name) { .Ok(id) => id, .Err(why) => return why }
+    let .Some(sp) = s.c.spells.get(id) else { return "You can't cast that." }
+    let n = s.spell(id)
+    let helps = sp.is_positive()
+    let aimed = sp.target_mask & NEEDS_UNIT != 0
+    let to: u64 = 0
+    if aimed {
+        // Help is for oneself unless somebody else is named.
+        if helps && what.is_empty() { to = e.guid() } else if helps { match e.find(s, what) { .Ok(g) => to = g, .Err(why) => return why } } else { match e.enemy(s, what) { .Ok(g) => to = g, .Err(why) => return why } }
+    }
+    let i = e.me()
+    let left = e.w.players[i].magic.waits.left(sp, e.w.now_ms)
+    if left > SOON_MS { return "$n isn't ready for another ${(left + 999) / 1000} s. Use something else meanwhile." }
+    e.casting = id
+    while e.goes_on() {
+        let waits = e.w.players[i].magic.waits
+        if waits.left(sp, e.w.now_ms) == 0 && waits.global_left(sp, e.w.now_ms) == 0 { break }
+        e.beat(s)
+    }
+    if !e.goes_on() { return "" }
+    if to != 0 && to != e.guid() {
+        e.choose(s, to)
+        if e.beast(to) is .Some(k) { let at = e.w.creatures[k].at(); if e.held().is_none() { e.face(s, at) } }
+    }
+    let melee = !helps && aimed && sp.range.flags & 1 != 0
+    if e.prey == 0 || !melee && sp.cast_ms.is_some() && (sp.cast_ms ?? 0) > 0 { e.halt(s) }
+    // What is done with a weapon at arm's length starts a fight with it.
+    if melee && e.held().is_none() { e.prey = to }
+    e.went = false
+    e.refused = .None
+    let had = e.w.players[i].magic.shooting.is_some()
+    hands.cast(mut e.w, s.c, ME, id, to)
+    e.listen(s)
+    if e.refused is .Some(why) { return e.why_not(s, id, why) }
+    if e.w.players[i].magic.next is .Some(x) { if x.spell == id { return "$n will be your next blow." } }
+    if sp.is_auto_repeat() { return if e.w.players[i].magic.shooting.is_none() { "$n doesn't begin." } else if had { "You go on with $n." } else { "You begin with $n and go on until told otherwise." } }
+    while e.goes_on() && e.w.players[i].magic.cast is .Some(x) { if x.spell != id { break }; e.beat(s) }
+    if e.refused is .Some(why) { return e.why_not(s, id, why) }
+    if e.went { "You cast $n${if to != 0 && to != e.guid() { " on ${e.name(s, to)}" } else { "" }}." } else if e.goes_on() { "$n came to nothing." } else { "" }
+}
+
+// ---- Looking
+
+/// What an effect does to whom it is on, in the words of a tooltip.
+priv fn what_it_does(sp: content.Spell, level: u32) -> str {
+    let t: Vec<str> = []
+    let up = std.num.max(std.num.min(level, if sp.max_level > 0 { sp.max_level } else { level }).to_i64() - sp.base_level.to_i64(), 0).to_f32()
+    let lasts = sp.duration_ms[0]
+    let time = if lasts > 0 { " for ${(lasts.to_u64() + 999) / 1000} s" } else { "" }
+    for x in sp.effects {
+        if x.kind == 0 { continue }
+        let more = (x.per_level * up).to_i64()
+        let least = x.least().to_i64() + more
+        let most = (x.base + std.num.max(x.sides, 1)).to_i64() + more
+        let size = std.num.max(least, 0 - least)
+        let span = if most > least { "$least to $most" } else { "$size" }
+        let ticks = if x.period_ms > 0 && lasts > 0 { lasts.to_i64() / x.period_ms.to_i64() } else { 1 }
+        let w = match x.kind {
+            2 => "$span damage"
+            10 => "heals $span"
+            17 | 58 | 121 => if size == 0 { "weapon damage" } else { "weapon damage and $size" }
+            31 => "$size% of weapon damage"
+            _ => if !x.is_aura() { "" } else { match x.aura {
+                3 => "${size * ticks} damage over ${lasts / 1000} s"
+                8 => "heals ${size * ticks} over ${lasts / 1000} s"
+                5 => "confuses$time", 7 => "frightens$time", 12 => "stuns$time", 26 => "roots$time", 27 => "silences$time"
+                15 => "hurts attackers for $size$time"
+                33 => "slows by $size%$time"
+                69 => "absorbs $span$time"
+                _ => ""
+            } }
+        }
+        if !w.is_empty() && !t.contains(w) { t.push(w) }
+    }
+    std.text.join(t, " and ")
+}
+
+pub fn Episode.spell_line(e: Episode, s: Stage, id: u32) -> str {
+    let .Some(sp) = s.c.spells.get(id) else { return s.spell(id) }
+    let i = e.me()
+    let me = e.w.actor(.One(i), s.c)
+    let a = e.w.players[i].magic.auras
+    let t: Vec<str> = []
+    let does = what_it_does(sp, me.level)
+    let plain = does.is_empty()
+    if !plain { t.push(does) }
+    if !sp.is_positive() { t.push(if sp.target_mask & NEEDS_UNIT == 0 { "all enemies near you" } else if sp.range.flags & 1 != 0 { "at arm's length" } else if sp.range.least[0] > 0.0 || sp.range.flags & 2 != 0 { "${std.num.max(sp.range.least[0], 5.0).to_u64()} to ${sp.range.most[0].to_u64()} yards" } else { "up to ${sp.range.most[0].to_u64()} yards" }) } else if plain { t.push("helps") }
+    let ms = game.cast_time(sp, me, a)
+    t.push(if sp.is_auto_repeat() { "repeats by itself" } else if sp.is_next_swing() { "with your next blow" } else if sp.is_channeled() { "held for ${std.num.max(sp.duration_ms[0], 0) / 1000} s" } else if ms == 0 { "at once" } else { "${tenths(ms.to_u64())} s to cast" })
+    let price = game.cost(s.c.spells, sp, me, a) / if sp.power == 1 || sp.power == 6 { 10u32 } else { 1 }
+    if price > 0 { t.push("$price ${power_name(sp.power)}") }
+    if sp.is_finisher() { t.push("uses up combo points") }
+    let wait = game.cooldown(sp, a, 0)
+    if std.num.max(wait.0, wait.1) >= 2000 && !sp.is_auto_repeat() { t.push("again after ${std.num.max(wait.0, wait.1) / 1000} s") }
+    "${s.spell(id)}: ${std.text.join(t, ", ")}"
+}
+
+priv fn place_text(p: engine.Vec3) -> str { "(${std.f32.round(p.x).to_i64()}, ${std.f32.round(p.y).to_i64()})" }
+
+/// Whether creatures of a faction go for the player on sight: those whose names are red.
+priv fn Episode.is_hostile(e: Episode, s: Stage, faction: u32) -> bool {
+    let i = e.me()
+    if e.w.thinks_of(i, faction, s.c) < game.NEUTRAL { return true }
+    s.c.factions.lookup(faction) is .Some(them) && s.c.factions.lookup(e.w.players[i].fields[game.U_FACTIONTEMPLATE]) is .Some(us) && them.hates(us)
+}
+
+/// Who the player is, their spells, and who is near and where.
+pub fn Episode.look(mut e: Episode, s: Stage) -> str {
+    let i = e.me()
+    let p = e.w.players[i].c
+    let t: Vec<str> = ["You are a level ${p.level} ${race_name(p.race)} ${class_name(p.class)} at ${place_text(e.at())}."]
+    t.push("Your spells:")
+    for id in e.kit { t.push("- ${e.spell_line(s, id)}") }
+    let all = e.in_view()
+    if all.is_empty() { t.push("Nobody else is in view.") } else { t.push("In view:") }
+    for n in 0..std.num.min(all.len(), 10) {
+        let x = all[n]
+        e.meet(x.1)
+        let c = e.w.creatures[x.2]
+        let kind = if s.c.kinds.get_view(c.kind) is .Some(k) { "level ${c.level} ${beast_name(k.kind)}${if k.rank == 1 || k.rank == 3 { ", elite" } else { "" }}" } else { "creature" }
+        let mood = if !e.w.may_attack(i, x.2, s.c) { "" } else if e.is_hostile(s, c.faction) { ", hostile" } else { ", neutral" }
+        t.push("- ${e.name(s, x.1)}, $kind$mood, at ${place_text(c.at())}, ${yards(c.at(), e.at())} away")
+    }
+    std.text.join(t, "\n")
+}

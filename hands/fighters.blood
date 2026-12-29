@@ -1,0 +1,151 @@
+/// Fighters that play themselves: who they are, how they come into the world, and what they do a
+/// tenth of a second at a time. They fight, heal, keep the distance a shot needs and follow a leader.
+namespace hands
+
+/// A few players alike.
+@derive(std.Json)
+pub struct Troop {
+    pub count: u64 = 1
+    pub race: u8 = 1
+    pub class: u8 = 1
+    pub level: u32 = 1
+    pub commands: Vec<str> = []
+    /// Spells in the order they are tried, each in turn.
+    pub harm: Vec<u32> = []
+    pub mend: Vec<u32> = []
+    /// How near they go to what they fight.
+    pub reach: f32 = 3.0
+    /// Pages of talents, filled from the top one after the other for as long as there are points.
+    pub trees: Vec<u32> = []
+    /// Cast on themselves before it begins: stances, auras, blessings, a pet.
+    pub wears: Vec<u32> = []
+}
+
+pub struct Fighter {
+    pub sid: u64, pub prey: u64, pub prey_at: u64, pub at: engine.Vec3, pub way: Vec<engine.Vec3>, pub swinging: bool, pub give_up_ms: u64
+    pub harm: Vec<u32>, pub mend: Vec<u32>, pub reach: f32, pub turn: u64, pub cast_ms: u64, pub shunned: Vec<u64>, pub kills: u64, pub falls: u64, pub tried: Vec<Tried>
+    /// Plays its spells in earnest: tries again the one that came too soon, and keeps the distance a shot needs.
+    pub keen: bool
+}
+
+priv const RUN: f32 = 0.7
+priv const NEAR: f32 = 90.0
+
+/// What became of the spells they tried: how often each went off or was begun, and was refused, and the
+/// last reason for that. One that isn't known is dropped without a word, as by AzerothCore: 255.
+pub struct Tried { pub spell: u32, pub went: u64, pub refused: u64, pub why: u8 }
+pub fn count_cast(mut all: Vec<Tried>, w: game.World, sid: u64, spell: u32, from: u64) {
+    let why: Option<u8> = .Some(255)
+    for n in from..w.out.len() {
+        let op = w.out[n].packet.op
+        let b = w.out[n].packet.body.view_of()
+        if op == 0x131 || op == 0x132 { why = .None }
+        if w.out[n].sid == sid && op == 0x130 && b.len() > 5 { why = .Some(b[5]) }
+    }
+    let at = match all.find_index({ x => x.spell == spell }) { .Some(n) => n, .None => { all.push(Tried { spell: spell, went: 0, refused: 0, why: 0 }); all.len() - 1 } }
+    if why is .Some(r) { all[at].refused += 1; all[at].why = r } else { all[at].went += 1 }
+}
+
+/// Whether the last cast was refused because one is still under way.
+pub fn too_soon(w: game.World, sid: u64, from: u64) -> bool {
+    for n in from..w.out.len() { let b = w.out[n].packet.body.view_of(); if w.out[n].sid == sid && w.out[n].packet.op == 0x130 && b.len() > 5 && b[5] == 105 { return true } }
+    false
+}
+
+/// The nearest creature somebody may fight and hasn't given up on.
+pub fn pick(w: game.World, f: Fighter, i: u64, c: content.Content) -> Option<(u64, u64)> {
+    let best = NEAR
+    let v: Option<(u64, u64)> = .None
+    for g in w.players[i].seen.items_view() {
+        let .Some(k) = w.by_guid.lookup(g) else { continue }
+        if !w.may_attack(i, k, c) || w.creatures[k].level > w.players[i].c.level + 5 || w.creatures[k].mode == .Dead || w.creatures[k].mode == .Gone || f.shunned.contains(g) { continue }
+        let d = ground.apart(w.creatures[k].at(), w.players[i].at())
+        // Of two as near as each other always the same one, however the set is ordered.
+        if d < best || d == best && v is .Some(o) && g < o.0 { best = d; v = .Some((g, k)) }
+    }
+    v
+}
+
+/// One fighter's turn, ten times a second. `lead` is what the first of a group fights.
+pub fn act(mut f: Fighter, mut w: game.World, c: content.Content, lead: Option<(u64, u64)>, first: bool) needs { nav.Ways } {
+    let .Some(i) = w.player_of(f.sid) else { return }
+    let guid = w.players[i].guid
+    if !w.players[i].is_alive() { w.players[i].c.ghost = true; w.revive(i, 1.0); f.prey = 0; f.falls += 1; return }
+    if w.now_ms >= f.cast_ms && f.mend.len() > 0 {
+        let worst = 0.9f32
+        let who: u64 = 0
+        for p in w.players {
+            if p.c.map != w.players[i].c.map || !p.is_alive() { continue }
+            let h = p.fields[game.U_HEALTH].to_f32() / std.num.max(p.stats.health, 1).to_f32()
+            if h < worst { worst = h; who = p.guid }
+        }
+        if who != 0 { let n = w.out.len(); let x = f.mend[f.turn % f.mend.len()]; cast(mut w, c, f.sid, x, who); count_cast(mut f.tried, w, f.sid, x, n); f.turn += 1; f.cast_ms = w.now_ms + 1600 }
+    }
+    if f.prey == 0 {
+        let m = w.players[i].move_
+        f.at = engine.Vec3 { x: m.x, y: m.y, z: m.z }
+        f.swinging = false
+        f.way = []
+        let v = if first { pick(w, f, i, c) } else { lead }
+        if v is .Some(x) { f.prey = x.0; f.prey_at = x.1; f.give_up_ms = w.now_ms + 60000; w.receive(c, f.sid, 0x13D, guid_body(x.0)) }
+        return
+    }
+    let k = f.prey_at
+    let p = w.creatures[k].at()
+    if w.creatures[k].guid != f.prey || w.creatures[k].mode == .Gone { f.prey = 0; return }
+    if w.creatures[k].mode == .Dead {
+        if first {
+            w.receive(c, f.sid, game.CMSG_LOOT.to_u32(), guid_body(f.prey))
+            w.receive(c, f.sid, game.CMSG_LOOT_MONEY.to_u32(), [])
+            for s in 0..4u8 { w.receive(c, f.sid, game.CMSG_AUTOSTORE_LOOT_ITEM.to_u32(), [s]) }
+            w.receive(c, f.sid, game.CMSG_LOOT_RELEASE.to_u32(), guid_body(f.prey))
+        }
+        f.prey = 0
+        f.kills += 1
+        return
+    }
+    if w.now_ms > f.give_up_ms && first && w.creatures[k].mode == .Rest { f.shunned.push(f.prey); f.prey = 0; return }
+    let d = ground.apart(f.at, p)
+    let o = game.facing(f.at.x, f.at.y, p.x, p.y)
+    if f.keen && w.players[i].c.class == 3 && d < 9.0 {
+        // Straight away from it, if there is ground.
+        let k = 14.0 / std.f32.max(d, 0.5)
+        let back = if d < 0.5 { engine.Vec3 { x: p.x + 14.0, y: p.y, z: p.z } } else { engine.Vec3 { x: p.x + (f.at.x - p.x) * k, y: p.y + (f.at.y - p.y) * k, z: f.at.z } }
+        let way = w.ground.route(w.players[i].c.map, f.at, back)
+        if !way.is_empty() { f.at = way[way.len() - 1]; walk(mut w, c, f.sid, guid, f.at, o, true); f.swinging = false }
+    }
+    if d > f.reach {
+        if f.way.is_empty() { f.way = w.ground.route(w.players[i].c.map, f.at, p); if f.way.is_empty() { f.way = [p] } }
+        let _ = along(mut f.at, mut f.way, RUN)
+        walk(mut w, c, f.sid, guid, f.at, o, true)
+        f.swinging = false
+        return
+    }
+    if !f.swinging {
+        f.way = []
+        walk(mut w, c, f.sid, guid, f.at, o, false)
+        w.receive(c, f.sid, game.CMSG_ATTACKSWING.to_u32(), guid_body(f.prey))
+        f.swinging = true
+    }
+    if w.now_ms >= f.cast_ms && f.harm.len() > 0 {
+        walk(mut w, c, f.sid, guid, f.at, o, false)
+        let n = w.out.len()
+        let x = f.harm[f.turn % f.harm.len()]
+        cast(mut w, c, f.sid, x, f.prey)
+        if f.keen && too_soon(w, f.sid, n) { f.cast_ms = w.now_ms + 200; return }
+        count_cast(mut f.tried, w, f.sid, x, n)
+        f.turn += 1
+        f.cast_ms = w.now_ms + 1600
+    }
+}
+
+/// Brings one of a troop into the world: its level, spells and talents, but not yet its commands and what it wears.
+pub fn recruit(mut w: game.World, c: content.Content, sid: u64, t: Troop) -> Fighter {
+    come_in(mut w, c, sid, "$sid", letters(sid), t.race, t.class)
+    if t.level > 1 { let now = if w.player_of(sid) is .Some(i) { w.players[i].c.level } else { 1u32 }; if t.level > now { say(mut w, c, sid, ".levelup ${t.level - now}") }; say(mut w, c, sid, ".learnall") }
+    for tree in t.trees { study(mut w, c, sid, tree) }
+    // Trainers teach the higher ranks of what talents gave.
+    if !t.trees.is_empty() { say(mut w, c, sid, ".learnall") }
+    if t.level > 1 { practise(mut w, c, sid) }
+    Fighter { sid: sid, prey: 0, prey_at: 0, at: engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, way: [], swinging: false, give_up_ms: 0, harm: t.harm.clone(), mend: t.mend.clone(), reach: t.reach, turn: 0, cast_ms: 0, shunned: [], kills: 0, falls: 0, tried: [], keen: !t.trees.is_empty() }
+}
