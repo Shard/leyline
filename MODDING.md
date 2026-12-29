@@ -71,7 +71,7 @@ He stands in Northshire Abbey. `.go -8902 -168 82` takes you there, and `.where`
 
 - Only write what differs. A field is one of the easier words in the [lists](#reference), or a column of AzerothCore's table by its name; [their wiki](https://www.azerothcore.org/wiki/database-world) explains those. A number must lie within what the game's own things have in that column.
 - Lua and other files use the same names: `world.spawn("tom", place)`. Another mod's is `"tom:tonic"`.
-- Saving such a file stops the world for a moment, a second or two on a busy machine. Lua files don't.
+- Saving such a file doesn't stop the world: the change is worked in beside it, and is there after a second or two. Lua saved together with it waits for it.
 - A file with a mistake changes nothing. You are told the file, the line and the field.
 - When a mod goes, its creatures and auras go. Items, quests and spells that characters have of it sleep, and are back when it is.
 - Things are known by their mod's and their own name. Under another name it is another thing, and nobody has the old one any more.
