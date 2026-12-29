@@ -151,7 +151,7 @@ priv fn before(q: content.Quest, race: u32, class: u32, c: content.Content) -> (
 }
 
 /// Brings somebody into the world who may have the quest.
-priv fn Play.enter(mut p: Play, c: content.Content, q: content.Quest, race: u32, class: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+pub fn Play.enter(mut p: Play, c: content.Content, q: content.Quest, race: u32, class: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
     p.w.connect(SID, "sweep")
     let b = wire.Packet.new(0)
     b.text("Sweeper"); b.u8(race.to_u8()); b.u8(class.to_u8()); b.zeros(7)
@@ -201,7 +201,7 @@ pub fn Play.follow(mut p: Play, c: content.Content, a: Atlas, x: Plan) -> bool n
 }
 
 /// Someone cold, but not at war with one's side, warms to one who has done the quests before this.
-priv fn Play.befriend(mut p: Play, c: content.Content, guid: u64) {
+pub fn Play.befriend(mut p: Play, c: content.Content, guid: u64) {
     let .Some(k) = p.w.by_guid.lookup(guid) else { return }
     if p.w.regard(p.me(), p.w.creatures[k].faction, c) > game.UNFRIENDLY { return }
     let .Some(f) = c.factions.lookup(p.w.creatures[k].faction) else { return }
@@ -257,7 +257,7 @@ priv fn Play.subdue(mut p: Play, c: content.Content, guid: u64) needs { nav.Ways
 }
 
 /// Goes to someone of these kinds, creatures then things, who deals with one; their id. Or why not.
-priv fn Play.meet(mut p: Play, c: content.Content, a: Atlas, folk: Vec<u32>, things: Vec<u32>, mut plans: Planner) -> Result<u64, str> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+pub fn Play.meet(mut p: Play, c: content.Content, a: Atlas, folk: Vec<u32>, things: Vec<u32>, mut plans: Planner) -> Result<u64, str> needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let why = ""
     for k in folk {
         if p.find(c, a, k) is .Some(n) { return .Ok(p.w.creatures[n].guid) }
@@ -292,7 +292,7 @@ pub fn Play.ask(mut p: Play, c: content.Content, op: u32, guid: u64, q: u32) {
 }
 
 /// Whether the window that somebody opened shows the quest.
-priv fn Play.shows(mut p: Play, c: content.Content, guid: u64, q: u32) -> bool {
+pub fn Play.shows(mut p: Play, c: content.Content, guid: u64, q: u32) -> bool {
     p.ear = Ear {}
     if guid >> 48 == game.THING_ID >> 48 { p.send(c, 0x0B1, guid_body(guid)) } else { p.hello(c, guid) }
     if p.ear.offered.contains(q) || p.ear.asked.contains(q) || p.ear.payable.contains(q) { return true }
@@ -474,6 +474,29 @@ pub fn play(q: content.Quest, empty: game.World, mut land: ground.Ground, c: con
     "${q.id}\t${level_of(q)}\t${q.min_level}\t${q.sort}\t${group_of(q, c, a)}\t$outcome\t$why\t$means\t$marks\t${q.title}${if tale.is_empty() { "" } else { "\n${std.text.join(tale, "\n")}" }}"
 }
 
+/// Plays one quest the long way on dice of its own, and gives a line: quest, level, zone, race, class, dice, what came of it, why, seconds, deaths, kills.
+pub fn play_honestly(q: content.Quest, seed: u64, empty: game.World, mut land: ground.Ground, c: content.Content, a: Atlas, data: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let may: Vec<(u32, u32)> = []
+    for side in [ALLIANCE, HORDE] { for r in side { for k in CLASSES { if allows(q.races, r) && allows(q.classes, k) && c.starts.contains(content.pair(r, k)) && fits(q, r, k) { may.push((r, k)) } } } }
+    // Those whose home it is, so that the giver talks to them and the quests around there were theirs.
+    let near = [x for x in may if came_by(q, x.0, x.1, c)]
+    if !near.is_empty() { may = near }
+    if may.is_empty() { return "${q.id}\t${level_of(q)}\t${q.sort}\t0\t0\t$seed\tnot tried\tnobody may have it\t0\t0\t0" }
+    // Whose turn it is among those the giver has something for.
+    let end = ""
+    let who = may[0]
+    for n in 0..may.len() {
+        who = may[(q.id.to_u64() * 7 + seed + n) % may.len()]
+        let p = Play { w: empty.clone(), data: data.clone(), q: q.id }
+        p.w.rng = engine.Rng.new(seed * 1_000_003 + q.id.to_u64())
+        p.w.ground = std.mem.replace(mut land, ground.Ground.new())
+        end = honest(mut p, c, a, q, who.0, who.1)
+        land = std.mem.replace(mut p.w.ground, ground.Ground.new())
+        if !end.starts_with("not tried\tnot offered") { break }
+    }
+    "${q.id}\t${level_of(q)}\t${q.sort}\t${who.0}\t${who.1}\t$seed\t$end"
+}
+
 /// Where its giver is, so that quests near each other are played by the same process.
 priv fn seat(q: u32, c: content.Content, a: Atlas) -> content.Place {
     for k in list_of(a.givers, q) { for n in list_of(a.spawns, k) { return c.spawns[n.to_u64()].place } }
@@ -502,6 +525,12 @@ pub fn main() fails { std.sys.IoError, std.Malformed, content.BadContent } {
         w.now_ms = 1000
         let land = ground.Ground.new()
         provide { nav.Detour, nav.Ways.Mesh } {
+            // honest SEED ID...
+            if args.len() > 4 && args[2] == "honest" {
+                let seed = std.num.parse_u64(args[3]) ?? 1
+                for t in args[4..args.len()] { let id = std.num.parse_u64(t) ?? 0; if c.quests.all.get_view(id.to_u32()) is .Some(q) { let line = play_honestly(q, seed, w, mut land, c, a, data); std.sys.Stdio.write_out("$line\n")? } }
+                return
+            }
             if args.len() > 2 {
                 let loud = args[2] == "tell"
                 for t in args[2..args.len()] { let id = std.num.parse_u64(t) ?? 0; if c.quests.all.get_view(id.to_u32()) is .Some(q) { let line = play(q, w, mut land, c, a, data, loud); std.sys.Stdio.write_out("$line\n")? } }
