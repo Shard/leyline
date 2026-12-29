@@ -8,9 +8,12 @@ namespace mods
 /// News a mod's own command makes is heard too, but only this many times over in one step.
 priv const ECHOES: u32 = 8
 
+/// A line for the server's log: what a mod wrote there, or what went `wrong` with one.
+pub struct Said { pub text: str, pub wrong: bool }
+
 pub struct Host {
     priv mods: script.Mods
-    priv said: Vec<str>
+    priv said: Vec<Said>
     priv second: u64
     /// Mods that came, went or changed: what they made, named and set goes, and they start again.
     priv changed: Vec<str>
@@ -27,7 +30,13 @@ pub struct Host {
 priv const PREFIX: str = "LEY"
 priv const PIECE: u64 = 200
 
-pub fn Host.new() -> Host needs { script.Lua } { Host { mods: script.Mods.new([x.name() for x in deeds()], [x.name() for x in questions()], script.Limits {}), said: [], second: 0, changed: [], rates: [], sent: Map.new(), clients: Set.new(), fresh: [] } }
+pub fn Host.new() -> Host needs { script.Lua } {
+    let m = script.Mods.new([x.name() for x in deeds()], [x.name() for x in questions()], script.Limits {})
+    m.only_events([x.name() for x in events()])
+    Host { mods: move m, said: [], second: 0, changed: [], rates: [], sent: Map.new(), clients: Set.new(), fresh: [] }
+}
+
+pub fn Host.close(move h: Host) needs { script.Lua } { let Host { mods, .. } = move h; script.Mods.close(move mods) }
 
 /// Runs new code for a mod, over the old if there is any. Says how it went.
 pub fn Host.put(mut h: Host, name: str, files: [(str, str)], state: str) -> str needs { script.Lua } {
@@ -51,14 +60,35 @@ pub fn Host.save(mut h: Host) -> Vec<(str, str)> needs { script.Lua } {
     for n in h.mods.names().to_owned() {
         match try h.mods.save(n) {
             .Ok(s) => v.push((n.clone(), s))
-            .Err(e) => if e is .Failed(f) { h.said.push("mod $n: its state can't be kept: ${f.message}") }
+            .Err(e) => if e is .Failed(f) { h.wrong("mod $n: its state can't be kept: ${f.message}") }
         }
     }
     v
 }
 
 /// What mods logged and what went wrong in them, since the last call.
-pub fn Host.said(mut h: Host) -> Vec<str> { std.mem.take(mut h.said) }
+pub fn Host.said(mut h: Host) -> Vec<Said> { std.mem.take(mut h.said) }
+priv fn Host.wrong(mut h: Host, text: str) { h.said.push(Said { text: text.clone(), wrong: true }) }
+
+/// Answers or does what a mod's test asks for, at once: a test isn't a handler. What makes no sense is told in `Host.said`.
+pub fn Host.for_test(mut h: Host, mut w: game.World, data: content.Content, by: str, what: str, args: [script.Value]) -> script.Value {
+    let got = script.Value.Nil
+    let all = args.to_vec()
+    if questions().any({ x => x.name() == what }) {
+        let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [] }
+        got = answer(w, data, mut a, by, what, args)
+        w.next_named = a.nth
+        for n in a.notes { h.wrong(n) }
+        if got == script.Value.Nil { return got }
+        all = [got.clone()]
+        for x in args { all.push(x.clone()) }
+    }
+    if deeds().any({ x => x.name() == what }) {
+        let c = script.Command { mod_name: by.clone(), name: what.clone(), args: move all }
+        if !act(mut h, mut w, data, c) { h.wrong("mod $by: ${form(what)} was given something it can't use") }
+    }
+    got
+}
 
 /// Tells mods the news and carries out what they want.
 pub fn Host.hear(mut h: Host, mut w: game.World, data: content.Content) needs { script.Lua } {
@@ -175,9 +205,9 @@ priv fn Host.tell_one(mut h: Host, mut w: game.World, data: content.Content, nam
 /// Carries out what handlers asked for.
 priv fn Host.settle(mut h: Host, mut w: game.World, data: content.Content, r: script.Fired, a: Asked) {
     w.next_named = a.nth
-    for n in a.notes { h.said.push(n.clone()) }
-    for f in r.failures { h.said.push("mod ${f.mod_name}: ${f.message}") }
-    for c in r.commands { if !act(mut h, mut w, data, c) { h.said.push("mod ${c.mod_name}: ${form(c.name)} was given something it can't use") } }
+    for n in a.notes { h.wrong(n.clone()) }
+    for f in r.failures { h.wrong("mod ${f.mod_name}: ${f.message}") }
+    for c in r.commands { if !act(mut h, mut w, data, c) { h.wrong("mod ${c.mod_name}: ${form(c.name)} was given something it can't use") } }
 }
 /// A function with its arguments, as authors are told it.
 priv fn form(name: str) -> str { for x in deeds() { if x.name() == name { return x.call.clone() } }; name.clone() }
@@ -188,7 +218,7 @@ priv fn has(args: [script.Value], i: u64) -> bool { i < args.len() && args[i] !=
 priv fn num(args: [script.Value], i: u64) -> Option<f64> { if i < args.len() && args[i] is .Num(n) && n > -1.0e12 && n < 1.0e12 { .Some(n) } else { .None } }
 priv fn whole(args: [script.Value], i: u64) -> Option<u32> { let .Some(n) = num(args, i) else { return .None }; if n < 0.0 || n > 4294967295.0 { .None } else { .Some(n.to_u32()) } }
 /// A creature, item, spell or quest: by its number, or by the name of a mod's own.
-priv fn thing(data: content.Content, by: str, sort: u32, args: [script.Value], i: u64) -> Option<u32> {
+pub fn thing(data: content.Content, by: str, sort: u32, args: [script.Value], i: u64) -> Option<u32> {
     if i < args.len() && args[i] is .Str(s) { data.own.find(sort, by, s) } else { whole(args, i) }
 }
 priv fn flag(args: [script.Value], i: u64) -> bool { i < args.len() && args[i] == script.Value.Bool(true) }
@@ -199,7 +229,7 @@ priv fn text(args: [script.Value], i: u64) -> str {
 /// Seconds as milliseconds, up to a day.
 priv fn span(args: [script.Value], i: u64) -> Option<u32> { let .Some(s) = num(args, i) else { return .None }; if s < 0.0 || s > 86400.0 { .None } else { .Some((s * 1000.0).to_u32()) } }
 /// The id that names someone, there or not: a player's number or a creature's text.
-priv fn id_of(args: [script.Value], i: u64) -> Option<u64> {
+pub fn id_of(args: [script.Value], i: u64) -> Option<u64> {
     if i >= args.len() { return .None }
     match args[i] {
         .Num(n) => if n >= 1.0 && n <= 4294967295.0 { .Some(n.to_u64()) } else { .None }
@@ -330,7 +360,7 @@ priv fn answer(w: game.World, data: content.Content, mut a: Asked, by: str, what
 priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Command) -> bool {
     let args = c.args
     match c.name {
-        "log" => { h.said.push("mod ${c.mod_name}: ${text(args, 0)}"); return true }
+        "log" => { h.said.push(Said { text: "mod ${c.mod_name}: ${text(args, 0)}", wrong: false }); return true }
         "world.announce" => { let s = text(args, 0); let to: Vec<u64> = []; for p in w.players { to.push(p.sid) }; for t in to { w.tell(t, s) }; return true }
         "world.set_rate" => {
             let (what, .Some(r)) = (text(args, 0), num(args, 1)) else { return false }

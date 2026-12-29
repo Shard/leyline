@@ -45,7 +45,7 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 
 ## Which quests can be done
 
-`tools/sweep` plays every quest in the world, each by a character who may have it, with the messages a client sends, and writes what came of it to `out/sweep/table.tsv`. It takes half a minute with eight processes; `--levels 1-20`, `--zone NAME`, `--group world` or `--ids 33,783` play a part of it in seconds. `--against TABLE` says what changed since an older table, and `out/sweep.bin out/content DATA tell ID` tells what was tried for one quest. Build it with `tools/dev blood build sweep.main -o out/sweep.bin`.
+`tools/sweep` plays every quest in the world, each by a character who may have it, with the messages a client sends, and writes what came of it to `out/sweep/table.tsv`. It takes four minutes with eight processes; `--levels 1-20`, `--zone NAME`, `--group world` or `--ids 33,783` play a part of it in seconds. `--against TABLE` says what changed since an older table, and `out/sweep.bin out/content DATA tell ID` tells what was tried for one quest. Build it with `tools/dev blood build sweep.main -o out/sweep.bin`.
 
 - `ok` with `-` for marks: somebody offered it, every goal was met by the game's own means, somebody took it back and paid, and the next quest was offered if the same one gives it.
 - `ok` with marks: something was given instead. `given:luck` it drops, but not often enough to wait for all of it; `given:rare` it is in a table, but never dropped; `given:craft`, `fish`, `skin`, `dust`, `ore`, `herb`, `pocket` a trade makes or finds it; `given:quest N` it comes from that quest; `given:price` what a vendor asks for; `skill` and `standing` were raised; `again:N` the quest before was handed in once more to set something off.
@@ -54,40 +54,11 @@ The holder of the secret may keep a moment of such a world (`POST /moment {name}
 
 All rows take some things for granted: the character is put next to whoever it needs, kills with the owner's `.kill`, is healed ten times a second and gets up where it fell, has a level and the quests before this one given, and what it killed or emptied is back at once. So a pass doesn't say that a way there can be walked, that a fight can be won or is worth it, or what a second player near by would see. A failure says that the sweep found no way; it plans from the tables (`sweep/ways.blood`), and there may be one that it doesn't know.
 
+`tools/sweep --honest 20` asks the other question of a few quests, or of all in the levels given with `--honest 0`: can somebody of the quest's level, with what quests before it pay, do it by walking and fighting? From the moment the quest is taken there is no owner's word; they go where the marks on the map say, along the server's own paths, fight with four or five spells of their class, eat, die and run back, three times over with another class and other dice. It gives up after an hour or six deaths and says why. The player in it is a poor one: it opens on whatever is nearest, runs from nothing, takes no boat, lift or flight and doesn't use a quest's item, so its failures point at places to look at and are no verdict; what it does is real.
+
 ## Mods
 
-Every folder in `mods.d/` with `.lua` or `.json` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has some to copy, `script/README.md` explains the language's limits, and `mods/api.blood` lists what mods may ask and do.
-
-Mods make creatures and rule them: `world.spawn` one, have it walk, talk, fight and cast, change its health, size and side, open a window at it with lines to pick from, and hear when its fight starts and ends. `examples/mods/champion` is one who fights whoever asks him to. What a mod made goes when its code changes, and its `start` makes it anew.
-
-A mod brings its own content in `.json` files (any name but `mod.json`): creatures, items, spells, quests, and changes to the game's own, with only the fields that differ. `examples/mods/old-tom` has a man who sells a tonic and wants kobolds gone.
-
-```
-{
-  "creatures": {
-    "tom": { "like": 250, "name": "Old Tom", "level": 20, "sells": ["tonic"], "spawns": [{ "map": 0, "x": -8902.6, "y": -162.6, "z": 81.9 }] },
-    "6": { "HealthModifier": 1.5 },
-  },
-  "items": { "tonic": { "like": 118, "name": "Tom's Tonic" } },
-}
-```
-
-- A name makes something new, which begins as what it is `like`; a number changes one of the game's own. Fields are the columns of AzerothCore's tables, or the easier words that `content/made.blood` lists. `//` begins a remark.
-- Other files and Lua (`world.spawn("tom", place)`) use the same names; `other-mod:name` is another mod's. Mods are read in the order of their folders' names, so a mod can use what those before it made, and the last to change a field has it.
-- The numbers behind names come from the names alone. They stay the same over an edit, a restart or another server, and change when a folder or a thing gets another name: then it is another thing.
-- Saving puts it into the running world. The world stands still for that long, a second or so. A file with a mistake changes nothing: the server names the file, the line and the field.
-- A number must lie within what the game's own things have in that column.
-- When a mod is gone, so are its creatures and auras. What characters have of it (items, quests, spells) sleeps and is back when the mod is.
-- Clients know spells only from their own files. A mod's spell does what it likes, but looks, sounds and reads like the one that is its `look` (what it is `like`, if it doesn't say). Its number holds the look, so another look makes it another spell. Someone who knows two spells of one look casts the game's own.
-
-A mod may also reach into the game client. Put a `client.lua` beside its other files, and install the addon in `client/AddOns/Leyline` (`tools/play` does that for you). The server sends that file to everyone who has the addon, and again whenever it changes, so an edit shows in every client within seconds. The two halves talk with `world.send(player, text)` and `server.send(text)`. `examples/mods/kill-race` shows a window with everyone's kills. The addon runs whatever Lua the server sends, with the powers of any other addon: install it for servers you trust.
-
-A mod may decide things too, not only hear of them. Two ways:
-
-- **From Lua**, by rules the world keeps by itself: `world.spare(player, seconds)` lets nothing hurt someone, `world.push(player, "left", speed, up)` sends them flying, `world.set_rate` changes what kills and quests give. `examples/mods/dodge-roll` is a dodge roll in thirty lines, client and server.
-- **In Blood**, as a plugin: put `.blood` files in the mod's folder, of the namespace `game`, and give what you want to be asked before it happens (damage, a cast, a player's death, every step) as `pub fn <folder>() -> Plugin`. All of `game/` is there to use. `examples/mods/second-wind` is one, with its tests.
-
-Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` builds one with them each time you save, tries it, and puts it into the running server: the world, everyone's connections and what plugins noted in `w.notes` carry over, with a pause of about a second. Code that doesn't compile or doesn't start never gets there. On its own, `kill -HUP` makes a running server become whatever build now lies in its place.
+A mod is a folder in `mods.d/`: Lua that hears what happens and acts on it, `.json` files with creatures, items, spells and quests, plugins in Blood that decide rules as they are applied, and code for the players' own clients. Save a file, and the running game has the change a second or two later. **[MODDING.md](MODDING.md)** begins with a first mod and lists all there is; `examples/mods` has four to copy, and `tools/play test` runs their tests without a client.
 
 ## The parts
 
@@ -101,6 +72,7 @@ Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` bui
 | `ground/`, `terrain/`, `nav/`, `sight/`, `loader/` | Heights, routes over AzerothCore's navmesh through Detour, line of sight and floors; and the loading of all that. |
 | `wire/`, `auth/` | Packets, ciphers and the login server. |
 | `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
+| `modtest/` | Runs mods' own tests in worlds without a client. |
 | `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
 | `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
 | `wild/` | Makes mods at random and lets a world live with them, to find what a number can break. |
@@ -113,9 +85,25 @@ Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` bui
 
 ## What it can't do yet
 
-All ten classes have their spells and talents to level 80, tested against made-up spells rather than fights; what gear and auras make of a character, of a swing and of a spell's cast time, power, reach, critical strikes and damage comes out as AzerothCore's own functions have it, on the same dice, and so does what sets off which aura, what the scripts of items and sets do then, what an immunity keeps off and takes off, whom a creature turns to and what a fall does. Glyphs, a second set of talents, the stable, the dungeon finder, Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp are missing. Dungeons from Deadmines to Outland, Molten Core, Onyxia's Lair and Zul'Gurub run their bosses' scripts; Northrend's and the other raids follow only what AzerothCore's tables say. Of the C++ scripts that quests hang on, most of levels 1 to 20 are here and few of the rest; `tools/sweep` says which quests wait for one. Ground that was loaded stays loaded, about 3 GB for the whole world. Each ported file says at its top what was left out.
+Missing altogether:
 
-`spike/` is a trial, not an integration: WrathBench runs on a clock that stands still while the model thinks.
+- **The dungeon finder**, glyphs, a second set of talents, and the hunters' stable.
+- **Phasing**: places that change for you alone as a story goes on. About 115 quests wait for it, most of them in Northrend.
+- **Battlegrounds**: Alterac Valley, Strand of the Ancients, Isle of Conquest, and Wintergrasp. Warsong Gulch, Arathi Basin, Eye of the Storm and the arenas are here.
+
+There, but only as far as AzerothCore's tables go, without what its scripts add, so bosses there are simpler than they should be:
+
+- **Raids**: all but Molten Core, Onyxia's Lair and Zul'Gurub.
+- **Dungeons**: Old Hillsbrad and the Black Morass, and in Northrend all but Utgarde Keep, Utgarde Pinnacle, the Nexus and the Oculus. The rest of the dungeons, up to Magisters' Terrace, have their scripts.
+
+And to know before you rely on it:
+
+- **Quests**: `tools/sweep` finds a way through 89 of 100 in the open world: 99 of 100 up to level 20, 95 up to 40, 77 from 71 on. It proves the quest's logic, not that it plays well.
+- **Classes**: all ten have their spells and talents to level 80. What gear and auras make of a character, a swing or a spell, what sets off which aura, immunities, threat and falls come out as AzerothCore's own functions have them, on the same dice. What single spells do by scripts of their own is only partly here.
+- **Memory**: ground that was loaded stays loaded, about 3 GB for the whole world.
+- **Time**: nobody has run it for weeks with many players yet.
+
+Each ported file says at its top what was left out. `spike/` is a trial of WrathBench on a clock that stands still while the model thinks, not an integration.
 
 ## Working on it
 

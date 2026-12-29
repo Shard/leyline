@@ -1,0 +1,190 @@
+/// Runs a mod's own tests, `*_test.lua`, in a world without a client or a network: each test has a new
+/// world, the mod with those it needs, and players who do what it says. The clock only runs while a test waits.
+namespace modtest
+
+/// What tests can do besides all that mods can. The guide is written from it too.
+pub fn helpers() -> Vec<mods.Entry> {
+    [
+        mods.Entry { call: "test(name, function)", says: "One test. It passes when nothing in it goes wrong and nothing in the mod does; `assert(what, message)` is Lua's own." }
+        mods.Entry { call: "test.player(name, [who])", says: "Someone comes into the world, with `client/AddOns/Leyline` in their client; gives the player. `who` may have `race`, `class` and `level`, a human warrior of level 1 unless it says so by the game's numbers." }
+        mods.Entry { call: "test.wait(seconds)", says: "The world goes on for so long, 600 at most." }
+        mods.Entry { call: "test.type(player, text)", says: "They type it in chat, also `.commands`." }
+        mods.Entry { call: "test.heard(player)", says: "What chat showed them since you last asked, as one text with a line for each." }
+        mods.Entry { call: "test.talk(player, creature)", says: "They click on it; stand them near it first." }
+        mods.Entry { call: "test.pick(player, creature, line)", says: "They take a line of the window that `world.menu` opened, from 1." }
+        mods.Entry { call: "test.take_quest(player, creature, quest)", says: "They take a quest from it." }
+        mods.Entry { call: "test.hand_in(player, creature, quest)", says: "They hand it in, and take the first of the rewards to choose from." }
+        mods.Entry { call: "test.client(player, text)", says: "As `server.send(text)` in `client.lua`, which itself doesn't run here." }
+        mods.Entry { call: "test.sent(player)", says: "What `world.send` told `client.lua` since you last asked, as a list." }
+        mods.Entry { call: "test.log()", says: "What the mod wrote or did wrong since you last asked, as one text. What you asked for doesn't fail the test." }
+    ]
+}
+
+/// Gives each test its name and number, and `test` both as a function and as a table.
+priv const BEGIN: str = """
+    local names, table = {}, test
+    test = setmetatable({}, { __index = table, __call = function(_, name, f)
+      names[#names + 1] = tostring(name)
+      on("test " .. #names, function() f() end)
+    end })
+    on("names", function() return names end)
+    """
+
+/// How a test went: nothing wrong, or what.
+pub struct Outcome { pub mod_name: str, pub title: str, pub wrong: Vec<str> }
+
+priv struct Listener { sid: u64, guid: u64, chat: Vec<str>, sent: Vec<str> }
+priv struct Stage { w: game.World, h: mods.Host, data_dir: str, players: Vec<Listener>, wrong: Vec<str>, lines: Vec<str>, name: str }
+
+/// Runs the tests of one mod among `all`, which are in their order.
+pub fn run(all: Vec<mods.Folder>, name: str, data: content.Content, data_dir: str) -> Vec<Outcome> needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs } {
+    let out: Vec<Outcome> = []
+    let .Some(at) = all.find_index({ f => f.name == name }) else { return out }
+    let known = [x.name() for x in mods.questions()]
+    for x in mods.deeds() { if !known.contains(x.name()) { known.push(x.name()) } }
+    for x in helpers() { if x.call.starts_with("test.") { known.push(x.name()) } }
+    // A test is one long handler.
+    let t = script.Mods.new([], known, script.Limits { steps: 200_000_000, memory: 67_108_864 })
+    defer { t.close() }
+    let files: Vec<(str, str)> = [("test", BEGIN)]
+    for f in all[at].tests { files.push(f.clone()) }
+    try { t.load(name, files, "")? } catch {
+        script.BadMod.Failed(f) => { out.push(Outcome { mod_name: name.clone(), title: "", wrong: [f.message.clone()] }); return out }
+        script.BadMod.Taken | script.BadMod.Unknown => { out.push(Outcome { mod_name: name.clone(), title: "", wrong: ["its tests can't be loaded"] }); return out }
+    }
+    let names: Vec<str> = []
+    for r in t.fire("names", [], { _, _ => .Nil }).replies { if !r.values.is_empty() && r.values[0] is .Table(v) { for x in v { if x.1 is .Str(s) { names.push(s.clone()) } } } }
+    for n in 0..names.len() {
+        let s = Stage { w: game.World.new(1, 1_700_000_000, ""), h: mods.Host.new(), data_dir: data_dir.clone(), players: [], wrong: [], lines: [], name: name.clone() }
+        s.begin(all, data)
+        let next = t.begin("test ${n + 1}", [])
+        while next is .Some(q) { let a = s.answer(data, q.0, q.1); next = t.answered(a) }
+        for f in t.finished().failures { s.wrong.push(f.message.clone()) }
+        s.gather()
+        out.push(Outcome { mod_name: name.clone(), title: names[n].clone(), wrong: s.wrong.clone() })
+        let Stage { h, .. } = move s
+        mods.Host.close(move h)
+    }
+    out
+}
+
+/// The mod and what it needs, started.
+priv fn Stage.begin(mut s: Stage, all: Vec<mods.Folder>, data: content.Content) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs } {
+    let want: Vec<str> = [s.name.clone()]
+    let k = 0u64
+    while k < want.len() {
+        for f in all { if f.name == want[k] { for n in f.wants() { if !want.contains(n) { want.push(n.clone()) } } } }
+        k += 1
+    }
+    for f in all {
+        if !want.contains(f.name) || f.lua.is_empty() { continue }
+        let said = s.h.put(f.name, f.lua, "")
+        if !said.ends_with(": loaded") { s.wrong.push(said) }
+    }
+    s.go_on(data, 100)
+}
+
+/// Lets the world run, and notes what players are told.
+priv fn Stage.go_on(mut s: Stage, data: content.Content, ms: u64) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs } {
+    for _n in 0..std.num.max(ms / 50, 1) {
+        let to = s.w.now_ms + 50
+        s.w.step(data, to)
+        s.h.hear(mut s.w, data)
+        loader.load(mut s.w.ground, s.data_dir)
+        hands.arrive(mut s.w, data)
+        s.gather()
+        for o in std.mem.take(mut s.w.out) {
+            if o.packet.op != game.SMSG_MESSAGECHAT { continue }
+            for p in mut s.players { if o.sid == p.sid || o.to.contains(p.sid) { p.note(o.packet.body.clone().into_vec()) } }
+        }
+    }
+}
+priv fn Stage.gather(mut s: Stage) { for x in s.h.said() { if x.wrong { s.wrong.push(x.text.clone()) }; s.lines.push(x.text.clone()) } }
+
+/// A line of chat, or something for the addon.
+priv fn Listener.note(mut p: Listener, move body: Vec<u8>) {
+    let r = wire.Reader.new(move body)
+    let line = try heard(mut r)
+    let .Ok(x) = line else { return }
+    if x.0 != 0xFFFF_FFFF { p.chat.push(x.1.clone()); return }
+    // "LEY", a tab, "s", the mod, a 1 and the text; code for the client begins with a "c".
+    let cut = try std.text.split_once(x.1, "\u{1}")
+    if cut is .Ok(c) && c.before.starts_with("LEY\ts") { p.sent.push(c.after.clone()) }
+}
+/// The language of a line, and the line.
+priv fn heard(mut r: wire.Reader) -> (u32, str) fails { wire.Short } {
+    let kind = r.u8()?
+    let language = r.u32()?
+    let _ = r.u64()?
+    let _ = r.u32()?
+    let beast = kind >= 12 && kind <= 16 || kind == 41 || kind == 42
+    let from = if beast { long(mut r)? } else { "" }
+    let to = r.u64()?
+    if beast && to >> 48 != 0 && to >> 48 != 0xF140 { let _ = long(mut r)? }
+    let text = long(mut r)?
+    (language, if from.is_empty() { text } else { "$from: $text" })
+}
+/// A text with its length and the zero at its end before it.
+priv fn long(mut r: wire.Reader) -> str fails { wire.Short } {
+    let n = r.u32()?.to_u64()
+    let b = r.bytes(n)?
+    std.text.from_utf8_lossy(b[0..std.num.max(n, 1) - 1])
+}
+
+priv fn number(args: [script.Value], i: u64) -> f64 { if i < args.len() && args[i] is .Num(x) { x } else { 0.0 } }
+priv fn words(args: [script.Value], i: u64) -> str { if i >= args.len() { return "" }; match args[i] { .Str(s) => s.clone(), .Num(x) => "$x", _ => "" } }
+
+priv fn Stage.answer(mut s: Stage, data: content.Content, what: str, args: [script.Value]) -> script.Value needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs } {
+    let name = s.name.clone()
+    if !what.starts_with("test.") {
+        let got = s.h.for_test(mut s.w, data, name, what, args)
+        s.gather()
+        return got
+    }
+    if what == "test.wait" { s.go_on(data, (std.num.clamp(number(args, 0), 0.0, 600.0) * 1000.0).to_u64()); return .Nil }
+    if what == "test.log" { s.gather(); s.wrong.clear(); return .Str(std.text.join(std.mem.take(mut s.lines), "\n")) }
+    if what == "test.player" { return s.enter(data, words(args, 0), if args.len() > 1 { args[1].clone() } else { .Nil }) }
+    let who = number(args, 0).to_u64()
+    let .Some(k) = s.players.find_index({ p => p.guid == who }) else { s.wrong.push("$what: there is no such player"); return .Nil }
+    let sid = s.players[k].sid
+    let text = words(args, 1)
+    let p = std.bytes.Bytes.new()
+    match what {
+        "test.heard" => return .Str(std.text.join(std.mem.take(mut s.players[k].chat), "\n"))
+        "test.sent" => { let v: Vec<(script.Value, script.Value)> = []; for x in std.mem.take(mut s.players[k].sent) { v.push((.Num((v.len() + 1).to_f64()), .Str(x.clone()))) }; return .Table(v) }
+        "test.type" => hands.say(mut s.w, data, sid, text)
+        "test.client" => s.addon(k, "m$name\u{1}$text")
+        "test.talk" | "test.pick" | "test.take_quest" | "test.hand_in" => {
+            let .Some(g) = mods.id_of(args, 1) else { s.wrong.push("$what: there is no such creature"); return .Nil }
+            p.push_u64_le(g)
+            if what == "test.talk" { s.w.receive(data, sid, game.CMSG_GOSSIP_HELLO.to_u32(), p.into_vec()) } else if what != "test.pick" {
+                let .Some(q) = mods.thing(data, name, content.OWN_QUEST, args, 2) else { s.wrong.push("$what: there is no such quest"); return .Nil }
+                p.push_u32_le(q); p.push_u32_le(0)
+                s.w.receive(data, sid, if what == "test.hand_in" { game.CMSG_QUESTGIVER_CHOOSE_REWARD.to_u32() } else { game.CMSG_QUESTGIVER_ACCEPT_QUEST.to_u32() }, p.into_vec())
+            } else {
+                p.push_u32_le(0); p.push_u32_le((std.num.clamp(number(args, 2), 1.0, 32.0) - 1.0).to_u32())
+                s.w.receive(data, sid, game.CMSG_GOSSIP_SELECT_OPTION.to_u32(), p.into_vec())
+            }
+        }
+        _ => ()
+    }
+    // What came of it is there when the test goes on.
+    s.go_on(data, 100)
+    .Nil
+}
+/// What the addon of a player says.
+priv fn Stage.addon(mut s: Stage, k: u64, text: str) { let g = s.players[k].guid; s.w.report("addon", g, [.Text("LEY"), .Text(text.clone())]) }
+
+priv fn said_of(about: script.Value, key: str) -> f64 { if about.field(key) is .Some(.Num(x)) { x } else { 1.0 } }
+priv fn Stage.enter(mut s: Stage, data: content.Content, name: str, about: script.Value) -> script.Value needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs } {
+    let sid = s.players.len() + 1
+    hands.come_in(mut s.w, data, sid, "TEST$sid", name, std.num.clamp(said_of(about, "race"), 1.0, 11.0).to_u8(), std.num.clamp(said_of(about, "class"), 1.0, 11.0).to_u8())
+    let .Some(i) = s.w.player_of(sid) else { s.wrong.push("test.player: \"$name\" can't be made; a name is 2 to 12 letters, and not every race has every class"); return .Nil }
+    let level = std.num.clamp(said_of(about, "level"), 1.0, 80.0).to_u32()
+    if level > 1 { s.w.commands = true; hands.say(mut s.w, data, sid, ".levelup ${level - 1}"); s.w.commands = false }
+    let guid = s.w.players[i].guid
+    s.players.push(Listener { sid: sid, guid: guid, chat: [], sent: [] })
+    s.addon(s.players.len() - 1, "hello 1")
+    s.go_on(data, 200)
+    .Num(guid.to_f64())
+}

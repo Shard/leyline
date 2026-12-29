@@ -1,0 +1,514 @@
+/// The honest pass: one quest as somebody at a keyboard would do it, from the moment it is taken.
+///
+/// Before that they are given what they would have by then: the quest's own level, what trainers teach up to
+/// it, the gear that quests of the same place below that level pay, practice with their weapons, bread and
+/// water. From then on there is no owner's word. They run the server's own paths at a runner's pace, go where
+/// the quest's marks on the map point and to nobody they don't see, fight with the few spells of their class
+/// in `KITS`, eat when they are hurt, run back to their corpse, and wait for what others would wait for.
+///
+/// What they know without being shown: whom the quest means and what drops what it wants, as its words would
+/// tell. What they can't do yet: use a quest's item, talk somebody into something, lead anybody, get into a
+/// vehicle; a quest that wants that ends with `not tried`.
+namespace sweep
+
+/// How long they keep at it, and how often they get up again.
+priv const PATIENCE_S: u64 = 3600
+priv const LIVES: u32 = 5
+priv const TURN_MS: u64 = 100
+priv const BREAD: u32 = 4540
+priv const DRINK: u32 = 159
+/// What one makes out and goes for.
+priv const SIGHT_YARDS: f32 = 55.0
+
+/// What a class plays: spells by their first rank, put on before a fight, played in a fight one after the other, and for its own wounds.
+priv struct Kit { class: u32, wears: Vec<u32>, harm: Vec<u32>, mend: u32, reach: f32 }
+priv fn kit_of(class: u32) -> Kit {
+    match class {
+        1 => Kit { class: 1, wears: [], harm: [6673, 772, 78, 78], mend: 0, reach: 3.0 }
+        2 => Kit { class: 2, wears: [465, 21084], harm: [20271], mend: 635, reach: 3.0 }
+        4 => Kit { class: 4, wears: [], harm: [1752, 1752, 2098], mend: 0, reach: 3.0 }
+        5 => Kit { class: 5, wears: [1243], harm: [589, 585, 585, 8092], mend: 2050, reach: 24.0 }
+        7 => Kit { class: 7, wears: [8017, 324], harm: [403, 403, 8042], mend: 331, reach: 24.0 }
+        8 => Kit { class: 8, wears: [168], harm: [116, 133, 133], mend: 0, reach: 24.0 }
+        9 => Kit { class: 9, wears: [687, 688], harm: [348, 172, 686, 686], mend: 0, reach: 24.0 }
+        _ => Kit { class: 11, wears: [1126, 467], harm: [8921, 5176, 5176], mend: 5185, reach: 24.0 }
+    }
+}
+/// Those who take turns over the quests. A hunter's bow and beast would be a player of their own.
+priv const CLASSES: [u32; 8] = [1, 2, 4, 5, 7, 8, 9, 11]
+
+priv struct Walker {
+    f: hands.Fighter
+    kit: Kit
+    /// Of one kind of ground: where its marks say to look, and how far they got with that.
+    marks: Vec<engine.Vec3> = [], at_mark: u64 = 0, rounds: u32 = 0
+    /// What the way they are on leads to, and how often there was none.
+    goal: engine.Vec3 = engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    lost: u32 = 0
+    nearest: f32 = 99999.0
+    nearer_ms: u64 = 0
+    deaths: u32 = 0
+    kills: u32 = 0
+    rests_ms: u64 = 0
+    until_ms: u64 = 0
+    aim: i32 = -99
+    tried_things: Vec<(u64, u64)> = []
+    why: str = ""
+    cleared: u64 = 0
+    wait_ms: u64 = 0
+    going: u64 = 0
+    /// How many are at them, and how many levels the strongest is above them; and what it was when they fell.
+    foes: (u32, i32)
+    fell_to: Vec<(u32, i32)> = []
+    found: Option<engine.Vec3> = .None
+}
+
+priv fn Play.health(p: Play) -> f32 { let me = p.me(); p.w.players[me].fields[game.U_HEALTH].to_f32() / std.num.max(p.w.players[me].stats.health, 1).to_f32() }
+priv fn Play.mana(p: Play) -> f32 { let me = p.me(); let most = p.w.players[me].stats.mana; if most == 0 { 1.0 } else { p.w.players[me].power_of(0).to_f32() / most.to_f32() } }
+
+/// Lets time pass and does nothing about it.
+priv fn Play.turn(mut p: Play, c: content.Content) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    p.load()
+    let to = p.w.now_ms + TURN_MS
+    p.w.step(c, to)
+    p.listen(c)
+}
+
+/// The highest rank they know of a spell.
+priv fn Play.rank_of(p: Play, first: u32, c: content.Content) -> u32 {
+    let best = (0u32, 0u32)
+    for s in p.w.players[p.me()].c.spells { if c.spells.get(s) is .Some(sp) { if sp.first == first && (sp.rank.to_u32(), s) > best { best = (sp.rank.to_u32(), s) } } }
+    best.1
+}
+
+/// Plays a quest for one of a class and race. What came of it, in the words of the table, or why it wasn't tried.
+pub fn honest(mut p: Play, c: content.Content, a: Atlas, q: content.Quest, race: u32, class: u32) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    p.enter(c, q, race, class)
+    p.outfit(c, q, race, class)
+    let folk = list_of(a.givers, q.id)
+    let plans = Planner { q: q.id, tools: [], folk: [] }
+    let met = p.meet(c, a, folk, [], mut plans)
+    let .Ok(giver) = met else { return "not tried\tno giver in sight\t0\t0\t0" }
+    p.befriend(c, giver)
+    if !p.shows(c, giver, q.id) { return "not tried\tnot offered\t0\t0\t0" }
+    p.ask(c, 0x189, giver, q.id)
+    let id = q.id
+    if !p.w.players[p.me()].c.quests.taken.any({ t => t.id == id }) { return "not tried\tnot accepted\t0\t0\t0" }
+    let own = kit_of(class)
+    let first = own.clone()
+    let harm: Vec<u32> = []
+    for s in first.harm { let r = p.rank_of(s, c); if r != 0 { harm.push(r) } }
+    let me = p.me()
+    let f = hands.fighter(SID, harm, [], first.reach)
+    f.at = p.at()
+    let h = Walker { f: f, kit: own, foes: (0, 0) }
+    // From here on nobody helps them.
+    p.w.commands = false
+    let home = p.at()
+    let began = p.w.now_ms
+    p.friend = 0
+    for s in first.wears { let r = p.rank_of(s, c); if r != 0 { p.play_spell(c, r, p.w.players[me].guid); for _n in 0..40 { p.turn(c) } } }
+    let end = ""
+    while end.is_empty() {
+        if p.w.now_ms - began > PATIENCE_S * 1000 { end = "gave up\t${if h.why.is_empty() { "no end in an hour" } else { h.why }}"; break }
+        if h.deaths > LIVES { end = "gave up\tdied too often: ${h.undone_by()}"; break }
+        end = p.moment_of(mut h, c, a, q, giver, home)
+        p.turn(c)
+    }
+    if end.starts_with("gave up\tno") || end.starts_with("gave up\ttaker") || end.starts_with("gave up\tplace") { end = p.seen_after(h, c, a, q, end) }
+    "$end\t${(p.w.now_ms - began) / 1000}\t${h.deaths}\t${h.f.kills}"
+}
+
+/// Looks at the whole world to say why they found nobody: on another land, or under or over the mark.
+priv fn Play.seen_after(p: Play, h: Walker, c: content.Content, a: Atlas, q: content.Quest, end: str) -> str {
+    let map = ground.land(p.map())
+    let marked = false
+    if c.quests.areas.get_view(q.id) is .Some(l) { for z in l { if z.goal == h.aim && z.map != map { return "gave up\tthe mark is on another land" }; if z.goal == h.aim { marked = true } } }
+    if !marked { return end.clone() }
+    let kinds: Vec<u32> = []
+    if h.aim == -1 { kinds = list_of(a.takers, q.id) } else if h.aim >= 0 && h.aim < 4 { let g = q.goals[h.aim.to_u64()].0; if g > 0 { kinds.push(g.to_u32()) } } else if h.aim >= 4 && h.aim < 10 { for s in a.sources.lookup(q.items[(h.aim - 4).to_u64()].0) ?? [] { if s.sort == CORPSE { kinds.push(s.id) } } }
+    let there = false
+    for v in p.w.creatures {
+        if !kinds.contains(v.kind) || ground.land(v.home.map) != map { continue }
+        for m in h.marks { if near2(m, v.home) { if std.f32.abs(m.z - v.home.z) < 6.0 { return end.clone() }; there = true } }
+    }
+    if there { "gave up\ton another floor than the mark says" } else { end.clone() }
+}
+priv fn near2(m: engine.Vec3, h: content.Place) -> bool { let x = m.x - h.x; let y = m.y - h.y; x * x + y * y < 1600.0 }
+
+/// Dresses them in what quests around there would have paid by then.
+priv fn Play.outfit(mut p: Play, c: content.Content, q: content.Quest, race: u32, class: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let level = level_of(q)
+    let worn: Vec<(u32, u32)> = []
+    for (id, x) in c.quests.all.entries() {
+        if x.sort != q.sort || q.sort <= 0 || id == q.id || level_of(x) >= level || !allows(x.races, race) || !allows(x.classes, class) { continue }
+        for g in x.gifts { if c.items.lookup(g.0) is .Some(it) { if it.class == 2 || it.class == 4 { worn.push((it.item_level, g.0)) } } }
+        for g in x.choices { if c.items.lookup(g.0) is .Some(it) { if it.class == 2 || it.class == 4 { worn.push((it.item_level, g.0)) } } }
+    }
+    worn.sort()
+    // The best last, so that it stays on; what they can't wear the server refuses.
+    for x in worn {
+        p.say(c, ".additem ${x.1} 1")
+        let me = p.me()
+        if p.w.players[me].c.items.find_index({ h => h.entry == x.1 }) is .Some(k) {
+            let slot = p.w.players[me].c.items[k].slot
+            if slot < 256 { p.send(c, 0x10A, [255u8, slot.to_u8()]) }
+            if p.w.players[me].c.items.find_index({ h => h.entry == x.1 && h.slot >= 19 }).is_some() { p.throw_away(c, x.1) }
+        }
+    }
+    p.say(c, ".max")
+    p.say(c, ".additem $BREAD 40")
+    p.say(c, ".additem $DRINK 40")
+    p.say(c, ".heal")
+}
+
+priv fn Play.play_spell(mut p: Play, c: content.Content, spell: u32, on: u64) { hands.cast(mut p.w, c, SID, spell, on); p.listen(c) }
+/// Bites into something carried.
+priv fn Play.eats(mut p: Play, c: content.Content, item: u32, a: Atlas) {
+    let me = p.me()
+    let .Some(k) = p.w.players[me].c.items.find_index({ h => h.entry == item }) else { return }
+    let h = p.w.players[me].c.items[k].clone()
+    let b = wire.Packet.new(0)
+    if h.slot < 256 { b.u8(255); b.u8(h.slot.to_u8()) } else { b.u8((h.slot >> 8).to_u8()); b.u8((h.slot & 255).to_u8()) }
+    b.u8(1); b.u32(a.tool_of.lookup(item) ?? 0); b.u64(game.ITEM_ID | h.id.to_u64()); b.u32(0); b.u8(0); b.u32(0)
+    p.send(c, 0x0AB, b.body.into_vec())
+}
+
+/// A tenth of a second of it. Something to say when it is over.
+priv fn Play.moment_of(mut p: Play, mut h: Walker, c: content.Content, a: Atlas, q: content.Quest, giver: u64, home: engine.Vec3) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let me = p.me()
+    if p.w.players[me].is_alive() { h.foes = p.on_them(me) }
+    if !p.w.players[me].is_alive() { p.comes_back(mut h, c); return "" }
+    let id = q.id
+    let .Some(n) = p.w.players[me].c.quests.taken.find_index({ t => t.id == id }) else { return if p.w.players[me].c.quests.done.contains(id) { "done\t-" } else { "gave up\tlost the quest" } }
+    if p.failed() { return "gave up\tfailed" }
+    let mine = p.w.players[me].guid
+    // Whoever is at their throat comes first.
+    if h.f.prey == 0 || p.w.creatures[h.f.prey_at].target != mine {
+        for k32 in p.w.active { let k = k32.to_u64(); let v = p.w.creatures[k]; if v.mode == .Fight && v.target == mine && p.w.may_attack(me, k, c) && v.guid != h.f.prey { p.goes_for(mut h, c, k); break } }
+    }
+    if h.f.prey != 0 { p.fights(mut h, c, a); return "" }
+    if p.rests(mut h, c, a) { return "" }
+    if h.f.kills > h.cleared { h.cleared = h.f.kills; p.makes_room(c, a, q) }
+
+    let state = p.w.players[me].c.quests.taken[n].state
+    if state == .Ready {
+        if h.aim != -1 { h.aims_at(-1, p.marks_for(c, q, -1)); if h.marks.is_empty() && p.w.by_guid.lookup(giver) is .Some(k) && list_of(a.takers, id).contains(p.w.creatures[k].entry()) { h.marks = [home] } }
+        // Whoever takes it back, once they are in sight.
+        for kind in list_of(a.takers, id) { if p.near_one(kind, SIGHT_YARDS) is .Some(k) {
+            let to = p.w.creatures[k].at()
+            h.found = .Some(to)
+            if ground.apart(to, p.at()) > 4.0 { break }
+            let g = p.w.creatures[k].guid
+            hands.walk(mut p.w, c, SID, mine, h.f.at, 0.0, false)
+            if !p.shows(c, g, id) { h.why = "taker won't talk"; return "" }
+            p.ear = hands.Ear {}
+            p.ask(c, 0x18A, g, id)
+            if !p.ear.payable.contains(id) { p.ask(c, 0x18C, g, id) }
+            // What makes up for something lost is no use to one who still has it.
+            for x in q.gifts { if x.0 != 0 && p.has(x.0) > 0 && c.items.lookup(x.0) is .Some(it) { if it.unique > 0 { p.throw_away(c, x.0) } } }
+            let b = wire.Packet.new(0)
+            b.u64(g); b.u32(id); b.u32(0)
+            p.send(c, 0x18E, b.body.into_vec())
+            if p.ear.paid.contains(id) { return "done\t-" }
+            h.why = "not paid"
+            return ""
+        } }
+        for kind in list_of(a.thing_takers, id) { if p.sees_thing(c, kind, SIGHT_YARDS) is .Some(t) {
+            if ground.apart(p.at(), engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }) > 3.5 { let _ = p.runs_to(mut h, c, engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }); return "" }
+            let g = game.thing_guid(t)
+            p.ask(c, 0x18A, g, id); p.ask(c, 0x18C, g, id)
+            let b = wire.Packet.new(0)
+            b.u64(g); b.u32(id); b.u32(0)
+            p.send(c, 0x18E, b.body.into_vec())
+            return ""
+        } }
+        // Somebody seen once is remembered, though the way there leads out of sight.
+        if h.found is .Some(to) {
+            if ground.apart(to, p.at()) < 4.0 { h.found = .None; return "" }
+            if h.lost > 8 { return "gave up\tno path to the taker" }
+            let _ = p.runs_to(mut h, c, to)
+            return ""
+        }
+        return p.wanders(mut h, c, "taker not where the map says")
+    }
+
+    // The first thing that is still missing.
+    for i in 0..4u64 {
+        let g = q.goals[i]
+        if g.0 == 0 || g.1 == 0 || p.have(.Count(i)) >= g.1 { continue }
+        if h.aim != i.to_i32() { h.aims_at(i.to_i32(), p.marks_for(c, q, i.to_i32())) }
+        if g.0 < 0 { return p.works_things(mut h, c, a, [(0 - g.0).to_u32()], "none of the things in sight") }
+        if !a.tool_of.lookup(q.start_item).is_none() || q.sources.any({ x => a.tool_of.contains(x.0) }) || told(q.id).len() > 0 { return "not tried\twants something used, said or cast" }
+        let kinds: Vec<u32> = [g.0.to_u32()]
+        for k in list_of(a.likes, g.0.to_u32()) { kinds.push(k) }
+        if !kinds.any({ k => c.kinds.contains(k) && a.spawns.contains(k) }) { return "not tried\twants more than a fight" }
+        return p.hunts(mut h, c, kinds)
+    }
+    for j in 0..q.items.len() {
+        let x = q.items[j]
+        if x.0 == 0 || p.has(x.0) >= x.1 { continue }
+        let aim = 4 + j.to_i32()
+        if h.aim != aim { h.aims_at(aim, p.marks_for(c, q, aim)) }
+        let from: Vec<u32> = []
+        let things: Vec<u32> = []
+        for s in a.sources.lookup(x.0) ?? [] { if s.chance >= 1.0 { if s.sort == CORPSE && a.spawns.contains(s.id) { from.push(s.id) } else if s.sort == CHEST && a.things.contains(s.id) { things.push(s.id) } } }
+        if from.is_empty() && things.is_empty() { return "not tried\twants an item that nothing there holds" }
+        if !things.is_empty() && h.going != 0 { return p.works_things(mut h, c, a, things, "none of the things in sight") }
+        if !things.is_empty() { for k in things { if p.sees_thing(c, k, SIGHT_YARDS).is_some() { return p.works_things(mut h, c, a, things, "none of the things in sight") } } }
+        return if from.is_empty() { p.works_things(mut h, c, a, things, "none of the things in sight") } else { p.hunts(mut h, c, from) }
+    }
+    if q.special & content.QUEST_EXPLORE != 0 {
+        let places = list_of(a.places, id)
+        if places.is_empty() { return "not tried\twants more than a fight" }
+        for t in places { if c.places.triggers.lookup(t) is .Some(z) {
+            if z.place.map == ground.land(p.map()) && ground.apart(p.at(), engine.Vec3 { x: z.place.x, y: z.place.y, z: z.place.z }) < std.num.max(std.num.max(z.radius, z.size[0]), 5.0) { let b = wire.Packet.new(0); b.u32(t); p.send(c, 0x0B4, b.body.into_vec()) }
+        } }
+        if h.aim != 16 { h.aims_at(16, p.marks_for(c, q, 16)) }
+        return p.wanders(mut h, c, "place not where the map says")
+    }
+    "not tried\twants more than a fight"
+}
+
+priv fn Play.on_them(p: Play, me: u64) -> (u32, i32) {
+    let n = 0u32
+    let above = -99i32
+    for k32 in p.w.active { let v = p.w.creatures[k32.to_u64()]; if v.mode == .Fight && v.target == p.w.players[me].guid { n += 1; above = std.num.max(above, v.level.to_i32() - p.w.players[me].c.level.to_i32()) } }
+    (n, above)
+}
+/// What they mostly fell to.
+priv fn Walker.undone_by(h: Walker) -> str {
+    let many = h.fell_to.count({ x => x.0 >= 2 })
+    let strong = h.fell_to.count({ x => x.0 == 1 && x.1 >= 3 })
+    let one = h.fell_to.count({ x => x.0 == 1 && x.1 < 3 })
+    if many >= strong && many >= one { "several at once" } else if strong >= one { "one three levels above" } else { "one of their level" }
+}
+
+priv fn Walker.aims_at(mut h: Walker, aim: i32, marks: Vec<engine.Vec3>) { h.aim = aim; h.marks = marks.clone(); h.at_mark = 0; h.rounds = 0; h.f.way = []; h.lost = 0; h.going = 0; h.goal = engine.Vec3 { x: 0.0, y: 0.0, z: -9999.0 } }
+
+/// Where the map marks something for a goal: the middle of each patch and its corners, the nearest patch first.
+priv fn Play.marks_for(mut p: Play, c: content.Content, q: content.Quest, goal: i32) -> Vec<engine.Vec3> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(l) = c.quests.areas.get_view(q.id) else { return [] }
+    let at = p.at()
+    let all: Vec<(u64, Vec<(f32, f32)>)> = []
+    for z in l {
+        if z.goal != goal || z.map != ground.land(p.map()) || z.points.is_empty() { continue }
+        let x = 0.0f32
+        let y = 0.0f32
+        for v in z.points { x += v.0.to_f32(); y += v.1.to_f32() }
+        let n = z.points.len().to_f32()
+        let spots: Vec<(f32, f32)> = [(x / n, y / n)]
+        for v in z.points { spots.push((v.0.to_f32() * 0.8 + x / n * 0.2, v.1.to_f32() * 0.8 + y / n * 0.2)) }
+        all.push((ground.apart(at, engine.Vec3 { x: x / n, y: y / n, z: at.z }).to_u64(), spots))
+    }
+    let order = [(all[n].0, n) for n in 0..all.len()]
+    order.sort()
+    let out: Vec<engine.Vec3> = []
+    for o in order { for s in all[o.1].1 {
+        p.w.ground.ask(ground.land(p.map()), s.0, s.1, 60.0)
+        p.load()
+        // The mark says nothing of height: the open ground first, then the floors of what is built on it, then what lies under it.
+        // There may be none, where a cellar was cut into it.
+        let z = -9999.0f32
+        for d in [(0.0f32, 0.0f32), (12.0, 0.0), (-12.0, 0.0), (0.0, 12.0), (0.0, -12.0), (30.0, 0.0), (-30.0, 0.0), (0.0, 30.0), (0.0, -30.0)] { if z < -9000.0 && p.w.ground.height(ground.land(p.map()), s.0 + d.0, s.1 + d.1) is .Some(b) { z = b } }
+        if z < -9000.0 { continue }
+        out.push(engine.Vec3 { x: s.0, y: s.1, z: z })
+        for up in [60.0f32, 40.0, 25.0, 12.0] { if p.w.ground.floor(ground.land(p.map()), engine.Vec3 { x: s.0, y: s.1, z: z + up }) is .Some(b) { if b > z + 3.0 && !out.any({ o => o.x == s.0 && o.y == s.1 && std.f32.abs(o.z - b) < 3.0 }) { out.push(engine.Vec3 { x: s.0, y: s.1, z: b }) } } }
+        for _n in 0..3 { let under = z - 4.0; if p.w.ground.floor(ground.land(p.map()), engine.Vec3 { x: s.0, y: s.1, z: under }) is .Some(b) { if b > z - 80.0 && b < z - 3.0 { out.push(engine.Vec3 { x: s.0, y: s.1, z: b }); z = b; continue } }; break }
+    } }
+    out
+}
+
+/// One more step towards somewhere. False when there is no way.
+priv fn Play.runs_to(mut p: Play, mut h: Walker, c: content.Content, to: engine.Vec3) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let me = p.me()
+    let mine = p.w.players[me].guid
+    let m = p.w.players[me].move_
+    h.f.at = engine.Vec3 { x: m.x, y: m.y, z: m.z }
+    if h.f.way.is_empty() || ground.apart(h.goal, to) > 3.0 {
+        p.w.ground.ask(ground.land(p.map()), to.x, to.y, 100.0)
+        p.load()
+        let way = p.w.ground.plan_so(p.map(), h.f.at, to, true, [])
+        if way.points.is_empty() || !way.whole && ground.apart(way.points[way.points.len() - 1], h.f.at) < 3.0 { h.lost += 1; h.f.way = []; return false }
+        h.f.way = way.points
+        if ground.apart(h.goal, to) > 3.0 { h.nearest = 99999.0 }
+        h.goal = to
+    }
+    // Somewhere it gets no nearer to is out of reach.
+    let left = ground.apart(h.f.at, to)
+    if left < h.nearest - 1.0 { h.nearest = left; h.nearer_ms = p.w.now_ms } else if p.w.now_ms > h.nearer_ms + 90_000 { h.nearest = 99999.0; h.nearer_ms = p.w.now_ms; h.lost += 1; h.f.way = []; return false }
+    let o = game.facing(h.f.at.x, h.f.at.y, h.f.way[0].x, h.f.way[0].y)
+    let _ = hands.along(mut h.f.at, mut h.f.way, hands.RUN)
+    hands.walk(mut p.w, c, SID, mine, h.f.at, o, true)
+    true
+}
+
+/// Goes round the marks, again and again, for as long as it is worth it.
+priv fn Play.wanders(mut p: Play, mut h: Walker, c: content.Content, why: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if h.marks.is_empty() { return "gave up\tnothing says where" }
+    if h.rounds > 5 { return "gave up\t${if h.lost.to_u64() >= h.marks.len() * 6 { "no path" } else { why }}" }
+    h.why = why.clone()
+    if p.w.now_ms < h.wait_ms { return "" }
+    let to = h.marks[h.at_mark]
+    if ground.apart(to, p.at()) < 5.0 || !p.runs_to(mut h, c, to) { h.at_mark += 1; h.f.way = []; if h.at_mark >= h.marks.len() { h.at_mark = 0; h.rounds += 1; h.wait_ms = p.w.now_ms + 20_000 } }
+    ""
+}
+
+/// Looks for one of these creatures and goes for the nearest there is a way to.
+priv fn Play.hunts(mut p: Play, mut h: Walker, c: content.Content, kinds: Vec<u32>) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if p.w.now_ms % 500 < TURN_MS {
+        let me = p.me()
+        let best: Option<(u64, u64)> = .None
+        for u in p.w.nearby(p.map(), p.at(), SIGHT_YARDS) {
+            let .Beast(k) = u else { continue }
+            let v = p.w.creatures[k]
+            if !kinds.contains(v.entry()) && !kinds.contains(v.kind) || v.hidden || !p.w.lives(u) || h.f.shunned.contains(v.guid) || !p.w.players[me].seen.contains(v.guid) || !p.w.may_attack(me, k, c) { continue }
+            // One that somebody else is fighting is theirs.
+            if v.owner != 0 && v.owner != p.w.players[me].guid { continue }
+            let far = (ground.apart(v.at(), p.at()) * 100.0).to_u64()
+            if best is .None || (best ?? (0, 0)) > (far, k) { best = .Some((far, k)) }
+        }
+        if best is .Some(b) {
+            let to = p.w.creatures[b.1].at()
+            let way = p.w.ground.plan_so(p.map(), p.at(), to, true, [])
+            if way.whole { h.rounds = 0; p.goes_for(mut h, c, b.1); return "" }
+            h.f.shunned.push(p.w.creatures[b.1].guid)
+            h.lost += 1
+        }
+    }
+    p.wanders(mut h, c, "none of them in sight")
+}
+priv fn Play.goes_for(mut p: Play, mut h: Walker, c: content.Content, k: u64) {
+    let g = p.w.creatures[k].guid
+    let m = p.w.players[p.me()].move_
+    h.f.at = engine.Vec3 { x: m.x, y: m.y, z: m.z }
+    h.f.prey = g; h.f.prey_at = k; h.f.way = []; h.f.swinging = false; h.f.turn = 0; h.f.reach = h.kit.reach
+    h.f.give_up_ms = p.w.now_ms + 60_000
+    h.rests_ms = 0
+    p.send(c, 0x13D, hands.guid_body(g))
+}
+
+/// A turn of a fight: heals when it goes badly, and walks up to what is dead to take what it leaves.
+priv fn Play.fights(mut p: Play, mut h: Walker, c: content.Content, a: Atlas) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let me = p.me()
+    let k = h.f.prey_at
+    let _ = a
+    if p.w.creatures[k].guid == h.f.prey && p.w.creatures[k].mode == .Dead && ground.apart(p.w.creatures[k].at(), p.at()) > 3.5 {
+        if p.w.creatures[k].owner != p.w.players[me].guid || !p.runs_to(mut h, c, p.w.creatures[k].at()) { h.f.prey = 0 }
+        return
+    }
+    if p.health() < 0.45 && h.kit.mend != 0 && p.w.now_ms >= h.f.cast_ms {
+        let r = p.rank_of(h.kit.mend, c)
+        if r != 0 && p.mana() > 0.1 { hands.walk(mut p.w, c, SID, p.w.players[me].guid, h.f.at, p.w.players[me].move_.o, false); p.play_spell(c, r, p.w.players[me].guid); h.f.cast_ms = p.w.now_ms + 3200; return }
+    }
+    // Out of mana, or with something in between, it comes down to the stick.
+    if h.f.reach > 5.0 && (p.mana() < 0.08 || p.ear.cast_failed == Option.Some(content.FAIL_LINE_OF_SIGHT)) { h.f.reach = 3.0; h.f.swinging = false }
+    p.ear.cast_failed = .None
+    hands.strike(mut h.f, mut p.w, c, me, true)
+    p.listen(c)
+}
+
+/// Throws away what no quest asks for when the bag fills up.
+priv fn Play.makes_room(mut p: Play, c: content.Content, a: Atlas, q: content.Quest) {
+    let me = p.me()
+    let _ = a
+    if p.w.players[me].c.items.count({ h => h.slot >= 23 && h.slot < 39 }) < 13 { return }
+    let junk: Vec<u32> = []
+    for h in p.w.players[me].c.items { if h.slot >= 23 && h.slot < 39 && h.entry != BREAD && h.entry != DRINK && !q.items.any({ x => x.0 == h.entry }) && h.entry != q.start_item && !junk.contains(h.entry) { junk.push(h.entry) } }
+    for i in junk { p.throw_away(c, i) }
+}
+
+/// Sits down to eat and drink when it is time. True while they do.
+priv fn Play.rests(mut p: Play, mut h: Walker, c: content.Content, a: Atlas) -> bool {
+    let low = p.health() < 0.6 || p.mana() < 0.35
+    if h.rests_ms == 0 {
+        if !low || p.w.now_ms < h.until_ms { return false }
+        h.rests_ms = p.w.now_ms
+        h.f.way = []
+        if p.health() < 0.8 { p.eats(c, BREAD, a) }
+        if p.mana() < 0.8 { p.eats(c, DRINK, a) }
+        return true
+    }
+    if p.health() > 0.95 && p.mana() > 0.9 || p.w.now_ms > h.rests_ms + 60_000 { h.rests_ms = 0; h.until_ms = p.w.now_ms + 5000; return false }
+    true
+}
+
+/// Lets go, and runs back to where they fell.
+priv fn Play.comes_back(mut p: Play, mut h: Walker, c: content.Content) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let me = p.me()
+    h.f.prey = 0
+    h.rests_ms = 0
+    if !p.w.players[me].c.ghost { h.deaths += 1; h.fell_to.push(h.foes); h.f.way = []; h.f.shunned = []; p.send(c, 0x15A, [0]); return }
+    let b = p.w.players[me].c.corpse.clone()
+    if b.len() < 4 { return }
+    let to = engine.Vec3 { x: std.f32.from_bits(b[1]), y: std.f32.from_bits(b[2]), z: std.f32.from_bits(b[3]) }
+    if ground.apart(p.at(), to) > 25.0 { if !p.runs_to(mut h, c, to) && h.lost > 200 { h.deaths = LIVES + 1 }; return }
+    if p.w.now_ms % 1000 < TURN_MS { p.send(c, 0x1D2, hands.guid_body(p.w.players[me].guid)) }
+}
+
+/// The nearest thing of a kind in sight that hasn't just been tried.
+priv fn Play.sees_thing(p: Play, c: content.Content, kind: u32, reach: f32) -> Option<content.Thing> {
+    let best: Option<(f32, content.Thing)> = .None
+    for t in p.w.things_near(p.map(), p.at(), reach, kind, c) {
+        if !p.w.players[p.me()].seen.contains(game.thing_guid(t)) { continue }
+        let d = ground.apart(p.at(), engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z })
+        if best is .Some(b) && b.0 <= d { continue }
+        best = .Some((d, t))
+    }
+    if best is .Some(b) { .Some(b.1) } else { .None }
+}
+/// Goes to things of these kinds and opens or uses them.
+priv fn Play.works_things(mut p: Play, mut h: Walker, c: content.Content, a: Atlas, kinds: Vec<u32>, why: str) -> str needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let _ = a
+    if p.w.now_ms < h.until_ms { return "" }
+    let now = p.w.now_ms
+    h.tried_things.retain { x => x.1 > now }
+    let best: Option<(f32, content.Thing)> = .None
+    for kind in kinds { for t in p.w.things_near(p.map(), p.at(), SIGHT_YARDS, kind, c) {
+        let g = game.thing_guid(t)
+        if !p.w.players[p.me()].seen.contains(g) || h.tried_things.any({ x => x.0 == g }) { continue }
+        let d = ground.apart(p.at(), engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z })
+        if best is .Some(b) && b.0 <= d { continue }
+        best = .Some((d, t))
+    } }
+    // One that was made out once is gone for, though the way there leads out of its sight.
+    if h.going != 0 { if p.w.thing_of(h.going, c) is .Some(t) { best = .Some((ground.apart(p.at(), engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }), t)) } }
+    let .Some(b) = best else { return p.wanders(mut h, c, why) }
+    let t = b.1
+    let g = game.thing_guid(t)
+    h.going = g
+    if b.0 > 4.8 {
+        if !p.runs_to(mut h, c, engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }) { h.going = 0; h.tried_things.push((g, now + 120_000)) }
+        return ""
+    }
+    h.rounds = 0
+    h.going = 0
+    hands.walk(mut p.w, c, SID, p.w.players[p.me()].guid, h.f.at, 0.0, false)
+    h.tried_things.push((g, now + 20_000))
+    // Opening takes its time, then everything in it is taken.
+    let _ = p.opens(c, g)
+    ""
+}
+/// Opens or uses a thing with no help, and empties it.
+priv fn Play.opens(mut p: Play, c: content.Content, g: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(t) = p.w.thing_of(g, c) else { return false }
+    let .Some(k) = c.things.kinds.get_view(t.kind) else { return false }
+    // A chest, and what else has a lock, takes a spell from the book: opening, herbs, ore.
+    let lock = match k.kind { 0 | 1 => k.data[1], 3 | 10 => k.data[0], _ => 0 }
+    let by = 0u32
+    if c.trades.locks.lookup(lock) is .Some(ways) { for x in ways { if x.kind == 2 && by == 0 { for s in p.w.players[p.me()].c.spells { if by == 0 && c.spells.get(s) is .Some(sp) { if sp.effects.any({ e => e.kind == 33 && e.misc.to_i64() == x.with.to_i64() }) { by = s } } } } } }
+    if by != 0 {
+        let b = wire.Packet.new(0)
+        b.u8(1); b.u32(by); b.u8(0); b.u32(0x800); b.packed(g)
+        p.send(c, 0x12E, b.body.into_vec())
+        for _n in 0..60 { p.turn(c); if p.w.players[p.me()].looting == g || p.w.players[p.me()].magic.cast is .None { break } }
+        for _n in 0..5 { p.turn(c) }
+        if p.w.players[p.me()].looting != g { return false }
+        for s in 0..6u8 { p.send(c, 0x108, [s]) }
+        p.send(c, 0x15F, hands.guid_body(g))
+        return true
+    }
+    p.send(c, 0x0B1, hands.guid_body(g))
+    for _n in 0..10 { p.turn(c) }
+    true
+}
