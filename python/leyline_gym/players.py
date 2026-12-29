@@ -16,7 +16,7 @@ class RandomPlayer:
 
     def __init__(self, seed: int, first: str) -> None:
         self.dice = random.Random(seed)
-        self.long = "Northshire" in first
+        self.long = "by quests" in first
         self.spells: list[str] = []
         self.names: list[str] = []
         self.offers: list[str] = []
@@ -24,7 +24,7 @@ class RandomPlayer:
         self._read(first)
 
     def _read(self, text: str) -> None:
-        if spells := re.findall(r"^- ([^:\n]+(?:: Pain)?(?:: Shield)?): ", _spells(text), re.M):
+        if spells := re.findall(r"^- ((?:\w+ Word: )?[^:\n]+): ", _spells(text), re.M):
             self.spells = spells
         if names := re.findall(r"^- (.+? #\d+)(?: \(.*?\))?, level", text, re.M):
             self.names = names
@@ -54,7 +54,7 @@ class SimplePlayer:
     ready, healing below half, and the weapon when there is nothing else."""
 
     def __init__(self, first: str) -> None:
-        self.spells = dict(m.groups() for m in re.finditer(r"^- ([^:\n]+(?:: Pain)?(?:: Shield)?): (.+)$", _spells(first), re.M))
+        self.spells = dict(m.groups() for m in re.finditer(r"^- ((?:\w+ Word: )?[^:\n]+): (.+)$", _spells(first), re.M))
         self.tried: set[str] = set()
         self.last = ""
         self.queued = False
@@ -144,6 +144,7 @@ class SimplePlayer:
                 self.tried.discard("attack")
                 self.target = names[0]
                 return "attack", {"target": names[0]}
+            return "wait", {"seconds": 1}
         if self.role == "healer":
             now = float(re.search(r"^([\d.]+) of \d+ s", text, re.M)[1])
             party = re.search(r"^Party: (.*)\.$", text, re.M)[1]
@@ -181,6 +182,8 @@ class QuestPlayer:
         self.calls = 0
         self.last: Call = ("look", {})
         self.full = False
+        self.merchant: tuple[str, str] | None = None
+        self.used: dict[str, int] = {}
 
     def choose(self, text: str) -> Call:
         self.calls += 1
@@ -196,7 +199,7 @@ class QuestPlayer:
             self.fighter = SimplePlayer(self.seen)
             return "attack", {"target": m[1]}
         if self.fighter:
-            if "fighting you" in foe or self.fighter.started > 0 and ": dead" not in foe and "going back" not in foe and "You died" not in text:
+            if "fighting you" in foe or self.fighter.started > 0 and "outside the area" not in text and "no way" not in text and ": dead" not in foe and "going back" not in foe and "You died" not in text:
                 self.fighter.started -= 1
                 return self.fighter.choose(text)
             self.fighter = None
@@ -212,9 +215,9 @@ class QuestPlayer:
             self.queue = [("talk", {"to": who, "choose": title}) for title in chosen] + self.queue
         elif self.last[0] == "talk" and (m := re.search(r'Choose "(.+?)", or another', text)):
             self.queue.insert(0, ("talk", {"to": self.last[1]["to"], "choose": m[1]}))
-        elif self.last[0] == "go" and "still on your way" in text:
+        elif self.last[0] in ("go", "talk") and "still on your way" in text:
             self.queue.insert(0, self.last)
-        elif "no way" in text or "can't get nearer" in text or "can't attack" in text:
+        elif "no way" in text or "outside the area" in text or "can't get nearer" in text or "can't attack" in text:
             self.shunned[str(self.last[1].get("target", self.last[1].get("to")))] = self.calls
         if "bags are full" in text:
             self.full = True
@@ -232,21 +235,24 @@ class QuestPlayer:
         here = tuple(int(v) for v in re.search(r" at \((-?\d+), (-?\d+)\)", text).groups())
         level = int(re.search(r"You are a level (\d+)", text)[1])
         rows = re.findall(r"^- (.+? #\d+)(?: \(.*?\))?, level (\d+) \w+(.*?), at \((-?\d+), (-?\d+)\), (\d+) yards? away(.*)$", text, re.M)
-        if self.full:
-            # The merchants stand around the wagon in front of the abbey.
-            merchant = re.search(r"([^,:]+? #\d+) \([^)]*merchant\)", text)
+        if merchant := re.search(r"([^,:]+? #\d+) \([^)]*merchant\)", text):
+            self.merchant = merchant[1].strip(), f"{here[0]}, {here[1]}"
+        if self.full and self.merchant:
             if merchant:
                 self.full = False
-                return [("talk", {"to": merchant[1].strip(), "choose": "sell"})]
-            return [("go", {"to": "-8902, -115", "within": 15})]
+                return [("talk", {"to": self.merchant[0], "choose": "sell"})]
+            return [("go", {"to": self.merchant[1]})]
         if whole < 0.6:
             return [("wait", {"seconds": 15})]
         for name, _, _, _, _, _, rest in rows:
             if "quest" in rest and not self._shuns(name):
                 self.shunned[name] = self.calls
                 return [("talk", {"to": name})]
-        for name in re.findall(r"^- (.+?), a thing you can use", text, re.M):
-            return [("use", {"what": name})]
+        for name, point in re.findall(r"^- (.+?), a thing you can use.*? at (\(.+?\))", text, re.M):
+            # Some can be used again and again, to no end.
+            if (self.used.get(name + point, 0)) < 2:
+                self.used[name + point] = self.used.get(name + point, 0) + 1
+                return [("use", {"what": name})]
         quests = re.findall(r"^- (.+?): (.+?)(?:, marked on your map around| at) \((-?\d+), (-?\d+)\)(?!, outside)", text.partition("Your quests:")[2], re.M)
         wanted = " ".join(what for _, what, _, _ in quests if "done" not in what)
         foes = [(int(far), name) for name, foe_level, mood, _, _, far, rest in rows if ("neutral" in mood or "hostile" in mood) and "dead" not in rest and int(foe_level) <= level + 2 and not self._shuns(name)]

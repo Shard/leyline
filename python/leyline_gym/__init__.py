@@ -6,8 +6,8 @@
     print(env.attack("Tarantula"))
     print(env.done, env.score)
 
-`Duel`, `Boss` and `Levels` have the shape TRL's `environment_factory` asks for: no arguments to make one, `reset` with the
-columns of the dataset, and every other public method a tool. `Batch` plays many episodes at once
+`Duel`, `Boss` and `Levels` have the shape TRL's `environment_factory` asks for: no arguments
+to make one, `reset` with the columns of the dataset, `get_reward` for the end, and every other public method a tool. `Batch` plays many episodes at once
 over several processes, for a loop of one's own.
 """
 

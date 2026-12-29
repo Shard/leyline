@@ -12,7 +12,7 @@ class EpisodeOver(ValueError):
 
 class Env:
     """A character in a small world. Read `score` (0 to 1), `parts` and `done` whenever you like; the
-    model is told none of them. Every public method but `reset` is a tool."""
+    model is told none of them. Every public method but `reset` and `get_reward` is a tool."""
 
     task = ""
     held_out = False
@@ -27,7 +27,12 @@ class Env:
         """Begins the episode that a seed stands for and returns what the player is told first."""
         seed = seeds.check(seed, self.held_out)
         self._close()
-        return self._take(program.shared().ask({"op": "new", "task": self.task, "seed": seed}))
+        options = {"level": columns["level"]} if self.task == "levels" and "level" in columns else {}
+        return self._take(program.shared().ask({"op": "new", "task": self.task, "seed": seed, **options}))
+
+    def get_reward(self) -> float:
+        """What a trainer pays for the episode as it stands: the score."""
+        return self.score
 
     def look(self) -> str:
         """Look around: who you are, your spells and what they do, and who is near and where. Takes no time.
@@ -162,10 +167,14 @@ class Boss(Env):
 
 
 class Levels(Env):
-    """A new character in Northshire who has 45 minutes to get from level 1 to level 5 by quests and
-    kills. The seed chooses the class and the dice."""
+    """A new character in Northshire who has 45 minutes and 400 calls to get from level 1 to level 5 by quests and
+    kills, or to level 3 for a shorter episode. The seed chooses the class and the dice."""
 
     task = "levels"
+
+    def reset(self, seed: int = 0, level: int = 5, **columns) -> str:
+        """Begins an episode in which `level` is to be reached, 3 or 5."""
+        return super().reset(seed, level=level)
 
 
 #: The three tasks by name.
@@ -182,7 +191,7 @@ def tool_schemas(kind: type[Env] = Env) -> list[dict]:
     names = {str: "string", float: "number"}
     out = []
     for name, tool in inspect.getmembers(kind, inspect.isfunction):
-        if name.startswith("_") or name == "reset":
+        if name.startswith("_") or name in ("reset", "get_reward"):
             continue
         doc = inspect.getdoc(tool)
         told = dict(line.strip().split(": ", 1) for line in doc.partition("Args:\n")[2].partition("\n\n")[0].splitlines())

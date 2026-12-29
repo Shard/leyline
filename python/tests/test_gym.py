@@ -1,10 +1,12 @@
 """Against the real program: PYTHONPATH=python python3 -m unittest discover -s python/tests"""
 
+import contextlib
+import io
 import random
 import unittest
 
-from leyline_gym import FIRST_HELD_OUT, TASKS, Batch, Boss, Duel, EpisodeOver, Levels, ProgramError, held_out, tool_schemas
-from leyline_gym.players import RandomPlayer, SimplePlayer, simple
+from leyline_gym import FIRST_HELD_OUT, TASKS, Batch, Boss, Duel, EpisodeOver, Levels, ProgramError, bench, held_out, tool_schemas
+from leyline_gym.players import IdlePlayer, RandomPlayer, SimplePlayer, simple
 
 SEEDS = {"duel": range(24), "boss": range(12), "levels": range(4)}
 
@@ -78,6 +80,38 @@ class Gym(unittest.TestCase):
         self.assertGreater(env.parts["quests_done"], 3)
         self.assertGreater(env.parts["level"], 2)
         self.assertIn("Party: ", Boss().reset(seed=1))
+
+    def test_the_way_to_level_3_is_shorter(self):
+        ends = {}
+        for level in (3, 5):
+            text = (env := Levels()).reset(seed=2, level=level)
+            self.assertIn(f"until you are level {level}.", text)
+            player = simple("levels", text)
+            while not env.done:
+                name, args = player.choose(text)
+                text = getattr(env, name)(**args)
+            ends[level] = env
+        self.assertEqual((ends[3].get_reward(), ends[3].parts["level"]), (1.0, 3))
+        self.assertLess(ends[3].parts["calls"], ends[5].parts["calls"])
+        with self.assertRaises(ProgramError):
+            Levels().reset(seed=2, level=4)
+
+    def test_who_does_nothing_in_the_party_gets_nothing(self):
+        with Batch("boss", 60, processes=4) as worlds:
+            steps = worlds.reset(range(60))
+            while not all(step.done for step in steps):
+                steps = worlds.act([None if step.done else IdlePlayer().choose(step.text) for step in steps])
+        self.assertEqual({step.score for step in steps}, {0.0})
+
+    def test_the_benchmark_tells_a_change_in_what_is_played(self):
+        calls, once = bench.play("duel", 8)
+        self.assertEqual((calls, once), bench.play("duel", 8))
+        self.assertEqual(once["calls"], sum(map(len, calls)))
+        now = {"duel": {**once, "reset_ms": 1, "speed": {}, "memory_mb": dict.fromkeys(map(str, bench.WORLDS), 1)}}
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertTrue(bench.tell(now, now))
+            self.assertFalse(bench.tell(now, {"duel": {**now["duel"], "digest": "another"}}))
+        self.assertIn("NOT what was kept", said.getvalue())
 
     def test_every_public_method_is_a_tool(self):
         tools = {tool["function"]["name"]: tool["function"] for tool in tool_schemas(Duel)}
