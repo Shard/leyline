@@ -1,0 +1,128 @@
+#!/usr/bin/env bun
+// Plays the world's quests, each as a client could, and says how many can be done and what stops the rest.
+//
+//   tools/sweep [--ids 33,783] [--levels 1-20] [--zone NAME|NUMBER] [--group world] [--jobs 8]
+//               [--against TABLE] [--out TABLE] [--again]
+//
+// The table goes to out/sweep/table.tsv (a part of the world to out/sweep/part.tsv): quest, level, lowest
+// level, zone, group, outcome (ok, fail, or ac for what can't be done on AzerothCore either), reason, by
+// what means it went, short cuts taken, title. `--against` says what changed since another table;
+// `--again` plays what failed in that table's place. Build first: tools/dev blood build sweep.main -o out/sweep.bin
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = join(import.meta.dir, "..");
+process.chdir(root);
+const env: Record<string, string | undefined> = { ...process.env };
+if (existsSync(".env")) for (const l of readFileSync(".env", "utf8").split("\n")) { const m = l.match(/^(\w+)=(.*)$/); if (m) env[m[1]!] ??= m[2]!.replace(/^["']|["']$/g, "").replace(/^\$HOME|^~/, process.env.HOME ?? ""); }
+const flag = (n: string) => { const i = process.argv.indexOf(`--${n}`); return i < 0 ? undefined : process.argv[i + 1]; };
+const bin = env.SWEEP ?? "out/sweep.bin";
+const base = [bin, "out/content", env.LEYLINE_DATA ?? "data"];
+const jobs = Number(flag("jobs") ?? 8);
+const PATIENCE_MS = 180_000;
+
+type Quest = { id: number; map: number; x: number; y: number; zone: string; group: string; level: number; name: string };
+const listed = Bun.spawnSync([...base, "list"]);
+if (!listed.success) { console.error(listed.stderr.toString() || `${bin} doesn't run`); process.exit(2); }
+let quests: Quest[] = listed.stdout.toString().trim().split("\n").map(l => { const c = l.split("\t"); return { id: +c[0]!, map: +c[1]!, x: +c[2]!, y: +c[3]!, zone: c[4]!, group: c[5]!, level: +c[6]!, name: c[7] ?? "" }; });
+const every = quests.length;
+const ids = flag("ids")?.split(",").map(Number), levels = flag("levels")?.split("-").map(Number), zone = flag("zone")?.toLowerCase(), group = flag("group");
+if (ids) quests = quests.filter(q => ids.includes(q.id));
+if (levels) quests = quests.filter(q => q.level >= levels[0]! && q.level <= (levels[1] ?? levels[0]!));
+if (zone) quests = quests.filter(q => q.zone === zone || q.name.toLowerCase() === zone);
+if (group) quests = quests.filter(q => q.group === group);
+const read = (f: string) => new Map(readFileSync(f, "utf8").trim().split("\n").map(l => [+l.split("\t")[0]!, l] as const));
+const old = flag("against") ? read(flag("against")!) : undefined;
+if (process.argv.includes("--again") && old) quests = quests.filter(q => old.get(q.id)?.split("\t")[5] === "fail");
+// Neighbours together, so that a process needs little ground.
+quests.sort((a, b) => a.map - b.map || a.x - b.x || a.y - b.y || a.id - b.id);
+
+const rows = new Map<number, string>();
+const queue: number[][] = [];
+const size = Math.max(1, Math.min(16, Math.ceil(quests.length / jobs / 4)));
+for (let i = 0; i < quests.length; i += size) queue.push(quests.slice(i, i + size).map(q => q.id));
+const by = new Map(quests.map(q => [q.id, q]));
+const began = Date.now();
+
+async function worker(): Promise<void> {
+  while (queue.length) {
+    const p = Bun.spawn(["nice", ...base], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    const lines = p.stdout.getReader();
+    let text = "", late = false;
+    let batch = queue.shift();
+    const dec = new TextDecoder();
+    while (batch) {
+      p.stdin.write(batch.join(" ") + "\n"); p.stdin.flush();
+      let left = [...batch], over = false;
+      while (!over) {
+        const t = setTimeout(() => { late = true; p.kill(9); }, PATIENCE_MS);
+        const r = await lines.read(); clearTimeout(t);
+        if (r.done) break;
+        text += dec.decode(r.value, { stream: true });
+        for (let n; (n = text.indexOf("\n")) >= 0; ) {
+          const l = text.slice(0, n); text = text.slice(n + 1);
+          if (l === ".") over = true; else { const id = +l.split("\t")[0]!; rows.set(id, l); left = left.filter(x => x !== id); }
+        }
+        if (process.stderr.isTTY) process.stderr.write(`\r${rows.size}/${quests.length} `);
+      }
+      if (!over) {
+        // It came to grief over the first that is left; the others get a new process.
+        const q = by.get(left[0]!)!;
+        const why = late ? "never ends" : ((await new Response(p.stderr).text()).trim().split("\n")[0] ?? "").slice(0, 120);
+        rows.set(q.id, [q.id, q.level, 0, q.zone, q.group, "fail", late ? "hang" : `crash ${why}`, "-", "-", ""].join("\t"));
+        if (left.length > 1) queue.unshift(left.slice(1));
+        break;
+      }
+      batch = queue.shift();
+    }
+    try { p.stdin.end(); } catch {}
+    p.kill();
+  }
+}
+await Promise.all(Array.from({ length: jobs }, worker));
+if (process.stderr.isTTY) process.stderr.write("\r");
+
+// What no table brings about, and no script of AzerothCore's so much as mentions, can't be had there either.
+const scripts = env.LEYLINE_AC ? join(env.LEYLINE_AC, "src/server/scripts") : "";
+if (scripts && existsSync(scripts)) {
+  const none = /(?:absent(?: object)?|no source for item) (\d+)/;
+  const wanted = new Set([...rows.values()].map(l => l.split("\t")[6]!.match(none)?.[1]).filter(n => n));
+  const named = new Set<string>();
+  // Not opened: these two are under another licence.
+  for (const f of new Bun.Glob("**/*.{cpp,h}").scanSync(scripts)) if (!/zone_(teldrassil|ironforge)\.cpp$/.test(f)) for (const m of readFileSync(join(scripts, f), "utf8").matchAll(/\b\d{2,6}\b/g)) if (wanted.has(m[0])) named.add(m[0]);
+  for (const [id, l] of rows) { const c = l.split("\t"), n = c[6]!.match(none)?.[1]; if (n && c[5] === "fail") { if (named.has(n)) c[6] += ", in a script"; else c[5] = "ac"; rows.set(id, c.join("\t")); } }
+}
+
+const table = [...rows.values()].sort((a, b) => +a.split("\t")[0]! - +b.split("\t")[0]!);
+const out = flag("out") ?? (quests.length === every ? "out/sweep/table.tsv" : "out/sweep/part.tsv");
+mkdirSync("out/sweep", { recursive: true });
+writeFileSync(out, table.join("\n") + "\n");
+
+type Row = { id: number; level: number; group: string; outcome: string; reason: string; marks: string };
+const parse = (l: string): Row => { const c = l.split("\t"); return { id: +c[0]!, level: +c[1]!, group: c[4]!, outcome: c[5]!, reason: c[6]!, marks: c[8]! }; };
+const all = table.map(parse);
+const band = (l: number) => l <= 10 ? "1-10" : l <= 20 ? "11-20" : l <= 40 ? "21-40" : l <= 60 ? "41-60" : l <= 70 ? "61-70" : "71-80";
+const line = (name: string, l: Row[]) => {
+  if (!l.length) return;
+  const n = (o: string) => l.filter(r => r.outcome === o).length, plain = l.filter(r => r.outcome === "ok" && r.marks === "-").length, can = l.length - n("ac");
+  console.log(`  ${name.padEnd(14)}${String(l.length).padStart(6)}${String(plain).padStart(9)}${String(n("ok") - plain).padStart(9)}${String(n("fail")).padStart(8)}${String(n("ac")).padStart(9)}${(can ? (100 * n("ok") / can).toFixed(1) + "%" : "-").padStart(9)}`);
+};
+console.log(`${all.length} quests in ${((Date.now() - began) / 1000).toFixed(0)} s, in ${out}`);
+console.log(`  ${"".padEnd(14)}${"quests".padStart(6)}${"done".padStart(9)}${"marked".padStart(9)}${"failed".padStart(8)}${"not AC".padStart(9)}${"doable".padStart(9)}`);
+const world = all.filter(r => r.group === "world");
+for (const b of ["1-10", "11-20", "21-40", "41-60", "61-70", "71-80"]) line(b, world.filter(r => band(r.level) === b));
+line("open world", world);
+for (const g of ["dungeon", "battleground", "holiday", "daily"]) line(g, all.filter(r => r.group === g));
+const tally = (l: string[], most: number) => { const m = new Map<string, number>(); for (const k of l) m.set(k, (m.get(k) ?? 0) + 1); return [...m].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, most).map(([k, n]) => `${n} ${k}`).join(", "); };
+const cause = (r: string) => /^(giver: |ender: |not offered: )?script/.test(r) ? "script" : r.replace(/ \d+/g, "");
+const failed = world.filter(r => r.outcome === "fail");
+if (failed.length) { console.log("open world, what stops them: " + tally(failed.map(r => cause(r.reason)), 20)); const s = failed.filter(r => r.reason.includes("script")); if (s.length) console.log("scripts: " + tally(s.map(r => r.reason.replace(/^.*script /, "")), 12)); }
+const marked = all.filter(r => r.outcome === "ok" && r.marks !== "-");
+if (marked.length) console.log("marks on what was done: " + tally(marked.flatMap(r => r.marks.split(",").map(m => m.replace(/quest \d+/, "quest"))), 14));
+if (old) {
+  const won: number[] = [], lost: number[] = [], other: number[] = [];
+  for (const l of table) { const a = parse(l), o = old.get(a.id); if (!o || o === l) continue; const b = parse(o); (a.outcome === "ok" && b.outcome !== "ok" ? won : a.outcome !== "ok" && b.outcome === "ok" ? lost : other).push(a.id); }
+  console.log(`against ${flag("against")}: ${won.length} more, ${lost.length} fewer, ${other.length} otherwise different`);
+  if (won.length) console.log("  now done: " + won.slice(0, 60).join(" "));
+  if (lost.length) console.log("  no longer: " + lost.slice(0, 60).join(" "));
+}

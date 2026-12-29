@@ -1,0 +1,481 @@
+/// Quests of the open world, levels 1 to 20: those who have to be led somewhere, stood by or helped.
+///
+/// Ported from AzerothCore's `npcs_special.cpp`, `go_scripts.cpp`, `zone_azuremyst_isle.cpp`, `zone_darkshore.cpp`,
+/// `zone_ghostlands.cpp`, `zone_orgrimmar.cpp`, `zone_silverpine_forest.cpp`,
+/// `zone_stonetalon_mountains.cpp`, `zone_the_barrens.cpp` and `zone_westfall.cpp`, with how one is led
+/// from `ScriptedEscortAI.cpp` and `ScriptedFollowerAI.cpp` (GPL-2.0-or-later).
+/// Not ported from these files: the bear in a trap and who cures it, for the trap's spell is in no
+/// client; Murkdeep, the ravager's cage, Fizzule, Twiggy Flathead, Thrall and
+/// whoever no quest waits for.
+namespace game
+
+pub fn errands(n: u32) -> Role {
+    match n {
+        0 => role("npc_garments_of_quests", garments)
+        1 => watcher("npc_draenei_survivor", survivor)
+        2 => role("npc_magwin", magwin)
+        3 => role("npc_stillpine_capitive", captive)
+        4 => role("go_bristlelimb_cage", bristlelimb_cage)
+        5 => role("npc_deathstalker_erland", erland)
+        6 => role("npc_deathstalker_fearleia", fearleia)
+        7 => role("npc_kaya_flathoof", kaya)
+        8 => role("npc_kerlonian", kerlonian)
+        9 => role("npc_prospector_remtravel", remtravel)
+        10 => role("npc_ranger_lilatha", lilatha)
+        11 => role("npc_shenthul", shenthul)
+        12 => role("npc_wizzlecrank_shredder", shredder)
+        13 => role("npc_gilthares", gilthares)
+        14 => role("npc_daphne_stilwell", daphne)
+        15 => role("go_resonite_cask", cask)
+        _ => no_role()
+    }
+}
+
+// ---- Leading someone
+
+/// Whom it goes with, among the ids it keeps; and the quest that is lost when it dies.
+priv const LEADER: u32 = 0xFFFF_0010
+priv const AT_STAKE: u32 = 0xFFFF_0011
+/// Sets out along its path with a player, who has to stay near. `quest` fails if it dies on the way,
+/// or is zero.
+pub fn World.leads(mut w: World, k: u64, who: u64, runs: bool, quest: u32, data: content.Content) {
+    w.keep_id(k, LEADER, who)
+    w.set_num(k, AT_STAKE, quest.to_i64())
+    w.creatures[k].mind.store(ESCORTED, [who])
+    w.creatures[k].mind.runs = runs
+    w.send_along(k, Walk { path: LED | w.creatures[k].kind, ours: false, escort: true, repeats: false, at: 0, going: false, waits_ms: 0, quest: 0, then_ms: 0, roles: 0, check_ms: w.now_ms + 1000 }, who, data)
+    w.stir(k)
+}
+pub fn World.led(w: World, k: u64) -> u64 { w.id_kept(k, LEADER) }
+/// The quest of whoever it leads is done, and that of their party near by.
+pub fn World.led_well(mut w: World, k: u64, quest: u32, data: content.Content) { if w.player(w.led(k)) is .Some(i) { w.all_did(i, quest, data) } }
+pub fn World.is_leading(w: World, k: u64) -> bool { if w.creatures[k].mind.walk is .Some(x) { x.escort } else { false } }
+/// What is the same for all who lead: the end of the way, and of them.
+pub fn World.leading(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .WayOver => w.goes_away(k, 1)
+        .Died(_) => { let q = w.num(k, AT_STAKE); if q > 0 && w.player(w.led(k)) is .Some(i) { w.fail_quest(i, q.to_u32(), data) }; w.set_num(k, AT_STAKE, 0) }
+        _ => ()
+    }
+}
+/// Says a line to whoever it leads.
+priv fn World.tells(mut w: World, k: u64, group: u32, data: content.Content) { let to = w.led(k); let _ = w.utter(k, group, to, data) }
+/// Calls some who set on it, and are gone once they have had nobody to fight for a time.
+priv fn World.ambush(mut w: World, k: u64, kinds: [u32], at: [[f32; 4]], ms: u64, on: u64, data: content.Content) {
+    for n in 0..kinds.len() { if w.calls(k, kinds[n], at[n], TIMED_AT_REST, ms, data) is .Some(m) { w.sets_on(m, on, 0.0, data) } }
+}
+/// A place beside it, by how far ahead and to the left.
+priv fn World.beside_it(w: World, k: u64, ahead: f32, left: f32) -> [f32; 4] {
+    let c = w.creatures[k]
+    let (s, t) = (std.f32.sin(c.o), std.f32.cos(c.o))
+    [c.x + ahead * t - left * s, c.y + ahead * s + left * t, c.z, c.o]
+}
+/// Counts as having been spoken to, or helped.
+pub fn World.talked(mut w: World, i: u64, k: u64, data: content.Content) {
+    let s = w.seeker(i, data)
+    let entry = w.creatures[k].entry()
+    let made = w.players[i].c.quests.talk(entry, s, data.quests)
+    let guid = w.creatures[k].guid
+    w.show_progress(i, guid, made)
+}
+/// Whether a player still works on a quest.
+pub fn World.works_on(w: World, who: u64, quest: u32, data: content.Content) -> bool { if w.player(who) is .Some(i) { w.players[i].c.quests.status_of(quest, data.quests) == .Open } else { false } }
+
+/// Sides of those who are led: some are left alone by both, some by one.
+priv const LED_BY_ANY: u32 = 113
+priv const LED_BY_ALLIANCE: u32 = 10
+priv const LED_BY_HORDE: u32 = 232
+
+// ---- The priests' wounded
+
+/// They want healing, then fortitude, and only those spells will do.
+priv fn garments(mut w: World, k: u64, on: On, data: content.Content) {
+    let quest: u32 = match w.creatures[k].kind { 12429 => 5621, 12423 => 5624, 12427 => 5625, 12430 => 5648, 12428 => 5650, _ => 0 }
+    match on {
+        .Reset => {
+            w.set_num(k, 0, 0)
+            w.pose(k, 8)
+            w.creatures[k].heals = false
+            let h = (w.creatures[k].max_health.to_u64() * 70 / 100).to_u32()
+            w.creatures[k].health = std.num.max(h, 1)
+            w.show(k, [(U_HEALTH, w.creatures[k].health)])
+        }
+        .Hit(by, spell) => {
+            if w.creatures[k].mode == .Fight || !w.works_on(by, quest, data) { return }
+            let n = w.num(k, 0)
+            if n == 0 && spell == 2052 { w.set_num(k, 0, 1); w.keep_id(k, 0, by); w.pose(k, 0); let _ = w.utter(k, 2, by, data) }
+            else if n == 1 && spell == 1243 {
+                w.set_num(k, 0, 2)
+                let _ = w.utter(k, 0, by, data)
+                if w.player(by) is .Some(i) { w.talked(i, k, data) }
+                w.later(k, 1, 5000)
+            }
+        }
+        .Time(_) => {
+            let to = w.id_kept(k, 0)
+            if w.player(to).is_none() { w.creatures[k].mode = .Fight; w.creatures[k].mind.evades = true; return }
+            let _ = w.utter(k, 1, to, data)
+            w.creatures[k].mind.runs = false
+            w.sets_out_led(k, data)
+        }
+        .WayOver => w.goes_away(k, 1)
+        _ => ()
+    }
+}
+
+// ---- Azuremyst Isle
+
+priv const CALLS_AGAIN: u32 = 1
+priv const THANKS: u32 = 2
+priv const RUN_OFF: u32 = 3
+/// Lies hurt until someone gives them the naaru's gift.
+priv fn survivor(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => {
+            w.set_num(k, 0, 0)
+            let _ = w.cast_now(k, 35046, .Me, data)
+            let h = std.num.max(w.creatures[k].max_health / 10, 1)
+            w.creatures[k].health = h
+            w.show(k, [(U_HEALTH, h)])
+            w.pose(k, 3)
+        }
+        .Seen(who) => {
+            if w.num(k, 0) != 0 { return }
+            let .Some(u) = w.who(who) else { return }
+            if !(u is .One(_)) || w.is_foe(k, u, data) || w.gap(.Beast(k), u) > 25.0 { return }
+            let _ = w.utter(k, 1, who, data)
+            w.set_num(k, 0, 1)
+            w.later(k, CALLS_AGAIN, 20_000)
+        }
+        .Time(CALLS_AGAIN) => if w.num(k, 0) == 1 { w.set_num(k, 0, 0) }
+        .Hit(by, spell) => {
+            let .Some(sp) = data.spells.get(spell) else { return }
+            if sp.family_flags[2] & 0x8000_0000 == 0 || w.num(k, 0) == 2 { return }
+            w.set_num(k, 0, 2)
+            w.flag(k, 0x8, false, data)
+            w.pose(k, 0)
+            let _ = w.cast_now(k, 28630, .Me, data)
+            w.keep_id(k, 0, by)
+            w.later(k, THANKS, 5000)
+        }
+        .Time(THANKS) => {
+            w.strip_auras(.Beast(k), 35046, data)
+            let to = w.id_kept(k, 0)
+            if w.player(to) is .Some(i) { let _ = w.utter(k, 0, to, data); w.talked(i, k, data) }
+            w.goes(k, 0, -4115.054, -13754.831, 73.50895)
+            w.later(k, RUN_OFF, 10_000)
+        }
+        .Time(RUN_OFF) => w.dismiss(k, 0, data)
+        _ => ()
+    }
+}
+
+priv const COWLEN: u32 = 17311
+priv fn magwin(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Fight(who) => { let _ = w.utter(k, 1, who, data) }
+        .Taken(who, 9528) => { w.keep_id(k, 0, who); w.later(k, 1, 2000) }
+        .Time(1) => { let to = w.id_kept(k, 0); let _ = w.utter(k, 0, to, data); w.take_side(k, LED_BY_ANY, data); w.later(k, 2, 1000) }
+        .Time(2) => { let to = w.id_kept(k, 0); if w.player(to).is_some() { w.leads(k, to, false, 0, data) }; w.later(k, 3, 2000) }
+        .Time(3) => w.pose(k, 0)
+        .Passed(17) => w.tells(k, 2, data)
+        .Passed(28) => { w.led_well(k, 9528, data); w.creatures[k].mind.runs = true; w.later(k, 4, 2000) }
+        .Time(4) => { w.tells(k, 3, data); w.later(k, 5, 2000) }
+        .Time(5) => if w.near_mate(k, COWLEN, 50.0, data) is .Some(n) { let _ = w.talk(n, 0, data) }
+        .Passed(29) => if w.near_mate(k, COWLEN, 50.0, data) is .Some(n) { let g = w.creatures[n].guid; let _ = w.utter(k, 5, g, data); w.tells(k, 4, data) }
+        _ => w.leading(k, on, data)
+    }
+}
+
+priv const CAPTIVE: u32 = 17375
+priv const CAGE_OF_REEDS: u32 = 181714
+/// Whoever opens the cage sets free the one who sits in it.
+priv fn bristlelimb_cage(mut w: World, k: u64, on: On, data: content.Content) {
+    let .Greeted(who) = on else { return }
+    if !w.works_on(who, 9544, data) { return }
+    if w.near_mate(k, CAPTIVE, 5.0, data) is .Some(n) { if w.num(n, 0) == 0 { w.set_num(n, 0, 1); w.keep_id(n, 0, who); w.told(n, 1, 1, data) } }
+}
+priv fn captive(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => {
+            w.set_num(k, 0, 0)
+            for t in w.things_near(w.creatures[k].home.map, w.creatures[k].at(), 5.0, CAGE_OF_REEDS, data) { w.set_state(t, 1, data) }
+        }
+        .Set(1, 1) => { let to = w.id_kept(k, 0); let _ = w.utter(k, 0, to, data); let p = w.beside_it(k, 3.0, 0.0); w.goes(k, 1, p[0], p[1], p[2]) }
+        .Arrived(1) => {
+            let at = w.place_of(.Beast(k))
+            if w.player(w.id_kept(k, 0)) is .Some(i) && data.kinds.get_view(CAPTIVE) is .Some(o) { for m in w.sharers(i, at.0, at.1) { w.credit_kill(m, 0, o, data) } }
+            w.goes_away(k, 3500)
+        }
+        _ => ()
+    }
+}
+
+// ---- Silverpine Forest
+
+priv fn erland(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Taken(who, 435) => { let _ = w.utter(k, 0, who, data); w.leads(k, who, false, 0, data) }
+        .Fight(who) => { let _ = w.utter(k, 2, who, data) }
+        .Passed(1) => w.tells(k, 1, data)
+        .Passed(10) => { let _ = w.talk(k, 3, data) }
+        .Passed(13) => { w.tells(k, 4, data); w.led_well(k, 435, data) }
+        .Passed(15) => if w.near_mate(k, 1950, 20.0, data) is .Some(n) { let _ = w.talk(n, 0, data) }
+        .Passed(16) => { let _ = w.talk(k, 5, data) }
+        .Passed(17) => { let _ = w.talk(k, 6, data) }
+        .Passed(24) => { let _ = w.talk(k, 7, data) }
+        .Passed(25) => if w.near_mate(k, 1951, 20.0, data) is .Some(n) { let _ = w.talk(n, 0, data) }
+        .Passed(26) => { let _ = w.talk(k, 8, data) }
+        _ => w.leading(k, on, data)
+    }
+}
+
+/// Waves come at them through the door, each once the one before is dead.
+priv fn fearleia(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        // A fight ends its times, but not what goes on.
+        .Reset => if w.num(k, 0) == 0 { w.free_all(k, data); w.set_roles(k, w.creatures[k].roles | 2) } else { w.cancel(k, 1); w.later(k, 1, 2000) }
+        .Taken(who, 452) => {
+            if w.num(k, 0) != 0 { return }
+            w.set_num(k, 0, 1)
+            w.keep_id(k, 0, who)
+            w.set_roles(k, w.creatures[k].roles & ~2)
+            let _ = w.utter(k, 0, who, data)
+            w.later(k, 1, 6000)
+        }
+        .Time(_) => {
+            let n = w.num(k, 0)
+            if n == 0 { return }
+            // Time stands still while any of them lives.
+            if w.any_called(k) { w.later(k, 1, 1000); return }
+            let kinds: Vec<u32> = match n { 1 => [2060], 3 => [2061, 2062], 4 => [2063, 2064, 2065], 5 => [2066, 2067, 2068], _ => [] }
+            let who = w.id_kept(k, 0)
+            for kind in kinds {
+                let .Some(m) = w.calls(k, kind, [-397.01822, 1510.2087, 18.868748, 4.73133], CORPSE_TIMED, 15_000, data) else { continue }
+                let me = w.creatures[k].guid
+                let foe = if w.who(who) is .Some(u) && w.lives(u) && w.draw(0, 1) == 1 { who } else { me }
+                w.take_side(m, 123, data)
+                w.sets_on(m, foe, 32.0, data)
+            }
+            if n < 6 { w.set_num(k, 0, n + 1); w.later(k, 1, 6000); return }
+            if w.player(who) is .Some(i) { let _ = w.utter(k, 1, who, data); w.all_did(i, 452, data) }
+            w.set_num(k, 0, 0)
+            w.act(k, .Reset, data)
+        }
+        .Died(_) => { let who = w.id_kept(k, 0); if w.player(who) is .Some(i) { w.fail_quest(i, 452, data) }; w.set_num(k, 0, 0) }
+        _ => ()
+    }
+}
+
+// ---- Stonetalon Mountains
+
+priv fn kaya(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Taken(who, 6523) => { w.leads(k, who, false, 0, data); let _ = w.talk(k, 0, data); w.take_side(k, LED_BY_ANY, data); w.flag(k, 0x100, false, data) }
+        .Passed(16) => { let _ = w.talk(k, 1, data); let me = w.creatures[k].guid; w.ambush(k, [11912u32, 11910, 11913], [[-48.53, -503.34, -46.31, 0.0], [-38.85, -503.77, -45.9, 0.0], [-36.37, -496.23, -45.71, 0.0]], 30_000, me, data) }
+        .Passed(18) => { let to = w.led(k); w.turns_at(k, to); let _ = w.talk(k, 2, data); w.led_well(k, 6523, data) }
+        _ => w.leading(k, on, data)
+    }
+}
+
+priv const GOGGEROC: u32 = 11920
+/// Someone lives in it.
+priv fn cask(mut w: World, k: u64, on: On, data: content.Content) {
+    if !(on is .Greeted(_)) || w.near_mate(k, GOGGEROC, 20.0, data).is_some() { return }
+    let c = w.creatures[k]
+    let _ = w.calls(k, GOGGEROC, [c.x, c.y, c.z, c.o], TIMED_AT_REST, 300_000, data)
+}
+
+// ---- Darkshore
+
+priv const LILADRIS: u32 = 11219
+priv const LOOKS: u32 = 1
+priv const NODS_OFF: u32 = 2
+/// He follows, a bear that falls asleep on his feet until the horn wakes him.
+priv fn kerlonian(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => {
+            let _ = w.cast_now(k, 18309, .Me, data)
+            // A fight ends its times, but not the way they go.
+            if w.num(k, 0) == 1 { w.cancel_all(k); w.always(k, LOOKS, 1000, (1000, 1000)); w.later(k, NODS_OFF, w.draw(10_000, 45_000)) }
+        }
+        .Taken(who, 5321) => {
+            w.pose(k, 0)
+            let _ = w.utter(k, 0, who, data)
+            w.keep_id(k, LEADER, who)
+            w.set_num(k, AT_STAKE, 5321)
+            w.set_num(k, 0, 1)
+            w.take_side(k, LED_BY_ANY, data)
+            w.set_roles(k, 0)
+            w.creatures[k].mind.order = .Follow(who, 1.0, 1.5707964)
+            w.always(k, LOOKS, 1000, (1000, 1000))
+            w.later(k, NODS_OFF, w.draw(10_000, 45_000))
+        }
+        .Time(LOOKS) => {
+            let who = w.led(k)
+            let me = Who.Beast(k)
+            let near = if w.player(who) is .Some(i) { w.lives(.One(i)) && w.place_of(.One(i)).0 == w.place_of(me).0 && w.gap(me, .One(i)) < 100.0 } else { false }
+            if !near { w.dismiss(k, 0, data); return }
+            if w.creatures[k].mode == .Fight || w.near_mate(k, LILADRIS, 25.0, data).is_none() { return }
+            if w.works_on(who, 5321, data) { w.led_well(k, 5321, data) }
+            let _ = w.talk(k, 4, data)
+            w.cancel_all(k)
+            w.dismiss(k, 0, data)
+        }
+        .Time(NODS_OFF) => {
+            if w.creatures[k].mode == .Fight { w.later(k, NODS_OFF, 1000); return }
+            w.set_num(k, 0, 2)
+            w.creatures[k].mind.order = .None
+            w.halt(k)
+            let _ = w.talk(k, 1, data)
+            let _ = w.talk(k, 2, data)
+            w.pose(k, 3)
+            let _ = w.cast_at(k, 25148, .Me, data)
+        }
+        .Hit(_, 17536) => {
+            if w.num(k, 0) != 2 { return }
+            w.set_num(k, 0, 1)
+            w.strip_auras(.Beast(k), 25148, data)
+            w.pose(k, 0)
+            let _ = w.talk(k, 5, data)
+            w.creatures[k].mind.order = .Follow(w.led(k), 1.0, 1.5707964)
+            w.creatures[k].next_ms = w.now_ms
+            w.later(k, NODS_OFF, w.draw(25_000, 90_000))
+        }
+        _ => w.leading(k, on, data)
+    }
+}
+
+priv const DIGGERS: [u32; 3] = [2158, 2159, 2160]
+priv fn remtravel(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Taken(who, 731) => { w.leads(k, who, false, 0, data); w.creatures[k].mind.react = PASSIVE; w.take_side(k, LED_BY_ALLIANCE, data) }
+        .Fight(who) => if w.draw(0, 1) == 1 { let _ = w.utter(k, 1, who, data) }
+        .Passed(p) => {
+            let says: u32 = match p { 0 => 0, 5 => 2, 9 => 3, 14 => 4, 15 => 5, 17 => 6, 26 => 7, 27 => 8, 28 => 9, 31 => 10, 41 => 11, 42 => 12, _ => 99 }
+            if says != 99 { w.tells(k, says, data) }
+            let come: u64 = match p { 6 | 16 => 2, 29 => 3, _ => 0 }
+            for n in 0..come {
+                let at = w.beside_it(k, if come == 3 { -15.0 } else { -10.0 }, (if come == 3 { 3 } else { 5 } + n * 2).to_f32())
+                let _ = w.calls(k, DIGGERS[n], at, TIMED_AT_REST, 30_000, data)
+            }
+            if p == 42 { w.led_well(k, 731, data) }
+        }
+        _ => w.leading(k, on, data)
+    }
+}
+
+// ---- Ghostlands
+
+priv const CATACOMB_CAGE: u32 = 181152
+priv fn lilatha(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => if !w.is_leading(k) { for t in w.things_near(w.creatures[k].home.map, w.creatures[k].at(), 20.0, CATACOMB_CAGE, data) { w.set_state(t, 1, data) } }
+        .Taken(who, 9212) => { w.take_side(k, LED_BY_ANY, data); w.leads(k, who, false, 0, data) }
+        .Passed(0) => { w.pose(k, 0); for t in w.things_near(w.creatures[k].home.map, w.creatures[k].at(), 20.0, CATACOMB_CAGE, data) { w.set_state(t, 0, data) }; w.tells(k, 0, data) }
+        .Passed(5) => w.tells(k, 1, data)
+        .Passed(11) => { w.tells(k, 2, data); w.turn_to(k, 4.762841) }
+        .Passed(18) => {
+            w.tells(k, 3, data)
+            let me = w.creatures[k].guid
+            let who = w.led(k)
+            w.ambush_to_death(k, 16342, [7627.084, -7532.538, 152.12862, 1.082733], me, data)
+            w.ambush_to_death(k, 16343, [7620.432, -7532.5503, 152.45486, 0.827478], who, data)
+        }
+        .Passed(19) => w.creatures[k].mind.runs = true
+        .Passed(25) => w.creatures[k].mind.runs = false
+        .Passed(30) => w.led_well(k, 9212, data)
+        .Passed(32) => { w.turn_to(k, 2.978281); w.tells(k, 4, data) }
+        .Passed(33) => { w.turn_to(k, 5.858011); w.tells(k, 5, data); let to = w.led(k); if w.near_mate(k, 16220, 50.0, data) is .Some(n) { let _ = w.utter(n, 0, to, data) } }
+        _ => w.leading(k, on, data)
+    }
+}
+priv fn World.ambush_to_death(mut w: World, k: u64, kind: u32, at: [f32; 4], on: u64, data: content.Content) { if w.calls(k, kind, at, UNTIL_DEAD, 0, data) is .Some(m) { w.sets_on(m, on, 0.0, data) } }
+
+// ---- Orgrimmar
+
+/// He salutes, and wants to be saluted within a minute.
+priv fn shenthul(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => { w.cancel_all(k); w.set_num(k, 0, 0) }
+        .Taken(who, 2460) => { w.keep_id(k, 0, who); w.set_num(k, 0, 1); w.cancel_all(k); w.later(k, 1, 6000) }
+        .Time(1) => { w.gesture(.Beast(k), 66); w.set_num(k, 0, 2); w.later(k, 2, 60_000) }
+        .Time(2) => { let who = w.id_kept(k, 0); if w.player(who) is .Some(i) { w.fail_quest(i, 2460, data) }; w.set_num(k, 0, 0) }
+        .Emoted(who, 78) => if w.num(k, 0) == 2 && w.works_on(who, 2460, data) { if w.player(who) is .Some(i) { w.happened(i, 2460, data) }; w.cancel_all(k); w.set_num(k, 0, 0) }
+        _ => ()
+    }
+}
+
+// ---- The Barrens
+
+priv const MERCENARY: u32 = 3282
+/// The machine carries its pilot off, and gives up at the end.
+priv fn shredder(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Taken(who, 863) => { w.take_side(k, 637, data); let _ = w.talk(k, 0, data); w.leads(k, who, false, 0, data) }
+        .Passed(0) => { let _ = w.talk(k, 1, data) }
+        .Passed(8) => w.tells(k, 2, data)
+        .Passed(9) => w.creatures[k].mind.runs = false
+        .Passed(17) => {
+            let me = w.creatures[k].guid
+            w.ambush(k, [MERCENARY, MERCENARY], [[1128.489, -3037.611, 92.701, 1.472], [1160.172, -2980.168, 97.313, 3.69]], 120_000, me, data)
+            if w.near_mate(k, MERCENARY, 100.0, data) is .Some(n) { let _ = w.talk(n, 0, data) }
+            w.tells(k, 3, data)
+            w.creatures[k].mind.runs = true
+        }
+        .Passed(24) => { w.set_num(k, 0, 0); w.waits_here(k, true); w.later(k, 1, 1000) }
+        .Time(1) => {
+            if w.creatures[k].mode == .Fight { w.later(k, 1, 1000); return }
+            let n = w.num(k, 0)
+            w.set_num(k, 0, n + 1)
+            if n < 3 { let _ = w.talk(k, 4 + n.to_u32(), data); w.later(k, 1, 5000); return }
+            w.led_well(k, 863, data)
+            let at = w.beside_it(k, 1.0, 1.0)
+            let _ = w.calls(k, 3451, at, TIMED, 180_000, data)
+            w.pose(k, 7)
+            w.waits_here(k, false)
+        }
+        _ => w.leading(k, on, data)
+    }
+}
+
+priv fn gilthares(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Taken(who, 898) => { w.take_side(k, LED_BY_HORDE, data); w.pose(k, 0); let _ = w.utter(k, 0, who, data); w.leads(k, who, false, 898, data); w.creatures[k].mind.react = PASSIVE }
+        .Fight(who) => if w.draw(0, 3) == 0 && w.player(who).is_none() { let _ = w.utter(k, 4, who, data) }
+        .Passed(16) => w.tells(k, 1, data)
+        .Passed(17) => w.tells(k, 2, data)
+        .Passed(18) => w.tells(k, 3, data)
+        .Passed(37) => w.tells(k, 5, data)
+        .Passed(47) => w.tells(k, 6, data)
+        .Passed(53) => { w.tells(k, 7, data); w.led_well(k, 898, data) }
+        _ => w.leading(k, on, data)
+    }
+}
+
+// ---- Westfall
+
+priv const RAIDER: u32 = 6180
+/// She holds her farm with a rifle while three waves of raiders come.
+priv fn daphne(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => if !w.is_leading(k) { w.free_all(k, data); w.set_num(k, 0, 1) }
+        .Taken(who, 1651) => { let _ = w.talk(k, 0, data); w.leads(k, who, false, 0, data) }
+        .Fight(_) => w.casts(k, 6660, .Foe, (500, 500), (2000, 2500))
+        .Passed(4) => w.arm_with(k, [0u32, 0, 2511])
+        .Passed(7) => daphne_wave(mut w, k, 3, data)
+        .Passed(8) => daphne_wave(mut w, k, 4, data)
+        .Passed(9) => daphne_wave(mut w, k, 5, data)
+        .SummonDied(_) => if !w.any_called(k) { let n = w.num(k, 0); w.set_num(k, 0, n + 1); w.tells(k, n.to_u32(), data) }
+        .Passed(10) => w.creatures[k].mind.runs = false
+        .Passed(11) => { let _ = w.talk(k, 4, data) }
+        .Passed(13) => w.arm(k, 1, data)
+        .Passed(17) => { w.led_well(k, 1651, data); w.waits_here(k, true); w.set_roles(k, w.creatures[k].roles | 2); w.dismiss(k, 1, data) }
+        _ => w.leading(k, on, data)
+    }
+}
+priv fn daphne_wave(mut w: World, k: u64, n: u64, data: content.Content) {
+    let at: [[f32; 4]; 5] = [[-11435.52, 1601.26, 68.06, 4.1], [-11440.96, 1599.69, 66.35, 4.09], [-11433.44, 1594.24, 66.99, 4.05], [-11428.29, 1598.37, 70.9, 3.9], [-11438.14, 1607.6, 70.94, 4.38]]
+    let me = w.creatures[k].guid
+    for i in 0..n { if w.calls(k, RAIDER, at[i], TIMED_AT_REST, 60_000, data) is .Some(m) { w.sets_on(m, me, 0.0, data) } }
+}

@@ -82,6 +82,8 @@ priv struct Kept { name: str, state: str }
 
 priv struct Host {
     set: Settings
+    /// Where this program was started from, and so where a new build of it is found.
+    binary: str
     data: content.Content
     accounts: auth.Accounts
     world: game.World
@@ -417,7 +419,7 @@ priv fn Host.restore(mut h: Host, mut s: store.Store, new: bool) needs { std.sys
     h.world.restore_plans(move plans)
 }
 
-priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
+priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
     let began = std.sys.Clock.now()
     std.sys.Fs.make_dir_all(set.state)?
     let data = content.load(set.content, "${set.data}/dbc")?
@@ -426,7 +428,7 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     let agents = set.agent_port != 0 && door.is_strong(set.agent_secret)
     if set.agent_port != 0 && !agents { say("leyline: LEYLINE_MODULE_SECRET needs 32 characters or more; the door for agents stays shut") }
     let h = Host {
-        set: set.clone(), data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
+        set: set.clone(), binary: std.sys.Process.self_path()?, data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
         next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0
         door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) }), spent: [0u64; 3]
     }
@@ -444,16 +446,17 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     defer { store.Store.close(move kept) }
     if set.keeps { h.restore(mut kept, new)? } else { say("leyline: keeps no characters (LEYLINE_SAVE=none)") }
     h.read_accounts()
-    h.read_mods()
-    let login = listen(set.listen, set.login_port)?
-    let world = listen(set.listen, set.world_port)?
+    let before = carried()
+    let doors = if before is .Some(b) { b.doors } else { [listen(set.listen, set.login_port)?, listen(set.listen, set.world_port)?, if agents { listen(set.listen, set.agent_port)? } else { -1 }] }
+    let (login, world, agent) = (doors[0], doors[1], doors[2])
     let poll = std.sys.Poll.open()?
+    if move before is .Some(b) { Host.take_over(mut h, move b, mut poll) }
+    h.read_mods()
     let _ = watch(mut poll, login, LOGIN_DOOR, true, false)
     let _ = watch(mut poll, world, WORLD_DOOR, true, false)
-    let agent = if agents { listen(set.listen, set.agent_port)? } else { -1 }
-    if agents { let _ = watch(mut poll, agent, AGENT_DOOR, true, false) }
+    if agent >= 0 { let _ = watch(mut poll, agent, AGENT_DOOR, true, false) }
     // Told to stop, it keeps everyone's characters first.
-    let stop = std.sys.Signals.open([.Int, .Term])?
+    let stop = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer { std.sys.Signals.close(move stop) ?? () }
     if std.sys.Signals.poll_fd(stop) is .Some(fd) { let _ = std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: STOP }, std.sys.Interest.of(.Readable)) ?? () }
     let took = (std.sys.Clock.now() - began) / 1_000_000
@@ -481,6 +484,13 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
         h.door.real_ms = h.now_ms()
         for i in 0..ready.len() {
             let ev = ready[i]
+            if ev.token.raw == STOP && (try std.sys.Signals.try_recv(stop)) is .Ok(sig) && sig is .Some(.Hup) {
+                // What is to be kept is kept first: should the new build fail, nothing is lost.
+                h.deliver(mut poll)
+                h.save(mut kept)
+                h.swap(doors)
+                continue
+            }
             if ev.token.raw == STOP { h.save(mut kept); let odd: Vec<(u16, u64)> = []
     for op in h.world.unanswered.keys_view() { odd.push((op, h.world.unanswered.lookup(op) ?? 0)) }
     odd.sort_by_key { x => x.0 }
@@ -511,6 +521,17 @@ priv fn serve(set: Settings) needs { script.Lua, nav.Ways, nav.Detour, std.sys.S
     }
 }
 
+/// Whether this build runs at all, for `tools/live`: a minute in a world of its own, without a door.
+priv fn check(set: Settings) needs { nav.Ways, nav.Detour, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, content.BadContent, std.Malformed } {
+    let data = content.load(set.content, "${set.data}/dbc")?
+    let w = game.World.new(1, 1_700_000_000, "")
+    for n in 1..=1200u64 { w.step(data, n * 50); w.out.clear() }
+    let r = keep.Reader.new()
+    let again = game.World.unpack(w.pack().view_of(), mut r)?
+    if again.now_ms != w.now_ms { fail std.Malformed { at: 0 } }
+    say("leyline: this build runs")
+}
+
 priv fn make_account(set: Settings, name: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
     let password = std.sys.Env.var("LEYLINE_PASSWORD") ?? ""
     // What the client's own boxes take.
@@ -531,13 +552,13 @@ priv fn make_account(set: Settings, name: str) -> bool needs { std.sys.Env, std.
     true
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Signals } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process } {
     let args = std.os.args()
     let set = Settings.read()
     let what = if args.len() > 0 { args[0].clone() } else { "" }
     try {
-        if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua } { serve(set)? }; 0 } else if what == "account" && args.len() == 2 { if make_account(set, args[1])? { 0 } else { 1 } } else {
-            say("usage: leyline serve | leyline account NAME")
+        if what == "check" { provide { nav.Detour, nav.Ways.Mesh } { check(set)? }; 0 } else if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua, Exec } { serve(set)? }; 0 } else if what == "account" && args.len() == 2 { if make_account(set, args[1])? { 0 } else { 1 } } else {
+            say("usage: leyline serve | leyline check | leyline account NAME")
             2
         }
     } catch {

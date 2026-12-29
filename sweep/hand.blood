@@ -1,0 +1,444 @@
+/// The player of a sweep: goes places, talks, uses, kills and loots with what a client sends, and hears
+/// what the world answers. What a client can't do is the owner's: `.go`, `.kill`, `.heal`, `.cool`,
+/// and creatures and things are back at once after they were used up.
+namespace sweep
+
+pub const SID: u64 = 1
+/// One step of the world.
+priv const STEP_MS: u64 = 100
+
+/// A line of a window that can be picked.
+@derive(Copy)
+pub struct Line { pub id: u32, pub coded: bool }
+pub struct Window { pub npc: u64, pub menu: u32, pub lines: Vec<Line>, pub quests: Vec<u32> }
+
+/// What the client was told since it last asked.
+pub struct Ear {
+    pub window: Option<Window> = .None
+    /// Quests by the window that showed them: to take, to bring what is asked, to be paid, and paid.
+    pub offered: Vec<u32> = []
+    pub asked: Vec<u32> = []
+    pub payable: Vec<u32> = []
+    pub paid: Vec<u32> = []
+    /// Why a quest was refused, and a cast.
+    pub refused: Option<u32> = .None
+    pub cast_failed: Option<u8> = .None
+    pub went: bool = false
+    pub full: bool = false
+}
+
+/// What of a quest is looked at.
+@derive(Copy)
+pub enum Aim { Count(u64), Item(u32), Seen, Slain, Whole }
+
+pub struct Play {
+    pub w: game.World
+    pub data: str
+    pub q: u32
+    pub ear: Ear = Ear {}
+    /// Short cuts taken, and by what means it went.
+    pub marks: Vec<str> = []
+    pub means: Vec<str> = []
+    /// Whom it last had to do with.
+    pub friend: u64 = 0
+    /// What wakes them, if they fall asleep on the way.
+    pub wakes: u32 = 0
+    /// The last one killed.
+    pub corpse: u64 = 0
+    /// How deep it is in getting one thing for another.
+    pub deep: u32 = 0
+    /// What was tried and what came of it, if anyone wants to read it.
+    pub loud: bool = false
+    pub tale: Vec<str> = []
+}
+
+pub fn Play.tell(mut p: Play, s: str) { if p.loud { p.tale.push("${"  ".repeat(p.deep.to_u64() + 1)}$s") } }
+pub fn Play.mark(mut p: Play, m: str) { if !p.marks.contains(m) { p.marks.push(m.clone()) } }
+pub fn Play.by(mut p: Play, m: str) { if !p.means.contains(m) { p.means.push(m.clone()) } }
+
+/// A moment to come back to, with what the player knew then.
+pub struct Save { m: game.Moment, friend: u64, corpse: u64, marks: Vec<str>, means: Vec<str> }
+pub fn Play.save(mut p: Play) -> Save { Save { m: p.w.moment(), friend: p.friend, corpse: p.corpse, marks: p.marks.clone(), means: p.means.clone() } }
+pub fn Play.back(mut p: Play, s: Save) { p.w.go_back(s.m); p.friend = s.friend; p.corpse = s.corpse; p.marks = s.marks.clone(); p.means = s.means.clone() }
+
+pub fn guid_body(g: u64) -> Vec<u8> { let p = wire.Packet.new(0); p.u64(g); p.body.into_vec() }
+
+pub fn Play.me(p: Play) -> u64 { p.w.player_of(SID) ?? 0 }
+pub fn Play.at(p: Play) -> engine.Vec3 { p.w.players[p.me()].at() }
+pub fn Play.map(p: Play) -> u32 { p.w.players[p.me()].c.map }
+pub fn Play.has(p: Play, item: u32) -> u32 { p.w.players[p.me()].c.count(item) }
+
+pub fn Play.send(mut p: Play, c: content.Content, op: u32, move body: Vec<u8>) { p.w.receive(c, SID, op, body); p.listen(c) }
+
+priv fn read_window(mut r: wire.Reader) -> Window fails { wire.Short } {
+    let v = Window { npc: r.u64()?, menu: r.u32()?, lines: [], quests: [] }
+    let _ = r.u32()?
+    for _i in 0..r.u32()? {
+        let id = r.u32()?
+        let _ = r.u8()?
+        let coded = r.u8()? != 0
+        let _ = r.u32()?; let _ = r.text()?; let _ = r.text()?
+        v.lines.push(Line { id: id, coded: coded })
+    }
+    for _i in 0..r.u32()? { v.quests.push(read_row(mut r)?) }
+    v
+}
+priv fn read_row(mut r: wire.Reader) -> u32 fails { wire.Short } { let q = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u32()?; let _ = r.u8()?; let _ = r.text()?; q }
+priv fn read_list(mut r: wire.Reader) -> Vec<u32> fails { wire.Short } {
+    let _ = r.u64()?; let _ = r.text()?; let _ = r.u32()?; let _ = r.u32()?
+    let v: Vec<u32> = []
+    for _i in 0..r.u8()? { v.push(read_row(mut r)?) }
+    v
+}
+
+/// One that breaks off is taken as far as it goes.
+priv fn Ear.hear(mut e: Ear, op: u16, b: Vec<u8>) fails { wire.Short } {
+    let r = wire.Reader.new(b.clone())
+    match op {
+        0x17D => e.window = .Some(read_window(mut r)?)
+        0x17E => e.window = .None
+        0x185 => for q in read_list(mut r)? { e.offered.push(q) }
+        0x188 => { let _ = r.u64()?; let _ = r.u64()?; e.offered.push(r.u32()?) }
+        0x18B => { let _ = r.u64()?; e.asked.push(r.u32()?) }
+        0x18D => { let _ = r.u64()?; e.payable.push(r.u32()?) }
+        0x191 => e.paid.push(r.u32()?)
+        0x18F => e.refused = .Some(r.u32()?)
+        0x130 => { let _ = r.u8()?; let _ = r.u32()?; e.cast_failed = .Some(r.u8()?) }
+        0x132 => e.went = true
+        0x112 => { if r.u8()? == 50 { e.full = true } }
+        _ => ()
+    }
+}
+
+/// Takes in what the world said, and answers what a client answers by itself.
+pub fn Play.listen(mut p: Play, c: content.Content) {
+    for _n in 0..3 {
+        let out = std.mem.take(mut p.w.out)
+        if out.is_empty() { return }
+        let moved = false
+        for o in out {
+            if o.sid != SID && !o.to.contains(SID) { continue }
+            match o.packet.op {
+                0x17D | 0x17E | 0x185 | 0x188 | 0x18B | 0x18D | 0x191 | 0x18F | 0x130 | 0x132 | 0x112 => if (try p.ear.hear(o.packet.op, o.packet.body.clone().into_vec())).is_err() { p.tell("message ${o.packet.op.to_u32()} breaks off") }
+                0x03E => moved = true
+                _ => ()
+            }
+        }
+        if !moved { return }
+        p.w.receive(c, SID, 0x0DC, [])
+    }
+}
+
+pub fn Play.load(mut p: Play) needs { nav.Detour, std.sys.Fs } { for _n in 0..4 { if p.w.ground.wanted.is_empty() && p.w.ground.sight.wanted.is_empty() { return }; loader.load(mut p.w.ground, p.data) } }
+
+pub fn Play.run(mut p: Play, c: content.Content, ms: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for _n in 0..(ms + STEP_MS - 1) / STEP_MS {
+        p.load()
+        let to = p.w.now_ms + STEP_MS
+        p.w.step(c, to)
+        p.mend()
+        p.listen(c)
+    }
+}
+
+/// The owner's word.
+pub fn Play.say(mut p: Play, c: content.Content, text: str) {
+    let race = p.w.players[p.me()].c.race
+    let b = wire.Packet.new(0)
+    b.u32(1); b.u32(match race { 1 | 3 | 4 | 7 | 11 => 7, _ => 1 }); b.text(text)
+    p.send(c, 0x095, b.body.into_vec())
+}
+
+pub fn Play.go(mut p: Play, c: content.Content, to: content.Place) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let land = ground.land(to.map)
+    if land == ground.land(p.map()) && ground.apart(p.at(), engine.Vec3 { x: to.x, y: to.y, z: to.z }) < 1.0 { return }
+    // All ground in reach is there before anyone moves on it, so that a sweep of one quest sees what a whole sweep sees.
+    p.w.ground.ask(land, to.x, to.y, 200.0)
+    p.load()
+    p.say(c, ".go ${to.x} ${to.y} ${to.z} $land ${to.o}")
+    p.run(c, STEP_MS)
+}
+
+pub fn spot(map: u32, at: engine.Vec3) -> content.Place { content.Place { map: map, x: at.x, y: at.y, z: at.z, o: 0.0 } }
+
+/// Goes to stand where a creature is.
+pub fn Play.beside(mut p: Play, c: content.Content, k: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let at = p.w.creatures[k].at()
+    p.friend = p.w.creatures[k].guid
+    if ground.apart(at, p.at()) > 2.5 { p.go(c, spot(p.map(), at)) }
+    if !p.w.players[p.me()].seen.contains(p.w.creatures[k].guid) { p.run(c, 500) }
+    p.send(c, 0x13D, guid_body(p.w.creatures[k].guid))
+}
+
+/// The nearest living creature of a kind.
+pub fn Play.near_one(p: Play, kind: u32, reach: f32) -> Option<u64> {
+    let best = (0u64, reach)
+    let found = false
+    let at = p.at()
+    for u in p.w.nearby(p.map(), at, reach) {
+        let game.Who.Beast(k) = u else { continue }
+        let v = p.w.creatures[k]
+        if v.kind != kind && v.entry() != kind || v.hidden || v.health == 0 || !p.w.lives(u) { continue }
+        let d = ground.apart(v.at(), at)
+        if !found || d < best.1 || d == best.1 && v.guid < p.w.creatures[best.0].guid { best = (k, d); found = true }
+    }
+    if found { .Some(best.0) } else { .None }
+}
+
+/// Goes to a creature of a kind: one that is near, or else where they stand.
+pub fn Play.find(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> Option<u64> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if p.near_one(kind, 90.0) is .Some(k) { p.beside(c, k); return .Some(k) }
+    for n in near_first(p, [(i, c.spawns[i.to_u64()].place) for i in list_of(a.spawns, kind)], c) {
+        let s = c.spawns[n.to_u64()]
+        p.go(c, s.place)
+        p.run(c, 500)
+        if p.near_one(kind, 90.0) is .Some(k) { p.beside(c, k); return .Some(k) }
+        // One that died or left on its way is back at once.
+        for k in 0..p.w.creatures.len() { if p.w.creatures[k].spawn == n && p.w.creatures[k].home.map == p.map() { p.w.respawn(k, c); p.run(c, 500); break } }
+        if p.near_one(kind, 90.0) is .Some(k) { p.beside(c, k); return .Some(k) }
+    }
+    .None
+}
+
+/// Walks to where a kind of creature stands, a little ahead of whoever comes along.
+pub fn Play.lead(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let who = p.friend
+    let list = near_first(p, [(i, c.spawns[i.to_u64()].place) for i in list_of(a.spawns, kind)], c)
+    if list.is_empty() { return false }
+    let to = c.spawns[list[0].to_u64()].place
+    let end = engine.Vec3 { x: to.x, y: to.y, z: to.z }
+    let map = p.map()
+    if ground.land(to.map) != ground.land(map) { return false }
+    for _n in 0..600 {
+        let .Some(k) = p.w.by_guid.lookup(who) else { return false }
+        let from = p.w.creatures[k].at()
+        let left = ground.apart(from, end)
+        if left < 6.0 { p.run(c, 3000); return true }
+        let next = end
+        if left > 15.0 {
+            let way = p.w.ground.plan(map, from, end).points
+            let far: f32 = 0.0
+            next = engine.Vec3 { x: from.x + (end.x - from.x) * 15.0 / left, y: from.y + (end.y - from.y) * 15.0 / left, z: from.z }
+            for i in 1..way.len() { far += ground.apart(way[i - 1], way[i]); next = way[i]; if far > 12.0 { break } }
+        }
+        p.go(c, spot(map, next))
+        if p.wakes != 0 && p.w.creatures[k].mind.order is .None { p.beside(c, k); let _ = p.use_item(c, a, p.wakes, who) }
+        for _t in 0..16 { p.run(c, 500); p.fend(c); let .Some(k) = p.w.by_guid.lookup(who) else { return false }; if ground.apart(p.w.creatures[k].at(), next) < 5.0 { break } }
+    }
+    false
+}
+
+/// Up to eight of some places: those in the open world before dungeons, this map's before others', the nearest first.
+priv fn near_first(p: Play, list: Vec<(u32, content.Place)>, c: content.Content) -> Vec<u32> {
+    let at = p.at()
+    let here = ground.land(p.map())
+    let v: Vec<(u32, u64, u32)> = []
+    for x in list {
+        let far = if x.1.map == here { std.num.min(ground.apart(at, engine.Vec3 { x: x.1.x, y: x.1.y, z: x.1.z }), 90000.0) } else { 100000.0f32 }
+        v.push((if c.halls.contains(x.1.map) && x.1.map != here { 1 } else { 0 }, (far * 10.0).to_u64(), x.0))
+    }
+    v.sort()
+    let out = [x.2 for x in v]
+    out.truncate(8)
+    out
+}
+
+/// Goes to a thing of a kind, and gives its id.
+pub fn Play.find_thing(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> Option<u64> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if p.thing_here(c, kind) is .Some(g) { return .Some(g) }
+    let known = near_first(p, [(i, c.things.all[i.to_u64()].place) for i in list_of(a.things, kind)], c)
+    for n in near_first(p, [(i, c.things.all[i.to_u64()].place) for i in list_of(a.late, kind)], c) { known.push(n) }
+    for n in known {
+        let t = c.things.all[n.to_u64()]
+        p.go(c, t.place)
+        p.run(c, 500)
+        if p.thing_here(c, kind) is .Some(g) { return .Some(g) }
+    }
+    .None
+}
+pub fn Play.thing_here(mut p: Play, c: content.Content, kind: u32) -> Option<u64> needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for t in p.w.things_near(p.map(), p.at(), 60.0, kind, c) {
+        let g = game.thing_guid(t)
+        if !p.w.players[p.me()].seen.contains(g) { continue }
+        p.go(c, t.place)
+        return .Some(g)
+    }
+    .None
+}
+
+/// Kills a creature with the owner's word. False when it lives on.
+pub fn Play.kill(mut p: Play, c: content.Content, k: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    p.beside(c, k)
+    let guid = p.w.creatures[k].guid
+    p.corpse = guid
+    p.say(c, ".kill")
+    let dead = p.w.creatures[k].guid != guid || !p.w.lives(.Beast(k))
+    p.run(c, STEP_MS)
+    dead
+}
+
+/// Takes one kind of item out of a corpse or a chest that is open. True when it was there.
+pub fn Play.take(mut p: Play, c: content.Content, item: u32) -> bool {
+    let g = p.w.players[p.me()].looting
+    if g == 0 { return false }
+    let mine = p.w.players[p.me()].guid
+    let l: Option<game.Loot> = if p.w.by_guid.lookup(g) is .Some(k) { .Some(p.w.creatures[k].loot.clone()) } else if p.w.used.get_view(g) is .Some(u) { .Some(u.loot.clone()) } else if p.w.players[p.me()].c.find_held(g) is .Some(n) { p.w.players[p.me()].c.items[n].inside.clone() } else { .None }
+    let had = p.has(item)
+    if l is .Some(x) { for n in 0..x.lots.len() { if x.lots[n].item == item && x.lots[n].is_for(mine) { p.send(c, 0x108, [n.to_u8()]) } } }
+    p.send(c, 0x15F, guid_body(g))
+    p.has(item) > had
+}
+
+/// Uses something carried, on a unit or a thing (their ids), or on the ground underfoot. Waits for the cast. False when it failed.
+pub fn Play.use_item(mut p: Play, c: content.Content, a: Atlas, item: u32, on: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let i = p.me()
+    let .Some(n) = p.w.players[i].c.items.find_index { h => h.entry == item && !p.w.players[i].c.is_banked(h.slot) } else { return false }
+    let h = p.w.players[i].c.items[n].clone()
+    let spell = a.tool_of.lookup(item) ?? 0
+    if on == 0 && c.spells.get(spell) is .Some(sp) && sp.focus != 0 && !p.w.focus_near(i, sp.focus, c) {
+        for k in list_of(a.hearths, sp.focus) { if p.find_thing(c, a, k) is .Some(_) { break } }
+    }
+    let b = wire.Packet.new(0)
+    if h.slot < 256 { b.u8(255); b.u8(h.slot.to_u8()) } else { b.u8((h.slot >> 8).to_u8()); b.u8((h.slot & 255).to_u8()) }
+    b.u8(1); b.u32(spell); b.u64(game.ITEM_ID | h.id.to_u64()); b.u32(0); b.u8(0)
+    p.put_targets(mut b, spell, on, c)
+    p.cast(c, 0x0AB, b.body.into_vec(), spell)
+}
+/// Casts a spell from the book.
+pub fn Play.use_spell(mut p: Play, c: content.Content, spell: u32, on: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let b = wire.Packet.new(0)
+    b.u8(1); b.u32(spell); b.u8(0)
+    p.put_targets(mut b, spell, on, c)
+    p.cast(c, 0x12E, b.body.into_vec(), spell)
+}
+priv fn Play.put_targets(p: Play, mut b: wire.Packet, spell: u32, on: u64, c: content.Content) {
+    let asks = if c.spells.get(spell) is .Some(sp) { sp.target_mask } else { 0 }
+    let thing = on >> 48 == game.THING_ID >> 48
+    let mask = if on == 0 { 0u32 } else if thing { 0x800 } else { 2 }
+    if asks & 0x40 != 0 { mask |= 0x40 }
+    if asks & 0x20 != 0 { mask |= 0x20 }
+    b.u32(mask)
+    if on != 0 { b.packed(on) }
+    let at = p.at()
+    // Where the target stands, or a few yards ahead.
+    let to = if p.w.by_guid.lookup(on) is .Some(k) { p.w.creatures[k].at() } else if thing { at } else { engine.Vec3 { x: at.x + 2.0, y: at.y, z: at.z } }
+    if mask & 0x20 != 0 { b.packed(0); b.f32(at.x); b.f32(at.y); b.f32(at.z) }
+    if mask & 0x40 != 0 { b.packed(0); b.f32(to.x); b.f32(to.y); b.f32(to.z) }
+}
+priv fn Play.cast(mut p: Play, c: content.Content, op: u32, body: Vec<u8>, spell: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let ms = if c.spells.get(spell) is .Some(sp) { std.num.max(sp.cast_ms ?? 0, 0).to_u64() } else { 0 }
+    for n in 0..2 {
+        p.fend(c)
+        p.ear.cast_failed = .None; p.ear.went = false
+        p.send(c, op, body.clone())
+        p.tell("casts $spell for ${ms / 1000} s: ${if p.ear.cast_failed is .Some(w) { "refused $w" } else if p.w.players[p.me()].magic.cast is .Some(_) { "begun" } else if p.ear.went { "went" } else { "no word" }}")
+        if p.ear.cast_failed is .Some(_) { if n == 0 { p.say(c, ".cool"); p.run(c, 1500); continue }; return false }
+        p.run(c, ms + 200)
+        if p.ear.cast_failed is .Some(w) { p.tell("refused $w at the end"); continue }
+        // What it does may take a moment: something flies, or is channeled.
+        if p.w.players[p.me()].magic.cast is .Some(x) { let left = std.num.min(std.num.max(x.ends_ms, p.w.now_ms) - p.w.now_ms, 60_000); p.run(c, left + 200) }
+        return true
+    }
+    false
+}
+
+/// Makes the character whole again, or has it get up where it fell: this is about quests, not fights.
+priv fn Play.mend(mut p: Play) {
+    let i = p.me()
+    if !p.w.lives(.One(i)) { p.tell("fell, and gets up"); p.w.revive(i, 1.0) }
+    let s = p.w.players[i].stats
+    if p.w.players[i].fields[game.U_HEALTH] < s.health { p.w.players[i].heal(s.health) }
+}
+
+/// Kills whoever is at one's throat, or at that of the one one is with.
+pub fn Play.fend(mut p: Play, c: content.Content) {
+    p.say(c, ".heal")
+    let mine = p.w.players[p.me()].guid
+    let friend = p.friend
+    for _n in 0..6 {
+        let foe: Option<u64> = .None
+        for k32 in p.w.active { let k = k32.to_u64(); let v = p.w.creatures[k]; if v.mode == .Fight && v.guid != friend && (v.target == mine || friend != 0 && v.target == friend) && p.w.may_attack(p.me(), k, c) { foe = .Some(k); break } }
+        let .Some(k) = foe else { return }
+        let guid = p.w.creatures[k].guid
+        p.send(c, 0x13D, guid_body(guid))
+        p.say(c, ".kill")
+        if p.w.creatures[k].guid == guid && p.w.lives(.Beast(k)) { return }
+    }
+}
+
+/// How far the quest is in one respect.
+pub fn Play.have(p: Play, aim: Aim) -> u32 {
+    let l = p.w.players[p.me()].c.quests
+    let q = p.q
+    let .Some(n) = l.taken.find_index { t => t.id == q } else { return match aim { .Item(i) => p.has(i), _ => 0 } }
+    let t = l.taken[n]
+    match aim { .Count(i) => t.counts[i], .Item(i) => p.has(i), .Seen => if t.explored { 1 } else { 0 }, .Slain => t.slain, .Whole => if t.state == .Ready { 1 } else { 0 } }
+}
+pub fn Play.failed(p: Play) -> bool { let q = p.q; p.w.players[p.me()].c.quests.taken.any { t => t.id == q && t.state == .Failed } }
+
+/// Lets time pass until the quest is further than `had`, staying by the one it goes with. True when it is.
+pub fn Play.watch(mut p: Play, c: content.Content, aim: Aim, had: u32, ms: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let until = p.w.now_ms + ms
+    while p.w.now_ms < until {
+        if p.have(aim) > had { return true }
+        if p.failed() { return false }
+        p.run(c, 500)
+        p.fend(c)
+        if p.w.by_guid.lookup(p.friend) is .Some(k) && p.w.creatures[k].home.map == p.map() { let at = p.w.creatures[k].at(); if ground.apart(at, p.at()) > 15.0 && p.w.creatures[k].mode != .Gone { p.go(c, spot(p.map(), at)) } }
+    }
+    p.have(aim) > had
+}
+
+/// Opens someone's window.
+pub fn Play.hello(mut p: Play, c: content.Content, guid: u64) { p.ear.window = .None; p.ear.offered.clear(); p.send(c, 0x17B, guid_body(guid)) }
+pub fn Play.pick(mut p: Play, c: content.Content, w: Window, n: u64) {
+    let b = wire.Packet.new(0)
+    b.u64(w.npc); b.u32(w.menu); b.u32(w.lines[n].id)
+    if w.lines[n].coded { b.text("") }
+    p.ear.window = .None
+    p.send(c, 0x17C, b.body.into_vec())
+}
+
+/// Opens a chest, a node or anything with a lock, or uses what has none.
+pub fn Play.open(mut p: Play, c: content.Content, a: Atlas, guid: u64) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(t) = p.w.thing_of(guid, c) else { return false }
+    let .Some(k) = c.things.kinds.get_view(t.kind) else { return false }
+    let lock = match k.kind { 0 | 1 => k.data[1], 2 | 3 | 6 | 10 | 12 | 13 | 24 | 26 => k.data[0], 25 => k.data[4], _ => 0 }
+    p.fend(c)
+    if lock != 0 && c.trades.locks.lookup(lock) is .Some(ways) {
+        for x in ways {
+            match x.kind {
+                1 => {
+                    if x.with == 0 { continue }
+                    if p.has(x.with) == 0 { let _ = p.obtain(c, a, x.with, 1); if p.has(x.with) == 0 { return false }; let back = t.place; p.go(c, back) }
+                    if a.tool_of.contains(x.with) { return p.use_item(c, a, x.with, guid) }
+                }
+                2 => {
+                    let craft: u32 = match x.with { 1 => 633, 2 => 182, 3 => 186, 19 => 356, 20 => 773, _ => 0 }
+                    if craft != 0 && p.w.players[p.me()].skill(craft) < x.skill { let need = std.num.max(x.skill, 1); p.say(c, ".skill $craft $need") ; p.mark("skill") }
+                    for s in p.w.players[p.me()].c.spells.clone() { if c.spells.get(s) is .Some(sp) { for e in sp.effects { if e.kind == 33 && e.misc.to_i64() == x.with.to_i64() { return p.use_spell(c, s, guid) } } } }
+                }
+                _ => ()
+            }
+        }
+    }
+    p.send(c, 0x0B1, guid_body(guid))
+    p.run(c, STEP_MS)
+    true
+}
+
+/// What was used up is there again: the dead rise, chests fill, and those a script changed are as they were.
+pub fn Play.freshen(mut p: Play, c: content.Content) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let at = p.at()
+    let map = p.map()
+    for k in 0..p.w.creatures.len() {
+        let v = p.w.creatures[k]
+        if v.spawn == 0 || v.home.map != map || ground.apart(engine.Vec3 { x: v.home.x, y: v.home.y, z: v.home.z }, at) > 150.0 || v.mode == .Rest && v.guid != p.friend { continue }
+        p.w.respawn(k, c)
+    }
+    p.w.used.clear()
+    p.w.scarce.clear()
+    p.say(c, ".cool")
+    p.w.players[p.me()].look_at_ms = 0
+    p.run(c, STEP_MS * 2)
+}
