@@ -1,0 +1,101 @@
+namespace game
+
+priv const OWN_BEAST: u32 = content.FIRST_OWN + 7
+priv const OWN_THING: u32 = content.FIRST_OWN + 9
+/// Clients know it as 133.
+priv const OWN_BOON: u32 = 3 * content.FIRST_OWN_SPELL + 133
+
+/// The plain, and with `mods` on it what mods made: beasts at `at` yards, a thing, a spell that puts an aura on whoever casts it.
+priv fn moded(at: [f32], strong: f32 = 1.0) -> content.Content fails { content.BadContent, std.sys.IoError } {
+    let c = plain(200.0)
+    if at.is_empty() { return c }
+    let k = content.Kind.plain(OWN_BEAST, 1)
+    k.health = strong
+    c.kinds.insert(OWN_BEAST, k)
+    let boon: Vec<(u64, u32)> = [(28, 1), (40, 1), (71, 6), (95, 4), (86, 1), (208, 0)]
+    c.spells = content.made_spells([(OWN_BOON, boon.clone()), (133, boon)], "", "")?
+    c.items.insert(OWN_THING, content.Item.plain(OWN_THING, 1))
+    for n in 0..at.len() { if at[n] >= 0.0 { let id = content.FIRST_OWN_SPAWN + n.to_u32(); c.put_spawn(id, OWN_BEAST, content.Place { map: 0, x: at[n], y: 0.0, z: 0.0, o: 0.0 }, 0.0); c.own.marks.insert(content.own_key(content.OWN_SPAWN, id), 1 + at[n].to_u64()) } }
+    c.own.marks.insert(content.own_key(content.OWN_CREATURE, OWN_BEAST), (strong * 10.0).to_u64())
+    c.own.marks.insert(content.own_key(content.OWN_SPELL, OWN_BOON), 1)
+    c.own.marks.insert(content.own_key(content.OWN_ITEM, OWN_THING), 1)
+    c
+}
+priv fn beasts(w: World) -> Vec<(u64, f32)> { let v: Vec<(u64, f32)> = []; for k in w.by_guid.values() { let c = w.creatures[k]; if c.kind == OWN_BEAST && c.mode != .Gone { v.push((c.guid & 0xFF_FFFF, c.x)) } }; v.sort(); v }
+/// Whether four bytes that say this number are in anything that was sent.
+priv fn is_told(w: World, n: u32) -> bool {
+    for o in w.out { let b = o.packet.body.clone().into_vec(); if b.len() >= 4 { for i in 0..b.len() - 3 { if std.bytes.load_u32_le(b, i) == n { return true } } } }
+    false
+}
+
+test "what a mod makes comes into a running world, and what is gone sleeps until it is back" {
+    provide { nav.Ways.None } {
+        let none = moded([])?
+        let all = moded([10.0, 20.0])?
+        let w = entered(none, 5)
+        run(mut w, none, 1000)
+        assert beasts(w).is_empty()
+        w.out.clear()
+        w.take_tables(all)
+        run(mut w, all, 500)
+        let id = content.FIRST_OWN_SPAWN.to_u64()
+        assert beasts(w) == [(id, 10.0), (id + 1, 20.0)]
+        assert w.players[0].seen.contains(CREATURE_ID | OWN_BEAST.to_u64() << 24 | id) && times_sent(w, SMSG_CREATURE_QUERY_RESPONSE) == 1 && times_sent(w, SMSG_ITEM_QUERY_SINGLE_RESPONSE) == 1
+        assert w.give_item(0, OWN_THING, 2, .Made, all)
+        w.out.clear()
+        w.teach(0, OWN_BOON, all)
+        assert is_told(w, 133)
+        // The client asks for the one it knows, and gets the mod's.
+        let ask = std.bytes.Bytes.new()
+        ask.push_byte(1); ask.push_u32_le(133); ask.push_byte(0); ask.push_u32_le(0)
+        w.receive(all, 1, CMSG_CAST_SPELL.to_u32(), ask.into_vec())
+        run(mut w, all, 200)
+        assert w.players[0].magic.auras.has_spell(OWN_BOON) && is_told(w, 133) && !is_told(w, OWN_BOON)
+        // The mod goes: its creatures and auras with it, but not what is a character's own.
+        w.out.clear()
+        w.take_tables(none)
+        run(mut w, none, 2000)
+        assert beasts(w).is_empty() && !w.players[0].magic.auras.has_spell(OWN_BOON) && w.players[0].c.count(OWN_THING) == 2 && w.players[0].c.spells.contains(OWN_BOON)
+        assert times_sent(w, SMSG_REMOVED_SPELL_OP) == 1 && !is_told(w, OWN_BOON)
+        w.out.clear()
+        w.retell(1, none)
+        assert !is_told(w, 133) && !is_told(w, OWN_BOON)
+        // Someone who comes in meanwhile finds the same.
+        w.take_tables(all)
+        run(mut w, all, 500)
+        assert beasts(w).len() == 2 && is_told(w, 133)
+        w.out.clear()
+        w.take_tables(all)
+        assert w.out.is_empty()
+    }
+}
+
+test "a mod's creatures stay who they are when others come and go, and change where they stand" {
+    provide { nav.Ways.None } {
+        let c = moded([10.0, 20.0, 30.0])?
+        let w = entered(c, 5)
+        w.take_tables(c)
+        run(mut w, c, 500)
+        let id = content.FIRST_OWN_SPAWN.to_u64()
+        // The first is gone, the last is elsewhere, and the one between keeps its fight and its wounds.
+        let k = w.by_guid.lookup(CREATURE_ID | OWN_BEAST.to_u64() << 24 | id + 1) ?? 0
+        w.creatures[k].health = w.creatures[k].max_health / 2
+        w.provoke(k, .One(0), 5.0, c)
+        let c = moded([-1.0, 20.0, 40.0], 3.0)?
+        w.take_tables(c)
+        assert w.creatures[k].mode == .Fight && w.creatures[k].max_health == 90 && w.creatures[k].health == 45 && c.spawns[w.creatures[k].spawn.to_u64()].place.x == 20.0
+        run(mut w, c, 100)
+        assert beasts(w).len() == 2 && beasts(w)[1] == (id + 2, 40.0)
+        // It dies and comes back as the table says.
+        w.creatures[k].mode = .Gone
+        w.creatures[k].back_ms = w.now_ms
+        run(mut w, c, 200)
+        assert w.creatures[k].mode == .Rest && w.creatures[k].x == 20.0 && w.creatures[k].health == 90
+        let r = keep.Reader.new()
+        let again = World.unpack(w.pack().view_of(), mut r)?
+        let c = moded([5.0, 20.0, 40.0], 3.0)?
+        again.take_tables(c)
+        run(mut again, c, 200)
+        assert beasts(again) == [(id, 5.0), (id + 1, 20.0), (id + 2, 40.0)]
+    }
+}

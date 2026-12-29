@@ -1,0 +1,131 @@
+/// JSON as people write it by hand: `//` starts a remark, a comma too many does no harm, and
+/// everything knows its line, so that a mistake can be pointed at.
+namespace content
+
+pub enum NoteKind { Text(str), Number(f64), Yes(bool), Nothing, List(Vec<Note>), Table(Vec<NoteField>) }
+pub struct Note { pub line: u32, pub kind: NoteKind }
+pub struct NoteField { pub name: str, pub line: u32, pub note: Note }
+
+/// Something that can't be read, or makes no sense; `field` may be empty.
+pub struct BadNote { pub file: str, pub line: u32, pub field: str, pub why: str }
+pub fn BadNote.text(b: BadNote) -> str { let f = if b.field.is_empty() { "" } else { "${b.field}: " }; "${b.file}:${b.line}: $f${b.why}" }
+
+priv struct NoteReader { file: str, text: str, at: u64, line: u32 }
+/// How far tables may lie in tables.
+priv const NOTES_DEEP: u32 = 16
+
+pub fn read_note(file: str, text: str) -> Note fails { BadNote } {
+    let r = NoteReader { file: file.clone(), text: text.clone(), at: 0, line: 1 }
+    // Some editors begin a file with a mark of their own.
+    if r.text.starts_with("\u{FEFF}") { r.at = 3 }
+    let n = r.value(0)?
+    r.skip()
+    if r.at < r.text.len() { r.bad("there is more after the end")? }
+    n
+}
+
+priv fn NoteReader.bad(r: NoteReader, why: str) fails { BadNote } { fail BadNote { file: r.file.clone(), line: r.line, field: "", why: why.clone() } }
+/// The next byte, or zero at the end.
+priv fn NoteReader.peek(r: NoteReader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+priv fn NoteReader.skip(mut r: NoteReader) {
+    while r.at < r.text.len() {
+        let b = r.text.byte(r.at)
+        if b == '\n' { r.line += 1 } else if b == '/' && r.at + 1 < r.text.len() && r.text.byte(r.at + 1) == '/' {
+            while r.at < r.text.len() && r.text.byte(r.at) != '\n' { r.at += 1 }
+            continue
+        } else if b != ' ' && b != '\t' && b != '\r' { return }
+        r.at += 1
+    }
+}
+
+priv fn NoteReader.value(mut r: NoteReader, deep: u32) -> Note fails { BadNote } {
+    r.skip()
+    if deep > NOTES_DEEP { r.bad("too many brackets in brackets")? }
+    let line = r.line
+    let b = r.peek()
+    if b == '"' { return Note { line: line, kind: .Text(r.quoted()?) } }
+    if b == '{' { return Note { line: line, kind: .Table(r.table(deep)?) } }
+    if b == '[' {
+        r.at += 1
+        let v: Vec<Note> = []
+        loop {
+            r.skip()
+            if r.peek() == ']' { r.at += 1; break }
+            v.push(r.value(deep + 1)?)
+            r.skip()
+            if r.peek() == ',' { r.at += 1 } else if r.peek() != ']' { r.bad("a , or ] is missing before this")? }
+            continue
+        }
+        return Note { line: line, kind: .List(move v) }
+    }
+    let from = r.at
+    while r.at < r.text.len() && is_word(r.text.byte(r.at)) { r.at += 1 }
+    let word = r.text[from..r.at].clone()
+    match word {
+        "true" => return Note { line: line, kind: .Yes(true) }
+        "false" => return Note { line: line, kind: .Yes(false) }
+        "null" => return Note { line: line, kind: .Nothing }
+        _ => ()
+    }
+    if word.is_empty() { r.bad(if b == 0 { "the file ends too soon" } else { "a value was expected here" })? }
+    let n: Option<f64> = try std.num.parse_f64(word)
+    if n is .Some(x) && x > -1.0e15 && x < 1.0e15 { return Note { line: line, kind: .Number(x) } }
+    r.bad("\"$word\" is no number; text goes in \"quotes\"")?
+    Note { line: line, kind: .Nothing }
+}
+priv fn is_word(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' || b == '+' || b == '.' || b == '_' }
+
+priv fn NoteReader.table(mut r: NoteReader, deep: u32) -> Vec<NoteField> fails { BadNote } {
+    r.at += 1
+    let v: Vec<NoteField> = []
+    loop {
+        r.skip()
+        if r.peek() == '}' { r.at += 1; break }
+        let line = r.line
+        if r.peek() != '"' { r.bad("a name in \"quotes\" or a } was expected here")? }
+        let name = r.quoted()?
+        if v.any({ f => f.name == name }) { r.bad("\"$name\" is here twice")? }
+        r.skip()
+        if r.peek() != ':' { r.bad("a : is missing after \"$name\"")? }
+        r.at += 1
+        let n = r.value(deep + 1)?
+        v.push(NoteField { name: name, line: line, note: n })
+        r.skip()
+        if r.peek() == ',' { r.at += 1 } else if r.peek() != '}' { r.bad("a , or } is missing before this")? }
+        continue
+    }
+    v
+}
+
+priv fn NoteReader.quoted(mut r: NoteReader) -> str fails { BadNote } {
+    r.at += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        if r.at >= r.text.len() || r.peek() == '\n' { r.bad("a text has no \" at its end")? }
+        let b = r.text.byte(r.at)
+        r.at += 1
+        if b == '"' { break }
+        if b != '\\' { out.push_byte(b); continue }
+        let e = r.peek()
+        r.at += 1
+        match e {
+            'n' => out.push_byte('\n')
+            't' => out.push_byte('\t')
+            'r' => ()
+            '"' | '\\' | '/' => out.push_byte(e)
+            'u' => {
+                let v = 0u32
+                for _n in 0..4u64 {
+                    let h = std.text.ascii_lower(r.peek())
+                    let d = if h >= '0' && h <= '9' { h - '0' } else if h >= 'a' && h <= 'f' { h - 'a' + 10 } else { r.bad("\\u takes four figures")?; 0u8 }
+                    v = v << 4 | d.to_u32()
+                    r.at += 1
+                }
+                out.push_str(if v >= 0xD800 && v < 0xE000 { "?" } else { std.text.from_scalar(v) })
+            }
+            _ => r.bad("this can't follow a \\")?
+        }
+        continue
+    }
+    out.into_str_lossy()
+}

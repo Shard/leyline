@@ -56,9 +56,29 @@ All rows take some things for granted: the character is put next to whoever it n
 
 ## Mods
 
-Every folder in `mods.d/` with `.lua` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has some to copy, `script/README.md` explains the language's limits, and `mods/api.blood` lists what mods may ask and do.
+Every folder in `mods.d/` with `.lua` or `.json` files in it is a mod. Saving a file puts the new code into the running world within a second; if it has a mistake, the old code runs on and the server says why. `examples/mods` has some to copy, `script/README.md` explains the language's limits, and `mods/api.blood` lists what mods may ask and do.
 
 Mods make creatures and rule them: `world.spawn` one, have it walk, talk, fight and cast, change its health, size and side, open a window at it with lines to pick from, and hear when its fight starts and ends. `examples/mods/champion` is one who fights whoever asks him to. What a mod made goes when its code changes, and its `start` makes it anew.
+
+A mod brings its own content in `.json` files (any name but `mod.json`): creatures, items, spells, quests, and changes to the game's own, with only the fields that differ. `examples/mods/old-tom` has a man who sells a tonic and wants kobolds gone.
+
+```
+{
+  "creatures": {
+    "tom": { "like": 250, "name": "Old Tom", "level": 20, "sells": ["tonic"], "spawns": [{ "map": 0, "x": -8902.6, "y": -162.6, "z": 81.9 }] },
+    "6": { "HealthModifier": 1.5 },
+  },
+  "items": { "tonic": { "like": 118, "name": "Tom's Tonic" } },
+}
+```
+
+- A name makes something new, which begins as what it is `like`; a number changes one of the game's own. Fields are the columns of AzerothCore's tables, or the easier words that `content/made.blood` lists. `//` begins a remark.
+- Other files and Lua (`world.spawn("tom", place)`) use the same names; `other-mod:name` is another mod's. Mods are read in the order of their folders' names, so a mod can use what those before it made, and the last to change a field has it.
+- The numbers behind names come from the names alone. They stay the same over an edit, a restart or another server, and change when a folder or a thing gets another name: then it is another thing.
+- Saving puts it into the running world. The world stands still for that long, a second or so. A file with a mistake changes nothing: the server names the file, the line and the field.
+- A number must lie within what the game's own things have in that column.
+- When a mod is gone, so are its creatures and auras. What characters have of it (items, quests, spells) sleeps and is back when the mod is.
+- Clients know spells only from their own files. A mod's spell does what it likes, but looks, sounds and reads like the one that is its `look` (what it is `like`, if it doesn't say). Its number holds the look, so another look makes it another spell. Someone who knows two spells of one look casts the game's own.
 
 A mod may also reach into the game client. Put a `client.lua` beside its other files, and install the addon in `client/AddOns/Leyline` (`tools/play` does that for you). The server sends that file to everyone who has the addon, and again whenever it changes, so an edit shows in every client within seconds. The two halves talk with `world.send(player, text)` and `server.send(text)`. `examples/mods/kill-race` shows a window with everyone's kills. The addon runs whatever Lua the server sends, with the powers of any other addon: install it for servers you trust.
 
@@ -83,6 +103,7 @@ Plugins are compiled into the server. `tools/live mods.d <binary> <pidfile>` bui
 | `script/`, `mods/` | The Lua runtime, and the world as mods see it. |
 | `engine/` | Vectors and dice for worlds, and a small world with snapshots, forks and replays that `game/` doesn't use yet. |
 | `hands/` | What a client sends, and fighters that play themselves: shared by `trial/`, `sweep/` and `gym/`. |
+| `wild/` | Makes mods at random and lets a world live with them, to find what a number can break. |
 | `trial/` | Plays a scenario and measures it. |
 | `sweep/` | Plays every quest and says which can be done. |
 | `gym/`, `python/` | Tasks for training language models (a duel, a boss, the first levels): a program that plays many small worlds over JSON lines, and the Python package for it, with a benchmark of its speed: see [python/README.md](python/README.md). |
