@@ -21,7 +21,7 @@ tools/play                     # in another terminal: opens the game
 tools/play agent claude 17990  # an account without a window, for an agent to play through that port
 ```
 
-Any 3.3.5a client can log in: `set realmlist "127.0.0.1:3725"` in its `realmlist.wtf`. To have `tools/play` open WrathPlus by itself, name it in `.env`: `LEYLINE_CLIENT=/path/to/wrathplus` and `LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"`.
+A 3.3.5a client logs in with `set realmlist "127.0.0.1:3725"` in its `realmlist.wtf`. To have `tools/play` open WrathPlus by itself, name it in `.env`: `LEYLINE_CLIENT=/path/to/wrathplus` and `LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"`.
 
 Characters, guilds and auctions are kept in `state/world.db`, a SQLite file that any SQLite tool can read; `LEYLINE_SAVE=none` keeps nothing, for runs that start afresh. `LEYLINE_SEED` gives a run the same dice every time, `LEYLINE_SEASONS=0` turns holidays off, and `LEYLINE_SIGNATURES` says how many must sign a guild charter (9 if unset). The server listens on this machine only; `LEYLINE_LISTEN` and `LEYLINE_ADDRESS` change that. On a small server `LEYLINE_FIELD_MIN=1` lets battlegrounds and arenas begin with so few a side; `LEYLINE_FIELD_READY` is the seconds to get ready, and `LEYLINE_ARENAS=4,8` plays only those arenas. With `LEYLINE_COMMANDS=1`, everyone may use the owner's chat commands (`.help`), which is meant for testing.
 
@@ -99,9 +99,12 @@ There, but only as far as AzerothCore's tables go, without what its scripts add,
 
 And to know before you rely on it:
 
-- **Quests**: `tools/sweep` finds a way through 89 of 100 in the open world: 99 of 100 up to level 20, 95 up to 40, 77 from 71 on. It proves the quest's logic, not that it plays well.
+- **Quests**: `tools/sweep` finds a way through 90 of 100 in the open world: 99 of 100 up to level 20, 95 from 21 to 40, 78 from 71 on. For one in ten of those it had to be handed something, such as a rare drop. It proves the quest's logic, not that it plays well.
 - **Classes**: all ten have their spells and talents to level 80. What gear and auras make of a character, a swing or a spell, what sets off which aura, immunities, threat and falls come out as AzerothCore's own functions have them, on the same dice, and so does how surely a companion strikes and what it resists. All 349 glyphs that things hold go in, and what they change of a spell comes out as AzerothCore has it. AzerothCore's scripts for class spells are ported and tested one by one, not compared, but for those of gear and most of the glyphs that answer to something: known to be missing are creatures and players who take a player under their will, and what Sentry Totem shows its shaman.
+- **Talents**: with a second set, the ranks a trainer taught of a talent's spell count for both sets once both have the talent; AzerothCore keeps them apart.
+- **Small things**: what fallen players leave in battlegrounds can't be looted, nobody gets drunk, and the scourge invasion and the winner of the fishing contest never come, so what asks for them is never offered.
 - **Memory**: ground that was loaded stays loaded, about 3 GB for the whole world.
+- **Clients**: all of it was tried with WrathPlus. Blizzard's own 3.3.5a client speaks the same protocol, but nobody has logged in with it yet.
 - **Time**: nobody has run it for weeks with many players yet.
 
 Each ported file says at its top what was left out. `spike/` is a trial of WrathBench on a clock that stands still while the model thinks, not an integration.
