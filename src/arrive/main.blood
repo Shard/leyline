@@ -1,0 +1,97 @@
+/// Brings the accounts and characters of an AzerothCore server over, out of dumps of its databases.
+///
+///   arrive STATE CONTENT DATA DUMP...
+///
+/// STATE is Leyline's folder of accounts and characters, CONTENT its world tables, and DATA the extracted game data.
+/// The dumps are of `acore_auth` and `acore_characters`, made with `mysqldump --hex-blob`. Passwords stay as they
+/// were: both servers keep the same proof of one. A state with characters in it is left alone.
+namespace arrive
+
+/// Everything that is kept of the two databases.
+struct Haul { accounts: auth.Accounts, rows: Vec<store.Row>, said: Vec<str> }
+
+priv fn read_dumps(files: Vec<str>) -> tables.World needs { std.sys.Fs } fails { tables.Fault, std.sys.IoError } {
+    let w = tables.World { wanted: WANTED.to_vec() }
+    for f in files {
+        let b = std.sys.Fs.read(f)?
+        let made = bytes_as_texts(only_tables(b))
+        let text = std.text.from_utf8_slice(made) ?? fail tables.Fault { file: f.clone(), line: 0, statement: "", why: "it has raw bytes in it; make the dump with `mysqldump --hex-blob`" }
+        try { w.read(f, text)? } catch {
+            tables.Ended.At(e) => fail e.clone()
+            tables.Ended.Needs { table } => fail tables.Fault { file: f.clone(), line: 0, statement: "", why: "it asks about the table $table, which a dump shouldn't" }
+        }
+    }
+    w
+}
+
+/// The names of the accounts by their number, and what was put with those that are there already.
+priv fn take_accounts(w: tables.World, mut all: auth.Accounts, mut said: Vec<str>) -> Map<u32, str> {
+    let t = Sheet.of(w, "account", "id")
+    let ranks = Sheet.of(w, "account_access", "id")
+    let names: Map<u32, str> = Map.new()
+    let kept = 0u32
+    for r in t.t.rows() {
+        let id = t.u32(r, "id")
+        let name = std.text.ascii_upper_str(t.text(r, "username"))
+        names.insert(id, name.clone())
+        if all.all.contains(name) { kept += 1; continue }
+        let rank = 0u32
+        for a in ranks.of_one(id) { rank = std.num.max(rank, std.num.min(ranks.u32(a, "gmlevel"), 3)) }
+        let line = "$name\t${t.text(r, "salt")}\t${t.text(r, "verifier")}${if rank > 0 { "\t$rank" } else { "" }}"
+        if all.load(line) > 0 { said.push("the account $name has no password that can be read") }
+    }
+    if kept > 0 { said.push("$kept accounts were here already and stay as they are") }
+    names
+}
+
+priv fn haul(w: tables.World, data: content.Content, move accounts: auth.Accounts, wall: u64) -> Haul needs { nav.Ways } {
+    let said: Vec<str> = []
+    let names = take_accounts(w, mut accounts, mut said)
+    let p = People.of(w, data)
+    let world = game.World.new(1, wall, "")
+    let comers: Vec<Comer> = []
+    let lost = 0u32
+    for r in p.heads.t.rows() {
+        // Those that were deleted but not yet for good have no account.
+        let .Some(owner) = names.get_cloned(p.heads.u32(r, "account")) else { lost += 1; continue }
+        if !p.heads.is_null(r, "deleteDate") || data.starts.get_view(content.pair(p.heads.u32(r, "race"), p.heads.u32(r, "class"))).is_none() { lost += 1; continue }
+        comers.push(p.comer(r, owner, data))
+    }
+    if lost > 0 { said.push("$lost characters were deleted, or have no account, and stay behind") }
+    world.restore_characters([x.c.clone() for x in comers])
+    for x in comers { world.settles_in(x.c, x.spells, data) }
+    take_auctions(mut world, w, p, data)
+    let rows: Vec<store.Row> = []
+    for c in world.keep() { rows.push(store.Row { table: "characters", key: "${c.id}", body: std.json.encode(c) }) }
+    for g in guilds(w, world) { rows.push(store.Row { table: "guilds", key: "${g.id}", body: std.json.encode(g) }) }
+    for s in shelves(w, p, data) { rows.push(store.Row { table: "vaults", key: "${s.guild}/${s.tab}", body: std.json.encode(s) }) }
+    for t in teams(w, world, data) { rows.push(store.Row { table: "arena_teams", key: "${t.id}", body: std.json.encode(t) }) }
+    said.push("${accounts.all.len()} accounts, ${comers.len()} characters and ${rows.len() - comers.len()} guilds, tabs of their banks and arena teams")
+    Haul { accounts: move accounts, rows: move rows, said: move said }
+}
+
+fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let a = std.os.args()
+    if a.len() < 4 { std.sys.Stdio.eprintln("arrive STATE CONTENT DATA DUMP..."); return 2 }
+    try {
+        let dumps = read_dumps(a[3..a.len()].to_vec())?
+        for t in ["account", "characters", "item_instance"] { if dumps.has(t).is_none() { std.sys.Stdio.eprintln("no dump has the table $t: both acore_auth and acore_characters are needed"); return 1 } }
+        let data = content.load(a[1], "${a[2]}/dbc")?
+        let path = "${a[0]}/accounts.tsv"
+        let accounts = auth.Accounts.new()
+        if accounts.load(std.sys.Fs.read_text(path) ?? "") > 0 { std.sys.Stdio.eprintln("$path has lines that can't be read; not touching it"); return 1 }
+        let kept = store.Store.open("${a[0]}/world.db")?
+        defer { store.Store.close(move kept) }
+        if !kept.read("characters")?.is_empty() { std.sys.Stdio.eprintln("${a[0]} has characters already; name an empty folder with LEYLINE_STATE"); return 1 }
+        let wall = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+        let h = provide { nav.Ways.None } { haul(dumps, data, move accounts, wall) }
+        let _ = kept.save(h.rows)?
+        std.sys.Fs.write_atomic(path, h.accounts.save())?
+        for l in h.said { std.sys.Stdio.eprintln(l) }
+        0
+    } catch {
+        tables.Fault { file, line, statement: _, why } => { std.sys.Stdio.eprintln(if line == 0 { "$file: $why" } else { "$file, line $line: $why" }); 1 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+        _ => { std.sys.Stdio.eprintln("either the world tables in ${a[1]} are not whole, and ./setup makes them, or ${a[0]}/world.db is in use by a running server"); 1 }
+    }
+}

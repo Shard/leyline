@@ -147,7 +147,7 @@ pub fn World.live(mut w: World, data: content.Content) needs { nav.Ways } {
         // Those called to a dungeon go about what they were called for, wherever everyone is, and whoever is to be
         // back there in a moment is.
         let called = c.home.map > 0xFFFF && (c.stay.kind != 0 || c.mode == .Gone && c.back_ms < w.now_ms + 60_000)
-        if c.near_ms + NEAR_MS < w.now_ms && c.mode != .Fight && c.mode != .Home && !c.stay.is_timed() && !called && !w.is_in_story(k) { w.creatures[k].active = false; continue }
+        if c.near_ms + NEAR_MS < w.now_ms && c.mode != .Fight && c.mode != .Home && !c.stay.is_timed() && !called && !w.is_in_story(k) && !(c.mind.awake && w.players.any({ p => p.c.map == c.home.map && !p.away })) { w.creatures[k].active = false; continue }
         still.push(k32)
         // Those that belong to someone have their own turn.
         if c.keep.sort != 0 && c.mode != .Gone { continue }
@@ -184,7 +184,7 @@ pub fn World.respawn(mut w: World, k: u64, data: content.Content) {
     if w.deck_of(k) is .Some(d) { c.board(w.creatures[k].on, d) }
     if w.has_own_window(c.guid) { c.roles |= NPC_GOSSIP }
     w.creatures[k] = c
-    if w.creatures[k].mind.part.role != 0 || w.role_of(w.creatures[k].entry(), spawn, data) != 0 { w.begin_mind(k, data) }
+    if w.creatures[k].mind.part.role != 0 || w.role_of(w.creatures[k].entry(), spawn, data) != 0 { w.set_num(k, CAME_BACK, 1); w.begin_mind(k, data) }
 }
 
 // ---- At rest
@@ -224,6 +224,12 @@ pub fn World.stroll(mut w: World, k: u64, data: content.Content) needs { nav.Way
     if w.creatures[k].mind.wary { w.watch(k, data); if w.creatures[k].mode != .Rest { return } }
     if w.creatures[k].magic.cast.is_some() { return }
     if w.creatures[k].magic.flags != 0 { if !walks { w.reel(k, data) }; return }
+    if w.creatures[k].stares_ms != 0 {
+        if w.now_ms < w.creatures[k].stares_ms { return }
+        w.creatures[k].stares_ms = 0
+        let o = w.creatures[k].home.o
+        w.turn_to(k, o)
+    }
     if w.creatures[k].mind.rooted { return }
     if w.obey(k, data) || w.march(k, data) || walks || w.now_ms < w.creatures[k].next_ms || w.creatures[k].mode != .Rest { return }
     let home = w.creatures[k].home
@@ -264,27 +270,30 @@ pub fn World.stroll(mut w: World, k: u64, data: content.Content) needs { nav.Way
         if w.rng.next() % 100 < (n * 25 + 10).to_u64() { w.creatures[k].strolls = 0; w.creatures[k].next_ms += 4000 + w.rng.next() % 4001 }
     } else if s.movement == 2 && w.creatures[k].mind.roams.is_none() && data.routes.get_view(s.route) is .Some(r) {
         let i = step % r.len()
-        // It has come to the point before this one, and a script may care.
+        // It has come to the point before this one, where it may wait, and a script may care.
         if w.creatures[k].strolls != 0 {
             w.creatures[k].strolls = 0
             let point = (if i == 0 { r.len() } else { i }).to_u32()
+            w.creatures[k].next_ms = w.now_ms + r[point.to_u64() - 1].delay_ms.to_u64()
+            w.reaches_stop(k, s.route, point.to_u64() - 1, data)
             w.hear(k, WAY_REACHED, 0, point, s.route, 0, data)
             w.hear(k, MOVED, 0, 2, point, 0, data)
-            if w.creatures[k].mode != .Rest || !(w.creatures[k].mind.order is .None) || w.creatures[k].mind.walk.is_some() || w.now_ms < w.creatures[k].next_ms { return }
+            if w.creatures[k].mode != .Rest || !(w.creatures[k].mind.order is .None) || w.creatures[k].mind.walk.is_some() || w.creatures[k].path.is_some() || w.creatures[k].mind.roams.is_some() || w.now_ms < w.creatures[k].next_ms { return }
         }
         let to = engine.Vec3 { x: r[i].x, y: r[i].y, z: r[i].z }
         if w.deck_of(k) is .Some(d) { to = off_deck(to, d) }
         let from = w.creatures[k].at()
         w.creatures[k].step = ((i + 1) % r.len()).to_u32()
         w.creatures[k].strolls = 1
-        if ground.apart(from, to) < 0.5 { w.creatures[k].next_ms = w.now_ms + std.num.max(r[i].delay_ms.to_u64(), 100); return }
+        if ground.apart(from, to) < 0.5 { w.creatures[k].next_ms = w.now_ms + 100; return }
         w.ground.ask(map, to.x, to.y, 0.0)
         let way = w.way_of(k, from, to)
         // Routes were walked once by hand, so where the mesh has a gap the straight line will do.
         if way.len() < 2 { way = [from, to] }
-        let _ = w.go(k, move way, if r[i].runs { 7.0 * kind.run } else { 2.5 * kind.walk })
+        let own = if data.plots.stops.lookup(content.stop_key(s.route, i)) is .Some(x) { x.speed } else { 0.0 }
+        let _ = w.go(k, move way, if own > 0.0 { own } else if r[i].runs { 7.0 * kind.run } else { 2.5 * kind.walk })
         let took = if w.creatures[k].path is .Some(p) { p.took_ms } else { 0 }
-        w.creatures[k].next_ms = w.now_ms + took + r[i].delay_ms.to_u64()
+        w.creatures[k].next_ms = w.now_ms + took
     } else { w.creatures[k].next_ms = w.now_ms + 60000 }
 }
 
@@ -399,7 +408,7 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
     if w.creatures[k].mind.evades { w.give_up(k, data); return }
     let target = w.best_foe(k, data)
     if target == 0 { w.give_up(k, data); return }
-    let taunt = w.creatures[k].taunted_by()
+    let taunt = if w.creatures[k].mind.heedless { 0u64 } else { w.creatures[k].taunted_by() }
     if taunt != 0 && w.creatures[k].foes.any({ f => f.guid == taunt }) { target = taunt }
     if target != w.creatures[k].target { w.creatures[k].target = target; w.creatures[k].next_ms = 0; w.show_state(k, data) }
     let .Some(v) = w.who(target) else { return }
@@ -434,6 +443,8 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
         let whole = true
         let way: Vec<engine.Vec3> = []
         if is_ship(w.creatures[k].on) { way = [me, it] } else { let p = w.ground.plan(map, me, it); whole = p.whole; way = p.points }
+        // One that flies needs no floor under it.
+        if w.creatures[k].wings && !whole && way.len() < 2 { way = [me, it]; whole = true }
         let near = !whole && way.len() > 1 && ground.apart(way[way.len() - 1], me) < 1.0
         if whole { cut(mut way, if off > reach { off - 1.0 } else { std.num.min(reach - 1.5, 2.5) }) }
         if way.len() < 2 {
@@ -612,7 +623,7 @@ pub fn World.fell(mut w: World, k: u64, data: content.Content) {
     // Some last beyond death, and its last words may hang on them.
     w.die_auras(.Beast(k), data)
     // Corpses of the rare and the elite last longer.
-    let lasts: u64 = match kind.rank { 0 => 60000, 3 => 3_600_000, _ => 300_000 }
+    let lasts: u64 = if w.creatures[k].lies_s != 0 { w.creatures[k].lies_s.to_u64() * 1000 } else { match kind.rank { 0 => 60000, 3 => 3_600_000, _ => 300_000 } }
     w.creatures[k].mode = .Dead
     w.creatures[k].target = 0
     w.creatures[k].gone_ms = w.now_ms + lasts
@@ -628,9 +639,9 @@ pub fn World.fell(mut w: World, k: u64, data: content.Content) {
         let at = w.creatures[k].at()
         let who = w.sharers(i, w.creatures[k].home.map, at)
         w.tell_party_kill(i, guid)
-        let worth = w.xp_rate * data.rules.xp_kill * if kind.rank == 1 || kind.rank == 2 { 2.0 } else { 1.0 } * kind.xp
+        let worth = w.xp_rate * w.rates.kills * if kind.rank == 1 || kind.rank == 2 { 2.0 } else { 1.0 } * kind.xp
         w.reward_kill(i, k, who, kind, if kind.kind != 8 && kind.flags_extra & 0x40 == 0 { worth } else { 0.0 }, data)
-        w.fill_corpse(k, who, kind, data)
+        if !w.creatures[k].mind.lootless { w.fill_corpse(k, who, kind, data) }
     }
     w.show_marks(k, data)
     if w.creatures[k].loot.is_empty() { w.emptied(k); w.bare(k, data) }
@@ -648,11 +659,12 @@ pub fn World.fell(mut w: World, k: u64, data: content.Content) {
 /// Rolls what a corpse holds for those who share it. Each gets their own of what quests want.
 priv fn World.fill_corpse(mut w: World, k: u64, who: Vec<u64>, kind: content.Kind, data: content.Content) {
     let asks = [(w.players[n].guid, w.seeker(n, data), w.players[n].c.quests.clone()) for n in who]
-    let l = Loot.roll(kind, data, { item => asks.any({ a => a.2.wants(item, a.1, data.quests) }) }, mut w.rng)
+    let l = Loot.roll(kind, data, { item => asks.any({ a => a.2.wants(item, a.1, data.quests) }) }, mut w.rng, w.creatures[k].mind.spoils | 0x8000)
     let more: Vec<Lot> = []
     for x in l.lots { if x.quest { for a in asks { if a.2.wants(x.item, a.1, data.quests) { more.push(Lot { whose: a.0, ..x }) } } } }
     l.lots.retain { x => !x.quest }
     for m in more { l.lots.push(m) }
+    l.money = (l.money.to_f32() * w.rates.money).to_u32()
     w.lay_claims(mut l, who, data)
     w.creatures[k].loot = move l
     w.creatures[k].sharers = [a.0 for a in asks]
@@ -673,7 +685,7 @@ pub fn World.give_xp(mut w: World, i: u64, xp: u32, from: u64, data: content.Con
 
 /// `rate` is what being in a party added, which the client shows.
 pub fn World.give_xp_at(mut w: World, i: u64, xp: u32, from: u64, rate: f32, data: content.Content) {
-    if xp == 0 || w.players[i].c.level >= data.rules.most_level || w.players[i].c.habits.learns_no_more { return }
+    if xp == 0 || w.players[i].c.level >= w.last_level || w.players[i].c.habits.learns_no_more { return }
     // The dead learn nothing, but where they are soon up again to fight.
     if !w.players[i].is_alive() && w.match_of(w.players[i].guid).is_none() { return }
     let sid = w.players[i].sid
@@ -689,7 +701,7 @@ pub fn World.give_xp_at(mut w: World, i: u64, xp: u32, from: u64, rate: f32, dat
     w.players[i].c.xp += xp + more
     loop {
         let l = w.players[i].c.level.to_u64()
-        if l >= 80 || l >= data.xp.len() || w.players[i].c.xp < data.xp[l] { break }
+        if l >= w.last_level.to_u64() || l >= data.xp.len() || w.players[i].c.xp < data.xp[l] { break }
         w.players[i].c.xp -= data.xp[l]
         let o = w.players[i].level_up(data)
         w.unsaved = true
@@ -776,7 +788,7 @@ pub fn World.to_graveyard(mut w: World, i: u64, data: content.Content) {
     for look in [area, zone] {
         if at.is_some() || look == 0 { continue }
         for g in data.graves {
-            if g.zone != look || g.place.map != ground.land(map) || g.team != 0 && g.team != team { continue }
+            if g.zone != look || g.place.map != ground.land(map) || g.team != 0 && g.team != team || w.strife.on && !w.strife.lets_rest(g, if team == 67 { 1 } else { 0 }) { continue }
             let d = flat(g.place.x, g.place.y, m.x, m.y)
             if d < best { best = d; at = .Some(g.place) }
         }
