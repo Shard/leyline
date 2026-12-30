@@ -102,8 +102,7 @@ Not there at all:
 
 Only basic boss fights, without their scripted abilities:
 
-- All raids except Molten Core, Onyxia's Lair and Zul'Gurub
-- Old Hillsbrad and the Black Morass
+- These raids: Blackwing Lair, both of Ahn'Qiraj, Ulduar, the Trial of the Crusader, Icecrown Citadel and the Ruby Sanctum
 - The world bosses
 
 Good to know:
