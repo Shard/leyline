@@ -98,13 +98,11 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 Not there at all:
 
 - The raid browser
-- PvP objectives in the open world: the Plaguelands towers, Silithus, Hellfire Peninsula, Zangarmarsh, Terokkar Forest, Halaa and Grizzly Hills
 
 Only basic boss fights, without their scripted abilities:
 
-- All raids except Molten Core, Onyxia's Lair and Zul'Gurub
+- All raids except Molten Core, Onyxia's Lair, Blackwing Lair, Zul'Gurub and both raids of Ahn'Qiraj
 - Old Hillsbrad and the Black Morass
-- The world bosses
 
 Good to know:
 
