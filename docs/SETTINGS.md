@@ -35,6 +35,25 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_OWNERS` | nobody | Accounts that see mod errors in chat, separated by commas |
 | `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
 | `LEYLINE_SIGNATURES` | `9` | Signatures needed to found a guild |
+| `LEYLINE_BOTH_SIDES` | off | `1` lets Alliance and Horde group up, trade, whisper, find each other with `/who` and share a guild |
+| `LEYLINE_START_LEVEL` | `1` | Level of new characters. Death knights never start below 55 |
+| `LEYLINE_START_MONEY` | `0` | Copper that new characters start with |
+| `LEYLINE_MAX_LEVEL` | `80` | Highest level that can be reached |
+
+### Rates
+
+Each of these multiplies what the game gives. `2` is twice as much, `0.5` half, `0` none.
+
+| Setting | Default | What it multiplies |
+|---|---|---|
+| `LEYLINE_RATE_XP` | `1` | Experience for kills, and for quests and exploring unless those are set too |
+| `LEYLINE_RATE_XP_QUEST` | as above | Experience for quests |
+| `LEYLINE_RATE_XP_EXPLORE` | as above | Experience for exploring |
+| `LEYLINE_RATE_GOLD` | `1` | Gold in what is looted |
+| `LEYLINE_RATE_DROP` | `1` | Chances of items, but for quest items and the lists of rare things that bosses choose from |
+| `LEYLINE_RATE_REPUTATION` | `1` | Reputation |
+| `LEYLINE_RATE_HONOR` | `1` | Honor |
+| `LEYLINE_RATE_SKILL` | `1` | Points a skill rises by, in whole numbers |
 
 ### Game masters
 
