@@ -1,0 +1,114 @@
+/// Folk that belong nowhere else: Shattrath's guards, who throw out whoever fights them, engineers' wormholes, and
+/// the zeppelin masters.
+///
+/// Ported from AzerothCore's `guards.cpp`, `npcs_special.cpp` and `transport_zeppelins.cpp` (GPL-2.0-or-later). Not
+/// ported: the doctors who test one's bandages.
+namespace game
+
+pub fn stray_roles(n: u32) -> Role {
+    match n {
+        0 => role("guard_shattrath_aldor", city_guard)
+        1 => role("guard_shattrath_scryer", city_guard)
+        2 => Role { owned: true, ..role("npc_wormhole", wormhole) }
+        3 => role("npc_harrowmeiser", harrowmeiser)
+        4 => role("npc_bombardier_petrov", petrov)
+        _ => no_role()
+    }
+}
+
+/// Stuns whoever they fight, and a while later has them out of the city.
+priv fn city_guard(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Fight(_) => w.later(k, 1, 5000)
+        .Time(1) => {
+            let t = w.creatures[k].target
+            if w.player(t).is_none() { w.later(k, 1, 1000); return }
+            let _ = w.cast_on(k, if w.creatures[k].entry() == 18549 { 36671 } else { 36642 }, t, false, data)
+            w.keep_id(k, 0, t)
+            w.later(k, 2, 8500)
+        }
+        .Time(2) => {
+            let who = w.id_kept(k, 0)
+            if w.player(who) is .Some(i) { w.brings_on(.One(i), 39533, data); w.brings_on(.One(i), 36643, data) }
+            w.later(k, 1, 500)
+        }
+        _ => ()
+    }
+}
+
+/// Where a wormhole leads, by the lines of its window. The last way is hardly ever open.
+priv const WORMHOLE_MENU: u32 = 10668
+priv const WORMHOLE_WAYS: [u32; 6] = [67834, 67838, 67835, 67836, 67837, 68081]
+priv fn wormhole(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => { let lucky = if w.draw(0, 100) == 0 { 1 } else { 0 }; w.set_num(k, 0, lucky) }
+        .Greeted(who) => {
+            // Its owner's alone.
+            if who != w.creatures[k].stay.by { return }
+            let .Some(i) = w.player(who) else { return }
+            let me = w.creatures[k].guid
+            let ids: Vec<u32> = [0, 1, 2, 3, 4]
+            if w.num(k, 0) == 1 { ids.push(5) }
+            let text = w.window_text(i, me, data)
+            w.offers_lines(who, me, text, WORMHOLE_MENU, ids, data)
+        }
+        .Picked(who, _, line) => {
+            w.shuts_window(who)
+            if who != w.creatures[k].stay.by || line > 5 || line == 5 && w.num(k, 0) != 1 { return }
+            let _ = w.cast_on(k, WORMHOLE_WAYS[line.to_u64()], who, false, data)
+        }
+        _ => ()
+    }
+}
+
+// ---- Zeppelins
+
+/// Who calls out as a zeppelin comes or goes: the event on its path, the master, and what they say.
+priv const PIER_CALLS: [(u32, u32, u32); 8] = [
+    (15324, 3149, 0), (15322, 12136, 0), (15318, 9564, 0), (15320, 9566, 0), (15321, 9566, 1), (15314, 12137, 0), (15312, 3150, 0), (15431, 23823, 0)
+]
+priv const PIER_MS: u64 = 1000
+/// The one round the bay by Westguard Keep: its number, when it docks and when it leaves again.
+priv const BAY_TOUR: u32 = 186371
+priv const TOUR_DOCKS: u32 = 15431
+priv const TOUR_LEAVES: u32 = 15430
+priv const TOUR_MINUTES: u32 = 3078
+
+pub fn World.tend_piers(mut w: World, data: content.Content) {
+    if data.boats.is_empty() || w.now_ms < w.piers_ms { return }
+    w.piers_ms = w.now_ms + PIER_MS
+    let now = [b.last_event(w.now_ms) for b in data.boats]
+    let was = std.mem.replace(mut w.pier_events, now.clone())
+    if was.len() != now.len() { return }
+    for n in 0..now.len() {
+        if was[n] == now[n] { continue }
+        for c in PIER_CALLS { if c.0 == now[n] { for k in w.masters_of(c.1) { let _ = w.talk(k, c.2, data); if c.0 == TOUR_DOCKS { w.tour_ms = w.now_ms + 60_000 } } } }
+    }
+    // A minute before the tour starts it is called out again.
+    if w.tour_ms != 0 && w.now_ms >= w.tour_ms { w.tour_ms = 0; for k in w.masters_of(23823) { let _ = w.talk(k, 1, data) } }
+}
+priv fn World.masters_of(w: World, kind: u32) -> Vec<u64> { [k for k in 0..w.creatures.len() if w.creatures[k].entry() == kind && w.lives(.Beast(k))] }
+
+/// How the tour is getting on: at the dock, nearly there, or how many minutes away.
+@derive(std.Eq)
+priv enum Tour { Docked, Nears, Away(u32) }
+priv fn World.tour(w: World, data: content.Content) -> Tour {
+    for b in data.boats {
+        if b.entry != BAY_TOUR { continue }
+        let .Some(docks) = b.time_of(TOUR_DOCKS) else { return .Away(0) }
+        let leaves = b.time_of(TOUR_LEAVES) ?? 0
+        let t = w.now_ms % b.period_ms
+        if if docks > leaves { t >= docks || t < leaves } else { t >= docks && t < leaves } { return .Docked }
+        let left = (docks + b.period_ms - t) % b.period_ms
+        return if left <= 60_000 { .Nears } else { .Away(((left + 59_999) / 60_000).to_u32()) }
+    }
+    .Away(0)
+}
+priv fn World.tells_tour(mut w: World, k: u64, who: u64, texts: (u32, u32, u32), data: content.Content) {
+    let .Some(i) = w.player(who) else { return }
+    let me = w.creatures[k].guid
+    let text = match w.tour(data) { .Docked => texts.0, .Nears => texts.1, .Away(m) => { if m > 0 { w.tell_state(i, TOUR_MINUTES, m) }; texts.2 } }
+    w.offers(who, me, text, [], data)
+}
+priv fn harrowmeiser(mut w: World, k: u64, on: On, data: content.Content) { if on is .Greeted(who) { w.tells_tour(k, who, (11328, 11330, 11332), data) } }
+priv fn petrov(mut w: World, k: u64, on: On, data: content.Content) { if on is .Greeted(who) { w.tells_tour(k, who, (11324, 11324, 11322), data) } }

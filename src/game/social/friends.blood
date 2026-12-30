@@ -11,6 +11,8 @@ priv const CMSG_SET_CONTACT_NOTES: u16 = 0x06B
 priv const CMSG_ADD_IGNORE: u16 = 0x06C
 priv const CMSG_DEL_IGNORE: u16 = 0x06D
 priv const CMSG_CHAT_IGNORED: u16 = 0x225
+priv const CMSG_WHOIS: u16 = 0x064
+priv const SMSG_WHOIS: u16 = 0x065
 pub const SMSG_CHAT_WRONG_FACTION: u16 = 0x219
 
 priv const FRIEND: u32 = 1
@@ -54,14 +56,15 @@ pub fn Character.shuns(c: Character, guid: u64) -> bool { c.friends.any { f => f
 /// 1 for someone in the world, more when away or busy, 0 for one who isn't.
 pub fn World.sign_of(w: World, guid: u64) -> u8 {
     let .Some(k) = w.player(guid) else { return 0 }
+    if w.players[k].c.gm & GM_UNSEEN != 0 { return 0 }
     let f = w.players[k].fields[P_FLAGS]
     if f & AWAY != 0 { 2 } else if f & NOT_NOW != 0 { 4 } else { 1 }
 }
 /// The mark before a speaker's name.
-pub fn World.tag_of(w: World, i: u64) -> u8 { let f = w.players[i].fields[P_FLAGS]; if f & AWAY != 0 { 1 } else if f & NOT_NOW != 0 { 2 } else { 0 } }
+pub fn World.tag_of(w: World, i: u64) -> u8 { let f = w.players[i].fields[P_FLAGS]; if w.players[i].c.gm & GM_MARKED != 0 { 4 } else if f & AWAY != 0 { 1 } else if f & NOT_NOW != 0 { 2 } else { 0 } }
 
 priv fn World.presence(w: World, mut p: wire.Packet, guid: u64) {
-    if w.player(guid) is .Some(k) { let c = w.players[k].c; p.u8(w.sign_of(guid)); p.u32(c.zone); p.u32(c.level); p.u32(c.class) } else { p.u8(0); p.zeros(12) }
+    if w.sign_of(guid) != 0 && w.player(guid) is .Some(k) { let c = w.players[k].c; p.u8(w.sign_of(guid)); p.u32(c.zone); p.u32(c.level); p.u32(c.class) } else { p.u8(0); p.zeros(12) }
 }
 
 pub fn World.send_contacts(mut w: World, i: u64, flags: u32) {
@@ -73,7 +76,7 @@ pub fn World.send_contacts(mut w: World, i: u64, flags: u32) {
         let id = f.id.to_u64()
         p.u64(id); p.u32(f.flags); p.text(f.note)
         if f.flags & FRIEND == 0 { continue }
-        if w.player(id).is_some() { w.presence(mut p, id) } else { p.u8(0) }
+        if w.sign_of(id) != 0 { w.presence(mut p, id) } else { p.u8(0) }
     }
     let sid = w.players[i].sid
     w.send(sid, p)
@@ -90,6 +93,7 @@ priv fn World.contact_news(mut w: World, i: u64, what: u8, guid: u64, note: str)
 
 /// Tells those who count someone among their friends that they came or went.
 pub fn World.tell_friends(mut w: World, guid: u64, here: bool) {
+    if here && w.sign_of(guid) == 0 { return }
     let to: Vec<u64> = []
     for k in 0..w.players.len() { if w.players[k].c.friends.any({ f => f.flags & FRIEND != 0 && f.id.to_u64() == guid }) { to.push(k) } }
     for k in to { w.contact_news(k, if here { CAME_ON } else { WENT_OFF }, guid, "") }
@@ -110,7 +114,7 @@ priv fn World.add_contact(mut w: World, i: u64, name: str, note: str, kind: u32,
         else {
             if at is .Some(n) { w.players[i].c.friends[n].flags |= kind; if friend { w.players[i].c.friends[n].note = note.clone() } }
             else { w.players[i].c.friends.push(Contact { id: id, flags: kind, note: note.clone() }) }
-            if !friend { IGNORE_ADDED } else if w.player(guid).is_some() { ADDED_ON } else { ADDED_OFF }
+            if !friend { IGNORE_ADDED } else if w.sign_of(guid) != 0 { ADDED_ON } else { ADDED_OFF }
         }
     w.contact_news(i, what, guid, note)
 }
@@ -153,6 +157,17 @@ pub fn World.handle_friends(mut w: World, i: u64, op: u16, mut r: wire.Reader, d
             if w.player(guid) is .Some(k) && w.players[i].c.shuns(guid) { let sid = w.players[k].sid; w.send(sid, chat_packet(25, 0, me, me, w.players[i].c.name)) }
         }
         CMSG_WHO => w.who_list(i, mut r, data)?
+        CMSG_WHOIS => {
+            let name = r.text()?
+            if w.own_rank(i) < GAME_MASTER || name.is_empty() { return true }
+            let .Some(k) = w.players.find_index { p => p.c.name.lower() == name.lower() } else { return true }
+            let to = w.players[k].sid
+            let account = if w.session(to) is .Some(s) { w.sessions[s].account.clone() } else { "" }
+            let p = wire.Packet.new(SMSG_WHOIS)
+            p.text("${w.players[k].c.name}'s account is $account, last ip: ${address_text(w.address_of(to))}")
+            let sid = w.players[i].sid
+            w.send(sid, p)
+        }
         _ => return false
     }
     true
@@ -180,7 +195,11 @@ pub fn World.whisper(mut w: World, i: u64, language: u32, name: str, text: str, 
         w.send(sid, p)
         return
     }
-    if team_of(w.players[i], data) != team_of(w.players[k], data) { w.send(sid, wire.Packet.new(SMSG_CHAT_WRONG_FACTION)); return }
+    // A game master talks to anyone, and whom they whispered to may answer; others find them only if they listen.
+    let (mine, theirs) = (w.rank(i), w.own_rank(k))
+    if mine == 0 && theirs > 0 && w.players[k].c.gm & (GM_ON | GM_HEARS) == GM_ON && !w.players[k].answers.contains(guid) { let p = wire.Packet.new(0x2A9); p.text(name); w.send(sid, p); return }
+    if w.own_rank(i) > 0 && !w.players[i].answers.contains(w.players[k].guid) { let g = w.players[k].guid; w.players[i].answers.push(g) }
+    if w.strangers(i, k, data) && w.own_rank(i) == 0 && theirs == 0 { w.send(sid, wire.Packet.new(SMSG_CHAT_WRONG_FACTION)); return }
     let other = w.players[k].guid
     let their = w.players[k].sid
     if language == ADDONS { w.send(their, chat_packet(7, language, guid, other, text)); return }
@@ -199,9 +218,25 @@ priv fn tongue(language: u32) -> Option<u32> {
     }
 }
 
+/// Ten lines, each within a second of the one before, and one has to be quiet for ten seconds. Game masters may talk on.
+priv const BABBLE_MOST: u32 = 10
+priv const BABBLE_MS: u64 = 1000
+priv const GAG_MS: u64 = 10_000
+priv fn World.babbles(mut w: World, i: u64) -> bool {
+    if w.players[i].gagged_ms > w.now_ms { let sid = w.players[i].sid; w.tell(sid, "You are talking too fast."); return true }
+    if w.own_rank(i) > 0 { return false }
+    let last = w.players[i].spoke_ms
+    let n = if last != 0 && last + BABBLE_MS > w.now_ms { w.players[i].spoke_times + 1 } else { 1 }
+    w.players[i].spoke_ms = w.now_ms
+    w.players[i].spoke_times = n
+    if n >= BABBLE_MOST { w.players[i].gagged_ms = w.now_ms + GAG_MS; w.players[i].spoke_times = 0 }
+    false
+}
+
 /// What comes before a line of chat: whether the speaker can say it in that language, and the kinds of
 /// line that aren't chat. False when there is nothing left to do.
 pub fn World.may_say(mut w: World, i: u64, kind: u32, language: u32, mut r: wire.Reader) -> bool fails { wire.Short } {
+    if language != ADDONS && kind != SAY_AWAY && kind != SAY_BUSY && (w.is_silenced(i) || w.babbles(i)) { return false }
     if kind == SAY_AWAY || kind == SAY_BUSY {
         let text = r.text()?
         if text.len() <= 255 { w.go_away(i, if kind == SAY_AWAY { AWAY } else { NOT_NOW }, text) }
@@ -235,9 +270,10 @@ pub fn World.who_list(mut w: World, i: u64, mut r: wire.Reader, data: content.Co
     let list = wire.Packet.new(0)
     let shown = 0u32
     let found = 0u32
+    let master = w.own_rank(i) > 0
     for q in w.players {
         let c = q.c
-        if team_of(q, data) != side || c.level < low || c.level > high || races & 1 << (c.race & 31) == 0 || classes & 1 << (c.class & 31) == 0 { continue }
+        if c.gm & GM_UNSEEN != 0 && !master || team_of(q, data) != side && !master && !data.rules.together || c.level < low || c.level > high || races & 1 << (c.race & 31) == 0 || classes & 1 << (c.class & 31) == 0 { continue }
         if !zones.is_empty() && !zones.contains(c.zone) { continue }
         let mine = c.name.ascii_lower_str()
         let ours = w.guild_name(q)

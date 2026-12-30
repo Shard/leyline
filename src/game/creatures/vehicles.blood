@@ -1,8 +1,8 @@
 /// Vehicles: creatures that carry others in seats, and that whoever sits at the reins drives.
 ///
 /// Ported from AzerothCore's `Vehicle.cpp`, `VehicleHandler.cpp`, `Unit.cpp` and `Player.cpp`
-/// (GPL-2.0-or-later). Not ported: mounts that seat others, vehicles' immunities, spells that aim at
-/// passengers, and what single quests do on top.
+/// (GPL-2.0-or-later). Mounts that seat others are in `shared_mounts.blood`. Not ported: vehicles'
+/// immunities, spells that aim at passengers, and what single quests do on top.
 ///
 /// A seat is held by the aura that boarding leaves on the vehicle; when that goes, so does its rider.
 namespace game
@@ -124,11 +124,13 @@ pub fn World.click(mut w: World, i: u64, k: u64, seat: Option<u64>, data: conten
 }
 
 /// Puts a unit into a vehicle: a certain seat, or the first that is free. False when there is none.
-pub fn World.take_seat(mut w: World, guid: u64, k: u64, want: Option<u64>, data: content.Content) -> bool {
+pub fn World.take_seat(mut w: World, guid: u64, k: u64, want: Option<u64>, data: content.Content) -> bool { w.take_seat_on(guid, .Beast(k), want, data) }
+/// The same on a creature or on a player's mount.
+pub fn World.take_seat_on(mut w: World, guid: u64, on: Who, want: Option<u64>, data: content.Content) -> bool {
     let .Some(u) = w.who(guid) else { return false }
-    let ride = w.creatures[k].ride
-    let host = w.creatures[k].guid
-    if ride == 0 || guid == host || !w.lives(u) || !w.lives(.Beast(k)) || w.place_of(u).0 != w.creatures[k].home.map { return false }
+    let ride = match on { .One(i) => w.players[i].carries, .Beast(k) => w.creatures[k].ride }
+    let host = w.guid_of(on)
+    if ride == 0 || guid == host || !w.lives(u) || !w.lives(on) || w.place_of(u).0 != w.place_of(on).0 { return false }
     // Nobody sits in what they carry.
     if w.carriage(guid) is .Some(m) { if w.rides[m].riders.any({ g => g == host }) { return false } }
     let was = w.seat_of(guid)
@@ -148,7 +150,7 @@ pub fn World.take_seat(mut w: World, guid: u64, k: u64, want: Option<u64>, data:
     }
     let .Some(s) = at else { w.drop_empty(host); return false }
     let .Some(q) = w.rides[n].chairs[s] else { return false }
-    if was is .Some(x) { w.give_up_reins(guid, k); w.rides[n].riders[x.1] = 0 }
+    if was is .Some(x) { if on is .Beast(k) { w.give_up_reins(guid, k) }; w.rides[n].riders[x.1] = 0 }
     w.rides[n].riders[s] = guid
     match u {
         .One(i) => {
@@ -189,6 +191,10 @@ pub fn World.take_seat(mut w: World, guid: u64, k: u64, want: Option<u64>, data:
     p.u32(w.next_path); p.u8(4); p.f32(q.turn); p.u32(GETS_ON); p.u32(1); p.u32(1)
     for v in q.at { p.f32(v) }
     w.around(guid, p, true)
+    let k = match on {
+        .One(h) => { w.carries_along(h); w.shows_free_seat(h, data); if was.is_none() { w.wear(u, BY_MOVING | BY_TURNING, 0, data) }; return true }
+        .Beast(k) => k
+    }
     if u is .One(i) && q.controls() && w.creatures[k].driver == 0 { w.take_reins(i, k, n, data) }
     w.carry(k)
     w.show_wheel(k, data)
@@ -226,7 +232,7 @@ pub fn World.takes_reins(mut w: World, i: u64, k: u64, data: content.Content) {
     w.send(sid, p)
     if w.creatures[k].wings { let q = wire.Packet.new(SMSG_MAY_FLY); q.packed(guid); q.u32(w.players[i].orders); w.players[i].orders += 1; w.send(sid, q) }
 }
-priv const SMSG_REINS: u16 = 0x159
+pub const SMSG_REINS: u16 = 0x159
 priv const SMSG_MAY_FLY: u16 = 0x343
 /// The part of taking and leaving the reins that others see.
 pub fn World.show_reins(mut w: World, k: u64, data: content.Content) {
@@ -298,7 +304,7 @@ pub fn World.unseat(mut w: World, guid: u64, lands: bool) {
     let host = w.rides[x.0].guid
     let chair = w.rides[x.0].chairs[x.1]
     let k = w.by_guid.lookup(host)
-    if k is .Some(c) { w.give_up_reins(guid, c) }
+    if k is .Some(c) { w.give_up_reins(guid, c); w.got_down.push((host, guid)) }
     if w.rides.len() > x.0 { w.rides[x.0].riders[x.1] = 0 }
     // The aura that held the seat.
     if k is .Some(c) {
@@ -319,7 +325,7 @@ pub fn World.unseat(mut w: World, guid: u64, lands: bool) {
         w.creatures[c].roles |= CLICKABLE
         let roles = w.creatures[c].roles
         w.show(c, [(U_NPC_FLAGS, roles)])
-    }
+    } else if w.player(host) is .Some(h) { let m = w.players[h].move_; to = .Some((engine.Vec3 { x: m.x + std.f32.sin(m.o) * 2.0, y: m.y - std.f32.cos(m.o) * 2.0, z: m.z }, m.o)) }
     w.next_path += 1
     let id = w.next_path
     if w.player(guid) is .Some(i) {
@@ -359,15 +365,17 @@ pub fn World.step_down(mut w: World, guid: u64, data: content.Content) {
     let .Some(x) = w.seat_of(guid) else { return }
     let host = w.rides[x.0].guid
     let flies = false
-    if w.by_guid.lookup(host) is .Some(k) { flies = w.creatures[k].wings }
+    if w.by_guid.lookup(host) is .Some(k) { flies = w.creatures[k].wings } else if w.player(host) is .Some(h) { flies = w.players[h].move_.flags & FLYING != 0 }
     w.unseat(guid, true)
     if w.player(guid) is .Some(i) && flies && w.players[i].c.map < 0x1_0000 { w.cast_free(i, PARACHUTE, data) }
-    if w.by_guid.lookup(host) is .Some(k) { w.hear(k, DESCENDED, guid, 0, 0, 0, data) }
+    w.hears_down(data)
 }
+priv fn World.hears_down(mut w: World, data: content.Content) { if !w.got_down.is_empty() { for x in std.mem.take(mut w.got_down) { if w.by_guid.lookup(x.0) is .Some(k) { w.hear(k, DESCENDED, x.1, 0, 0, 0, data) } } } }
 
 /// Has whoever no longer meets what a vehicle asks get out, one at a time: most are for one stretch of land.
 /// Where the ground isn't loaded nobody can tell which that is, so there they stay.
 pub fn World.tend_rides(mut w: World, data: content.Content) {
+    w.hears_down(data)
     // Some of the spells that hold a seat do something to the rider too, like keeping them from harm.
     if !w.got_off.is_empty() { for x in std.mem.take(mut w.got_off) { if w.seat_of(x.0).is_none() && w.who(x.0) is .Some(u) { w.take_aura(u, x.1, 0, data) } } }
     for n in 0..w.rides.len() {
@@ -399,7 +407,10 @@ pub fn World.carry(mut w: World, k: u64) {
     if w.rides.is_empty() { return }
     let .Some(n) = w.carriage(w.creatures[k].guid) else { return }
     let b = w.creatures[k]
-    let place = content.Place { map: 0, x: b.x, y: b.y, z: b.z, o: b.o }
+    w.carry_in(n, content.Place { map: 0, x: b.x, y: b.y, z: b.z, o: b.o })
+}
+/// The same for whatever carries them, where it is now.
+pub fn World.carry_in(mut w: World, n: u64, place: content.Place) {
     let all = w.rides[n].riders
     for s in 0..8u64 {
         let g = all[s]
@@ -545,7 +556,7 @@ priv fn World.vehicle_casts(mut w: World, k: u64, move c: Cast, data: content.Co
 priv fn World.change_seat(mut w: World, i: u64, want: Option<u64>, ahead: bool, data: content.Content) {
     let me = w.players[i].guid
     let .Some(x) = w.seat_of(me) else { return }
-    let .Some(k) = w.by_guid.lookup(w.rides[x.0].guid) else { return }
+    let .Some(on) = w.who(w.rides[x.0].guid) else { return }
     let .Some(mine) = w.rides[x.0].chairs[x.1] else { return }
     if !mine.switches() { return }
     let to = want
@@ -556,7 +567,7 @@ priv fn World.change_seat(mut w: World, i: u64, want: Option<u64>, ahead: bool, 
         }
     }
     let .Some(n) = to else { return }
-    if n < 8 && n != x.1 { let _ = w.take_seat(me, k, .Some(n), data) }
+    if n < 8 && n != x.1 { let _ = w.take_seat_on(me, on, .Some(n), data) }
 }
 
 /// Messages about vehicles. False when it is about something else.

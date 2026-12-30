@@ -5,8 +5,8 @@
 /// has of its own is in `arenas.blood`, `warsong.blood` and the others.
 ///
 /// Ported from AzerothCore's `Battleground.cpp`, `Arena.cpp`, `ArenaScore.h`, `BattlegroundScore.h`,
-/// `BattlegroundMgr.cpp` and `BattleGroundHandler.cpp` (GPL-2.0-or-later). Not ported: coming back
-/// into a battleground after logging out, reporting the idle, spectators, and achievements.
+/// `BattlegroundMgr.cpp` and `BattleGroundHandler.cpp` (GPL-2.0-or-later). Whoever
+/// logs out of a battleground has left it, as there. Not ported: spectators and achievements.
 namespace game
 
 priv const SMSG_SOUND_OUT: u16 = 0x2D2
@@ -47,6 +47,7 @@ priv const CREDIT_REACH: f32 = 74.0
 priv const ARENA_READY: u32 = 32727
 pub const FIELD_READY: u32 = 44521
 priv const WAITS_TO_RISE: u32 = 2584
+priv const CMSG_REPORT_PVP_AFK: u16 = 0x3E4
 priv const RISE_SHINE: u32 = 24171
 priv const RISEN: u32 = 6962
 priv const RISEN_MANA: u32 = 44535
@@ -77,6 +78,8 @@ pub struct Contender {
     pub healing: u32 = 0
     /// Flags captured, bases taken and the like, as the field counts them.
     pub deeds: [u32; 5] = [0, 0, 0, 0, 0]
+    /// Who of their side said that they do nothing.
+    pub blamed: Vec<u64> = []
     /// When the wave they are in lifts them up.
     pub rises_ms: u64 = 0
 }
@@ -174,6 +177,21 @@ pub struct War {
 pub fn World.match_of(w: World, guid: u64) -> Option<u64> { if w.war.matches.is_empty() { return .None }; w.war.matches.find_index { m => m.at(guid).is_some() } }
 pub fn World.match_on(w: World, map: u32) -> Option<u64> { if map <= 0xFFFF || w.war.matches.is_empty() { return .None }; w.war.matches.find_index { m => m.map == map } }
 pub fn World.in_arena(w: World, i: u64) -> bool { if w.match_on(w.players[i].c.map) is .Some(n) { w.war.matches[n].size > 0 } else { false } }
+pub fn World.arena_size(w: World, i: u64) -> u32 { if w.match_on(w.players[i].c.map) is .Some(n) { w.war.matches[n].size } else { 0 } }
+/// What the rules ask of the fields with bases and flags.
+pub fn World.fields_say(w: World, i: u64, name: str, whom: Option<Who>) -> bool {
+    let me = w.players[i].guid
+    let .Some(n) = w.match_of(me) else { return false }
+    let .Some(side) = w.battle_side(me) else { return false }
+    let m = w.war.matches[n]
+    match name {
+        "achievement_bg_control_all_nodes" => m.kind == ARATHI && bases_of(m, side) == 5 || m.kind == STORM && towers_of(m, side) == 4
+        "achievement_resilient_victory" => m.kind == ARATHI && was_far_behind(m, side)
+        // The flag of whoever is dead stands where it belongs.
+        "achievement_save_the_day" => if whom is .Some(.One(k)) && w.battle_side(w.players[k].guid) is .Some(theirs) { m.kind == WARSONG && flag_home(m, theirs) } else { false }
+        _ => false
+    }
+}
 /// The side someone plays on.
 pub fn World.battle_side(w: World, guid: u64) -> Option<u64> { let .Some(n) = w.match_of(guid) else { return .None }; if w.war.matches[n].at(guid) is .Some(k) { .Some(w.war.matches[n].mates[k].side) } else { .None } }
 
@@ -232,6 +250,8 @@ pub fn World.states_packet(w: World, i: u64, data: content.Content) -> wire.Pack
         for s in w.war.matches[n].states { p.u32(s.0); p.u32(s.1) }
     } else {
         let list = if w.battle.on { w.grasp_news() } else { [] }
+        for x in w.sun_news(zone) { list.push(x) }
+        if ground.land(map) < 2 { for x in w.scourge_news() { list.push(x) } }
         p.u32(zone); p.u32(0); p.u16(list.len().to_u16())
         for s in list { p.u32(s.0); p.u32(s.1) }
     }
@@ -785,7 +805,7 @@ pub fn World.is_called_to_arms(w: World, kind: u32, data: content.Content) -> bo
 }
 
 /// Holds a player's own movement, or gives it back.
-priv fn World.hold_still(mut w: World, i: u64, on: bool) {
+pub fn World.hold_still(mut w: World, i: u64, on: bool) {
     let p = wire.Packet.new(SMSG_CLIENT_CONTROL_UPDATE)
     p.packed(w.players[i].guid); p.u8(if on { 0 } else { 1 })
     let sid = w.players[i].sid
@@ -808,6 +828,14 @@ pub fn World.drop_mate(mut w: World, guid: u64) -> Option<Contender> {
     w.war.stale = true
     .Some(x)
 }
+/// Whether logging out now is running away from a battleground.
+pub fn World.flees_match(w: World, i: u64) -> bool { if w.match_of(w.players[i].guid) is .Some(n) { w.war.matches[n].size == 0 && w.war.matches[n].phase != .Over && w.own_rank(i) == 0 } else { false } }
+/// They come back as a deserter.
+pub fn Character.fled(mut c: Character) {
+    if c.auras.any({ a => a.spell == DESERTER }) { return }
+    c.auras.push(PutBy { spell: DESERTER, from_high: 0, from: c.id, level: c.level, amounts: [0, 0, 0], ticks: [0, 0, 0], left_ms: DESERTER_MS, max_ms: DESERTER_MS, stacks: 0, charges: 0, effects: 1 })
+}
+priv const DESERTER_MS: i32 = 900_000
 /// Stands for one who left with a flag.
 pub const LEFT_FIELD: u64 = 0xFFFF_FFFF_FFFF
 
@@ -909,6 +937,7 @@ pub fn World.scores(w: World, n: u64) -> wire.Packet {
 
 /// Messages about being on a field. False when it is about something else.
 pub fn World.handle_matches(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op == CMSG_REPORT_PVP_AFK { let guid = r.u64()?; w.blames(i, guid, data); return true }
     let ours = match op { CMSG_LEAVE_BATTLEFIELD | MSG_PVP_LOG_DATA | MSG_BATTLEGROUND_PLAYER_POSITIONS | CMSG_AREA_SPIRIT_HEALER_QUERY | CMSG_AREA_SPIRIT_HEALER_QUEUE => true, _ => false }
     if !ours { return false }
     let me = w.players[i].guid

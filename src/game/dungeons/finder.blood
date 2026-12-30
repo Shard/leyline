@@ -2,7 +2,7 @@
 /// asking them, taking them there and back, what a random one pays, and voting someone out.
 ///
 /// Ported from AzerothCore's `LFGMgr.cpp`, `LFGQueue.cpp`, `LFGScripts.cpp`, `LFGHandler.cpp` and
-/// `Group.cpp` (GPL-2.0-or-later). Not ported: the raid browser, how far a dungeon already is when
+/// `Group.cpp` (GPL-2.0-or-later). The raid browser is in `browser.blood`. Not ported: how far a dungeon already is when
 /// more are looked for, passing over dungeons done a moment ago, and keeping any of it when the
 /// server stops: a party it made is an ordinary one afterwards. Of who fits whom AzerothCore keeps lists
 /// that grow as people come; here the first who waits is tried with those after them.
@@ -310,7 +310,7 @@ priv fn put_locks(mut p: wire.Packet, locks: Vec<(u32, u32)>, data: content.Cont
 priv fn World.tell_seeker(mut w: World, guid: u64, move p: wire.Packet) { if w.player(guid) is .Some(i) { let sid = w.players[i].sid; w.send(sid, p) } }
 
 /// News of a search, to one alone or one of a party.
-priv fn World.tell_search(mut w: World, guid: u64, party: bool, what: u8, state: u8, chosen: Vec<u32>, note: str) {
+pub fn World.tell_search(mut w: World, guid: u64, party: bool, what: u8, state: u8, chosen: Vec<u32>, note: str) {
     let p = wire.Packet.new(if party { SMSG_LFG_UPDATE_PARTY } else { SMSG_LFG_UPDATE_PLAYER })
     p.u8(what); p.u8(if chosen.is_empty() { 0 } else { 1 })
     if !chosen.is_empty() {
@@ -327,7 +327,7 @@ priv fn World.tell_search(mut w: World, guid: u64, party: bool, what: u8, state:
 /// The same news to everyone who looks together.
 priv fn World.tell_all(mut w: World, q: Seeking, what: u8, with: bool) { for x in q.who { w.tell_search(x.0, q.group != 0, what, SEEK_NONE, if with { q.chosen } else { [] }, q.note) } }
 
-priv fn World.tell_result(mut w: World, i: u64, why: u32, more: u32, locks: Vec<(u64, Vec<(u32, u32)>)>, data: content.Content) {
+pub fn World.tell_result(mut w: World, i: u64, why: u32, more: u32, locks: Vec<(u64, Vec<(u32, u32)>)>, data: content.Content) {
     let p = wire.Packet.new(SMSG_LFG_JOIN_RESULT)
     p.u32(why); p.u32(more)
     if !locks.is_empty() { p.u8(locks.len().to_u8()); for x in locks { p.u64(x.0); put_locks(mut p, x.1, data) } }
@@ -440,7 +440,7 @@ pub fn World.search_for(mut w: World, i: u64, parts: u8, slots: Vec<u32>, note: 
     }
     let chosen: Vec<u32> = []
     for s in slots { let id = s & 0xFF_FFFF; if data.finder.delves.contains(id) && !chosen.contains(id) && chosen.len() < 100 { chosen.push(id) } }
-    if chosen.is_empty() { return }
+    if chosen.is_empty() || w.tell_browsing(me, data) { return }
     chosen.sort()
     let inside = false
     if run is .Some(r) { if !w.finder.runs[r].done { inside = true; chosen = [w.finder.runs[r].dungeon] } }
@@ -452,7 +452,16 @@ pub fn World.search_for(mut w: World, i: u64, parts: u8, slots: Vec<u32>, note: 
     let raids: u64 = 0
     for id in chosen { if data.finder.delves.get_view(id) is .Some(d) { if d.kind == content.DELVE_RANDOM { random = true } else if d.kind == content.DELVE_RAID { raids += 1 } } }
     if why == 0 && random && chosen.len() > 1 { why = SEARCH_NO_SUCH }
-    if why == 0 && raids > 0 { why = if raids < chosen.len() { SEARCH_MIXED } else { SEARCH_NO_SUCH } }
+    if why == 0 && raids > 0 {
+        if raids < chosen.len() { why = SEARCH_MIXED } else {
+            // Raids are for the raid browser: whoever leads a party looks for more, the others for one to join.
+            if group != 0 && (run.is_some() || w.groups[w.group_of(me) ?? 0].leader != me) || group == 0 && parts & ~PART_LEADS == 0 { return }
+            let mine = w.locks_of(i, data)
+            let fit = [x for x in chosen if !mine.any({ l => l.0 == x })]
+            if fit.is_empty() { w.tell_result(i, if group != 0 { SEARCH_PARTY_NOT_FIT } else { SEARCH_NOT_FIT }, 0, [(me, [x for x in mine if chosen.contains(x.0)])], data) } else { w.browse_as(i, if group != 0 { PART_LEADS } else { parts & ~PART_LEADS }, fit, note, data) }
+            return
+        }
+    }
     if why == 0 && size > PARTY_SIZE { why = SEARCH_TOO_MANY }
     for g in who {
         if why != 0 { break }
@@ -729,7 +738,10 @@ pub fn World.ends_delve(mut w: World, map: u32, by_spell: bool, what: u32, data:
     if w.finder.runs.is_empty() || map <= 0xFFFF { return }
     let by: u32 = if by_spell { 1 } else { 0 }
     let of = [x.2 for x in data.finder.lasts if x.0 == by && x.1 == what]
-    if of.is_empty() { return }
+    if !of.is_empty() { w.finish_delve(map, of, data) }
+}
+/// One of these dungeons is done, for a party that the finder sent here.
+pub fn World.finish_delve(mut w: World, map: u32, of: Vec<u32>, data: content.Content) {
     for r in 0..w.finder.runs.len() {
         let run = w.finder.runs[r]
         if run.done || !of.contains(run.dungeon) || !run.who.any({ x => w.players.any({ p => p.guid == x.0 && p.c.map == map }) }) { continue }
@@ -772,7 +784,7 @@ priv fn World.pay_delve(mut w: World, i: u64, took: u32, dungeon: u32, strangers
     }
     if r.money > 0 { w.give_money(i, r.money.to_u32()) }
     w.players[i].show_quests()
-    w.give_xp(i, (r.xp.to_f32() * w.quest_rate).to_u32(), 0, data)
+    w.give_xp(i, (r.xp.to_f32() * w.quest_rate * w.rates.quests).to_u32(), 0, data)
     let sid = w.players[i].sid
     w.send(sid, p)
 }
@@ -914,10 +926,10 @@ pub fn World.handle_finder(mut w: World, i: u64, op: u16, mut r: wire.Reader, da
             for _n in 0..4 { let _ = r.u8()? }
             w.search_for(i, parts, slots, r.text()?, data)
         }
-        CMSG_LFG_LEAVE => if w.group_of(me) is .Some(n) && w.groups[n].leader != me { () } else { w.stop_search(me, data) }
+        CMSG_LFG_LEAVE => if w.stop_browsing(me) { () } else if w.group_of(me) is .Some(n) && w.groups[n].leader != me { () } else { w.stop_search(me, data) }
         CMSG_LFG_PROPOSAL_RESULT => { let id = r.u32()?; w.answer_offer(me, id, r.u8()? != 0, data) }
         CMSG_LFG_SET_ROLES => w.choose_part(me, r.u8()? & 15, data)
-        CMSG_SET_LFG_COMMENT => { let note = r.text()?.clone(); if w.finder.seeks.find_index({ q => q.who.any({ x => x.0 == me }) }) is .Some(n) { w.finder.seeks[n].note = note } }
+        CMSG_SET_LFG_COMMENT => { let note = r.text()?.clone(); if w.finder.seeks.find_index({ q => q.who.any({ x => x.0 == me }) }) is .Some(n) { w.finder.seeks[n].note = note } else { w.note_browsed(me, note) } }
         CMSG_LFG_SET_BOOT_VOTE => w.vote_out(me, r.u8()? != 0)
         CMSG_LFG_TELEPORT => {
             let out = r.u8()? != 0

@@ -1,0 +1,449 @@
+/// Commands about places, creatures and things: going there, putting them up and taking them away.
+///
+/// Ported from AzerothCore's `cs_go.cpp`, `cs_tele.cpp`, `cs_npc.cpp`, `cs_gobject.cpp` and the like of `cs_misc.cpp`
+/// (GPL-2.0-or-later). What `.npc add` and `.gobject add` put up is kept with the world and comes back by itself;
+/// what the tables have can be taken away or moved, which is kept too. Left out: formations, groups of spawns,
+/// waypoints, and wares put up for sale by hand, for which there are mods.
+namespace game
+
+/// Something a game master put up for good.
+@derive(std.Json, keep.Keep)
+pub struct Planted { pub id: u32, pub kind: u32, pub thing: bool, pub at: content.Place, pub back_s: u32 = 300, pub phase: u32 = 1, pub look: u32 = 0, pub level: u32 = 0 }
+/// Where it is now, by its guid, and when it comes back.
+@derive(Copy, keep.Keep)
+pub struct Rooted { pub id: u32, pub guid: u64, pub back_ms: u64 }
+
+priv const NEAR_MOST: u64 = 12
+
+/// Keeps what was planted there: the first time, and after it died.
+pub fn World.tend_planted(mut w: World, data: content.Content) {
+    if w.ledger.planted.is_empty() || w.now_ms < w.planted_ms { return }
+    w.planted_ms = w.now_ms + 1000
+    for p in w.ledger.planted.clone() {
+        let at = w.rooted.find_index { r => r.id == p.id }
+        if at.is_none() {
+            // Not from before a player is there to see it, as no other creature is.
+            if !w.players.any({ q => q.c.map == p.at.map }) { continue }
+            w.root(p, data)
+            continue
+        }
+        let .Some(n) = at else { continue }
+        if p.thing { continue }
+        let r = w.rooted[n]
+        let k = w.by_guid.lookup(r.guid)
+        let lives = if k is .Some(c) { w.creatures[c].guid == r.guid && w.creatures[c].mode != .Dead && w.creatures[c].mode != .Gone } else { false }
+        if lives { continue }
+        if r.back_ms == 0 { w.rooted[n].back_ms = w.now_ms + std.num.max(p.back_s, 5).to_u64() * 1000; continue }
+        if w.now_ms < r.back_ms { continue }
+        if k is .Some(c) && w.creatures[c].guid == r.guid { w.dismiss(c, 0, data) }
+        let _ = try w.rooted.remove(n)
+        w.root(p, data)
+    }
+}
+/// Puts one up now.
+priv fn World.root(mut w: World, p: Planted, data: content.Content) {
+    let guid = 0u64
+    if p.thing { guid = w.set_up(p.kind, p.at, .None, 0, 0, data) ?? 0 } else if w.summon(p.kind, p.at, 0, TILL_DISMISSED, 0, data) is .Some(k) {
+        guid = w.creatures[k].guid
+        w.creatures[k].phase = p.phase
+        if p.look != 0 { w.creatures[k].display = p.look; w.creatures[k].shown = p.look }
+        if p.level != 0 { w.creatures[k].level = p.level }
+    }
+    w.rooted.push(Rooted { id: p.id, guid: guid, back_ms: 0 })
+}
+priv fn World.unroot(mut w: World, id: u32) {
+    w.ledger.planted.retain { p => p.id != id }
+    w.rooted.retain { r => r.id != id }
+    w.unsaved = true
+}
+priv fn World.planted_as(w: World, guid: u64) -> Option<u32> { for r in w.rooted { if r.guid == guid { return .Some(r.id) } }; .None }
+priv fn World.plant(mut w: World, kind: u32, thing: bool, at: content.Place, phase: u32, data: content.Content) -> u32 {
+    w.ledger.next += 1
+    let p = Planted { id: w.ledger.next, kind: kind, thing: thing, at: at, phase: phase }
+    w.root(p, data)
+    let id = p.id
+    w.ledger.planted.push(move p)
+    w.unsaved = true
+    id
+}
+/// Whether a spawn or thing of the tables was taken away for good.
+pub fn World.is_uprooted(w: World, key: u64, data: content.Content) -> bool { !w.ledger.uprooted.is_empty() && w.ledger.uprooted.contains(table_number(key, data)) }
+/// A key by the spawn's own number, since places in the tables may change with them.
+priv fn table_number(key: u64, data: content.Content) -> u64 { let n = key & 0xFFFF_FFFF; if key >> 32 == content.POOL_THING { 1u64 << 32 | data.things.all[n].id.to_u64() } else { data.spawns[n].id.to_u64() } }
+priv fn World.uproot(mut w: World, map: u32, key: u64, data: content.Content) { w.ledger.uprooted.push(table_number(key, data)); w.withdraw(map, key, data); w.unsaved = true }
+
+// ---- Going places
+
+priv fn my_place(w: World, i: u64) -> content.Place { let m = w.players[i].move_; content.Place { map: w.players[i].c.map, x: m.x, y: m.y, z: m.z, o: m.o } }
+/// `X Y [Z [MAP [FACING]]]`; without a height, the ground there.
+priv fn go_xyz(mut w: World, t: Typed, data: content.Content) {
+    if !t.has(1) { w.tell(t.sid, ".go xyz X Y [Z [MAP [FACING]]]"); return }
+    let to = my_place(w, t.i)
+    to.x = t.real(0); to.y = t.real(1)
+    if t.has(3) { to.map = t.num(3) & 0xFFFF }
+    if t.has(4) { to.o = t.real(4) }
+    // Boundless numbers have no place to look for ground at.
+    if !Movement.at(content.Place { z: 0.0, ..to }).is_sane() { w.tell(t.sid, "There is no such place."); return }
+    to.z = if t.has(2) { t.real(2) } else { w.ground.floor(to.map, engine.Vec3 { x: to.x, y: to.y, z: 2000.0 }) ?? to.z }
+    go_to(mut w, t.i, to, data)
+}
+priv fn go_creature(mut w: World, t: Typed, data: content.Content) {
+    let id = t.num(0)
+    for s in data.spawns { if s.id == id && id != 0 { go_to(mut w, t.i, s.place, data); return } }
+    w.tell(t.sid, "There is no such spawn.")
+}
+priv fn go_kind(mut w: World, t: Typed, data: content.Content) {
+    let id = t.num(0)
+    for s in data.spawns { if s.kind == id && id != 0 { go_to(mut w, t.i, s.place, data); return } }
+    w.tell(t.sid, "None of them has a place of its own.")
+}
+priv fn go_named(mut w: World, t: Typed, data: content.Content) {
+    let word = t.rest.ascii_lower_str()
+    if word.is_empty() { return }
+    for exact in [true, false] {
+        for s in data.spawns { if data.kinds.get_view(s.kind) is .Some(k) { let n = k.name.ascii_lower_str(); if n == word || !exact && n.contains(word) { go_to(mut w, t.i, s.place, data); return } } }
+    }
+    w.tell(t.sid, "There is nobody called ${t.rest}.")
+}
+priv fn go_thing(mut w: World, t: Typed, data: content.Content) {
+    let id = t.num(0)
+    let by_kind = t.name.ends_with(" id")
+    for s in data.things.all { if id != 0 && (if by_kind { s.kind } else { s.id }) == id { go_to(mut w, t.i, s.place, data); return } }
+    w.tell(t.sid, "There is no such object.")
+}
+priv fn go_graveyard(mut w: World, t: Typed, data: content.Content) {
+    let n = t.num(0).to_u64()
+    let here = my_place(w, t.i)
+    // By its place in the list; without one, the nearest.
+    let best: Option<(f32, content.Place)> = .None
+    if t.has(0) { if n < data.graves.len() { best = .Some((0.0, data.graves[n].place)) } } else {
+        for g in data.graves { if g.place.map == here.map { let d = (g.place.x - here.x) * (g.place.x - here.x) + (g.place.y - here.y) * (g.place.y - here.y); if best is .Some(b) && b.0 <= d { continue }; best = .Some((d, g.place)) } }
+    }
+    if best is .Some(b) { go_to(mut w, t.i, b.1, data) } else { w.tell(t.sid, "There is no graveyard.") }
+}
+/// To the middle of a square of the map, as its files are numbered.
+priv fn go_grid(mut w: World, t: Typed, data: content.Content) {
+    let to = my_place(w, t.i)
+    if t.has(2) { to.map = t.num(2) & 0xFFFF }
+    let size: f32 = 533.3333
+    let (gx, gy) = (t.real(0), t.real(1))
+    if !(gx >= 0.0 && gx < 64.0 && gy >= 0.0 && gy < 64.0) { w.tell(t.sid, "From 0 to 63."); return }
+    to.x = (gx - 32.0 + 0.5) * size; to.y = (gy - 32.0 + 0.5) * size
+    to.z = w.ground.floor(to.map, engine.Vec3 { x: to.x, y: to.y, z: 2000.0 }) ?? to.z
+    go_to(mut w, t.i, to, data)
+}
+priv fn go_perch(mut w: World, t: Typed, data: content.Content) { if data.roads.perch(t.num(0)) is .Some(p) { go_to(mut w, t.i, p.place, data) } else { w.tell(t.sid, "There is no such flight point.") } }
+priv fn go_trigger(mut w: World, t: Typed, data: content.Content) { if data.places.triggers.lookup(t.num(0)) is .Some(p) { go_to(mut w, t.i, p.place, data) } else { w.tell(t.sid, "There is no such trigger.") } }
+/// To whoever gives a quest, or takes it back.
+priv fn go_quest(mut w: World, t: Typed, data: content.Content) {
+    let q = t.num(1)
+    let ends = t.at(0).starts_with("e")
+    for s in data.spawns { if (if ends { data.quests.ends.get_view(s.kind) } else { data.quests.starts.get_view(s.kind) }) is .Some(l) && l.contains(q) { go_to(mut w, t.i, s.place, data); return } }
+    for s in data.things.all { if (if ends { data.quests.object_ends.get_view(s.kind) } else { data.quests.object_starts.get_view(s.kind) }) is .Some(l) && l.contains(q) { go_to(mut w, t.i, s.place, data); return } }
+    w.tell(t.sid, "Nobody does. .go quest starter|ender QUEST")
+}
+
+/// A place by its name, or by how it begins.
+priv fn World.spot_named(w: World, name: str, data: content.Content) -> Option<content.Place> {
+    let n = name.trim().ascii_lower_str()
+    if n.is_empty() { return .None }
+    for s in w.ledger.spots { if s.name == n { return .Some(s.at) } }
+    if data.places.spots.get_cloned(n) is .Some(p) { return .Some(p) }
+    let first: Option<str> = .None
+    for k in data.places.spots.keys_view() { if k.starts_with(n) { let sooner = if first is .Some(f) { k < f } else { true }; if sooner { first = .Some(k.clone()) } } }
+    if first is .Some(f) { data.places.spots.get_cloned(f) } else { .None }
+}
+priv fn tele_order(mut w: World, t: Typed, data: content.Content) {
+    if w.spot_named(t.rest, data) is .Some(to) { go_to(mut w, t.i, to, data) } else { w.tell(t.sid, "There is no place called ${t.rest}.") }
+}
+priv fn tele_name(mut w: World, t: Typed, data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let home = t.at(1) == "$$home"
+    let to = if home { if w.sheet(id) is .Some(c) { c.home_of(data).0 } else { return } } else if w.spot_named(t.from(1), data) is .Some(p) { p } else { w.tell(t.sid, "There is no place called ${t.from(1)}."); return }
+    if w.player(id.to_u64()) is .Some(k) { go_to(mut w, k, to, data) } else { w.alter(id, { c => c.map = to.map; c.put(to.x, to.y, to.z, to.o); c.back = [] }); w.tell(t.sid, "They will be there when they come into the world.") }
+}
+priv fn tele_group(mut w: World, t: Typed, data: content.Content) {
+    let .Some(to) = w.spot_named(t.rest, data) else { w.tell(t.sid, "There is no place called ${t.rest}."); return }
+    let some = [w.players[n].guid for n in w.party(w.chosen_one(t.i))]
+    for g in some { if w.player(g) is .Some(n) { go_to(mut w, n, to, data) } }
+}
+/// A place with a name of the realm's own.
+@derive(std.Json, keep.Keep)
+pub struct Spotted { pub name: str, pub at: content.Place }
+priv fn tele_add(mut w: World, t: Typed, _data: content.Content) {
+    let n = t.rest.trim().ascii_lower_str()
+    let at = my_place(w, t.i)
+    if n.is_empty() || at.map > 0xFFFF { w.tell(t.sid, "It needs a name, and a place outside dungeons' copies."); return }
+    w.ledger.spots.retain { s => s.name != n }
+    w.ledger.spots.push(Spotted { name: n, at: at })
+    w.unsaved = true
+    w.tell(t.sid, "Kept.")
+}
+priv fn tele_del(mut w: World, t: Typed, _data: content.Content) {
+    let n = t.rest.trim().ascii_lower_str()
+    let had = w.ledger.spots.len()
+    w.ledger.spots.retain { s => s.name != n }
+    w.unsaved = true
+    w.tell(t.sid, if had == w.ledger.spots.len() { "None of the realm's own places is called that." } else { "Gone." })
+}
+
+// ---- Creatures
+
+priv fn npc_add(mut w: World, t: Typed, data: content.Content) {
+    if !data.kinds.contains(t.num(0)) || t.num(0) == 0 { w.tell(t.sid, "There is no such creature."); return }
+    let at = my_place(w, t.i)
+    if at.map > 0xFFFF { w.tell(t.sid, "In a dungeon only .npc add temp works."); return }
+    let id = w.plant(t.num(0), false, at, std.num.max(w.players[t.i].c_phase(), 1), data)
+    w.tell(t.sid, "Put up as $id.")
+}
+priv fn npc_temp(mut w: World, t: Typed, data: content.Content) {
+    let at = my_place(w, t.i)
+    if t.num(0) == 0 { return }
+    if w.summon(t.num(0), at, 0, CORPSE_TIMED, 60_000, data) is .Some(k) { w.creatures[k].phase = std.num.max(w.players[t.i].c_phase(), 1) } else { w.tell(t.sid, "There is no such creature.") }
+}
+/// The phase what they put up is in: everywhere would be too much of it.
+priv fn Player.c_phase(p: Player) -> u32 { if p.phase == 0xFFFF_FFFF { 1 } else { p.phase } }
+priv fn npc_delete(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let g = w.creatures[k].guid
+    if w.creatures[k].keep.sort != 0 { w.tell(t.sid, "It belongs to someone."); return }
+    if w.planted_as(g) is .Some(id) { w.unroot(id); w.dismiss(k, 0, data); w.tell(t.sid, "Taken away for good."); return }
+    if w.creatures[k].stay.kind != 0 { w.dismiss(k, 0, data); return }
+    let key = content.member_key(content.POOL_SPAWN, w.creatures[k].spawn.to_u64())
+    let map = w.creatures[k].home.map
+    w.uproot(map, key, data)
+    w.tell(t.sid, "Spawn ${data.spawns[w.creatures[k].spawn.to_u64()].id} is taken away for good. .npc restore brings all such back.")
+}
+priv fn npc_restore(mut w: World, t: Typed, data: content.Content) {
+    let all = std.mem.take(mut w.ledger.uprooted)
+    let maps = [m for m in w.lots.keys_view()]
+    maps.sort()
+    for x in all {
+        let id = (x & 0xFFFF_FFFF).to_u32()
+        let thing = x >> 32 != 0
+        let .Some(at) = (if thing { data.things.all.find_index({ y => y.id == id }) } else { data.spawns.find_index({ y => y.id == id }) }) else { continue }
+        let key = content.member_key(if thing { content.POOL_THING } else { content.POOL_SPAWN }, at)
+        let base = if thing { data.things.all[at].place.map } else { data.spawns[at].place.map }
+        for m in maps { if ground.land(m) == base && w.is_chosen(m, key, data) { w.bring(m, key, data) } }
+    }
+    w.unsaved = true
+    w.tell(t.sid, "${all.len()} are back.")
+}
+priv fn npc_move(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let at = my_place(w, t.i)
+    let g = w.creatures[k].guid
+    if w.planted_as(g) is .Some(id) {
+        for p in mut w.ledger.planted { if p.id == id { p.at = at } }
+        w.unsaved = true
+    } else if w.creatures[k].stay.kind == 0 && at.map <= 0xFFFF {
+        // It is one of the realm's own from now on.
+        let kind = w.creatures[k].kind
+        let phase = w.creatures[k].phase
+        let key = content.member_key(content.POOL_SPAWN, w.creatures[k].spawn.to_u64())
+        w.uproot(at.map, key, data)
+        let id = w.plant(kind, false, at, phase, data)
+        w.tell(t.sid, "It stands here for good now, as $id.")
+        return
+    }
+    w.creatures[k].home = at
+    w.creatures[k].path = .None
+    w.put(k, engine.Vec3 { x: at.x, y: at.y, z: at.z }, at.o)
+}
+priv fn npc_info(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let c = w.creatures[k]
+    let own = if c.stay.kind == 0 { "spawn ${data.spawns[c.spawn.to_u64()].id}" } else if w.planted_as(c.guid) is .Some(id) { "put up as $id" } else { "summoned" }
+    let name = if data.kinds.get_view(c.kind) is .Some(x) { x.name.clone() } else { "" }
+    let ai = if data.kinds.get_view(c.kind) is .Some(x) { x.ai.clone() } else { "" }
+    w.tell(t.sid, "$name, kind ${c.kind}, $own. Level ${c.level}, health ${c.health} of ${c.max_health}, faction ${c.faction}, look ${c.shown} (${c.display}).")
+    w.tell(t.sid, "Roles ${c.roles}, flags ${c.flags} ${c.flags2}, phase ${c.phase}, armor ${c.armor}. At ${c.x} ${c.y} ${c.z}, home ${c.home.x} ${c.home.y} ${c.home.z}.${if ai.is_empty() { "" } else { " Script $ai." }}")
+}
+priv fn npc_near(mut w: World, t: Typed, data: content.Content) {
+    let far = if t.has(0) { std.num.clamp(t.real(0), 1.0, 200.0) } else { 10.0 }
+    let me = w.players[t.i].at()
+    let map = w.players[t.i].c.map
+    let v: Vec<(f32, str)> = []
+    for k in 0..w.creatures.len() {
+        let c = w.creatures[k]
+        if c.home.map != map || c.mode == .Gone { continue }
+        let d = ground.apart(me, c.at())
+        if d <= far && data.kinds.get_view(c.kind) is .Some(x) { v.push((d, "${x.name} (kind ${c.kind}${if c.stay.kind == 0 { ", spawn ${data.spawns[c.spawn.to_u64()].id}" } else { "" }}) ${d.to_u32()} yd")) }
+    }
+    v.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    if v.is_empty() { w.tell(t.sid, "Nobody is near.") } else { w.tell_list(t.sid, "Near:", [x.1.clone() for x in v[0..std.num.min(v.len(), NEAR_MOST)]]) }
+}
+priv fn npc_say(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let how = match t.name { "npc yell" => "yell", "npc textemote" => "emote", _ => "say" }
+    let _ = w.says_as(k, how, t.rest, 0, data)
+}
+priv fn npc_whisper(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let .Some(q) = w.player_meant(t, 0) else { return }
+    let g = w.players[q].guid
+    let _ = w.says_as(k, "whisper", t.from(1), g, data)
+}
+priv fn npc_emote(mut w: World, t: Typed, _data: content.Content) { if w.chosen_beast(t) is .Some(k) { let e = std.num.min(t.num(0), 500); w.creatures[k].emote = e; w.show(k, [(U_NPC_EMOTESTATE, e)]) } }
+priv fn npc_follow(mut w: World, t: Typed, _data: content.Content) { if w.chosen_beast(t) is .Some(k) { let g = w.players[t.i].guid; w.creatures[k].mind.order = .Follow(g, 2.0, 3.1415927); w.stir(k) } }
+priv fn npc_unfollow(mut w: World, t: Typed, _data: content.Content) { if w.chosen_beast(t) is .Some(k) { w.creatures[k].mind.order = .None; w.halt(k) } }
+priv fn npc_come(mut w: World, t: Typed, _data: content.Content) { if w.chosen_beast(t) is .Some(k) { let at = my_place(w, t.i); if w.creatures[k].home.map == at.map { w.walks_to(k, engine.Vec3 { x: at.x, y: at.y, z: at.z }, at.o + 3.1415927, true) } } }
+priv fn npc_set(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let n = t.num(0)
+    let keeps = w.planted_as(w.creatures[k].guid)
+    match t.name {
+        "npc set level" => {
+            if n == 0 || n > 83 { w.tell(t.sid, "From 1 to 83."); return }
+            w.creatures[k].level = n
+            w.show(k, [(U_LEVEL, n)])
+        }
+        "npc set model" => { let look = if n == 0 { w.creatures[k].display } else { n }; w.creatures[k].shown = look; w.show(k, [(U_DISPLAYID, look)]) }
+        "npc set phase" => w.rephase(.Beast(k), std.num.max(n, 1))
+        "npc set flag" => { w.creatures[k].roles = n; w.show(k, [(U_NPC_FLAGS, n)]) }
+        "npc set faction original" => { let f = if data.kinds.get_view(w.creatures[k].kind) is .Some(x) { x.faction } else { 35 }; w.take_side(k, f, data) }
+        "npc set faction temp" => { if !data.factions.contains(n) { w.tell(t.sid, "There is no such faction."); return }; w.take_side(k, n, data) }
+        _ => ()
+    }
+    if keeps is .Some(id) {
+        for p in mut w.ledger.planted { if p.id == id { match t.name { "npc set level" => p.level = n, "npc set model" => p.look = n, "npc set phase" => p.phase = std.num.max(n, 1), "npc set spawntime" => p.back_s = std.num.clamp(n, 5, 604_800), _ => () } } }
+        w.unsaved = true
+    } else if t.name == "npc set spawntime" { w.tell(t.sid, "Only what was put up with .npc add has a time to set.") } else { w.tell(t.sid, "Until it comes back.") }
+}
+priv fn respawn_order(mut w: World, t: Typed, data: content.Content) {
+    let one: Option<u64> = if t.name == "respawn all" { .None } else { w.by_guid.lookup(w.players[t.i].target) }
+    let me = w.players[t.i].at()
+    let map = w.players[t.i].c.map
+    let n = 0u64
+    for k in 0..w.creatures.len() {
+        let c = w.creatures[k]
+        if c.home.map != map || c.mode != .Dead && c.mode != .Gone || c.stay.kind != 0 || c.back_ms == NEVER_MS { continue }
+        if (if one is .Some(x) { x != k } else { ground.apart(me, engine.Vec3 { x: c.home.x, y: c.home.y, z: c.home.z }) > 150.0 }) { continue }
+        w.respawn(k, data)
+        w.stir(k)
+        n += 1
+    }
+    for q in mut w.players { if q.c.map == map { q.look_at_ms = 0 } }
+    w.tell(t.sid, "$n are back.")
+}
+
+// ---- Things
+
+/// The thing near with this number, or the nearest there is.
+priv fn World.thing_meant(mut w: World, t: Typed, data: content.Content) -> Option<content.Thing> {
+    let map = w.players[t.i].c.map
+    let me = w.players[t.i].at()
+    let id = t.num(0)
+    for x in w.things_near(map, me, 100.0, 0, data) { if !t.has(0) || x.id == id { return .Some(x) } }
+    w.tell(t.sid, "There is no such object near. .gobject near lists them.")
+    .None
+}
+priv fn thing_line(x: content.Thing, d: f32, data: content.Content) -> str { "${if data.things.kinds.get_view(x.kind) is .Some(k) { k.name.clone() } else { "" }} (number ${x.id}, kind ${x.kind}) ${d.to_u32()} yd" }
+priv fn gob_near(mut w: World, t: Typed, data: content.Content) {
+    let far = if t.has(0) { std.num.clamp(t.real(0), 1.0, 200.0) } else { 10.0 }
+    let me = w.players[t.i].at()
+    let v: Vec<str> = []
+    for x in w.things_near(w.players[t.i].c.map, me, far, 0, data) { if v.len() < NEAR_MOST { v.push(thing_line(x, ground.apart(me, engine.Vec3 { x: x.place.x, y: x.place.y, z: x.place.z }), data)) } }
+    if v.is_empty() { w.tell(t.sid, "Nothing is near.") } else { w.tell_list(t.sid, "Near:", v) }
+}
+priv fn gob_info(mut w: World, t: Typed, data: content.Content) {
+    let .Some(x) = w.thing_meant(t, data) else { return }
+    let me = w.players[t.i].at()
+    let k = data.things.kinds.get_view(x.kind)
+    let sort = if k is .Some(o) { "sort ${o.kind}, look ${o.display}" } else { "" }
+    w.tell(t.sid, "${thing_line(x, ground.apart(me, engine.Vec3 { x: x.place.x, y: x.place.y, z: x.place.z }), data)}. $sort, state ${w.thing_state(x)}, phase ${x.phase}. At ${x.place.x} ${x.place.y} ${x.place.z}, facing ${x.place.o}.")
+}
+priv fn gob_add(mut w: World, t: Typed, data: content.Content) {
+    if !data.things.kinds.contains(t.num(0)) { w.tell(t.sid, "There is no such object."); return }
+    let at = my_place(w, t.i)
+    if t.name == "gobject add temp" || at.map > 0xFFFF {
+        let ms = std.num.clamp(if t.has(1) { t.num(1) } else { 60 }, 1, 86_400).to_u64() * 1000
+        let _ = w.set_up(t.num(0), at, .None, 0, ms, data)
+        return
+    }
+    let id = w.plant(t.num(0), true, at, 1, data)
+    w.tell(t.sid, "Put up as $id.")
+}
+priv fn gob_delete(mut w: World, t: Typed, data: content.Content) {
+    let .Some(x) = w.thing_meant(t, data) else { return }
+    let guid = thing_guid(x)
+    if w.placed.any({ p => thing_guid(p.thing) == guid }) {
+        if w.planted_as(guid) is .Some(id) { w.unroot(id) }
+        w.lift_one(guid)
+        return
+    }
+    if data.things.all.find_index({ y => y.kind == x.kind && (y.id == x.id || y.nth == x.nth && x.place.map > 0xFFFF && y.place.map == ground.land(x.place.map)) }) is .Some(n) {
+        w.uproot(x.place.map, content.member_key(content.POOL_THING, n), data)
+        w.tell(t.sid, "Taken away for good. .npc restore brings all such back.")
+    }
+}
+priv fn gob_move(mut w: World, t: Typed, data: content.Content) {
+    let .Some(x) = w.thing_meant(t, data) else { return }
+    let at = my_place(w, t.i)
+    if t.name == "gobject turn" { at = content.Place { o: at.o, ..x.place } }
+    if at.map > 0xFFFF { w.tell(t.sid, "Not in a dungeon."); return }
+    gob_delete(mut w, t, data)
+    let id = w.plant(x.kind, true, at, 1, data)
+    w.tell(t.sid, "It is there for good now, as $id.")
+}
+priv fn gob_activate(mut w: World, t: Typed, data: content.Content) {
+    let .Some(x) = w.thing_meant(t, data) else { return }
+    if data.things.kinds.get_view(x.kind) is .Some(k) { w.do_thing(t.i, x, k, data) }
+}
+priv fn gob_state(mut w: World, t: Typed, data: content.Content) { if w.thing_meant(t, data) is .Some(x) { w.set_state(x, t.num(1), data) } }
+
+priv fn land_orders() -> Vec<Command> {
+    [
+        order_of(MODERATOR, "go", "X Y Z [MAP [FACING]]", go_xyz)
+        order_of(MODERATOR, "go xyz", "X Y [Z [MAP [FACING]]]", go_xyz)
+        order_of(MODERATOR, "go creature", "SPAWN: where it stands", go_creature)
+        order_of(MODERATOR, "go creature id", "KIND: where one of them stands", go_kind)
+        order_of(MODERATOR, "go creature name", "NAME: the same", go_named)
+        order_of(MODERATOR, "go gameobject", "SPAWN: where it is", go_thing)
+        order_of(MODERATOR, "go gameobject id", "KIND: where one of them is", go_thing)
+        order_of(MODERATOR, "go graveyard", "[N]: the nearest, or one by its place in the list", go_graveyard)
+        order_of(MODERATOR, "go grid", "X Y [MAP]: a square of the map", go_grid)
+        order_of(MODERATOR, "go taxinode", "FLIGHT POINT", go_perch)
+        order_of(MODERATOR, "go trigger", "TRIGGER", go_trigger)
+        order_of(MODERATOR, "go quest", "starter|ender QUEST: whoever gives or takes it", go_quest)
+        order_of(MODERATOR, "tele", "PLACE: go there; .lookup tele lists them", tele_order)
+        order_of(GAME_MASTER, "tele name", "PLAYER PLACE|$$home", tele_name)
+        order_of(GAME_MASTER, "tele group", "PLACE: the chosen player's party", tele_group)
+        order_of(OPERATOR, "tele add", "NAME: where you are gets a name", tele_add)
+        order_of(OPERATOR, "tele del", "NAME", tele_del)
+        order_of(OPERATOR, "npc add", "KIND: one stands here for good", npc_add)
+        order_of(GAME_MASTER, "npc add temp", "KIND: until it is killed", npc_temp)
+        order_of(OPERATOR, "npc delete", ": the chosen creature is gone for good", npc_delete)
+        order_of(OPERATOR, "npc restore", ": whatever of the world's own was taken away or moved is back", npc_restore)
+        order_of(OPERATOR, "npc move", ": the chosen creature stands here for good", npc_move)
+        order_of(MODERATOR, "npc info", ": the chosen creature", npc_info)
+        order_of(MODERATOR, "npc near", "[YARDS]", npc_near)
+        order_of(GAME_MASTER, "npc say", "TEXT", npc_say)
+        order_of(GAME_MASTER, "npc yell", "TEXT", npc_say)
+        order_of(GAME_MASTER, "npc textemote", "TEXT", npc_say)
+        order_of(GAME_MASTER, "npc whisper", "PLAYER TEXT", npc_whisper)
+        order_of(GAME_MASTER, "npc playemote", "EMOTE: over and over, 0 to stop", npc_emote)
+        order_of(GAME_MASTER, "npc follow", ": the chosen creature follows you", npc_follow)
+        order_of(GAME_MASTER, "npc follow stop", ": and no more", npc_unfollow)
+        order_of(GAME_MASTER, "cometome", ": the chosen creature comes here", npc_come)
+        order_of(OPERATOR, "npc set level", "N", npc_set)
+        order_of(OPERATOR, "npc set model", "LOOK", npc_set)
+        order_of(OPERATOR, "npc set phase", "BITS", npc_set)
+        order_of(OPERATOR, "npc set flag", "ROLES", npc_set)
+        order_of(OPERATOR, "npc set spawntime", "SECONDS: until one put up by .npc add is back", npc_set)
+        order_of(OPERATOR, "npc set faction temp", "FACTION", npc_set)
+        order_of(OPERATOR, "npc set faction original", ": its own again", npc_set)
+        order_of(GAME_MASTER, "respawn", ": the chosen creature, or all near, are back", respawn_order)
+        order_of(GAME_MASTER, "respawn all", ": all near are back", respawn_order)
+        order_of(MODERATOR, "gobject near", "[YARDS]", gob_near)
+        order_of(MODERATOR, "gobject target", ": the nearest object", gob_info)
+        order_of(MODERATOR, "gobject info", "[NUMBER]: one near", gob_info)
+        order_of(OPERATOR, "gobject add", "KIND: one is here for good", gob_add)
+        order_of(GAME_MASTER, "gobject add temp", "KIND [SECONDS]", gob_add)
+        order_of(OPERATOR, "gobject delete", "NUMBER: gone for good", gob_delete)
+        order_of(OPERATOR, "gobject move", "NUMBER: here for good", gob_move)
+        order_of(OPERATOR, "gobject turn", "NUMBER: faces as you do", gob_move)
+        order_of(GAME_MASTER, "gobject activate", "NUMBER: as if used", gob_activate)
+        order_of(OPERATOR, "gobject set state", "NUMBER 0|1|2: open, shut, or open another way", gob_state)
+    ]
+}

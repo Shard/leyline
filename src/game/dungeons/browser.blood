@@ -1,0 +1,206 @@
+/// The raid browser: who would go to which raid, alone or with a party that wants more, for others of their side to see.
+///
+/// Ported from AzerothCore's `LFGMgr.cpp` and `LFGHandler.cpp` (GPL-2.0-or-later). Left out: which bosses of a raid are
+/// dead already for whoever has a lock on it.
+namespace game
+
+priv const CMSG_BROWSE: u16 = 0x35E
+priv const CMSG_BROWSE_NO_MORE: u16 = 0x35F
+priv const SMSG_BROWSE_LIST: u16 = 0x360
+
+/// What a row has in it, a bit each.
+priv const ROW_SHEET: u32 = 0x01
+priv const ROW_NOTE: u32 = 0x02
+priv const ROW_LEADS: u32 = 0x04
+priv const ROW_PARTY: u32 = 0x08
+priv const ROW_PARTS: u32 = 0x10
+priv const ROW_AREA: u32 = 0x20
+priv const ROW_STATUS: u32 = 0x40
+priv const ROW_LOCK: u32 = 0x80
+
+/// Lists are looked at again this often.
+priv const BROWSE_MS: u64 = 5000
+/// A client takes no longer note.
+priv const NOTE_MOST: u64 = 64
+priv const JOINED_BROWSER: u8 = 3
+priv const LEFT_BROWSER: u8 = 2
+
+/// One who can be found, for some raids. `parts` is 1 for one whose party wants more.
+@derive(keep.Keep)
+pub struct Browsed { pub guid: u64, pub side: u32, pub parts: u8, pub note: str, pub raids: Vec<u32> }
+/// A row as it was last sent: a party's, or a player's.
+@derive(keep.Keep)
+pub struct Shelved { pub guid: u64, pub party: bool, pub body: Vec<u8> }
+@derive(keep.Keep)
+pub struct Browser {
+    pub list: Vec<Browsed> = []
+    /// Which raid each player looks at.
+    pub looks: Map<u64, u32> = []
+    /// What the lists held, by side and raid.
+    pub told: Map<u64, Vec<Shelved>> = []
+    pub next_ms: u64 = 0
+}
+
+priv fn page_key(side: u32, raid: u32) -> u64 { side.to_u64() << 32 | raid.to_u64() }
+
+/// Lets a player be found, or the party they lead. The raids are open to them already.
+pub fn World.browse_as(mut w: World, i: u64, parts: u8, raids: Vec<u32>, note: str, data: content.Content) {
+    let me = w.players[i].guid
+    w.browser.list.retain { b => b.guid != me }
+    let short = clipped(note, NOTE_MOST)
+    w.browser.list.push(Browsed { guid: me, side: team_of(w.players[i], data), parts: parts, note: move short, raids: raids.clone() })
+    let _ = w.tell_browsing(me, data)
+}
+/// Tells a player that they can be found, and for what. False when they can't be.
+pub fn World.tell_browsing(mut w: World, guid: u64, data: content.Content) -> bool {
+    let .Some(n) = w.browser.list.find_index({ b => b.guid == guid }) else { return false }
+    let b = w.browser.list[n].clone()
+    if w.player(guid) is .Some(i) { w.tell_result(i, 0, 0, [], data) }
+    w.tell_search(guid, w.group_of(guid).is_some(), JOINED_BROWSER, 0, b.raids, b.note)
+    true
+}
+pub fn World.stop_browsing(mut w: World, guid: u64) -> bool {
+    let had = w.browser.list.len()
+    w.browser.list.retain { b => b.guid != guid }
+    if had == w.browser.list.len() { return false }
+    w.tell_search(guid, w.group_of(guid).is_some(), LEFT_BROWSER, 0, [], "")
+    true
+}
+/// A new note, for the raid browser too.
+pub fn World.note_browsed(mut w: World, guid: u64, note: str) { for b in mut w.browser.list { if b.guid == guid && note.len() <= NOTE_MOST { b.note = note.clone() } } }
+
+/// Points in each of a player's three trees.
+priv fn World.points_by_tree(w: World, i: u64, data: content.Content) -> [u8; 3] {
+    let v = [0u8; 3]
+    for t in w.players[i].c.talents { if data.kits.talents.lookup(t.id) is .Some(x) && x.page < 3 { v[x.page.to_u64()] += (t.rank + 1).to_u8() } }
+    v
+}
+priv fn World.mean_gear(w: World, i: u64, data: content.Content) -> f32 {
+    let sum = 0.0f32
+    for h in w.players[i].c.items {
+        // Not the shirt, the other hand, what shoots, or the tabard.
+        if h.slot >= 16 || h.slot == 3 { continue }
+        if data.items.lookup(h.entry) is .Some(it) { sum += if it.quality == 7 { w.players[i].c.level.to_f32() * 2.33 } else { it.item_level.to_f32() } }
+    }
+    sum / 15.0
+}
+
+/// A player's row. Of those in a party only the one who leads it shows all of it.
+priv fn World.row_of(w: World, guid: u64, b: Option<Browsed>, group: u64, data: content.Content) -> Vec<u8> {
+    let p = wire.Packet.new(SMSG_BROWSE_LIST)
+    let leads = group != 0 && b.is_some()
+    let on = w.player(guid)
+    p.u64(guid)
+    p.u32(ROW_SHEET | ROW_NOTE | ROW_PARTS | ROW_AREA | ROW_STATUS | if group != 0 { ROW_PARTY } else { ROW_LOCK } | if leads { ROW_LEADS } else { 0 })
+    let c: (u32, u32, u32) = (1, 0, 0)
+    if w.characters.get_view(guid.to_u32()) is .Some(o) { c = (o.level, o.class, o.race) }
+    if on is .Some(i) { c = (w.players[i].c.level, w.players[i].c.class, w.players[i].c.race) }
+    p.u8(c.0.to_u8()); p.u8(c.1.to_u8()); p.u8(c.2.to_u8())
+    let trees = if on is .Some(i) { w.points_by_tree(i, data) } else { [0u8; 3] }
+    for t in trees { p.u8(t) }
+    let gear = if on is .Some(i) { w.mean_gear(i, data) } else { 0.0 }
+    if on is .Some(i) && b.is_some() {
+        let s = w.players[i].stats
+        let harm = s.spell_power.to_i32()
+        p.u32(s.armor); p.u32(std.num.max(harm, 0).to_u32()); p.u32(std.num.max(harm + s.heal_more, 0).to_u32())
+        p.u32(s.ratings[8]); p.u32(s.ratings[9]); p.u32(s.ratings[10])
+        let back = w.players[i].mana_back(data)
+        p.f32(back.0); p.f32(back.1)
+        p.u32(std.num.max(s.attack, s.ranged)); p.u32(s.stats[1]); p.u32(s.health)
+        p.u32(if c.1 == 11 || s.power == 0 { s.mana } else if s.power == 1 || s.power == 6 { s.max_power() / 10 } else { s.max_power() })
+        p.u32(1); p.f32(gear)
+        p.u32(s.defense); p.u32(s.ratings[2]); p.u32(s.ratings[4]); p.u32(s.ratings[3]); p.u32(s.ratings[19]); p.u32(s.ratings[23])
+    } else { p.zeros(48); p.u32(if on.is_some() { 1 } else { 0 }); p.f32(gear); p.zeros(24) }
+    // A party's note stands in the party's row.
+    p.text(if b is .Some(x) && group == 0 { x.note } else { "" })
+    if leads { p.u8(1) }
+    if group != 0 { p.u64(group) }
+    p.u8(if group != 0 { if leads { 1 } else { 0 } } else if b is .Some(x) { x.parts } else { 0 })
+    p.u32(if on is .Some(i) && b.is_some() { w.players[i].c.zone } else { 0 })
+    p.u8(0)
+    if group == 0 { p.u64(0); p.u32(0) }
+    p.body.into_vec()
+}
+/// Everyone who can be found for a raid, parties first.
+priv fn World.shelf(w: World, side: u32, raid: u32, data: content.Content) -> Vec<Shelved> {
+    let parties: Vec<Shelved> = []
+    let people: Vec<Shelved> = []
+    for b in w.browser.list {
+        if b.side != side || !b.raids.contains(raid) { continue }
+        let n: Option<u64> = if b.parts == 1 { w.group_of(b.guid) } else { .None }
+        let group = if n is .Some(g) { w.groups[g].id } else { 0 }
+        if group != 0 {
+            let p = wire.Packet.new(SMSG_BROWSE_LIST)
+            p.u64(group); p.u32(ROW_NOTE | ROW_PARTS | ROW_LOCK); p.text(b.note); p.zeros(3); p.u64(0); p.u32(0)
+            parties.push(Shelved { guid: group, party: true, body: p.body.into_vec() })
+        }
+        people.push(Shelved { guid: b.guid, party: false, body: w.row_of(b.guid, .Some(b.clone()), group, data) })
+        if n is .Some(g) { for m in w.groups[g].members { if m.guid != b.guid { people.push(Shelved { guid: m.guid, party: false, body: w.row_of(m.guid, .None, group, data) }) } } }
+    }
+    parties.append_move(people)
+    parties
+}
+/// A list, whole or as what changed: `gone` are those no longer in it.
+priv fn browse_list(raid: u32, whole: bool, gone: Vec<u64>, rows: Vec<Shelved>) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_BROWSE_LIST)
+    p.u32(2); p.u32(raid); p.u8(if whole { 0 } else { 1 })
+    if !whole { p.u32(gone.len().to_u32()); for g in gone { p.u64(g) } }
+    for party in [true, false] {
+        p.u32(rows.count({ x => x.party == party }).to_u32()); p.u32(0)
+        for x in rows { if x.party == party { p.body.push_bytes(x.body) } }
+    }
+    p
+}
+/// The list a player looks at from now on.
+priv fn World.look_through(mut w: World, i: u64, raid: u32, data: content.Content) {
+    let side = team_of(w.players[i], data)
+    let guid = w.players[i].guid
+    w.browser.looks.insert(guid, raid)
+    let rows = w.browser.told.get_cloned(page_key(side, raid)) ?? w.shelf(side, raid, data)
+    let sid = w.players[i].sid
+    w.send(sid, browse_list(raid, true, [], rows))
+    w.browser.told.insert(page_key(side, raid), rows)
+}
+
+/// Whether an entry still holds: a party's until someone else leads it, one's own until they are in a party.
+priv fn World.still_browsed(w: World, b: Browsed) -> bool {
+    if w.player(b.guid).is_none() { return false }
+    match w.group_of(b.guid) { .Some(n) => b.parts == 1 && w.groups[n].leader == b.guid && w.groups[n].field == 0, .None => b.parts != 1 }
+}
+/// Tells those who look what changed.
+pub fn World.tend_browser(mut w: World, data: content.Content) {
+    if w.now_ms < w.browser.next_ms || w.browser.list.is_empty() && w.browser.looks.is_empty() { return }
+    w.browser.next_ms = w.now_ms + BROWSE_MS
+    let over = [b.guid for b in w.browser.list if !w.still_browsed(b)]
+    for g in over { let _ = w.stop_browsing(g) }
+    let gone = [g for g in w.browser.looks.keys_view() if w.player(g).is_none()]
+    for g in gone { let _ = w.browser.looks.remove(g) }
+    // By side and raid, so that each list is made once.
+    let pages: Map<u64, Vec<u64>> = []
+    for i in 0..w.players.len() { if w.browser.looks.lookup(w.players[i].guid) is .Some(raid) { pages.push_entry(page_key(team_of(w.players[i], data), raid), w.players[i].sid) } }
+    let stale = [k for k in w.browser.told.keys_view() if !pages.contains(k)]
+    for k in stale { let _ = w.browser.told.remove(k) }
+    let keys = pages.keys_view().to_vec()
+    keys.sort()
+    for key in keys {
+        let raid = (key & 0xFFFF_FFFF).to_u32()
+        let now = w.shelf((key >> 32).to_u32(), raid, data)
+        let was = w.browser.told.get_cloned(key) ?? []
+        let left = [x.guid for x in was if !now.any({ y => y.guid == x.guid && y.party == x.party })]
+        let new = [x.clone() for x in now if !was.any({ y => y.guid == x.guid && y.party == x.party && y.body == x.body })]
+        if left.is_empty() && new.is_empty() { continue }
+        let p = browse_list(raid, false, left, new)
+        for sid in pages.get_cloned(key) ?? [] { w.send(sid, p.clone()) }
+        w.browser.told.insert(key, now)
+    }
+}
+
+/// False when it is about something else.
+pub fn World.handle_browser(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op {
+        CMSG_BROWSE => { let id = r.u32()? & 0xFF_FFFF; if data.finder.delves.get_view(id) is .Some(d) && d.kind == content.DELVE_RAID { w.look_through(i, id, data) } }
+        CMSG_BROWSE_NO_MORE => { let g = w.players[i].guid; let _ = w.browser.looks.remove(g) }
+        _ => return false
+    }
+    true
+}
