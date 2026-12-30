@@ -15,7 +15,7 @@ static uint32 getMSTime() { return NOW; }
 static uint32 getMSTimeDiff(uint32 a, uint32 b) { return b - a; }
 struct GameTime { struct T { uint32 count() const { return NOW; } }; static T GetGameTimeMS() { return {}; } };
 struct WorldPacket {};
-struct SpellInfo { uint32 Id, category, StartRecoveryCategory; uint32 GetCategory() const { return category; } bool IsAutoRepeatRangedSpell() const { return false; } bool HasAttribute(int) const { return false; } };
+struct SpellInfo { uint32 Id, category, StartRecoveryCategory, StartRecoveryTime = 1500; uint32 GetCategory() const { return category; } bool IsAutoRepeatRangedSpell() const { return false; } bool HasAttribute(int) const { return false; } };
 struct Spell { SpellInfo const* m_spellInfo; int state, whole; int32 m_timer; int getState() const { return state; } int GetCastTime() const { return whole; } int32 GetCastTimeRemaining() { return m_timer; } };
 enum { CONFIG_SPELL_QUEUE_ENABLED, CONFIG_SPELL_QUEUE_WINDOW };
 struct World { uint32 set[2]; bool getBoolConfig(int k) const { return set[k]; } uint32 getIntConfig(int k) const { return set[k]; } template <class T> void SetConfigValue(int k, char const*, T v) { set[k] = v; } void defaults(); } world;
@@ -37,7 +37,8 @@ int main(int argc, char** argv) {
     if (argc < 2) return 1;
     world.defaults();
     for (int n = atoi(argv[1]); n > 0; --n) {
-        SpellInfo sp{ 1, 0, upto(4) ? 133u : 0u }, other{ 2, 0, upto(4) ? 133u : 0u };
+        // Many start no global cooldown of their own, and wait for another's nevertheless.
+        SpellInfo sp{ 1, 0, upto(4) ? 133u : 0u, upto(3) ? 1500u : 0u }, other{ 2, 0, upto(4) ? 133u : 0u };
         uint32 global = some(), own = upto(2) ? 0 : some(), cast = upto(2) ? 0 : some(), channel = upto(4) ? 0 : some();
         Player p; p.own = own;
         if (global) p.global.m_GlobalCooldowns[other.StartRecoveryCategory] = GlobalCooldown(1500, NOW - (1500 - global));
@@ -46,6 +47,6 @@ int main(int argc, char** argv) {
         if (channel) p.m_currentSpells[CURRENT_CHANNELED_SPELL] = &held;
         if (!upto(4)) p.m_currentSpells[CURRENT_MELEE_SPELL] = &swing;
         char const* how = p.CanExecutePendingSpellCastRequest(&sp) ? "right" : p.CanRequestSpellCast(&sp) ? "near" : "far";
-        printf("E %u %u %u %u %u|%s\n", sp.StartRecoveryCategory, other.StartRecoveryCategory, global, own, cast, how);
+        printf("E %u %u %u %u %u %u|%s\n", sp.StartRecoveryCategory, other.StartRecoveryCategory, global, own, cast, sp.StartRecoveryTime, how);
     }
 }
