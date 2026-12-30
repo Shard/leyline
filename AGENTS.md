@@ -15,7 +15,7 @@ For people and AI agents. How to build and where things are: [docs/CONTRIBUTING.
   - WrathPlus's own agent fights back, sells and trains by itself. `tools/try as` turns that off.
   - An account holds ten characters. If a new one "was not made", empty `out/try-N/state`.
 
-## Blood 0.0.25
+## Blood 0.0.28
 
 Blood is pre-alpha and its version is pinned in `workspace.blood`, `tools/Dockerfile` and `tools/dev`. Change all three together. `tools/dev` has it twice: for the container, and with checksums for building without one. If you suspect a compiler bug, reduce it to a small program and note it here.
 
