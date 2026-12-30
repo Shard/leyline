@@ -25,7 +25,7 @@ Test setup and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 You need:
 
-- Linux with Docker and git, and a CPU from 2013 or later. Or [a Mac](#on-a-mac), without Docker
+- Linux with git, and either Docker or clang 16 or later. The CPU has to be x86-64, from 2013 or later. Or use [a Mac](#on-a-mac)
 - AzerothCore's extracted game data: a folder containing `dbc`, `maps`, `vmaps` and `mmaps`. [AzerothCore's guide](https://www.azerothcore.org/wiki/server-setup) explains how to make it from a 3.3.5a client.
 
 Set it up once:
@@ -34,7 +34,7 @@ Set it up once:
 ./setup /path/to/data
 ```
 
-This builds the server and downloads AzerothCore's world database. Then create an account and start the server:
+This builds the server, downloads AzerothCore's source and makes the world tables from it. You don't need a database server. If something is missing, `./setup` says what and how to get it. Then create an account and start the server:
 
 ```sh
 tools/play account yourname    # asks for a password
@@ -52,16 +52,25 @@ LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"
 
 By default the server only accepts connections from your own machine. That and everything else you can change is in [docs/SETTINGS.md](docs/SETTINGS.md).
 
+### On Linux without Docker
+
+If you have Docker, the build runs in a container and you need nothing else. Without Docker, install clang:
+
+```sh
+sudo apt install clang curl      # Debian, Ubuntu
+sudo dnf install clang curl      # Fedora
+sudo pacman -S clang curl        # Arch
+```
+
+If you have Docker but don't want to use it, put `LEYLINE_NATIVE=1` in `.env`.
+
 ### On a Mac
 
-Leyline also runs natively on a Mac with Apple silicon and macOS 15 or later. You need Apple's command line tools and MySQL 8.4:
+Leyline also runs natively on a Mac with Apple silicon and macOS 15 or later. You only need Apple's command line tools:
 
 ```sh
 xcode-select --install
-brew install mysql@8.4
 ```
-
-MySQL is only used to read AzerothCore's tables, once, so you don't have to start it. If you don't use Homebrew, unpack the macOS archive from [MySQL's website](https://dev.mysql.com/downloads/mysql/8.4.html) anywhere and put `LEYLINE_MYSQLD=/path/to/it/bin/mysqld` in `.env`.
 
 The rest is the same as above, starting with `./setup`. The numbers under [Performance](#performance) are from Linux.
 

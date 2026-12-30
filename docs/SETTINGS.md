@@ -8,7 +8,7 @@ Put these in `.env` in the top folder, one `NAME=value` per line. Put values wit
 |---|---|---|
 | `LEYLINE_DATA` | set by `./setup` | AzerothCore's extracted game data |
 | `LEYLINE_AC` | set by `./setup` | AzerothCore's source code, used to build the world tables |
-| `LEYLINE_MYSQLD` | looked for | The `mysqld` of a MySQL 8.4, used to build the world tables. Only on a Mac |
+| `LEYLINE_NATIVE` | off | `1` builds with your own clang instead of in a Docker container. A Mac always does |
 | `LEYLINE_STATE` | `state` | Where accounts and characters are saved |
 | `LEYLINE_MODS` | `mods.d` | Where mods are loaded from |
 | `LEYLINE_SAVE` | `sqlite` | `none` saves nothing, so every start is a fresh world |
