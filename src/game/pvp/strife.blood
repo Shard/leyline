@@ -1,0 +1,859 @@
+/// Fighting over ground in the open world: the towers of Hellfire Peninsula, Halaa, the beacons of
+/// Zangarmarsh, the spirit towers of Terokkar, the towers of the Eastern Plaguelands, Venture Bay and the
+/// silithyst of Silithus.
+///
+/// Ported from AzerothCore's `OutdoorPvP.cpp`, `OutdoorPvPMgr.cpp` and the scripts `OutdoorPvPHP.cpp`,
+/// `OutdoorPvPNA.cpp`, `OutdoorPvPZM.cpp`, `OutdoorPvPTF.cpp`, `OutdoorPvPEP.cpp`, `OutdoorPvPGH.cpp` and
+/// `OutdoorPvPSI.cpp` (GPL-2.0-or-later). Different: signs that AzerothCore sends twice in a row are sent once, and
+/// spirit towers that were won before a restart are wholly won after it, where AzerothCore has them half lost.
+/// Not ported: the second mound of silithyst for whoever drops it by mounting.
+///
+/// Who stands where goes by events (`content.HAS_FRONTS` and those after it), so nothing of it is in the
+/// world while nobody is near. Once a second only those in one of the zones are looked at; with nobody there
+/// it costs a few comparisons.
+///
+/// Over a restart only the spirit towers are kept, while they are won, as AzerothCore does. All else begins as
+/// nobody's.
+namespace game
+
+/// The states of a banner: nobody's, the Alliance's, the Horde's, and on the way from one to the next.
+pub const NOBODYS: u8 = 0
+pub const ALLIANCES: u8 = 1
+pub const HORDES: u8 = 2
+priv const TO_ALLIANCE: u8 = 3
+priv const TO_HORDE: u8 = 4
+/// The Alliance's, which the Horde is taking, and the other way round.
+priv const HORDE_COMES: u8 = 5
+priv const ALLIANCE_COMES: u8 = 6
+
+/// What a banner looks like: nobody's, the Alliance's, the Horde's.
+priv const NO_COLORS: u8 = 21
+priv const COLORS: [u8; 2] = [2, 1]
+
+// The banners by number, as in `content.BANNERS`.
+priv const HALAA: u64 = 3
+priv const EAST_BEACON: u64 = 4
+priv const EASTWALL: u64 = 11
+priv const NORTHPASS: u64 = 12
+priv const PLAGUEWOOD: u64 = 13
+priv const CROWN_GUARD: u64 = 14
+
+// ---- The bar
+
+/// How far a banner is won over, from the Horde's to the Alliance's, and what that makes of it.
+@derive(Copy, keep.Keep)
+pub struct Bar { pub won: f32 = 0.0, pub state: u8 = 0, pub was: u8 = 0 }
+/// How far a bar goes either way, how much of it around the middle is nobody's, and the most it moves in a second.
+@derive(Copy)
+pub struct BarReach { pub full: f32, pub grey: f32, pub most: f32 }
+
+pub fn reach_of(k: content.ThingKind) -> BarReach {
+    let full = k.data[17].to_f32()
+    BarReach { full: full, grey: full * k.data[12].to_f32() / 100.0, most: full / (if k.data[16] != 0 { k.data[16].to_f32() } else { 60.0 }) * 1000.0 }
+}
+/// Whose a state is, or `NO_SIDE`'s.
+pub fn holder_of(state: u8) -> u64 { match state { ALLIANCES => 0, HORDES => 1, _ => NO_SIDE } }
+/// As the client shows it, up to 100.
+pub fn Bar.shown(b: Bar, r: BarReach) -> u32 { std.f32.ceil((b.won + r.full) / (2.0 * r.full) * 100.0).to_u32() }
+
+/// How far so many of each side move a bar in a second; zero when it stays.
+priv fn Bar.pulled(b: Bar, there: (u32, u32), r: BarReach) -> f32 {
+    let d = std.num.clamp(there.0.to_f32() - there.1.to_f32(), 0.0 - r.most, r.most)
+    if d < 0.0 && b.state == HORDES && b.won <= 0.0 - r.full || d > 0.0 && b.state == ALLIANCES && b.won >= r.full { 0.0 } else { d }
+}
+/// One second with so many of each side at a banner. Whether the bar moved; its state changed when `was` is another.
+pub fn Bar.pull(mut b: Bar, there: (u32, u32), r: BarReach) -> bool {
+    let d = b.pulled(there, r)
+    if d == 0.0 { return false }
+    let old = b.won
+    let now = std.num.clamp(old + d, 0.0 - r.full, r.full)
+    b.was = b.state
+    b.won = now
+    b.state = if now < 0.0 - r.grey { HORDES } else if now > r.grey { ALLIANCES }
+        // Through the middle it is nobody's, whoever had it.
+        else if old * now <= 0.0 { if d > 0.0 { TO_ALLIANCE } else { TO_HORDE } }
+        else if d > 0.0 && (b.was == HORDES || b.was == TO_HORDE) { ALLIANCE_COMES }
+        else if d < 0.0 && (b.was == ALLIANCES || b.was == TO_ALLIANCE) { HORDE_COMES }
+        else { b.was }
+    now != old
+}
+/// The same at Halaa, which is only won when the bar is at its end.
+pub fn Bar.pull_town(mut b: Bar, there: (u32, u32), r: BarReach) -> bool {
+    let d = b.pulled(there, r)
+    if d == 0.0 { return false }
+    let old = b.won
+    let now = old + d
+    b.was = b.state
+    b.won = std.num.clamp(now, 0.0 - r.full, r.full)
+    let new = b.was == NOBODYS || b.was == TO_ALLIANCE || b.was == TO_HORDE
+    b.state = if now < 0.0 - r.grey { if now < 0.0 - r.full { HORDES } else if new { TO_HORDE } else { ALLIANCE_COMES } }
+        else if now > r.full { ALLIANCES } else if new { TO_ALLIANCE } else { HORDE_COMES }
+    b.won != old
+}
+
+// ---- How it stands
+
+/// Someone in one of the zones.
+@derive(Copy, keep.Keep)
+pub struct Warrior { pub guid: u64, pub front: u64, pub side: u64 }
+
+@derive(keep.Keep)
+pub struct Strife {
+    /// Whether there is any of it in this world, and whether its people are placed yet.
+    pub on: bool = false
+    pub ready: bool = false
+    pub tick_ms: u64 = 0
+    pub there: Vec<Warrior> = []
+    /// Who sees the bar of which banner.
+    pub near_: Vec<(u64, u64)> = []
+    pub bars: [Bar; 16] = [Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}, Bar {}]
+    /// Halaa: whose it is, whether it can be won now and by its own side again, how many guards stand, until when
+    /// it has to be won before they are back, and which roosts were rebuilt.
+    pub halaa: u64 = NO_SIDE
+    pub open: bool = true
+    pub again: bool = true
+    pub guards: u32 = 0
+    pub guards_back_ms: u64 = 0
+    pub roosts: [bool; 4] = [false, false, false, false]
+    /// Zangarmarsh: who has both beacons, whose the graveyard between them is, and who carries a flag there.
+    pub beacons: u64 = NO_SIDE
+    pub twins: u64 = NO_SIDE
+    pub bearer: u64 = 0
+    /// Terokkar: until when the towers stay as they were won, or zero, and when clients are told again how long that is.
+    pub locked_ms: u64 = 0
+    pub told_ms: u64 = 0
+    /// The Plaguelands: whose soldiers stand at Northpass, whose the shrine and the graveyard are, and who flies from Plaguewood.
+    pub soldiers: u64 = NO_SIDE
+    pub shrine: u64 = NO_SIDE
+    pub crown: u64 = NO_SIDE
+    pub gryphons: u64 = NO_SIDE
+    /// How much silithyst each side brought in, and who last had it all.
+    pub silithyst: [u32; 2] = [0, 0]
+    pub favored: u64 = NO_SIDE
+}
+
+/// How many of a front's banners a side has.
+pub fn Strife.held(s: Strife, front: u64, side: u64) -> u32 {
+    let from = content.FIRST_BANNER[front]
+    let n = 0u32
+    for k in from..from + content.BANNERS_OF[front] { if holder_of(s.bars[k].state) == side { n += 1 } }
+    n
+}
+/// Who has all of them, or nobody.
+priv fn Strife.master_of(s: Strife, front: u64) -> u64 {
+    for side in 0..2u64 { if s.held(front, side).to_u64() == content.BANNERS_OF[front] { return side } }
+    NO_SIDE
+}
+
+/// Whether one of a side may go to a graveyard, by what was won.
+pub fn Strife.lets_rest(s: Strife, g: content.Grave, side: u64) -> bool {
+    match g.id {
+        // Halaa's is nobody's until it is won, the others anyone's.
+        993 if g.zone == 3518 => s.halaa == side
+        969 if g.zone == 3521 => s.twins == NO_SIDE || s.twins == side
+        927 if g.zone == 139 => s.crown == NO_SIDE || s.crown == side
+        _ => true
+    }
+}
+
+// ---- What the client shows
+
+/// By banner: nobody's, the Alliance's, the Horde's.
+priv const HELL_SIGNS: [[u32; 3]; 3] = [[2485, 2483, 2484], [2482, 2480, 2481], [2472, 2471, 2470]]
+priv const HELL_FLAGS: [[u8; 3]; 3] = [[66, 65, 64], [63, 62, 61], [69, 67, 68]]
+/// By beacon, on top of the screen and on the map: nobody's, the Alliance's, the Horde's.
+priv const BEACON_SIGNS: [[u32; 6]; 2] = [[2560, 2652, 2558, 2650, 2559, 2651], [2557, 2646, 2555, 2644, 2556, 2645]]
+/// Nobody's, the Horde's, the Alliance's.
+priv const SPIRIT_SIGNS: [[u32; 3]; 5] = [[2681, 2682, 2683], [2686, 2685, 2684], [2690, 2689, 2688], [2696, 2695, 2694], [2693, 2692, 2691]]
+/// The Alliance's, the Horde's, on the way to each, nobody's. Plaguewood has none for on the way to the Horde.
+priv const PLAGUE_SIGNS: [[u32; 5]; 4] = [[2354, 2356, 2359, 2360, 2361], [2372, 2373, 2362, 2363, 2352], [2370, 2371, 2366, 2353, 2353], [2378, 2379, 2374, 2375, 2355]]
+/// Each roost: laid waste for the Horde or the Alliance, rebuilt by the Horde or the Alliance; in the order of the events.
+priv const ROOST_SIGNS: [[u32; 4]; 4] = [[2760, 2670, 2668, 2669], [2761, 2667, 2665, 2666], [2762, 2662, 2663, 2664], [2763, 2659, 2660, 2661]]
+/// Nobody's, on the way to the Alliance and to the Horde, the Horde's, the Alliance's.
+priv const HALAA_SIGNS: [u32; 5] = [2671, 2676, 2677, 2672, 2673]
+priv const HALAA_HAS_GUARDS: [u32; 2] = [2502, 2503]
+priv const GUARDS_MOST: u32 = 2493
+priv const GUARDS_LEFT: u32 = 2491
+/// The graveyard between the beacons: nobody's, the Horde's, the Alliance's; and whether a side's flag is ready or not.
+priv const TWIN_SIGNS: [u32; 3] = [2647, 2649, 2648]
+priv const FLAG_SIGNS: [(u32, u32); 2] = [(2655, 2656), (2658, 2657)]
+priv const SPIRITS_OPEN: u32 = 2620
+priv const SPIRITS_WON: [u32; 3] = [2767, 2768, 2508]
+/// Hours and the two digits of minutes.
+priv const SPIRITS_CLOCK: [u32; 3] = [2509, 2512, 2510]
+/// How many towers the Alliance and the Horde have, by front; zero where it isn't shown.
+priv const HELD_SIGNS: [[u32; 2]; 7] = [[2476, 2478], [0, 0], [0, 0], [2621, 2622], [2327, 2328], [0, 0], [2313, 2314]]
+priv const SILITHYST_MOST: u32 = 2317
+priv const ENOUGH_SILITHYST: u32 = 200
+
+priv fn yes(b: bool) -> u32 { if b { 1 } else { 0 } }
+priv fn paint_of(state: u8) -> u8 { let s = holder_of(state); if s == NO_SIDE { NO_COLORS } else { COLORS[s] } }
+
+/// What is shown of one banner, by its state. As in AzerothCore, a tower of Hellfire on its way is still whose it
+/// was for whoever comes there, and nobody's for whoever was there as it changed.
+priv fn Strife.banner_signs(s: Strife, n: u64, newcomer: bool) -> Vec<(u32, u32)> {
+    let state = s.bars[n].state
+    let side = holder_of(state)
+    match content.BANNER_FRONTS[n] {
+        content.FRONT_HELLFIRE => {
+            let x = HELL_SIGNS[n]
+            let at = if newcomer && state == HORDE_COMES { 0 } else if newcomer && state == ALLIANCE_COMES { 1 } else { side }
+            [(x[0], yes(at == NO_SIDE)), (x[1], yes(at == 0)), (x[2], yes(at == 1))]
+        }
+        content.FRONT_ZANGAR => { let x = BEACON_SIGNS[n - EAST_BEACON]; [(x[0], yes(side == NO_SIDE)), (x[1], yes(side == NO_SIDE)), (x[2], yes(side == 0)), (x[3], yes(side == 0)), (x[4], yes(side == 1)), (x[5], yes(side == 1))] }
+        content.FRONT_TEROKKAR => { let x = SPIRIT_SIGNS[n - content.FIRST_BANNER[content.FRONT_TEROKKAR]]; [(x[0], yes(side == NO_SIDE)), (x[1], yes(side == 1)), (x[2], yes(side == 0))] }
+        content.FRONT_PLAGUE => {
+            let x = PLAGUE_SIGNS[n - EASTWALL]
+            [(x[0], yes(side == 0)), (x[1], yes(side == 1)), (x[2], yes(state == TO_ALLIANCE || state == ALLIANCE_COMES)), (x[3], yes(state == TO_HORDE || state == HORDE_COMES)), (x[4], yes(state == NOBODYS))]
+        }
+        _ => []
+    }
+}
+priv fn Strife.roost_signs(s: Strife, r: u64) -> Vec<(u32, u32)> {
+    let x = ROOST_SIGNS[r]
+    // Whoever attacks rebuilds.
+    [(x[0], yes(s.halaa == 0 && !s.roosts[r])), (x[1], yes(s.halaa == 1 && !s.roosts[r])), (x[2], yes(s.halaa == 0 && s.roosts[r])), (x[3], yes(s.halaa == 1 && s.roosts[r]))]
+}
+priv fn Strife.halaa_signs(s: Strife) -> Vec<(u32, u32)> {
+    let b = s.bars[HALAA].state
+    let at = match b { NOBODYS => 0u64, TO_ALLIANCE | HORDE_COMES => 1, TO_HORDE | ALLIANCE_COMES => 2, HORDES => 3, _ => 4 }
+    [(HALAA_SIGNS[n], yes(n == at)) for n in 0..5u64]
+}
+priv fn Strife.twin_signs(s: Strife) -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = [(TWIN_SIGNS[0], yes(s.twins == NO_SIDE)), (TWIN_SIGNS[1], yes(s.twins == 1)), (TWIN_SIGNS[2], yes(s.twins == 0))]
+    for side in 0..2u64 { v.push((FLAG_SIGNS[side].0, yes(s.beacons == side))); v.push((FLAG_SIGNS[side].1, yes(s.beacons != side))) }
+    v
+}
+/// How long the spirit towers stay won. Without anyone's having won them it is the full six hours.
+priv fn Strife.clock_signs(s: Strife, now: u64) -> Vec<(u32, u32)> {
+    let left = if s.locked_ms > now { ((s.locked_ms - now) / 60_000).to_u32() } else { 360 }
+    [(SPIRITS_CLOCK[1], left % 60 / 10), (SPIRITS_CLOCK[2], left % 60 % 10), (SPIRITS_CLOCK[0], left / 60)]
+}
+priv fn Strife.won_signs(s: Strife) -> Vec<(u32, u32)> {
+    let who = if s.locked_ms == 0 { 3 } else { let a = s.held(content.FRONT_TEROKKAR, 0); let h = s.held(content.FRONT_TEROKKAR, 1); if h > a { 1u64 } else if a > h { 0 } else if a == 0 { NO_SIDE } else { 3 } }
+    [(SPIRITS_WON[2], yes(who == NO_SIDE)), (SPIRITS_WON[1], yes(who == 1)), (SPIRITS_WON[0], yes(who == 0))]
+}
+priv fn World.bar_signs(w: World, n: u64, data: content.Content) -> [u32; 3] {
+    let k = data.things.kinds.get_view(content.BANNERS[n].kind) ?? return [0u32; 3]
+    [k.data[2], k.data[3], k.data[13]]
+}
+
+/// All that a client in one of the zones shows of it.
+pub fn World.front_signs(w: World, front: u64, data: content.Content) -> Vec<(u32, u32)> {
+    let s = w.strife
+    let v: Vec<(u32, u32)> = []
+    let held = HELD_SIGNS[front]
+    let from = content.FIRST_BANNER[front]
+    let banners = [n for n in from..from + content.BANNERS_OF[front]]
+    match front {
+        content.FRONT_HELLFIRE => v = [(2490, 1), (2489, 1), (held[0], s.held(front, 0)), (held[1], s.held(front, 1)), (2473, 0), (2474, 50), (2475, 100)]
+        content.FRONT_NAGRAND => {
+            v = [(HALAA_HAS_GUARDS[1], yes(s.halaa == 1)), (HALAA_HAS_GUARDS[0], yes(s.halaa == 0)), (GUARDS_MOST, HALAA_GUARDS_MOST), (GUARDS_LEFT, s.guards)]
+            for r in [2u64, 0, 1, 3] { for x in s.roost_signs(r) { v.push(x) } }
+            for x in s.halaa_signs() { v.push(x) }
+        }
+        content.FRONT_ZANGAR => v = [(2653, 1)]
+        content.FRONT_TEROKKAR => {
+            v = [(2625, 50), (2624, 100), (2623, 0), (held[1], s.held(front, 1)), (held[0], s.held(front, 0)), (SPIRITS_OPEN, yes(s.locked_ms == 0))]
+            for x in s.clock_signs(w.now_ms) { v.push(x) }
+            for x in s.won_signs() { v.push(x) }
+        }
+        content.FRONT_PLAGUE => v = [(held[0], s.held(front, 0)), (held[1], s.held(front, 1)), (2426, 0), (2427, 50), (2428, 100)]
+        content.FRONT_GRIZZLY => v = [(3466, 0), (3467, 50), (3468, 20)]
+        _ => v = [(held[0], s.silithyst[0]), (held[1], s.silithyst[1]), (SILITHYST_MOST, ENOUGH_SILITHYST), (2322, 0), (2323, 0), (2324, 0), (2325, 0)]
+    }
+    for n in banners { for x in s.banner_signs(n, true) { v.push(x) } }
+    if front == content.FRONT_ZANGAR { for x in s.twin_signs() { v.push(x) } }
+    v
+}
+
+/// What someone who leaves has to forget again: all of it, and the bars.
+priv fn World.forgets_front(mut w: World, i: u64, front: u64, data: content.Content) {
+    let from = content.FIRST_BANNER[front]
+    let ids: Vec<u32> = []
+    for n in from..from + content.BANNERS_OF[front] { for id in w.bar_signs(n, data) { if !ids.contains(id) { ids.push(id) } } }
+    for x in w.front_signs(front, data) { if !ids.contains(x.0) { ids.push(x.0) } }
+    // AzerothCore leaves this one on.
+    for id in ids { w.tell_state(i, id, if id == 2653 { 1 } else { 0 }) }
+}
+
+priv fn World.tells_front(mut w: World, front: u64, list: Vec<(u32, u32)>) {
+    for x in w.strife.there.clone() { if x.front == front && w.player(x.guid) is .Some(i) { for s in list { w.tell_state(i, s.0, s.1) } } }
+}
+/// Says something to all in the zone itself, not to those in its dungeons.
+priv fn World.cries(mut w: World, front: u64, text: str) {
+    for x in w.strife.there.clone() { if x.front == front && w.player(x.guid) is .Some(i) && w.players[i].trod_zone == content.FRONT_ZONES[front] { let sid = w.players[i].sid; w.tell(sid, text) } }
+}
+priv fn side_name(side: u64) -> str { if side == 0 { "Alliance" } else { "Horde" } }
+
+priv fn World.shows_bar(mut w: World, i: u64, n: u64, data: content.Content) {
+    let ids = w.bar_signs(n, data)
+    let .Some(k) = data.things.kinds.get_view(content.BANNERS[n].kind) else { return }
+    let bar = w.strife.bars[n].shown(reach_of(k))
+    w.tell_state(i, ids[0], 1); w.tell_state(i, ids[1], bar); w.tell_state(i, ids[2], k.data[12])
+}
+priv fn World.shows_bar_to_all(mut w: World, n: u64, data: content.Content) { for x in w.strife.near_.clone() { if x.1 == n && w.player(x.0) is .Some(i) { w.shows_bar(i, n, data) } } }
+priv fn World.hides_bar(mut w: World, n: u64, data: content.Content) { let id = w.bar_signs(n, data)[0]; for x in w.strife.near_.clone() { if x.1 == n && w.player(x.0) is .Some(i) { w.tell_state(i, id, 0) } } }
+
+// ---- Blessings
+
+/// Those of a front who may have a spell get it and the others lose theirs. `side` is `NO_SIDE` when nobody has it.
+priv fn World.blesses(mut w: World, front: u64, side: u64, spells: [u32; 2], data: content.Content) {
+    for x in w.strife.there.clone() {
+        if x.front != front { continue }
+        let .Some(i) = w.player(x.guid) else { continue }
+        if x.side == side { w.cast_free(i, spells[side], data) } else if w.bears(.One(i), spells[x.side], 0) { w.strip_auras(.One(i), spells[x.side], data) }
+    }
+}
+priv const HELLFIRE_MIGHT: [u32; 2] = [32071, 32049]
+priv const HALAA_MIGHT: [u32; 2] = [33795, 33795]
+priv const TWIN_BLESSING: [u32; 2] = [33779, 33779]
+priv const AUCHINDOUN: [u32; 2] = [33377, 33377]
+priv const CENARION_FAVOR: [u32; 2] = [30754, 30754]
+/// By how many of the Plaguelands' towers a side has.
+priv const ECHOES: [[u32; 4]; 2] = [[11413, 11414, 11415, 1386], [30880, 30683, 30682, 29520]]
+priv const TWIN_STANDARDS: [u32; 2] = [32430, 32431]
+priv const CARRIES_SILITHYST: u32 = 29519
+
+/// The spell that a front has for someone now, or zero.
+priv fn Strife.boon(s: Strife, front: u64, side: u64) -> u32 {
+    match front {
+        content.FRONT_HELLFIRE => if s.master_of(front) == side { HELLFIRE_MIGHT[side] } else { 0 }
+        content.FRONT_NAGRAND => if s.halaa == side { HALAA_MIGHT[side] } else { 0 }
+        content.FRONT_ZANGAR => if s.twins == side { TWIN_BLESSING[side] } else { 0 }
+        content.FRONT_TEROKKAR => if s.master_of(front) == side { AUCHINDOUN[side] } else { 0 }
+        content.FRONT_PLAGUE => { let n = s.held(front, side); if n > 0 { ECHOES[side][(n - 1).to_u64()] } else { 0 } }
+        content.FRONT_SILITHUS => if s.favored == side { CENARION_FAVOR[side] } else { 0 }
+        _ => 0
+    }
+}
+priv fn World.unbless(mut w: World, i: u64, front: u64, side: u64, data: content.Content) {
+    let all: Vec<u32> = match front {
+        content.FRONT_HELLFIRE => [HELLFIRE_MIGHT[side]]
+        content.FRONT_NAGRAND => [HALAA_MIGHT[side]]
+        content.FRONT_ZANGAR => [TWIN_BLESSING[side], TWIN_STANDARDS[0], TWIN_STANDARDS[1]]
+        content.FRONT_TEROKKAR => [AUCHINDOUN[side]]
+        content.FRONT_PLAGUE => [ECHOES[side][n] for n in 0..4u64]
+        content.FRONT_SILITHUS => [CENARION_FAVOR[side]]
+        _ => []
+    }
+    for s in all { if w.bears(.One(i), s, 0) { w.strip_auras(.One(i), s, data) } }
+}
+
+// ---- Coming and going
+
+/// Someone came to a zone that may be fought over.
+pub fn World.enters_front(mut w: World, i: u64, data: content.Content) {
+    if !w.strife.on { return }
+    let zone = w.players[i].trod_zone
+    let .Some(front) = content.front_of(zone) else { return }
+    let me = w.players[i].guid
+    let side = war_side(w.players[i], data)
+    w.strife.there.retain { x => x.guid != me }
+    // They may have logged out with what is another's by now.
+    w.unbless(i, front, side, data)
+    let boon = w.strife.boon(front, side)
+    if boon != 0 { w.cast_free(i, boon, data) }
+    let .Some(i) = w.player(me) else { return }
+    w.strife.there.push(Warrior { guid: me, front: front, side: side })
+    if zone != content.FRONT_ZONES[front] { return }
+    let list = w.front_signs(front, data)
+    let p = wire.Packet.new(SMSG_INIT_WORLD_STATES)
+    p.u32(ground.land(w.players[i].c.map)); p.u32(zone); p.u32(w.players[i].stand.area); p.u16(list.len().to_u16())
+    for s in list { p.u32(s.0); p.u32(s.1) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+/// Someone left it.
+pub fn World.leaves_front(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    let .Some(n) = w.strife.there.find_index { x => x.guid == me } else { return }
+    let x = w.strife.there[n]
+    w.unbless(i, x.front, x.side, data)
+    w.strife.near_.retain { y => y.0 != me }
+    w.strife.there.retain { y => y.guid != me }
+    w.forgets_front(i, x.front, data)
+}
+/// Someone leaves the world. A flag they carried is free to be had again.
+pub fn World.parts_from_front(mut w: World, guid: u64) {
+    if !w.strife.on { return }
+    w.strife.there.retain { x => x.guid != guid }
+    w.strife.near_.retain { x => x.0 != guid }
+    if w.strife.bearer == guid { w.strife.bearer = 0 }
+}
+
+// ---- What a change does
+
+priv fn World.paints(mut w: World, n: u64, faction: u32, art: u8, data: content.Content) {
+    let t = data.things.all[n]
+    let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
+    let guid = thing_guid(t)
+    let a = w.standing_wall(guid, k)
+    a.faction = faction
+    a.art = art
+    w.walls.insert(guid, a)
+    w.show_thing(t, k)
+}
+priv fn World.paints_banner(mut w: World, n: u64, art: u8, data: content.Content) { w.paints(data.fronts.banners[n], 0, art, data) }
+priv fn World.paints_flag(mut w: World, n: u64, art: u8, data: content.Content) { for f in data.fronts.flags { if f.0 == n { w.paints(f.1, 0, art, data) } } }
+
+/// How each banner is spoken of. Halaa and Venture Bay speak for themselves.
+priv const BANNER_NAMES: [str; 16] = ["Broken Hill", "The Overlook", "The Stadium", "", "the East Beacon", "the West Beacon", "a Spirit Tower", "a Spirit Tower", "a Spirit Tower", "a Spirit Tower", "a Spirit Tower", "the Eastwall Tower", "the Northpass Tower", "the Plaguewood Tower", "the Crown Guard Tower", ""]
+/// Who counts as slain for those at a tower as it falls to them, for quests.
+priv const TOWER_CREDIT: [u32; 16] = [19032, 19028, 19029, 0, 0, 0, 0, 0, 0, 0, 0, 17690, 17696, 17698, 17689, 0]
+/// Quests of Terokkar that are done by taking a tower.
+priv const SPIRIT_QUESTS: [u32; 2] = [11505, 11506]
+
+/// A banner's state is another now.
+priv fn World.turns_banner(mut w: World, n: u64, data: content.Content) {
+    let b = w.strife.bars[n]
+    let front = content.BANNER_FRONTS[n]
+    let lost = holder_of(b.was)
+    let side = holder_of(b.state)
+    let name = BANNER_NAMES[n]
+    if lost != NO_SIDE && !name.is_empty() { w.cries(front, "The ${side_name(lost)} lost $name!") }
+    if side != NO_SIDE && !name.is_empty() { w.cries(front, "The ${side_name(side)} has taken $name!") }
+    w.paints_banner(n, paint_of(b.state), data)
+    match front {
+        content.FRONT_HELLFIRE => w.paints_flag(n, HELL_FLAGS[n][if side == NO_SIDE { 0 } else { side + 1 }], data)
+        content.FRONT_PLAGUE => { w.paints_flag(n, paint_of(b.state), data); w.turns_tower(n, side, data) }
+        content.FRONT_GRIZZLY => if side != NO_SIDE { for s in content.VENTURE_BAY_OF { w.sets_scene(s, false, data) }; w.sets_scene(content.VENTURE_BAY_OF[side], true, data) }
+        _ => ()
+    }
+    w.tells_front(front, w.strife.banner_signs(n, false))
+    if side == NO_SIDE { return }
+    w.report("front_taken", 0, [.Num(front.to_f64()), .Num(n.to_f64()), .Num(side.to_f64())])
+    for x in w.strife.near_.clone() {
+        if x.1 != n { continue }
+        let .Some(i) = w.player(x.0) else { continue }
+        if war_side(w.players[i], data) != side { continue }
+        if TOWER_CREDIT[n] != 0 { w.credit_named(i, TOWER_CREDIT[n], data) }
+        if front == content.FRONT_TEROKKAR { w.happened(i, SPIRIT_QUESTS[side], data) }
+    }
+}
+/// What a tower of the Plaguelands is good for.
+priv fn World.turns_tower(mut w: World, n: u64, side: u64, data: content.Content) {
+    let state = w.strife.bars[n].state
+    // On the way from nobody the last holder's is still there; from a side it goes.
+    let ends = state == NOBODYS || state == HORDE_COMES || state == ALLIANCE_COMES
+    match n {
+        EASTWALL => if side != NO_SIDE && w.strife.soldiers != side {
+            w.strife.soldiers = side
+            w.sets_scene(content.NORTHPASS_GUARDS[1 - side], false, data)
+            w.sets_scene(content.NORTHPASS_GUARDS[side], true, data)
+        }
+        NORTHPASS => {
+            if ends { w.strife.shrine = NO_SIDE; w.sets_scene(content.NORTHPASS_SHRINE, false, data) }
+            if side != NO_SIDE && w.strife.shrine != side { w.strife.shrine = side; w.sets_scene(content.NORTHPASS_SHRINE, true, data); w.paints(data.fronts.shrine, if side == 0 { 84 } else { 83 }, 0, data) }
+        }
+        PLAGUEWOOD => {
+            if ends { w.strife.gryphons = NO_SIDE; w.sets_scene(content.PLAGUEWOOD_GRYPHONS, false, data) }
+            if side != NO_SIDE && w.strife.gryphons != side { w.strife.gryphons = side; w.sets_scene(content.PLAGUEWOOD_GRYPHONS, false, data); w.sets_scene(content.PLAGUEWOOD_GRYPHONS, true, data) }
+        }
+        _ => if side != NO_SIDE { w.strife.crown = side }
+    }
+}
+/// After any of a front's banners turned.
+priv fn World.settles_front(mut w: World, front: u64, data: content.Content) {
+    let master = w.strife.master_of(front)
+    match front {
+        content.FRONT_HELLFIRE => w.blesses(front, master, HELLFIRE_MIGHT, data)
+        content.FRONT_ZANGAR => w.weighs_beacons(master, data)
+        content.FRONT_TEROKKAR => {
+            w.blesses(front, master, AUCHINDOUN, data)
+            if master != NO_SIDE {
+                // Won again while they are, by whoever drove others off, they stay as long as before.
+                if w.strife.locked_ms == 0 { w.strife.locked_ms = w.now_ms + SPIRITS_LOCKED_MS; w.strife.told_ms = 0 }
+                w.unsaved = true
+                w.tells_front(front, w.strife.won_signs())
+                w.tells_front(front, [(SPIRITS_OPEN, 0)])
+            }
+        }
+        content.FRONT_PLAGUE => for x in w.strife.there.clone() {
+            if x.front != front { continue }
+            let .Some(i) = w.player(x.guid) else { continue }
+            w.unbless(i, front, x.side, data)
+            let boon = w.strife.boon(front, x.side)
+            if boon != 0 { w.cast_free(i, boon, data) }
+        }
+        _ => ()
+    }
+    let ids = HELD_SIGNS[front]
+    if ids[0] != 0 { let v: Vec<(u32, u32)> = [(ids[0], w.strife.held(front, 0)), (ids[1], w.strife.held(front, 1))]; w.tells_front(front, v) }
+}
+
+// ---- Halaa
+
+pub const HALAA_GUARDS_MOST: u32 = 15
+/// An hour to take it once its guards are dead.
+pub const HALAA_OPEN_MS: u64 = 3_600_000
+priv const HALAA_AREA: u32 = 3628
+priv const HALAA_BOMB: u32 = 24538
+/// From each roost and back past Halaa: the points of the way, by south, west, north and east.
+priv const ROOST_WAYS: [(u32, u32); 4] = [(103, 104), (105, 106), (107, 108), (109, 110)]
+priv const ROOST_SPELLS: [u32; 4] = [32059, 32068, 32075, 32081]
+priv const HALAA_TOKENS: [u32; 2] = [33005, 33004]
+priv const HALAA_CREDIT: u32 = 24867
+
+/// How many of its guards stand.
+priv fn World.halaa_guards(w: World, data: content.Content) -> u32 {
+    if w.strife.halaa == NO_SIDE || w.strife.again { return 0 }
+    let n = 0u32
+    for s in data.fronts.guards[w.strife.halaa] {
+        let x = data.spawns[s.to_u64()]
+        // Whom nobody has been near is as they should be.
+        let there = if w.by_guid.lookup(CREATURE_ID | x.kind.to_u64() << 24 | (x.id & 0xFF_FFFF).to_u64()) is .Some(k) { w.creatures[k].mode != .Gone && w.lives(.Beast(k)) } else { true }
+        if there { n += 1 }
+    }
+    n
+}
+priv fn World.sets_roost(mut w: World, r: u64, holder: u64, how: u8, data: content.Content) {
+    // How: gone, laid waste, rebuilt.
+    w.sets_scene(content.roost_event(holder, r, false), how == 1, data)
+    w.sets_scene(content.roost_event(holder, r, true), how == 2, data)
+}
+priv fn World.empties_halaa(mut w: World, data: content.Content) {
+    let was = w.strife.halaa
+    if was == NO_SIDE { return }
+    w.sets_scene(content.HALAA_OF[was], false, data)
+    for r in 0..4u64 { w.sets_roost(r, was, 0, data) }
+}
+/// A side has Halaa now, or has it back.
+priv fn World.takes_halaa(mut w: World, side: u64, data: content.Content) {
+    let front = content.FRONT_NAGRAND
+    let was = w.strife.halaa
+    if was != NO_SIDE { w.cries(front, "The ${side_name(was)} lost Halaa!") }
+    w.empties_halaa(data)
+    w.strife.halaa = side
+    w.sets_scene(content.HALAA_OF[side], true, data)
+    for r in 0..4u64 { w.strife.roosts[r] = false; w.sets_roost(r, side, 1, data) }
+    w.strife.guards = HALAA_GUARDS_MOST
+    w.strife.open = false
+    w.strife.again = false
+    w.tells_front(front, w.strife.halaa_signs())
+    w.blesses(front, side, HALAA_MIGHT, data)
+    w.tells_front(front, [(HALAA_HAS_GUARDS[1], yes(side == 1)), (HALAA_HAS_GUARDS[0], yes(side == 0)), (GUARDS_LEFT, HALAA_GUARDS_MOST)])
+    w.cries(front, "The ${side_name(side)} has captured Halaa!")
+    for r in 0..4u64 { w.tells_front(front, w.strife.roost_signs(r)) }
+    w.hides_bar(HALAA, data)
+}
+priv fn World.turns_halaa(mut w: World, data: content.Content) {
+    let b = w.strife.bars[HALAA]
+    let side = holder_of(b.state)
+    if side != NO_SIDE && w.strife.again { w.takes_halaa(side, data) }
+    // Here it keeps its colors for as long as it isn't wholly won.
+    w.paints_banner(HALAA, match b.state { ALLIANCES | HORDE_COMES => COLORS[0], HORDES | ALLIANCE_COMES => COLORS[1], _ => NO_COLORS }, data)
+    w.tells_front(content.FRONT_NAGRAND, w.strife.halaa_signs())
+    if side != NO_SIDE { w.report("front_taken", 0, [.Num(content.FRONT_NAGRAND.to_f64()), .Num(HALAA.to_f64()), .Num(side.to_f64())]) }
+}
+/// Its guards fell or came back, and its hour ran out.
+priv fn World.minds_halaa(mut w: World, there: (u32, u32), data: content.Content) {
+    let front = content.FRONT_NAGRAND
+    let now = w.halaa_guards(data)
+    if now != w.strife.guards {
+        w.strife.guards = now
+        w.strife.open = now == 0
+        if now == 0 { w.strife.guards_back_ms = w.now_ms + HALAA_OPEN_MS; w.cries(front, "Halaa is defenseless!") }
+        w.tells_front(front, [(GUARDS_LEFT, now)])
+    }
+    if !w.strife.open || w.halaa_falls_back(data) { return }
+    let .Some(k) = data.things.kinds.get_view(content.BANNERS[HALAA].kind) else { return }
+    let r = reach_of(k)
+    let b = w.strife.bars[HALAA]
+    let moved = b.pull_town(there, r)
+    if !moved && b.state == b.was { return }
+    w.strife.bars[HALAA] = b
+    // Past the middle whoever held it holds nothing any more, and may win it anew.
+    let past = if b.won < 0.0 - r.grey { 0u64 } else { 1 }
+    if w.strife.halaa == past && !w.strife.again { w.empties_halaa(data); w.strife.again = true }
+    if moved { w.shows_bar_to_all(HALAA, data) }
+    if b.state != b.was { w.turns_halaa(data); w.strife.bars[HALAA].was = b.state }
+}
+/// Whoever attacked had their hour: it is as it was. Whether that is so.
+priv fn World.halaa_falls_back(mut w: World, data: content.Content) -> bool {
+    let side = w.strife.halaa
+    if side == NO_SIDE || !w.strife.open || w.now_ms < w.strife.guards_back_ms { return false }
+    let full = if data.things.kinds.get_view(content.BANNERS[HALAA].kind) is .Some(k) { k.data[17].to_f32() } else { 0.0 }
+    let s = if side == 0 { ALLIANCES } else { HORDES }
+    w.strife.bars[HALAA] = Bar { won: if side == 0 { full } else { 0.0 - full }, state: s, was: s }
+    w.strife.again = true
+    w.turns_halaa(data)
+    true
+}
+/// One of the roosts, or the wagon beside it. Whether it was.
+priv fn World.works_roost(mut w: World, i: u64, t: content.Thing, data: content.Content) -> bool {
+    let holder = w.strife.halaa
+    if holder == NO_SIDE { return false }
+    for r in 0..4u64 {
+        let k = content.ROOST_KINDS[holder][r]
+        if t.kind == k.1 { w.flies_over_halaa(i, r, data); return true }
+        if t.kind != k.0 && t.kind != k.2 { continue }
+        w.strife.roosts[r] = t.kind == k.0
+        w.sets_roost(r, holder, if w.strife.roosts[r] { 2 } else { 1 }, data)
+        w.tells_front(content.FRONT_NAGRAND, w.strife.roost_signs(r))
+        w.flag_until(i, NEVER_MS)
+        return true
+    }
+    false
+}
+/// Off over Halaa on a wyvern, with ten bombs to drop, or as many as there is room for.
+priv fn World.flies_over_halaa(mut w: World, i: u64, r: u64, data: content.Content) {
+    w.fly_between(i, ROOST_WAYS[r].0, ROOST_WAYS[r].1, data)
+    w.flag_until(i, NEVER_MS)
+    let .Some(it) = data.items.lookup(HALAA_BOMB) else { return }
+    let n = 10u32
+    while n > 0 && !w.players[i].c.fits(it, n, false, true, data) { n -= 1 }
+    if n > 0 { let _ = w.give_item(i, HALAA_BOMB, n, .Made, data) }
+}
+
+// ---- The beacons of Zangarmarsh
+
+/// Who has both beacons. A flag is only to be had by them, and nobody carries one for a side that lost a beacon.
+priv fn World.weighs_beacons(mut w: World, side: u64, data: content.Content) {
+    if w.strife.beacons == side { return }
+    w.strife.beacons = side
+    if side != NO_SIDE && w.strife.twins == side { return }
+    if side == NO_SIDE && w.strife.twins == NO_SIDE && w.strife.bearer != 0 {
+        if w.player(w.strife.bearer) is .Some(i) { for s in TWIN_STANDARDS { if w.bears(.One(i), s, 0) { w.strip_auras(.One(i), s, data) } } }
+        w.strife.bearer = 0
+    }
+    w.tells_front(content.FRONT_ZANGAR, w.strife.twin_signs())
+}
+/// Whether a scout has a flag to give to someone.
+pub fn World.has_standard(w: World, i: u64, entry: u32, data: content.Content) -> bool {
+    if !w.strife.on { return false }
+    let side = war_side(w.players[i], data)
+    entry == content.FIELD_SCOUTS[side] && w.strife.beacons == side && w.strife.bearer == 0 && w.strife.twins != side
+}
+pub fn World.takes_standard(mut w: World, i: u64, entry: u32, data: content.Content) {
+    if w.has_standard(i, entry, data) {
+        let side = war_side(w.players[i], data)
+        w.strife.bearer = w.players[i].guid
+        w.cast_free(i, TWIN_STANDARDS[side], data)
+        w.tells_front(content.FRONT_ZANGAR, w.strife.twin_signs())
+    }
+    let sid = w.players[i].sid
+    w.send(sid, gossip_complete())
+}
+/// Someone has their hands on the flag between the beacons.
+priv fn World.raises_twins(mut w: World, i: u64, data: content.Content) {
+    let front = content.FRONT_ZANGAR
+    for side in 0..2u64 {
+        if !w.bears(.One(i), TWIN_STANDARDS[side], 0) || w.strife.twins == side { continue }
+        let was = w.strife.twins
+        if was != NO_SIDE { w.cries(front, "The ${side_name(was)} lost the Twin Spire Graveyard!") }
+        w.strife.twins = side
+        for n in 0..3u64 { w.sets_scene(content.TWIN_FLAG[n], n == side, data) }
+        w.blesses(front, side, TWIN_BLESSING, data)
+        w.strip_auras(.One(i), TWIN_STANDARDS[side], data)
+        w.cries(front, "The ${side_name(side)} has captured the Twin Spire Graveyard!")
+        w.report("front_taken", 0, [.Num(front.to_f64()), .Num(16.0), .Num(side.to_f64())])
+        break
+    }
+    w.tells_front(front, w.strife.twin_signs())
+}
+
+// ---- The spirit towers of Terokkar
+
+pub const SPIRITS_LOCKED_MS: u64 = 21_600_000
+priv const CLOCK_EVERY_MS: u64 = 15_000
+
+/// Whether a tower moves now: one that was won only does towards whoever has any.
+priv fn Strife.tower_moves(s: Strife, there: (u32, u32)) -> bool {
+    s.locked_ms == 0 || there.0 > there.1 && s.held(content.FRONT_TEROKKAR, 0) > 0 || there.0 < there.1 && s.held(content.FRONT_TEROKKAR, 1) > 0
+}
+/// While they are won: tells how long they stay so, and gives them up when that is over.
+priv fn World.minds_spirits(mut w: World, data: content.Content) {
+    let front = content.FRONT_TEROKKAR
+    if w.now_ms >= w.strife.locked_ms {
+        w.strife.locked_ms = 0
+        for n in content.FIRST_BANNER[front]..content.FIRST_BANNER[front] + 5 {
+            w.strife.bars[n] = Bar {}
+            w.paints_banner(n, NO_COLORS, data)
+            w.tells_front(front, w.strife.banner_signs(n, false))
+            w.shows_bar_to_all(n, data)
+        }
+        w.unsaved = true
+        w.tells_front(front, [(HELD_SIGNS[front][1], 0), (HELD_SIGNS[front][0], 0), (SPIRITS_OPEN, 1), (SPIRITS_WON[2], 0), (SPIRITS_WON[1], 0), (SPIRITS_WON[0], 0)])
+        return
+    }
+    if w.now_ms >= w.strife.told_ms { w.strife.told_ms = w.now_ms + CLOCK_EVERY_MS; w.tells_front(front, w.strife.clock_signs(w.now_ms)) }
+}
+
+/// What is kept of it for the next time the server runs.
+@derive(std.Json)
+pub struct WonSpirits { pub side: u64, pub until_s: u64 }
+pub fn World.keep_spirits(w: World) -> Option<WonSpirits> {
+    if w.strife.locked_ms == 0 { return .None }
+    let side = if w.strife.held(content.FRONT_TEROKKAR, 1) > w.strife.held(content.FRONT_TEROKKAR, 0) { 1u64 } else { 0 }
+    .Some(WonSpirits { side: side, until_s: w.clock_s() + (std.num.max(w.strife.locked_ms, w.now_ms) - w.now_ms) / 1000 })
+}
+pub fn World.restore_spirits(mut w: World, s: WonSpirits, data: content.Content) {
+    let now = w.clock_s()
+    if s.until_s <= now || s.side > 1 { return }
+    w.strife.locked_ms = w.now_ms + std.num.min((s.until_s - now) * 1000, SPIRITS_LOCKED_MS)
+    for n in content.FIRST_BANNER[content.FRONT_TEROKKAR]..content.FIRST_BANNER[content.FRONT_TEROKKAR] + 5 {
+        let full = if data.things.kinds.get_view(content.BANNERS[n].kind) is .Some(k) { k.data[17].to_f32() } else { 0.0 }
+        let state = if s.side == 0 { ALLIANCES } else { HORDES }
+        w.strife.bars[n] = Bar { won: if s.side == 0 { full } else { 0.0 - full }, state: state, was: state }
+    }
+}
+
+// ---- The silithyst of Silithus
+
+priv const TRACES_OF_SILITHYST: u32 = 29534
+priv const SILITHYST_CREDIT: [u32; 2] = [17090, 18199]
+priv const CENARION_CIRCLE: u32 = 609
+
+/// Someone walked into one of the camps. Whether it was one.
+pub fn World.brings_silithyst(mut w: World, i: u64, spot: u32, data: content.Content) -> bool {
+    if !w.strife.on { return false }
+    let .Some(camp) = content.SILITHYST_CAMPS.find_index { c => c == spot } else { return false }
+    let side = war_side(w.players[i], data)
+    if side != camp || !w.bears(.One(i), CARRIES_SILITHYST, 0) { return true }
+    let front = content.FRONT_SILITHUS
+    w.strip_auras(.One(i), CARRIES_SILITHYST, data)
+    w.strife.silithyst[side] += 1
+    if w.strife.silithyst[side] >= ENOUGH_SILITHYST {
+        w.strife.favored = side
+        w.strife.silithyst = [0, 0]
+        w.blesses(front, side, CENARION_FAVOR, data)
+        w.cries(front, "The ${side_name(side)} has collected 200 silithyst!")
+        w.report("front_taken", 0, [.Num(front.to_f64()), .Num(17.0), .Num(side.to_f64())])
+    }
+    let v: Vec<(u32, u32)> = [(HELD_SIGNS[front][0], w.strife.silithyst[0]), (HELD_SIGNS[front][1], w.strife.silithyst[1]), (SILITHYST_MOST, ENOUGH_SILITHYST)]
+    w.tells_front(front, v)
+    if w.players[i].c.level < 70 { w.cast_free(i, TRACES_OF_SILITHYST, data) }
+    w.give_honor(i, 19, .Some((0, 0)))
+    w.spread(i, CENARION_CIRCLE, 20.0, .None, true, data)
+    w.credit_named(i, SILITHYST_CREDIT[side], data)
+    true
+}
+
+/// A flag or a load of silithyst left someone. Silithyst falls to the ground, but not at the camp it is brought to.
+pub fn World.front_dropped(mut w: World, i: u64, spell: u32, data: content.Content) {
+    if spell == TWIN_STANDARDS[0] || spell == TWIN_STANDARDS[1] { w.strife.bearer = 0; return }
+    if spell != CARRIES_SILITHYST { return }
+    let .Some(t) = data.places.triggers.lookup(content.SILITHYST_CAMPS[war_side(w.players[i], data)]) else { return }
+    let m = w.players[i].move_
+    if ground.apart(w.players[i].at(), engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }) - 1.5 <= 5.0 + t.radius { return }
+    let _ = w.set_up(content.SILITHYST_MOUND, content.Place { map: w.players[i].c.map, x: m.x, y: m.y, z: m.z, o: m.o }, .None, 0, 0, data)
+}
+
+// ---- Things and foes
+
+/// Someone uses a thing of one of the fronts. False when it isn't one, or does what others of its kind do besides.
+pub fn World.front_thing(mut w: World, i: u64, t: content.Thing, data: content.Content) -> bool {
+    match t.kind {
+        content.SILITHYST_GEYSER | content.SILITHYST_MOUND => {
+            w.cast_free(i, CARRIES_SILITHYST, data)
+            w.flag_until(i, std.num.max(w.players[i].flag_ms, w.now_ms + FLAG_MS))
+            if t.kind == content.SILITHYST_MOUND { w.lift_one(thing_guid(t)); return true }
+            false
+        }
+        182527 | 182528 | 182529 => { w.raises_twins(i, data); true }
+        _ => w.works_roost(i, t, data)
+    }
+}
+
+priv const TOWER_TOKENS: [u32; 2] = [32155, 32158]
+/// Quests of the Grizzly Hills for whoever kills players there, and what counts for them.
+priv const VENTURE_QUESTS: [u32; 2] = [12289, 12284]
+priv const VENTURE_CREDIT: u32 = 27453
+
+/// Player `i` killed player `k`: those of theirs who are near a banner are paid for it.
+pub fn World.front_kill(mut w: World, i: u64, k: u64, data: content.Content) {
+    if i == k { return }
+    let me = w.players[i].guid
+    let .Some(n) = w.strife.there.find_index { x => x.guid == me } else { return }
+    let front = w.strife.there[n].front
+    let side = war_side(w.players[i], data)
+    if front == content.FRONT_GRIZZLY {
+        if side != war_side(w.players[k], data) && kill_honor(w.players[i].c.level, w.players[k].c.level) > 0.0 && w.players[i].c.quests.status_of(VENTURE_QUESTS[side], data.quests) == .Open { w.credit_named(i, VENTURE_CREDIT, data) }
+        return
+    }
+    if front != content.FRONT_HELLFIRE && front != content.FRONT_ZANGAR && front != content.FRONT_NAGRAND { return }
+    if side == war_side(w.players[k], data) { return }
+    let at = w.players[k].at()
+    let map = w.players[k].c.map
+    for g in [w.players[m].guid for m in w.sharers(i, map, at)] {
+        let .Some(m) = w.player(g) else { continue }
+        if !w.counts_at_banner(m) { continue }
+        if front == content.FRONT_NAGRAND {
+            if w.players[m].stand.area == HALAA_AREA { w.credit_named(m, HALAA_CREDIT, data); w.cast_free(m, HALAA_TOKENS[side], data) }
+        } else if w.strife.near_.any({ x => x.0 == g && content.BANNER_FRONTS[x.1] == front }) { w.cast_free(m, TOWER_TOKENS[side], data) }
+    }
+}
+
+// ---- Flights from Plaguewood
+
+pub fn front_roles(n: u32) -> Role { match n { 0 => role("npc_taxi", front_taxi), _ => no_role() } }
+/// Of all who share AzerothCore's `npc_taxi.cpp` only the gryphon master of Plaguewood Tower does as it says there:
+/// to Northpass, Eastwall or Crown Guard.
+priv fn front_taxi(mut w: World, k: u64, on: On, data: content.Content) {
+    let .Picked(by, _, line) = on else { return }
+    if w.creatures[k].entry() != 17209 || line > 2 { return }
+    let .Some(i) = w.player(by) else { return }
+    let sid = w.players[i].sid
+    w.send(sid, gossip_complete())
+    w.fly_between(i, 84, 85 + line, data)
+}
+
+// ---- Every second
+
+priv fn World.opens_strife(mut w: World, data: content.Content) {
+    w.strife.ready = true
+    if data.fronts.banners.is_empty() { w.strife.on = false; return }
+    w.sets_scene(content.HAS_FRONTS, true, data)
+    w.sets_scene(content.TWIN_FLAG[2], true, data)
+    for n in 0..16u64 { w.paints_banner(n, paint_of(w.strife.bars[n].state), data) }
+    for n in 0..3u64 { w.paints_flag(n, HELL_FLAGS[n][0], data) }
+}
+
+pub fn World.tend_strife(mut w: World, data: content.Content) {
+    if !w.strife.on || w.now_ms < w.strife.tick_ms { return }
+    w.strife.tick_ms = w.now_ms + 1000
+    if !w.strife.ready { w.opens_strife(data) }
+    if w.strife.locked_ms != 0 { w.minds_spirits(data) }
+    if w.strife.there.is_empty() { let _ = w.halaa_falls_back(data); return }
+    let count = [[0u32; 2]; 16]
+    let near_: Vec<(u64, u64)> = []
+    let marchers = false
+    for x in w.strife.there {
+        if x.front == content.FRONT_NAGRAND { marchers = true }
+        let .Some(i) = w.player(x.guid) else { continue }
+        let p = w.players[i]
+        if p.away { continue }
+        let from = content.FIRST_BANNER[x.front]
+        for n in from..from + content.BANNERS_OF[x.front] {
+            let b = content.BANNERS[n]
+            if b.map != p.c.map || !near(p.move_.x, p.move_.y, b.at.0, b.at.1, 110.0) { continue }
+            let reach = if data.things.kinds.get_view(b.kind) is .Some(k) { k.data[0].to_f32() } else { 0.0 }
+            // The client's own size of a player and of a thing count with it.
+            if ground.apart(p.at(), engine.Vec3 { x: b.at.0, y: b.at.1, z: b.at.2 }) > reach + 1.889 || !w.counts_at_banner(i) { continue }
+            count[n][x.side] += 1
+            near_.push((x.guid, n))
+        }
+    }
+    let was = std.mem.replace(mut w.strife.near_, near_.clone())
+    for x in was { if !near_.contains(x) && w.player(x.0) is .Some(i) { let id = w.bar_signs(x.1, data)[0]; w.tell_state(i, id, 0) } }
+    for x in near_ { if !was.contains(x) && (x.1 != HALAA || w.strife.open) && w.player(x.0) is .Some(i) { w.shows_bar(i, x.1, data) } }
+    if marchers { w.minds_halaa((count[HALAA][0], count[HALAA][1]), data) } else { let _ = w.halaa_falls_back(data) }
+    if near_.is_empty() { return }
+    let turned: Vec<u64> = []
+    for n in 0..16u64 {
+        let there = (count[n][0], count[n][1])
+        let front = content.BANNER_FRONTS[n]
+        if n == HALAA || there.0 == there.1 || front == content.FRONT_TEROKKAR && !w.strife.tower_moves(there) { continue }
+        let .Some(k) = data.things.kinds.get_view(content.BANNERS[n].kind) else { continue }
+        let b = w.strife.bars[n]
+        let moved = b.pull(there, reach_of(k))
+        w.strife.bars[n] = b
+        if moved { w.shows_bar_to_all(n, data) }
+        if b.state == b.was { continue }
+        w.turns_banner(n, data)
+        w.strife.bars[n].was = b.state
+        if !turned.contains(front) { turned.push(front) }
+    }
+    for f in turned { w.settles_front(f, data) }
+}

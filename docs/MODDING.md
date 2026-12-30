@@ -227,6 +227,7 @@ This is version 1 of the API.
 - `grasp_over(nobody, side, taken)`: `side` holds the keep now; `taken` is 1 when it changed hands.
 - `grasp_won(player)`: Once for each who fought on the winning side.
 - `grasp_lost(player)`
+- `front_taken(nobody, front, banner, side)`: A side took a banner. `front` is 0 for Hellfire Peninsula, then Nagrand, Zangarmarsh, Terokkar Forest, the Eastern Plaguelands, the Grizzly Hills and Silithus. `banner` counts them all, from 0; 16 is Zangarmarsh's graveyard, 17 the silithyst of Silithus.
 - `dungeon_found(player, dungeon)`: Their group is made. `dungeon` is its number in the client's list.
 - `dungeon_done(player, dungeon)`: The last boss of the dungeon the finder took them to fell.
 

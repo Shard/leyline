@@ -44,6 +44,7 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_FIELD_READY` | the game's own | Seconds before the gates open |
 | `LEYLINE_FINDER_MIN` | `5` | Players the dungeon finder needs for a group. Use `2` on a small server |
 | `LEYLINE_WINTERGRASP` | on | `0` turns off the battle for Wintergrasp |
+| `LEYLINE_OUTDOOR_PVP` | on | `0` turns off fighting over towers and the like in the open world |
 | `LEYLINE_ARENAS` | all | Only use these arena maps, by number, such as `4,8` |
 
 ## Agent API
