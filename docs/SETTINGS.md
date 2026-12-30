@@ -31,10 +31,23 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_NAME` | `Leyline` | Realm name |
 | `LEYLINE_MOTD` | `Welcome to Leyline.` | Message shown at login |
 | `LEYLINE_PVP` | off | `1` makes it a PvP realm |
-| `LEYLINE_COMMANDS` | off | `1` lets **everyone** use admin commands. Type `.help` in chat for the list |
+| `LEYLINE_COMMANDS` | off | `1` lets **everyone** use admin commands, but for those on accounts, bans and the server itself. Type `.help` in chat for the list |
 | `LEYLINE_OWNERS` | nobody | Accounts that see mod errors in chat, separated by commas |
 | `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
 | `LEYLINE_SIGNATURES` | `9` | Signatures needed to found a guild |
+
+### Game masters
+
+Each account has a level. It decides which commands it may use, and nobody can touch an account above their own.
+
+| Level | Who | What it adds |
+|---|---|---|
+| 0 | Everyone (default) | `.help`, `.server info`, `.account`, `.dismount`, `.save` |
+| 1 | Moderators | `.gm`, `.appear`, `.go`, `.tele`, and `.lookup`, `.list`, `.gps`, `.npc info` and others that only look |
+| 2 | Game masters | `.ticket`, `.mute`, `.kick`, `.announce`, `.summon`, `.modify`, `.additem`, `.learn`, `.quest`, `.send`, `.event`, `.instance unbind` and others for players |
+| 3 | Operators | `.ban`, `.account set`, `.server restart`, `.npc add` and `.gobject add` for good, `.reset`, `.reload` and the test commands |
+
+Give someone a level with `tools/play rights NAME 3`, which counts from their next login, or with `.account set gmlevel NAME 3` in the game. The names and words are AzerothCore's, and each word can be shortened: `.mod mon 5g`. Commands of accounts above level 0 are written to the server's log.
 
 ## Battlegrounds, arenas and dungeons
 

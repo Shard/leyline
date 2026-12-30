@@ -1,0 +1,422 @@
+/// Commands in chat: one table of them, each with the right it takes and a line of help.
+///
+/// Names, rights and how short a name may be cut follow AzerothCore's `ChatCommand.cpp`, `Chat.cpp`,
+/// `cs_gm.cpp`, `cs_cheat.cpp` and its table `command` (GPL-2.0-or-later). Rights are one level for each account:
+/// 0 plays, 1 moderates, 2 is a game master, 3 runs the realm. Not ported: rights one by one (RBAC), commands from a
+/// console, and what is there to try the server's own insides.
+///
+/// Commands are carried out in the world like anything else a player does. What only the server around it can do,
+/// such as making an account, is left in `World.errands`.
+namespace game
+
+pub const ANYONE: u8 = 0
+pub const MODERATOR: u8 = 1
+pub const GAME_MASTER: u8 = 2
+pub const OPERATOR: u8 = 3
+
+/// What the server does for a command once the step is over.
+@derive(keep.Keep)
+pub enum Errand {
+    /// A line for its log.
+    Log(str)
+    /// Ends a connection.
+    HangUp(u64)
+    /// Stops the server; true starts it again.
+    Stop(bool)
+    /// For whoever has this session: an account by name with its password, new or changed.
+    Account(u64, str, str, bool)
+    /// And one that goes.
+    Strike(u64, str)
+    /// An account's level.
+    Rank(u64, str, u8)
+    /// Reads the tables and mods again.
+    Reload(u64)
+}
+
+/// What came after a command's name, and who typed it.
+pub struct Typed { pub i: u64, pub sid: u64, pub name: str, pub words: Vec<str>, pub rest: str, pub quoted: bool = false }
+/// A word, or nothing.
+pub fn Typed.at(t: Typed, n: u64) -> str { if n < t.words.len() { t.words[n].clone() } else { "" } }
+pub fn Typed.has(t: Typed, n: u64) -> bool { n < t.words.len() }
+/// A word as a number, at most 32 bits of it.
+pub fn Typed.num(t: Typed, n: u64) -> u32 { ((std.num.parse_u64(t.at(n)) ?? 0) & 0xFFFF_FFFF).to_u32() }
+pub fn Typed.real(t: Typed, n: u64) -> f32 { (std.num.parse_f64(t.at(n)) ?? 0.0).to_f32() }
+/// A word as a whole number, which may be below zero.
+pub fn Typed.signed(t: Typed, n: u64, other: i64 = 0) -> i64 { whole_number(t.at(n)) ?? other }
+pub fn whole_number(s: str) -> Option<i64> { let n: Option<i64> = try std.num.parse_i64(s); n }
+/// The words from one on, as one text.
+pub fn Typed.from(t: Typed, n: u64) -> str { if n < t.words.len() { std.text.join(t.words[n..t.words.len()].to_vec(), " ") } else { "" } }
+/// `on` or `off`, or the other of what it is now.
+pub fn Typed.turn(t: Typed, n: u64, now: bool) -> bool { match t.at(n) { "on" => true, "off" => false, _ => !now } }
+
+pub struct Command {
+    pub name: str
+    pub rank: u8
+    /// It reaches past the world, to accounts and the server, so a realm where all may use commands isn't enough.
+    pub own: bool = false
+    pub help: str
+    pub act: fn(mut World, Typed, content.Content) -> ()
+}
+pub fn order_of(rank: u8, name: str, help: str, act: fn(mut World, Typed, content.Content) -> ()) -> Command { Command { name: name.clone(), rank: rank, help: help.clone(), act: act } }
+/// One for which the account itself must have the right.
+pub fn realm_order(rank: u8, name: str, help: str, act: fn(mut World, Typed, content.Content) -> ()) -> Command { Command { name: name.clone(), rank: rank, own: true, help: help.clone(), act: act } }
+
+/// All there are.
+pub fn all_commands() -> Vec<Command> {
+    let v = master_orders()
+    v.append_move(people_orders()); v.append_move(land_orders()); v.append_move(lookup_orders()); v.append_move(realm_orders()); v.append_move(trial_orders())
+    v
+}
+
+// ---- Rights
+
+/// The level of an account that is known here by name.
+pub fn World.level_of_account(w: World, account: str) -> u8 { w.accounts.lookup_str(account) ?? 0 }
+/// What a player's own account may do.
+pub fn World.own_rank(w: World, i: u64) -> u8 { if w.session(w.players[i].sid) is .Some(s) { w.level_of_account(w.sessions[s].account) } else { 0 } }
+/// The same, or all of it where everyone may.
+pub fn World.rank(w: World, i: u64) -> u8 { if w.commands { OPERATOR } else { w.own_rank(i) } }
+
+/// Whether whoever typed something may do it to an account: not to one that stands higher. Says so if not.
+pub fn World.may_touch(mut w: World, t: Typed, account: str) -> bool {
+    if w.level_of_account(account) <= w.own_rank(t.i) { return true }
+    w.tell(t.sid, "$account stands above you.")
+    false
+}
+
+// ---- What was typed
+
+/// Links from a shift-click are the number of what they are for.
+priv fn unlinked(text: str) -> str {
+    let o = ""
+    let at = 0u64
+    while at < text.len() {
+        let .Ok(from) = try text.find_from("|c", at) else { break }
+        let link: Option<(str, u64)> = .None
+        if from + 12 < text.len() && text[from + 10..from + 12] == "|H" {
+            let end = text.find_from("|h|r", from) ?? text.len()
+            let colon = text.find_from(":", from) ?? text.len()
+            if end < text.len() && colon < end {
+                let k = colon + 1
+                while k < end && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 }
+                if k > colon + 1 { link = .Some((text[colon + 1..k].clone(), end + 4)) }
+            }
+        }
+        if link is .Some(l) { o.push(text[at..from]); o.push(l.0); at = l.1 } else { o.push(text[at..from + 2]); at = from + 2 }
+    }
+    if at < text.len() { o.push(text[at..text.len()]) }
+    o
+}
+/// Words between spaces; those between quotes are one.
+priv fn words_of(text: str) -> Vec<str> {
+    let v: Vec<str> = []
+    let from = 0u64
+    let quoted = false
+    for k in 0..text.len() {
+        let c = text.byte(k)
+        if c == '"' { if quoted || k > from { v.push(text[from..k].clone()) }; quoted = !quoted; from = k + 1; continue }
+        if c == ' ' && !quoted { if k > from { v.push(text[from..k].clone()) }; from = k + 1 }
+    }
+    if from < text.len() { v.push(text[from..text.len()].clone()) }
+    v
+}
+
+pub enum Found { Row(u64, u64), Many(Vec<str>), Unknown }
+
+/// The command that words name, and how many of them do. Each may be cut short, as long as only one is meant.
+pub fn find_command(all: Vec<Command>, words: Vec<str>, may: Command -> bool) -> Found {
+    let left: Vec<(u64, Vec<str>)> = [(k, all[k].name.split(" ")) for k in 0..all.len() if may(all[k])]
+    let depth = 0u64
+    while depth < words.len() {
+        let said = words[depth].ascii_lower_str()
+        let next = [x.clone() for x in left if x.1.len() > depth && x.1[depth].starts_with(said)]
+        let exact = [x.clone() for x in next if x.1[depth] == said]
+        if !exact.is_empty() { next = exact }
+        if next.is_empty() { break }
+        left = move next
+        depth += 1
+        // Two that begin alike: which one it is has to be said.
+        let first = left[0].1[depth - 1].clone()
+        if left.any({ x => x.1[depth - 1] != first }) { return .Many(named_by(left, depth)) }
+    }
+    if depth == 0 { return .Unknown }
+    for x in left { if x.1.len() == depth { return .Row(x.0, depth) } }
+    .Many(named_by(left, depth + 1))
+}
+/// Their first so many words, each once.
+priv fn named_by(left: Vec<(u64, Vec<str>)>, depth: u64) -> Vec<str> {
+    let v: Vec<str> = []
+    for x in left { let n = std.text.join(x.1[0..std.num.min(depth, x.1.len())].to_vec(), " "); if !v.contains(n) { v.push(n) } }
+    v.sort()
+    v
+}
+
+/// True when `text` was a command, known or not. Whoever may use none that is meant simply said it.
+pub fn World.command(mut w: World, i: u64, text: str, data: content.Content) -> bool {
+    if text.len() < 2 || !(text.byte(0) is '.' | '!') || text.byte(1) is '.' | '!' | '?' | ' ' { return false }
+    let plain = unlinked(text[1..text.len()])
+    let words = words_of(plain)
+    if words.is_empty() { return false }
+    let sid = w.players[i].sid
+    let guid = w.players[i].guid
+    let rest = if plain.len() > words[0].len() + 1 { plain[words[0].len() + 1..plain.len()].clone() } else { "" }
+    // Mods hear of every one that begins with a dot.
+    let heard = w.listened && text.byte(0) == '.'
+    if heard { w.report("command", guid, [.Text(words[0].clone()), .Text(rest)]) }
+    let rank = w.rank(i)
+    let own = w.own_rank(i)
+    let all = all_commands()
+    match find_command(all, words, { c => (if c.own { own } else { rank }) >= c.rank }) {
+        .Row(n, used) => {
+            // What a game master does is written down; what everyone may do is nobody's business.
+            if all[n].rank > 0 && own > 0 { let who = w.players[i].c.name.clone(); w.errands.push(.Log("command of $who: ${hushed_words(all[n].name, plain)}")) }
+            let t = Typed { i: i, sid: sid, name: all[n].name.clone(), words: words[used..words.len()].to_vec(), rest: std.text.join(words[used..words.len()].to_vec(), " "), quoted: plain.contains("\"") }
+            let act = all[n].act
+            act(mut w, t, data)
+            true
+        }
+        .Many(names) => { if !heard { w.tell_list(sid, "Which one:", names) }; true }
+        .Unknown => { if rank > 0 && !heard { w.tell(sid, "There is no such command. .commands lists them.") }; rank > 0 || heard }
+    }
+}
+/// Nobody's password goes into a log.
+priv fn hushed_words(name: str, plain: str) -> str { if name.contains("password") || name == "account create" { name.clone() } else { plain.clone() } }
+
+/// Names in as few lines as they fit.
+pub fn World.tell_list(mut w: World, sid: u64, head: str, names: Vec<str>) {
+    let line = head.clone()
+    for n in names {
+        if line.len() + n.len() > 220 { w.tell(sid, line); line = "" }
+        if !line.is_empty() { line.push("  ") }
+        line.push(n)
+    }
+    if !line.is_empty() { w.tell(sid, line) }
+}
+
+// ---- Whom one means
+
+/// Whoever is chosen, or oneself.
+pub fn World.chosen(w: World, i: u64) -> Who { w.who(w.players[i].target) ?? .One(i) }
+/// The chosen player, or oneself; whoever stands higher is let be.
+pub fn World.chosen_one(w: World, i: u64) -> u64 { if w.player(w.players[i].target) is .Some(k) && w.own_rank(k) <= w.own_rank(i) { k } else { i } }
+/// The chosen creature; says so if there is none.
+pub fn World.chosen_beast(mut w: World, t: Typed) -> Option<u64> {
+    let k = w.by_guid.lookup(w.players[t.i].target)
+    if k.is_none() { w.tell(t.sid, "Choose a creature first.") }
+    k
+}
+/// A player in the world by the word at `n`, else the chosen one, else oneself. Says so when there is nobody of that name.
+pub fn World.player_meant(mut w: World, t: Typed, n: u64) -> Option<u64> {
+    if !t.has(n) { return .Some(w.chosen_one(t.i)) }
+    let name = proper(t.at(n)) ?? ""
+    let k = w.players.find_index { q => q.c.name == name }
+    if k is .Some(q) { return if w.may_touch(t, w.players[q].c.account.clone()) { k } else { .None } }
+    w.tell(t.sid, "${t.at(n)} isn't in the world.")
+    .None
+}
+/// A player by name before the other words, if the first of them isn't a number, and where those begin.
+pub fn World.player_first(mut w: World, t: Typed) -> Option<(u64, u64)> {
+    if !t.has(0) || whole_number(t.at(0)).is_some() { return .Some((w.chosen_one(t.i), 0)) }
+    if w.player_meant(t, 0) is .Some(k) { .Some((k, 1)) } else { .None }
+}
+/// The same for any character there is, by its number.
+pub fn World.character_meant(mut w: World, t: Typed, n: u64) -> Option<u32> {
+    if !t.has(n) { return .Some(w.players[w.chosen_one(t.i)].c.id) }
+    let id = w.named(proper(t.at(n)) ?? "")
+    if id is .Some(c) { return if w.may_touch(t, w.account_of(c)) { id } else { .None } }
+    w.tell(t.sid, "There is no character called ${t.at(n)}.")
+    .None
+}
+/// Changes a character, whether it is in the world or not.
+pub fn World.alter(mut w: World, id: u32, how: (mut Character) -> ()) {
+    if w.player(id.to_u64()) is .Some(k) { how(mut w.players[k].c) } else if w.characters.get_cloned(id) is .Some(c) { how(mut c); w.characters.insert(id, c) }
+    w.unsaved = true
+}
+pub fn World.account_of(w: World, id: u32) -> str { if w.characters.get_view(id) is .Some(c) { c.account.clone() } else { "" } }
+
+// ---- A game master's own state
+
+/// Kept with the character: they are at work, unseen, marked in chat, and heed whispers.
+pub const GM_ON: u32 = 1
+pub const GM_UNSEEN: u32 = 2
+pub const GM_MARKED: u32 = 4
+pub const GM_HEARS: u32 = 8
+/// Forgotten when they leave: nothing hurts them, casts take no time, nothing waits, nothing costs, water bears them, they fly.
+pub const CHEAT_GOD: u32 = 1
+pub const CHEAT_CAST: u32 = 2
+pub const CHEAT_WAIT: u32 = 4
+pub const CHEAT_POWER: u32 = 8
+pub const CHEAT_WATER: u32 = 16
+pub const CHEAT_WINGS: u32 = 32
+pub const CHEAT_TAXI: u32 = 64
+priv const FRIEND_OF_ALL: u32 = 35
+priv const FLAG_GM: u32 = 0x8
+priv const CHEAT_SPELLS: u32 = 0x4_0000
+priv const EVERY_PHASE: u32 = 0xFFFF_FFFF
+
+pub fn Player.is_master(p: Player) -> bool { p.c.gm & GM_ON != 0 }
+pub fn Player.cheats_by(p: Player, what: u32) -> bool { p.cheats & what != 0 }
+
+/// To work, or back to playing: creatures leave a game master alone, no player can fight them, and they see every phase.
+pub fn World.set_master(mut w: World, i: u64, on: bool, data: content.Content) {
+    let p = w.players[i].c.gm
+    w.players[i].c.gm = if on { p | GM_ON } else { p & ~GM_ON }
+    w.show_master(i, data)
+    w.combat_ends(i)
+    if on { w.rephase(.One(i), EVERY_PHASE) } else { w.mind_phase(.One(i), data) }
+    for q in mut w.players { q.look_at_ms = 0 }
+}
+/// What of it is in their fields, after `Player.enter` or a change.
+pub fn World.show_master(mut w: World, i: u64, data: content.Content) {
+    // An account that lost its right has characters that were at work.
+    if w.players[i].c.gm != 0 && w.rank(i) == 0 { w.players[i].c.gm = 0 }
+    let on = w.players[i].is_master()
+    let side = if data.races.lookup(w.players[i].c.race) is .Some(r) { r.faction } else { 1 }
+    let faction = if on { FRIEND_OF_ALL } else { side }
+    let f = w.players[i].fields[P_FLAGS] & ~FLAG_GM
+    let g = w.players[i].fields[U_FLAGS_2] & ~CHEAT_SPELLS
+    if w.players[i].fields[P_FLAGS] & FLAG_GM == 0 && !on { return }
+    w.players[i].set(P_FLAGS, if on { f | FLAG_GM } else { f })
+    w.players[i].set(U_FLAGS_2, if on { g | CHEAT_SPELLS } else { g })
+    w.players[i].set(U_FACTIONTEMPLATE, faction)
+    w.players[i].note_regards(data)
+    if w.follower(i) is .Some(k) { w.creatures[k].faction = faction; w.show(k, [(U_FACTIONTEMPLATE, faction)]) }
+}
+/// Nobody fights them any more, nor they anyone.
+pub fn World.combat_ends(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    let t = w.players[i].attacking
+    if t != 0 { w.stop_attack(i, t) }
+    for k in w.active { w.creatures[k.to_u64()].foes.retain { f => f.guid != me } }
+    for q in 0..w.players.len() { if w.players[q].attacking == me { w.stop_attack(q, me) } }
+    w.players[i].fought_ms = 0
+    w.set_fighting(i, false)
+}
+
+/// Whether somebody isn't there for another: a game master who doesn't want to be seen, by whoever isn't one at work too.
+pub fn World.is_unseen(w: World, q: Player, i: u64) -> bool {
+    if q.c.gm & GM_UNSEEN == 0 || q.guid == w.players[i].guid { return false }
+    !(w.players[i].is_master() && w.players.find_index({ x => x.guid == q.guid }) is .Some(k) && w.rank(i) >= w.rank(k))
+}
+
+/// The state that `.gm` and `.cheat` say, and turn.
+priv fn World.says_state(mut w: World, t: Typed, what: str, on: bool) { w.tell(t.sid, "$what is ${if on { "on" } else { "off" }}.") }
+priv fn World.turns_mark(mut w: World, t: Typed, bit: u32, on: bool, what: str) {
+    let g = w.players[t.i].c.gm
+    w.players[t.i].c.gm = if on { g | bit } else { g & ~bit }
+    w.says_state(t, what, on)
+}
+priv fn World.turns_cheat(mut w: World, i: u64, bit: u32, on: bool) { let c = w.players[i].cheats; w.players[i].cheats = if on { c | bit } else { c & ~bit } }
+
+priv fn gm_order(mut w: World, t: Typed, data: content.Content) {
+    let was = w.players[t.i].is_master()
+    if t.has(0) { w.set_master(t.i, t.turn(0, was), data) } else { w.says_state(t, "Game master mode", was); return }
+    w.says_state(t, "Game master mode", w.players[t.i].is_master())
+}
+priv fn gm_visible(mut w: World, t: Typed, _data: content.Content) {
+    let on = t.turn(0, w.players[t.i].c.gm & GM_UNSEEN != 0)
+    w.turns_mark(t, GM_UNSEEN, !on, "Hiding from players")
+    for q in mut w.players { q.look_at_ms = 0 }
+}
+priv fn gm_chat(mut w: World, t: Typed, _data: content.Content) { let on = t.turn(0, w.players[t.i].c.gm & GM_MARKED != 0); w.turns_mark(t, GM_MARKED, on, "The mark of a game master in chat") }
+priv fn gm_whispers(mut w: World, t: Typed, _data: content.Content) { let on = t.turn(0, w.players[t.i].c.gm & GM_HEARS != 0); w.turns_mark(t, GM_HEARS, on, "Hearing whispers from players") }
+priv fn gm_fly(mut w: World, t: Typed, _data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let on = t.turn(0, w.players[k].cheats_by(CHEAT_WINGS))
+    w.turns_cheat(k, CHEAT_WINGS, on)
+    w.show_wings(k)
+    w.says_state(t, "Flying", on)
+}
+priv fn gm_here(mut w: World, t: Typed, _data: content.Content) {
+    let names: Vec<str> = []
+    let me = w.rank(t.i)
+    for k in 0..w.players.len() { let r = w.own_rank(k); if r > 0 && (me > 0 || w.players[k].is_master() && w.players[k].c.gm & GM_UNSEEN == 0) { names.push("${w.players[k].c.name} ($r)") } }
+    if names.is_empty() { w.tell(t.sid, "No game master is in the world.") } else { w.tell_list(t.sid, "Game masters:", names) }
+}
+priv fn gm_all(mut w: World, t: Typed, _data: content.Content) {
+    let v: Vec<str> = []
+    for n in w.accounts.keys_view() { let r = w.level_of_account(n); if r > 0 { v.push("$n ($r)") } }
+    v.sort()
+    if v.is_empty() { w.tell(t.sid, "No account has any rights.") } else { w.tell_list(t.sid, "Accounts with rights:", v) }
+}
+
+priv fn cheat_on(mut w: World, t: Typed, bit: u32, what: str) -> bool {
+    let on = t.turn(0, w.players[t.i].cheats_by(bit))
+    w.turns_cheat(t.i, bit, on)
+    w.says_state(t, what, on)
+    on
+}
+priv fn cheat_god(mut w: World, t: Typed, _data: content.Content) { let _ = cheat_on(mut w, t, CHEAT_GOD, "Being beyond harm") }
+priv fn cheat_cast(mut w: World, t: Typed, _data: content.Content) { let _ = cheat_on(mut w, t, CHEAT_CAST, "Casting in no time") }
+priv fn cheat_wait(mut w: World, t: Typed, _data: content.Content) { if cheat_on(mut w, t, CHEAT_WAIT, "Casting without waits") { w.players[t.i].magic.waits = Cooldowns.new() } }
+priv fn cheat_power(mut w: World, t: Typed, _data: content.Content) { let _ = cheat_on(mut w, t, CHEAT_POWER, "Casting for nothing") }
+priv fn cheat_water(mut w: World, t: Typed, _data: content.Content) { let on = cheat_on(mut w, t, CHEAT_WATER, "Walking on water"); w.order(t.i, if on { SMSG_MOVE_WATER_WALK } else { SMSG_MOVE_LAND_WALK }) }
+priv fn cheat_taxi(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let on = t.turn(0, w.players[k].cheats_by(CHEAT_TAXI))
+    w.turns_cheat(k, CHEAT_TAXI, on)
+    if on { for p in data.roads.perches { if p.listed { let _ = w.players[k].c.learn_perch(p.id) } } }
+    w.says_state(t, "Knowing every flight", on)
+}
+priv fn cheat_explore(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let on = t.at(0) != "0" && t.at(0) != "off"
+    w.players[k].c.found.clear()
+    if on { for a in data.places.areas.values_view() { if a.bit < 4096 && !w.players[k].c.found.contains(a.bit) { w.players[k].c.found.push(a.bit) } } }
+    for n in 0..128u64 { let v = 0u32; for b in w.players[k].c.found { if (b / 32).to_u64() == n { v |= 1u32 << (b % 32) } }; w.players[k].set(P_EXPLORED_ZONES_1 + n, v) }
+    w.tell(t.sid, "${w.players[k].c.name} has seen ${if on { "all of the map" } else { "nothing of the map" }} now.")
+}
+priv fn cheat_state(mut w: World, t: Typed, _data: content.Content) {
+    let v: Vec<str> = []
+    for x in [(CHEAT_GOD, "god"), (CHEAT_CAST, "casttime"), (CHEAT_WAIT, "cooldown"), (CHEAT_POWER, "power"), (CHEAT_WATER, "waterwalk"), (CHEAT_WINGS, "fly"), (CHEAT_TAXI, "taxi")] { v.push("${x.1}: ${if w.players[t.i].cheats_by(x.0) { "on" } else { "off" }}") }
+    w.tell_list(t.sid, "Cheats:", v)
+}
+
+// ---- Help
+
+priv fn command_help(mut w: World, t: Typed, _data: content.Content) {
+    if t.words.is_empty() { w.tell(t.sid, ".help COMMAND says how one is used, .commands lists those you may use."); return }
+    let rank = w.rank(t.i)
+    let own = w.own_rank(t.i)
+    let all = all_commands()
+    let may: Vec<u64> = [k for k in 0..all.len() if (if all[k].own { own } else { rank }) >= all[k].rank]
+    match find_command(all, t.words, { c => (if c.own { own } else { rank }) >= c.rank }) {
+        .Row(n, _) => {
+            w.tell(t.sid, ".${all[n].name} ${all[n].help}")
+            let more = [all[k].name.clone() for k in may if all[k].name.starts_with("${all[n].name} ")]
+            if !more.is_empty() { w.tell_list(t.sid, "Also:", more) }
+        }
+        .Many(names) => w.tell_list(t.sid, "Which one:", names)
+        .Unknown => w.tell(t.sid, "There is no such command.")
+    }
+}
+priv fn command_list(mut w: World, t: Typed, _data: content.Content) {
+    let rank = w.rank(t.i)
+    let own = w.own_rank(t.i)
+    let v: Vec<str> = []
+    for c in all_commands() { if (if c.own { own } else { rank }) >= c.rank { let n = c.name.split(" ")[0].clone(); if !v.contains(n) { v.push(n) } } }
+    v.sort()
+    w.tell_list(t.sid, "Commands:", v)
+}
+
+priv fn master_orders() -> Vec<Command> {
+    [
+        order_of(ANYONE, "help", "[COMMAND]: how a command is used", command_help)
+        order_of(ANYONE, "commands", ": those you may use", command_list)
+        order_of(ANYONE, "gm ingame", ": game masters in the world", gm_here)
+        order_of(MODERATOR, "gm", "[on|off]: creatures and players leave you alone, and you see every phase", gm_order)
+        order_of(GAME_MASTER, "gm visible", "on|off: whether players see you", gm_visible)
+        order_of(GAME_MASTER, "gm chat", "on|off: the mark of a game master before what you say", gm_chat)
+        order_of(GAME_MASTER, "gm fly", "on|off: the chosen player, or you, can fly", gm_fly)
+        order_of(OPERATOR, "gm list", ": accounts with rights", gm_all)
+        order_of(MODERATOR, "whispers", "on|off: whether players may whisper to you", gm_whispers)
+        order_of(GAME_MASTER, "cheat god", "on|off: nothing hurts you", cheat_god)
+        order_of(GAME_MASTER, "cheat casttime", "on|off: your spells take no time", cheat_cast)
+        order_of(GAME_MASTER, "cheat cooldown", "on|off: your spells don't wait", cheat_wait)
+        order_of(GAME_MASTER, "cheat power", "on|off: your spells cost nothing", cheat_power)
+        order_of(GAME_MASTER, "cheat waterwalk", "on|off: you walk on water", cheat_water)
+        order_of(GAME_MASTER, "cheat taxi", "on|off: the chosen player, or you, knows every flight", cheat_taxi)
+        order_of(GAME_MASTER, "cheat explore", "1|0: the chosen player, or you, has seen all of the map or none of it", cheat_explore)
+        order_of(GAME_MASTER, "cheat status", ": which of these are on", cheat_state)
+    ]
+}
