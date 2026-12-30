@@ -76,7 +76,6 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 
 Not there at all:
 
-- The dungeon finder
 - Phasing, which about 115 quests need, mostly in Northrend
 - Alterac Valley, Strand of the Ancients and Isle of Conquest
 

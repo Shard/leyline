@@ -1,0 +1,201 @@
+namespace game
+
+/// The cellar of `copies_tests.blood` in the finder's list: as itself (4), harder (5), and by chance (1).
+priv fn listed() -> content.Content {
+    let c = cellar()
+    let one = content.Delve { id: 4, map: 36, kind: content.DELVE_DUNGEON, expansion: 0, group: 1, low: 1, high: 80, rigor: 0, seasonal: false }
+    c.finder.add(content.Delve { id: 5, kind: content.DELVE_HEROIC, group: 2, low: 80, rigor: 1, ..one })
+    c.finder.add(content.Delve { id: 1, map: 0, kind: content.DELVE_RANDOM, ..one })
+    c.finder.add(one)
+    c.finder.lasts.push((0, 8, 4))
+    c.finder.prizes.insert(1, [content.DelvePay { most: 80, first: 700, again: 701 }])
+    c.quests = content.Quests.new([content.Quest { id: 700, flags: content.QUEST_DAILY, special: 1, money: 500 }, content.Quest { id: 701, special: 1, money: 200 }])
+    c
+}
+/// So many players of one side, all in the world.
+priv fn throng(c: content.Content, n: u64) -> World {
+    let w = entered(c, 5)
+    for k in 1..n {
+        let sid = k + 1
+        w.connect(sid, "A$sid")
+        let b = std.bytes.Bytes.new()
+        b.push_str("mate"); b.push_byte('a' + k.to_u8()); b.push_byte(0)
+        for v in [1u8, 1, 0, 0, 0, 0, 0, 0, 0] { b.push_byte(v) }
+        w.receive(c, sid, CMSG_CHAR_CREATE.to_u32(), b.into_vec())
+        w.receive(c, sid, CMSG_PLAYER_LOGIN.to_u32(), body([sid.to_u32(), 0]))
+    }
+    w
+}
+priv fn World.seeks_as(mut w: World, c: content.Content, sid: u64, parts: u32, slots: [u32]) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(parts); b.push_byte(0); b.push_byte(0); b.push_byte(slots.len().to_u8())
+    for s in slots { b.push_u32_le(s) }
+    for _n in 0..4 { b.push_byte(0) }
+    b.push_byte(0)
+    w.receive(c, sid, 0x35C, b.into_vec())
+}
+priv fn World.says_to_offer(mut w: World, c: content.Content, sid: u64, yes: u8) {
+    let id = if w.finder.offers.is_empty() { 0 } else { w.finder.offers[0].id }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(id); b.push_byte(yes)
+    w.receive(c, sid, 0x362, b.into_vec())
+}
+/// Five strangers who took what chance gave them, and stand in the dungeon.
+priv fn delvers(c: content.Content) -> World needs { nav.Ways } {
+    let w = throng(c, 5)
+    for x in [(1u64, 2u32), (2, 4), (3, 8), (4, 8), (5, 8)] { w.seeks_as(c, x.0, x.1, [0x600_0001]) }
+    run(mut w, c, 1100)
+    for s in 1u64..6 { w.says_to_offer(c, s, 1) }
+    for s in 1u64..6 { w.receive(c, s, 0xDC, []) }
+    run(mut w, c, 200)
+    w
+}
+
+test "parts are given out so that everybody has one" {
+    assert give_parts([14, 14, 14, 14, 14]).is_some() && give_parts([2, 4, 8, 8, 8]).is_some()
+    assert give_parts([2, 2, 4, 8, 8]).is_none() && give_parts([8, 8, 8, 8]).is_none() && give_parts([4, 4]).is_none()
+    // Whoever can do more than one gets what the others leave.
+    let v = give_parts([6, 2, 8, 8, 8]) ?? []
+    assert v == [4u8, 2, 8, 8, 8]
+    assert (give_parts([3, 5]) ?? []) == [3u8, 5]
+}
+
+test "five strangers are put together, asked, and taken to one dungeon" {
+    provide { nav.Ways.None } {
+        let c = listed()
+        let w = throng(c, 5)
+        for x in [(1u64, 2u32), (2, 4), (3, 8), (4, 8)] { w.seeks_as(c, x.0, x.1, [0x600_0001]) }
+        run(mut w, c, 2000)
+        assert w.finder.seeks.len() == 4 && w.finder.offers.is_empty() && w.is_seeking(w.players[0].guid)
+        w.seeks_as(c, 5, 8, [0x100_0004])
+        run(mut w, c, 1100)
+        // What one of them chose is among what chance may give the others.
+        assert w.finder.offers.len() == 1 && w.finder.offers[0].dungeon == 4 && times_sent(w, 0x361) >= 5
+        for s in 1u64..5 { w.says_to_offer(c, s, 1) }
+        assert w.finder.runs.is_empty()
+        w.says_to_offer(c, 5, 1)
+        assert w.finder.offers.is_empty() && w.finder.seeks.is_empty() && w.finder.runs.len() == 1 && w.groups.len() == 1 && w.groups[0].members.len() == 5
+        for s in 1u64..6 { w.receive(c, s, 0xDC, []) }
+        run(mut w, c, 200)
+        let map = w.players[0].c.map
+        assert ground.land(map) == 36 && w.players.all({ p => p.c.map == map }) && w.copies.len() == 1
+        // Its last one falls, and whoever took what came is paid for it, more for the first of the day.
+        let had = [p.c.money for p in w.players]
+        w.ends_delve(map, false, 8, c)
+        assert w.finder.runs[0].done && w.players[0].c.money == had[0] + 500 && w.players[4].c.money == had[4] && times_sent(w, 0x1FF) == 4
+        w.ends_delve(map, false, 8, c)
+        assert w.players[0].c.money == had[0] + 500
+        // And back to where they came from.
+        w.receive(c, 1, 0x370, [1])
+        w.receive(c, 1, 0xDC, [])
+        run(mut w, c, 200)
+        assert w.players[0].c.map == 0
+        assert !w.may_earn(0, 700, c) && w.may_earn(0, 701, c)
+    }
+}
+
+test "who says no is out, and the others look on" {
+    provide { nav.Ways.None } {
+        let c = listed()
+        let w = throng(c, 5)
+        for x in [(1u64, 2u32), (2, 4), (3, 8), (4, 8), (5, 8)] { w.seeks_as(c, x.0, x.1, [0x100_0004]) }
+        run(mut w, c, 1100)
+        w.says_to_offer(c, 1, 1)
+        w.says_to_offer(c, 3, 0)
+        assert w.finder.offers.is_empty() && w.finder.seeks.len() == 4 && !w.is_seeking(w.players[2].guid) && w.finder.runs.is_empty()
+        // Nor does anyone wait for whoever says nothing.
+        w.seeks_as(c, 3, 8, [0x100_0004])
+        run(mut w, c, 1100)
+        assert w.finder.offers.len() == 1
+        run(mut w, c, OFFER_MS + 1000)
+        assert w.finder.offers.is_empty() && w.finder.seeks.is_empty()
+    }
+}
+
+test "what one can't look for" {
+    provide { nav.Ways.None } {
+        let c = listed()
+        let w = throng(c, 2)
+        // The harder one is for grown players; a raid and two at random aren't offered.
+        assert w.locks_of(0, c) == [(5u32, LOCKED_LOW)]
+        w.seeks_as(c, 1, 8, [0x500_0005])
+        assert w.finder.seeks.is_empty() && last_body(w, 0x364)[0] == 5
+        w.seeks_as(c, 1, 8, [0x600_0001, 0x100_0004])
+        assert w.finder.seeks.is_empty() && last_body(w, 0x364)[0] == 11
+        w.seeks_as(c, 1, 0, [0x100_0004])
+        assert w.finder.seeks.is_empty()
+        w.seeks_as(c, 1, 8, [0x100_0004])
+        assert w.finder.seeks.len() == 1
+        w.receive(c, 1, 0x35D, [])
+        assert w.finder.seeks.is_empty()
+    }
+}
+
+test "a party is asked for its parts, and looks for whom it lacks" {
+    provide { nav.Ways.None } {
+        let c = listed()
+        let w = throng(c, 5)
+        w.groups.push(Group { id: 77, leader: w.players[0].guid, members: [Member { guid: w.players[0].guid, name: "Hero" }, Member { guid: w.players[1].guid, name: "Mateb" }], invited: [], method: 0, threshold: 2, turn: 0, sent: 0 })
+        // Only their leader may.
+        w.seeks_as(c, 2, 8, [0x100_0004])
+        assert w.finder.calls.is_empty()
+        w.seeks_as(c, 1, 2, [0x100_0004])
+        assert w.finder.calls.len() == 1 && w.finder.seeks.is_empty()
+        w.receive(c, 2, 0x36A, [2])
+        assert w.finder.calls.is_empty() && w.finder.seeks.is_empty()
+        w.seeks_as(c, 1, 2, [0x100_0004])
+        w.receive(c, 2, 0x36A, [4])
+        assert w.finder.seeks.len() == 1 && w.finder.seeks[0].who.len() == 2
+        for s in 3u64..6 { w.seeks_as(c, s, 8, [0x100_0004]) }
+        run(mut w, c, 1100)
+        for s in 1u64..6 { w.says_to_offer(c, s, 1) }
+        assert w.finder.runs.len() == 1 && w.groups.len() == 1 && w.groups[0].members.len() == 5
+        // Three strangers for the two, four for each of the others.
+        assert w.finder.runs[0].met.count({ x => x.1 == 3 }) == 2 && w.finder.runs[0].met.count({ x => x.1 == 4 }) == 3
+    }
+}
+
+test "three votes put someone out, and whoever goes is offered to be replaced" {
+    provide { nav.Ways.None } {
+        let c = listed()
+        let w = delvers(c)
+        assert w.finder.runs.len() == 1 && w.players.all({ p => ground.land(p.c.map) == 36 })
+        let victim = w.players[4].guid
+        assert w.ask_out(0, victim, "rude")
+        assert times_sent(w, 0x36D) == 5
+        w.receive(c, 2, 0x36C, [1])
+        assert w.groups[0].members.len() == 5
+        w.receive(c, 3, 0x36C, [1])
+        run(mut w, c, 1100)
+        w.receive(c, 5, 0xDC, [])
+        run(mut w, c, 200)
+        assert w.groups[0].members.len() == 4 && w.finder.runs[0].kicks == 1 && w.players[4].c.map == 0 && times_sent(w, 0x293) == 1
+        // They look for a fifth from inside, whom the same copy takes in.
+        let map = w.players[0].c.map
+        for s in 1u64..5 { w.receive(c, s, 0x35D, []) }
+        w.seeks_as(c, 1, 2, [0x100_0004])
+        for x in [(2u64, 4u8), (3, 8), (4, 8)] { w.receive(c, x.0, 0x36A, [x.1]) }
+        w.seeks_as(c, 5, 8, [0x100_0004])
+        run(mut w, c, 1100)
+        assert w.finder.offers.len() == 1
+        w.says_to_offer(c, 5, 1)
+        w.receive(c, 5, 0xDC, [])
+        run(mut w, c, 200)
+        assert w.players[4].c.map == map && w.groups[0].members.len() == 5 && w.finder.runs.len() == 1
+    }
+}
+
+test "a small server is content with fewer" {
+    provide { nav.Ways.None } {
+        let c = listed()
+        let w = throng(c, 2)
+        w.finder.least = 2
+        w.seeks_as(c, 1, 2, [0x100_0004])
+        w.seeks_as(c, 2, 8, [0x100_0004])
+        run(mut w, c, 1100)
+        for s in 1u64..3 { w.says_to_offer(c, s, 1) }
+        for s in 1u64..3 { w.receive(c, s, 0xDC, []) }
+        run(mut w, c, 200)
+        assert w.players[0].c.map == w.players[1].c.map && ground.land(w.players[0].c.map) == 36
+    }
+}
