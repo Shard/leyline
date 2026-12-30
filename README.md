@@ -105,13 +105,13 @@ Not there at all:
 
 Only basic boss fights, without their scripted abilities:
 
-- All raids except Molten Core, Onyxia's Lair, Zul'Gurub, Naxxramas, the Obsidian Sanctum, the Eye of Eternity and the Vault of Archavon
+- These raids: Blackwing Lair, both Ahn'Qiraj raids, the Sunwell, Ulduar, the Trial of the Crusader, Icecrown Citadel and the Ruby Sanctum
 
 Good to know:
 
 - **Quests:** about 91% of open-world quests can be completed: 99% up to level 20, 95% from 21 to 40, and 82% from 71 up. An automated test checks this. It proves a quest can be finished, not that it plays well.
 - **Clients:** it has only been tested with WrathPlus so far, not with Blizzard's own client.
-- **Memory:** map areas stay loaded once visited. The whole world takes about 3 GB.
+- **Memory:** ground that nobody has been near for 15 minutes is unloaded, but buildings stay loaded once visited.
 - **Raid browser:** it doesn't show which bosses a player has already killed this week.
 - **Line of sight:** closed doors block spells in dungeons, battlegrounds and arenas, but not in the open world.
 - **Holidays:** a few small things are left out. The comment at the top of each file in `src/game/feasts` says which.
