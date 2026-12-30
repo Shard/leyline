@@ -104,6 +104,7 @@ priv const CMSG_PET_NAME_QUERY: u16 = 0x052
 priv const CMSG_PET_SET_ACTION: u16 = 0x174
 pub const CMSG_PET_ACTION: u16 = 0x175
 priv const CMSG_PET_ABANDON: u16 = 0x176
+priv const CMSG_DISMISS_CRITTER: u16 = 0x48D
 priv const CMSG_PET_RENAME: u16 = 0x177
 pub const CMSG_PET_CAST_SPELL: u16 = 0x1F0
 priv const CMSG_PET_CANCEL_AURA: u16 = 0x26B
@@ -166,6 +167,8 @@ pub fn World.send_off(mut w: World, k: u64) {
     w.stir(k)
     for i in 0..w.players.len() { if w.players[i].attacking == guid { w.stop_attack(i, guid) }; if w.players[i].seen.contains(guid) { w.players[i].look_at_ms = 0 } }
     let .Some(i) = w.player(w.creatures[k].stay.by) else { return }
+    if was == TOTEM && w.players[i].fields[P_FARSIGHT] == (guid & 0xFFFF_FFFF).to_u32() { w.looks_through(i, 0) }
+    if was == GUARD && w.players[i].fields[U_CRITTER] == (guid & 0xFFFF_FFFF).to_u32() { w.players[i].set_id(U_CRITTER, 0) }
     if w.creatures[k].keep.sort != PET || w.players[i].fields[U_SUMMON] != (guid & 0xFFFF_FFFF).to_u32() { return }
     w.players[i].set_id(U_SUMMON, 0)
     let p = wire.Packet.new(SMSG_PET_SPELLS)
@@ -207,7 +210,7 @@ pub fn World.at_side(mut w: World, i: u64, turn: f32, far: f32) -> content.Place
     let me = w.players[i].at()
     w.ground.ask(map, to.x, to.y, 0.0)
     let z = w.ground.floor(map, engine.Vec3 { x: to.x, y: to.y, z: to.z + 1.0 }) ?? m.z
-    if std.f32.abs(z - m.z) > 4.0 || !w.ground.sees(map, eyes(me), eyes(engine.Vec3 { x: to.x, y: to.y, z: z })) { return content.Place { map: map, x: m.x, y: m.y, z: m.z, o: m.o } }
+    if std.f32.abs(z - m.z) > 4.0 || !w.sees_across(map, eyes(me), eyes(engine.Vec3 { x: to.x, y: to.y, z: z })) { return content.Place { map: map, x: m.x, y: m.y, z: m.z, o: m.o } }
     content.Place { map: map, x: to.x, y: to.y, z: z, o: m.o }
 }
 
@@ -251,7 +254,8 @@ pub fn World.summon_for(mut w: World, u: Who, sp: content.Spell, n: u64, data: c
         w.creatures[k].keep.eager = []
         w.flag(k, LEFT_BY_ALL, true, data)
         let g = w.creatures[k].guid
-        w.players[i].set(U_CRITTER, (g & 0xFFFF_FFFF).to_u32()); w.players[i].set(U_CRITTER + 1, (g >> 32).to_u32())
+        w.players[i].set_id(U_CRITTER, g)
+        w.minds_itself(k, data)
         return
     }
     // Others help for a while, as many as the spell says.
@@ -273,6 +277,7 @@ pub fn World.summon_for(mut w: World, u: Who, sp: content.Spell, n: u64, data: c
         if well { let _ = w.set_off(.Beast(k), IN_THE_WELL, g, .None, data); continue }
         w.creatures[k].keep.eager = [s for s in data.kits.casts.get_cloned(w.creatures[k].kind) ?? [] if s != 0 && s != HUDDLE]
         if w.creatures[k].kind == 19921 { w.creatures[k].keep.eager = [25810, 30981] }
+        w.minds_itself(k, data)
     }
 }
 /// A ghoul that cowers strikes no more; that is for its owner to ask for.
@@ -667,6 +672,7 @@ pub fn World.tend_kept(mut w: World, data: content.Content) needs { nav.Ways } {
         if w.creatures[k].mode == .Dead { if w.now_ms >= w.creatures[k].gone_ms { if w.creatures[k].keep.sort == PET { w.put_pet_by(i, false) } else { w.send_off(k) } }; continue }
         if w.creatures[k].magic.cast.is_some() || w.creatures[k].magic.auras.list.len() > 0 { w.tend_magic(.Beast(k), data) }
         if !w.lives(.Beast(k)) { continue }
+        if w.creatures[k].mind.part.role != 0 { w.keep_time(k, data); if !w.lives(.Beast(k)) || w.creatures[k].mode == .Gone { continue } }
         // Another map asks for a new one of it.
         if w.creatures[k].home.map != w.players[i].c.map { w.put_pet_by(i, true); w.pet_returns(i, data); continue }
         let far = ground.apart(w.creatures[k].at(), w.players[i].at()) > LOST
@@ -865,7 +871,7 @@ priv fn World.clash(mut w: World, k: u64, v: Who, data: content.Content) needs {
     let reach = melee_of(w.reach_of(.Beast(k)), w.reach_of(v))
     let d = ground.apart(me, it)
     let off = w.stands_off(k, data)
-    if off > 0.0 && d < off && w.ground.sees(map, eyes(me), eyes(it)) { w.halt(k); w.creatures[k].o = facing(me.x, me.y, it.x, it.y); return }
+    if off > 0.0 && d < off && w.sees_across(map, eyes(me), eyes(it)) { w.halt(k); w.creatures[k].o = facing(me.x, me.y, it.x, it.y); return }
     if d >= reach {
         if w.now_ms < w.creatures[k].next_ms { return }
         w.creatures[k].next_ms = w.now_ms + 400
@@ -919,7 +925,7 @@ priv fn World.totem_turn(mut w: World, k: u64, i: u64, data: content.Content) {
             if v is .Beast(b) && w.creatures[b].master() == 0 { let .Some(kind) = data.kinds.get_view(w.creatures[b].kind) else { continue }; if !(w.is_enemy(i, kind.faction, data) || w.creatures[b].mode == .Fight) || kind.kind == 8 { continue } }
             let to = w.place_of(v).1
             let d = ground.apart(to, at)
-            if d < best.0 && w.ground.sees(map, eyes(at), eyes(to)) { best = (d, w.guid_of(v)) }
+            if d < best.0 && w.sees_across(map, eyes(at), eyes(to)) { best = (d, w.guid_of(v)) }
         }
         t = best.1
         w.creatures[k].target = t
@@ -1054,6 +1060,10 @@ pub fn World.handle_pets(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
             let s = r.u32()?
             let on = r.u8()? != 0
             if w.follower(i) is .Some(k) && w.creatures[k].keep.book.contains(s) { w.make_eager(k, s, on, data) }
+        }
+        CMSG_DISMISS_CRITTER => {
+            let guid = r.u64()?
+            if w.by_guid.lookup(guid) is .Some(k) && w.creatures[k].keep.sort == GUARD && w.creatures[k].keep.slot == GOOD_COMPANY && w.creatures[k].stay.by == w.players[i].guid { w.send_off(k) }
         }
         CMSG_PET_ABANDON => {
             let guid = r.u64()?

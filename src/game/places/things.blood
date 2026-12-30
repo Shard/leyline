@@ -28,7 +28,9 @@ pub struct Used { pub until_ms: u64, pub open: bool, pub gone: bool, pub loot: L
 
 /// What was done to a thing for good: the state it was put in, and flags given and taken.
 @derive(Copy, keep.Keep)
-pub struct Mark { pub state: Option<u32> = .None, pub on: u32 = 0, pub off: u32 = 0 }
+pub struct Mark { pub state: Option<u32> = .None, pub on: u32 = 0, pub off: u32 = 0
+    /// The look a spell gave it, out of those the client has.
+    pub kit: u32 = 0 }
 
 /// Shut is 1 and open 0; 2 is open in another way, broken as a rule.
 pub fn World.thing_state(w: World, t: content.Thing) -> u32 {
@@ -37,6 +39,8 @@ pub fn World.thing_state(w: World, t: content.Thing) -> u32 {
     let own = t.state.to_u32()
     if w.used.get_view(guid) is .Some(u) && u.open { flipped(own) } else { own }
 }
+/// The same with its look above it, as the client takes them.
+priv fn World.thing_looks(w: World, t: content.Thing) -> u32 { w.thing_state(t) | if w.marks.lookup(thing_guid(t)) is .Some(m) { m.kit << 16 } else { 0 } }
 pub fn flipped(state: u32) -> u32 { if state == 1 { 0 } else { 1 } }
 pub fn World.thing_flags(w: World, t: content.Thing, k: content.ThingKind) -> u32 {
     let guid = thing_guid(t)
@@ -48,13 +52,14 @@ priv const IN_USE: u32 = 0x1
 
 pub fn thing_guid(t: content.Thing) -> u64 { (if t.moves { FERRY_ID } else { THING_ID }) | t.kind.to_u64() << 24 | (t.id & 0xFF_FFFF).to_u64() }
 
-pub fn thing_answer(entry: u32, all: content.Things) -> wire.Packet {
+pub fn thing_answer(entry: u32, all: content.Things, holds: [u32; 6]) -> wire.Packet {
     let p = wire.Packet.new(SMSG_GAMEOBJECT_QUERY_RESPONSE)
     let .Some(k) = all.kinds.get_view(entry) else { p.u32(entry | 0x8000_0000); return p }
     p.u32(entry); p.u32(k.kind); p.u32(k.display); p.text(k.name); p.zeros(3)
     p.text(k.icon); p.text(k.caption); p.text(k.note)
     for d in k.data { p.u32(d) }
-    p.f32(k.size); p.zeros(24)
+    p.f32(k.size)
+    for x in holds { p.u32(x) }
     p
 }
 
@@ -88,7 +93,7 @@ pub fn Updates.create_thing(mut u: Updates, t: content.Thing, k: content.ThingKi
 
 /// The create block of a thing as it is now: a wall that was shot at looks it.
 priv fn World.create_thing(w: World, mut u: Updates, t: content.Thing, k: content.ThingKind, shine: u32, by: u64) {
-    u.create_thing(t, k, w.thing_state(t), w.thing_flags(t, k), shine, w.now_ms, by)
+    u.create_thing(t, k, w.thing_looks(t), w.thing_flags(t, k), shine, w.now_ms, by)
     w.dress_thing(mut u, t, k)
 }
 /// The rest of it, for what isn't as it was built, or is somebody's.
@@ -239,11 +244,11 @@ pub fn World.use_thing(mut w: World, i: u64, guid: u64, data: content.Content) {
 }
 
 /// Whether a door with this lock opens to bare hands: it has none, or one that asks for no more than
-/// opening it, quickly, slowly or on one's knees.
+/// opening it, quickly, slowly or on one's knees, or that a spell of its own opens.
 priv fn by_hand(lock: u32, data: content.Content) -> bool {
     if lock == 0 { return true }
     let .Some(ways) = data.trades.locks.lookup(lock) else { return true }
-    ways.any { x => x.kind == 2 && [5u32, 8, 10, 11, 13, 14, 17, 18].any({ t => t == x.with }) }
+    ways.any { x => x.kind == 3 || x.kind == 2 && [5u32, 8, 10, 11, 13, 14, 17, 18].any({ t => t == x.with }) }
 }
 
 /// What a thing does once nothing holds it shut.
@@ -326,7 +331,7 @@ priv fn World.flip_mark(mut w: World, guid: u64) { if w.marks.lookup(guid) is .S
 pub fn World.show_thing(mut w: World, t: content.Thing, k: content.ThingKind) {
     let guid = thing_guid(t)
     let u = Updates.new()
-    let v: Vec<(u64, u32)> = [(G_FLAGS, w.thing_flags(t, k)), (G_BYTES_1, thing_bytes(t, k, w.thing_state(t)))]
+    let v: Vec<(u64, u32)> = [(G_FLAGS, w.thing_flags(t, k)), (G_BYTES_1, thing_bytes(t, k, w.thing_looks(t)))]
     if k.kind != content.WALL { if w.walls.lookup(guid) is .Some(a) { v[1].1 |= a.art.to_u32() << 16; if a.faction != 0 { v.push((G_FACTION, a.faction)) } } } else {
         let a = w.standing_wall(guid, k).shown(k)
         v = [(G_DISPLAYID, a.0), (G_FLAGS, w.thing_flags(t, k)), (G_FACTION, a.1), (G_BYTES_1, thing_bytes(t, k, w.thing_state(t)) & 0xFF_FFFF | a.3 << 24)]
@@ -383,9 +388,9 @@ pub fn World.tend_things(mut w: World, data: content.Content) {
 // ---- Bodies
 
 pub const CORPSE_ID: u64 = 0xF101_0000_0000_0000
-priv const TYPE_CORPSE: u8 = 7
+pub const TYPE_CORPSE: u8 = 7
 /// What a body lies on: its place and its low id.
-priv const LIES: u16 = 0x150
+pub const LIES: u16 = 0x150
 
 /// The body a player's spirit left, for `World.look`. Those of players not in the world aren't shown.
 pub fn World.look_at_corpses(w: World, me: u64, phase: u32, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates, data: content.Content) {
@@ -395,21 +400,33 @@ pub fn World.look_at_corpses(w: World, me: u64, phase: u32, map: u32, x: f32, y:
         let guid = CORPSE_ID | q.guid
         let _ = now.insert(guid)
         if seen.contains(guid) { continue }
-        let f: Vec<u32> = Vec.filled(C_END, 0)
-        f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32(); f[O_GUID + 1] = (guid >> 32).to_u32()
-        f[O_TYPE] = 0x81; f[O_SCALE_X] = (1.0f32).to_bits()
-        f[C_OWNER] = (q.guid & 0xFFFF_FFFF).to_u32()
-        f[C_DISPLAY_ID] = q.fields[U_NATIVEDISPLAYID]
-        for h in q.c.items { if h.slot < 19 && data.items.lookup(h.entry) is .Some(it) { f[C_ITEM + h.slot.to_u64()] = it.display | it.slot.to_u32() << 24 } }
-        f[C_BYTES_1] = q.c.race << 8 | q.c.gender << 16 | q.c.skin << 24
-        f[C_BYTES_2] = q.c.face | q.c.hair << 8 | q.c.hair_color << 16 | q.c.facial << 24
-        f[C_FLAGS] = 4
-        let m = std.bytes.Bytes.new()
-        m.push_byte(0)
-        for v in [c[1], c[2], c[3], c[1], c[2], c[3], c[4], c[4]] { m.push_u32_le(v) }
-        m.push_u32_le((q.guid & 0xFFFF_FFFF).to_u32())
-        u.create_still(guid, TYPE_CORPSE, LIES, m, f)
+        let f = body_fields(q, data)
+        if w.player(q.guid) is .Some(n) && w.has_insignia(n) { f[C_FLAGS] |= HAS_INSIGNIA }
+        let at = engine.Vec3 { x: std.f32.from_bits(c[1]), y: std.f32.from_bits(c[2]), z: std.f32.from_bits(c[3]) }
+        u.create_still(guid, TYPE_CORPSE, LIES, lying_at(at, std.f32.from_bits(c[4]), (q.guid & 0xFFFF_FFFF).to_u32()), f)
     }
+}
+/// How a player's body looks.
+pub fn body_fields(q: Player, data: content.Content) -> Vec<u32> {
+    let guid = CORPSE_ID | q.guid
+    let f: Vec<u32> = Vec.filled(C_END, 0)
+    f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32(); f[O_GUID + 1] = (guid >> 32).to_u32()
+    f[O_TYPE] = 0x81; f[O_SCALE_X] = (1.0f32).to_bits()
+    f[C_OWNER] = (q.guid & 0xFFFF_FFFF).to_u32()
+    f[C_DISPLAY_ID] = q.fields[U_NATIVEDISPLAYID]
+    for h in q.c.items { if h.slot < 19 && data.items.lookup(h.entry) is .Some(it) { f[C_ITEM + h.slot.to_u64()] = it.display | it.slot.to_u32() << 24 } }
+    f[C_BYTES_1] = q.c.race << 8 | q.c.gender << 16 | q.c.skin << 24
+    f[C_BYTES_2] = q.c.face | q.c.hair << 8 | q.c.hair_color << 16 | q.c.facial << 24
+    f[C_FLAGS] = 4
+    f
+}
+/// Where it lies.
+pub fn lying_at(at: engine.Vec3, o: f32, low: u32) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_byte(0)
+    for v in [at.x, at.y, at.z, at.x, at.y, at.z, o, o] { m.push_u32_le(v.to_bits()) }
+    m.push_u32_le(low)
+    m
 }
 
 /// Whether an anvil, a fire or the like that a craft needs is near.

@@ -1,0 +1,100 @@
+/// Guilds with their banks, arena teams, and what was at auction.
+namespace arrive
+
+priv fn guilds(w: tables.World, world: game.World) -> Vec<game.Guild> {
+    let g = Sheet.of(w, "guild", "guildid")
+    let ranks = Sheet.of(w, "guild_rank", "guildid")
+    let mates = Sheet.of(w, "guild_member", "guildid")
+    let rights = Sheet.of(w, "guild_bank_right", "guildid")
+    let v: Vec<game.Guild> = []
+    for r in g.t.rows() {
+        let id = g.u32(r, "guildid")
+        let one = game.Guild {
+            id: id, name: g.text(r, "name"), motd: g.text(r, "motd"), info: g.text(r, "info"), made_s: g.int(r, "createdate").to_u64()
+            // A sign of 255 or below zero is one that was never chosen.
+            emblem: if g.u32(r, "EmblemStyle") > 254 { [] } else { [g.u32(r, "EmblemStyle"), g.u32(r, "EmblemColor"), g.u32(r, "BorderStyle"), g.u32(r, "BorderColor"), g.u32(r, "BackgroundColor")] }
+        }
+        let list = ranks.of_one(id)
+        list.sort_by_key { x => ranks.u32(x, "rid") }
+        for x in list {
+            let rank = game.Rank { name: ranks.text(x, "rname"), rights: ranks.u32(x, "rights"), gold: ranks.u32(x, "BankMoneyPerDay"), tabs: Vec.filled(6, game.TabRight { rights: 0, stacks: 0 }) }
+            for y in rights.of_one(id) {
+                let t = rights.u32(y, "TabId").to_u64()
+                if rights.u32(y, "rid") == ranks.u32(x, "rid") && t < 6 { rank.tabs[t] = game.TabRight { rights: rights.u32(y, "gbright"), stacks: rights.u32(y, "SlotPerDay") } }
+            }
+            one.ranks.push(move rank)
+        }
+        for x in mates.of_one(id) {
+            let who = mates.u32(x, "guid")
+            if world.characters.get_view(who).is_some() { one.mates.push(game.Mate { id: who, rank: mates.u32(x, "rank"), note: mates.text(x, "pnote"), officer_note: mates.text(x, "offnote") }) }
+        }
+        if !one.mates.is_empty() && !one.ranks.is_empty() { v.push(move one) }
+    }
+    v
+}
+
+/// Each tab of each guild's bank, and its purse.
+priv fn shelves(w: tables.World, p: People, data: content.Content) -> Vec<game.Shelf> {
+    let g = Sheet.of(w, "guild", "guildid")
+    let tabs = Sheet.of(w, "guild_bank_tab", "guildid")
+    let things = Sheet.of(w, "guild_bank_item", "guildid")
+    let v: Vec<game.Shelf> = []
+    for r in g.t.rows() {
+        let id = g.u32(r, "guildid")
+        let list = tabs.of_one(id)
+        list.sort_by_key { x => tabs.u32(x, "TabId") }
+        for x in list {
+            let tab = tabs.u32(x, "TabId")
+            let s = game.Shelf { guild: id, tab: tab, name: tabs.text(x, "TabName"), icon: tabs.text(x, "TabIcon"), text: tabs.text(x, "TabText") }
+            for y in things.of_one(id) { if things.u32(y, "TabId") == tab && p.thing(things.u32(y, "item_guid"), things.u32(y, "SlotId"), data) is .Some(h) { s.items.push(h) } }
+            v.push(move s)
+        }
+        v.push(game.Shelf { guild: id, tab: game.PURSE_TAB, money: g.int(r, "BankMoney").to_u64() })
+    }
+    v
+}
+
+priv fn teams(w: tables.World, world: game.World, data: content.Content) -> Vec<game.ArenaTeam> {
+    let t = Sheet.of(w, "arena_team", "arenaTeamId")
+    let of = Sheet.of(w, "arena_team_member", "arenaTeamId")
+    let v: Vec<game.ArenaTeam> = []
+    for r in t.t.rows() {
+        let captain = t.u32(r, "captainGuid")
+        let .Some(first) = world.characters.get_view(captain) else { continue }
+        let one = game.ArenaTeam {
+            id: t.u32(r, "arenaTeamId"), name: t.text(r, "name"), size: t.u32(r, "type"), captain: captain.to_u64(), team: if data.races.lookup(first.race) is .Some(x) { x.team } else { 0 }
+            banner: [t.u32(r, "backgroundColor"), t.u32(r, "emblemStyle"), t.u32(r, "emblemColor"), t.u32(r, "borderStyle"), t.u32(r, "borderColor")]
+            rating: t.u32(r, "rating"), week: t.u32(r, "weekGames"), week_wins: t.u32(r, "weekWins"), season: t.u32(r, "seasonGames"), season_wins: t.u32(r, "seasonWins")
+        }
+        for x in of.of_one(one.id) {
+            let who = of.u32(x, "guid")
+            if world.characters.get_view(who) is .Some(c) {
+                one.members.push(game.Champion {
+                    guid: who.to_u64(), name: c.name.clone(), class: c.class, rating: of.u32(x, "personalRating")
+                    week: of.u32(x, "weekGames"), week_wins: of.u32(x, "weekWins"), season: of.u32(x, "seasonGames"), season_wins: of.u32(x, "seasonWins")
+                })
+            }
+        }
+        v.push(move one)
+    }
+    v
+}
+
+/// What was at auction goes back to whose it was, and a bid to who made it.
+priv fn take_auctions(mut world: game.World, w: tables.World, p: People, data: content.Content) {
+    let a = Sheet.of(w, "auctionhouse", "id")
+    for r in a.t.rows() {
+        if p.thing(a.u32(r, "itemguid"), 0, data) is .Some(h) {
+            let l = game.Letter.from(game.FROM_PLAYER, a.u32(r, "itemowner"), "Back from auction")
+            l.items = [h]
+            world.post(a.u32(r, "itemowner"), move l, 0)
+        }
+        let bid = a.u32(r, "lastbid")
+        let who = a.u32(r, "buyguid")
+        if bid > 0 && who != 0 {
+            let l = game.Letter.from(game.FROM_PLAYER, who, "Your bid")
+            l.money = bid
+            world.post(who, move l, 0)
+        }
+    }
+}
