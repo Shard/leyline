@@ -197,10 +197,15 @@ async function spells() {
   const hit = heard(c, "SMSG_SPELLNONMELEEDAMAGELOG", (d) => d.targetGuid === k.guid);
   await c.castSpell(ball, k);
   check("a spell that hurts", (await hit)?.damage > 0);
-  const killed = await c.killTarget(k, { spells: [ball] } as any).catch((e: any) => ({ status: String(e) }));
+  // `killTarget` only swings the staff, which takes a mage about as long as it waits. What else she casts goes alongside.
+  let over = false;
+  const fight = c.killTarget(k).catch((e: any) => ({ status: String(e) })).finally(() => { over = true; });
+  while (!over) { await c.castSpell(ball, k).catch(() => {}); await Bun.sleep(1600); }
+  const killed = await fight;
   check("a kill", killed.ok, killed.status);
   const water = c.state.spells().filter((s: any) => s.name === "Conjure Water").at(-1).spellId;
-  const cut = heard(c, "SMSG_SPELL_FAILURE");
+  // Only this one: the last Fireball fails as well when the kobold died under it.
+  const cut = heard(c, "SMSG_SPELL_FAILURE", (d) => d.spellId === water);
   await Bun.sleep(1600);
   await c.castSpell(water);
   await Bun.sleep(400); await c.cancelCast(water);

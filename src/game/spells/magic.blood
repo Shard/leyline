@@ -29,6 +29,7 @@ pub const BY_TURNING: u32 = 0x10
 pub const BY_USE: u32 = 0xC00
 pub const BY_STRIKING: u32 = 0x1000
 pub const BY_MAP: u32 = 0x8_0000
+pub const BY_TELEPORT: u32 = 0x40_0000
 pub const BY_STANDING: u32 = 0x4_0000
 
 pub const UNIT_TARGET: u32 = 0x11_018E
@@ -1369,7 +1370,8 @@ priv fn World.use_up(mut w: World, i: u64, item: u64, spell: u32, data: content.
     true
 }
 
-pub fn World.use_item(mut w: World, i: u64, u: UseItem, data: content.Content) {
+/// `r` is the message that asks for it.
+pub fn World.use_item(mut w: World, i: u64, u: UseItem, r: wire.Reader, data: content.Content) {
     let sid = w.players[i].sid
     let .Some(n) = w.players[i].c.item_at(place(u.bag, u.slot)) else { w.refuse(i, 23, 0, 0, 0); return }
     let h = w.players[i].c.items[n].clone()
@@ -1387,6 +1389,9 @@ pub fn World.use_item(mut w: World, i: u64, u: UseItem, data: content.Content) {
         if u.cast.targets.mask & AT_OBJECT != 0 && !sp.has_effect(OPENS_LOCK) && data.uses(it).any({ y => y.trigger == 0 && data.spells.get(y.spell) is .Some(o) && o.has_effect(OPENS_LOCK) }) { continue }
         let now = w.now_ms
         w.players[i].item_waits.retain { t => t.1 > now }
+        // What its kind has to wait for counts like the spell's own wait.
+        let far = x.shared != 0 && w.players[i].item_waits.any { t => t.0 == x.shared && t.1 > now + EARLY_MS.to_u64() }
+        if !far && w.keeps_early(i, sp, CMSG_USE_ITEM, r) { return }
         if x.shared != 0 && w.players[i].item_waits.any({ t => t.0 == x.shared }) { w.send(sid, cast_failed(sp, u.cast.count, NOT_READY_ITEM, 0)); return }
         if x.charges != 0 && it.stack <= 1 && left_of(x.charges, h.used) == 0 { w.send(sid, cast_failed(sp, u.cast.count, NO_CHARGES, 0)); return }
         if it.binds == 3 { w.players[i].c.items[n].bound = true }
@@ -1565,7 +1570,7 @@ pub fn World.moves(mut w: World, i: u64, data: content.Content) {
 /// Messages about spells. False when it is about something else.
 pub fn World.handle_magic(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
     let u: Who = .One(i)
-    if is_use_item(op) { w.use_item(i, read_use_item(mut r)?, data); return true }
+    if is_use_item(op) { let q = read_use_item(mut r)?; w.use_item(i, q, r, data); return true }
     if is_cancel_channel(op) { let _ = read_cancel(mut r)?; if w.players[i].magic.cast is .Some(c) { if c.channel { w.break_cast(u, INTERRUPTED, data) } }; return true }
     match op {
         CMSG_CAST_SPELL => {
@@ -1576,10 +1581,12 @@ pub fn World.handle_magic(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
                 let .Some(own) = w.players[i].c.own_shown_as(q.spell) else { return true }
                 q.spell = own
             }
+            if data.spells.get(q.spell) is .Some(sp) && w.keeps_early(i, sp, op, r) { return true }
             let _ = w.begin_cast(u, Cast.of(q.spell, q.count, q.targets), data)
         }
         CMSG_CANCEL_CAST => {
             let _ = read_cancel_cast(mut r)?
+            w.players[i].early.clear()
             if w.players[i].magic.next is .Some(c) {
                 let spell = c.spell
                 let count = c.count
