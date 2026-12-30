@@ -1,0 +1,252 @@
+/// What comes with a level, against AzerothCore's `Player::GiveLevel` and what that calls.
+namespace game
+
+/// A warrior who may come to level 80, a hundred experience for each, and stands at `level`.
+priv fn growing(mut c: content.Content, level: u32) -> World {
+    c.xp = Vec.filled(80, 100)
+    c.xp[0] = 0
+    for l in 1..81u32 { for k in [1u32, 3, 9, 11] { c.class_levels.insert(content.pair(k, l), content.ClassLevel { health: 20 * l, mana: if k == 1 { 0 } else { 30 * l }, stats: [20 + l, 20, 20 + l / 2, 20, 20] }) } }
+    let w = entered(c, 5)
+    w.commands = true
+    w.players[0].c.level = level
+    w.players[0].show_level(c)
+    w.out.clear()
+    w
+}
+/// What the player was sent of these messages, in order.
+priv fn ops_among(w: World, ops: Vec<u16>) -> Vec<u16> { [o.packet.op for o in w.out if ops.contains(o.packet.op)] }
+priv fn told_last(w: World, op: u16) -> str { let t = ""; for o in w.out { if o.packet.op == op { t = std.enc.hex_str(o.packet.body.view_of()) } }; t }
+priv fn of_a_level(w: World) -> Vec<u16> { ops_among(w, [SMSG_LOG_XPGAIN, SMSG_LEVELUP_INFO, SMSG_TALENTS_INFO]) }
+
+test "every level tells of the talent points there are now, right after what it gave" {
+    provide { nav.Ways.None } {
+        // As AzerothCore sends it: a player's, the points, one set of talents and none in it, six places for glyphs.
+        for x in [(8u32, "0000000000"), (9, "0001000000"), (10, "0002000000"), (79, "0047000000")] {
+            for from in [0xF130_0000_0100_0001u64, 0] {
+                let c = plain(300.0)
+                let w = growing(mut c, x.0)
+                w.give_xp(0, 100, from, c)
+                assert w.players[0].c.level == x.0 + 1 && of_a_level(w) == [SMSG_LOG_XPGAIN, SMSG_LEVELUP_INFO, SMSG_TALENTS_INFO]
+                assert told_last(w, SMSG_TALENTS_INFO) == "${x.1}01000006000000000000000000000000"
+            }
+        }
+        // The last level is the last.
+        let c = plain(300.0)
+        let w = growing(mut c, 80)
+        w.give_xp(0, 100, 0, c)
+        assert w.players[0].c.level == 80 && w.out.is_empty()
+    }
+}
+
+test "what a level adds to strength is the level's own, whatever one wears or bears" {
+    provide { nav.Ways.None } {
+        let c = plain(300.0)
+        let w = growing(mut c, 9)
+        w.players[0].magic.auras.give(content.AURA_MOD_TOTAL_STAT_PERCENTAGE, 100, -1)
+        w.players[0].magic.auras.settle()
+        w.players[0].show_level(c)
+        w.give_xp(0, 100, 0, c)
+        assert w.players[0].fields[U_STAT0] == 60
+        // The level, health, seven powers, and then strength, agility, stamina, intellect and spirit.
+        assert told_last(w, SMSG_LEVELUP_INFO) == "0a00000014000000${"0".repeat(56)}0100000000000000010000000000000000000000"
+        // Some have less of something than the level before.
+        c.class_levels.insert(content.pair(1, 11), content.ClassLevel { health: 220, mana: 0, stats: [28, 20, 25, 20, 20] })
+        w.give_xp(0, 100, 0, c)
+        assert told_last(w, SMSG_LEVELUP_INFO) == "0b00000014000000${"0".repeat(56)}feffffff00000000000000000000000000000000"
+    }
+}
+
+test "a level fills up the mana that a shape hides" {
+    provide { nav.Ways.None } {
+        let c = plain(300.0)
+        let w = growing(mut c, 9)
+        w.players[0].c.class = 11
+        for shape in [(1i32, 3u32), (5, 1)] {
+            let l = w.players[0].c.level
+            w.players[0].magic.auras = Auras.new()
+            w.players[0].magic.auras.give(content.AURA_MOD_SHAPESHIFT, 0, shape.0)
+            w.players[0].magic.auras.settle()
+            w.players[0].show_level(c)
+            w.players[0].set(U_POWER1, 5)
+            assert w.players[0].stats.power == shape.1 && w.players[0].stats.mana > 5
+            w.give_xp(0, 100, 0, c)
+            assert w.players[0].c.level == l + 1 && w.players[0].fields[U_POWER1] == w.players[0].stats.mana
+        }
+        // The dead stay as they are.
+        w.players[0].set(U_POWER1, 5); w.players[0].set(U_HEALTH, 0)
+        let _ = w.players[0].level_up(12, c)
+        assert w.players[0].c.level == 12 && w.players[0].fields[U_POWER1] == 5 && w.players[0].fields[U_HEALTH] == 0
+    }
+}
+
+// Unit::SetPower
+test "a level tells all who are near of the mana and energy it filled up, when there was any to fill" {
+    provide { nav.Ways.None } {
+        let c = plain(300.0)
+        let w = growing(mut c, 9)
+        w.players[0].c.class = 9
+        w.players[0].show_level(c)
+        // Someone who sees them, and someone who doesn't.
+        for sid in 2..=3u64 { let o = w.players[0].c.clone(); o.id = sid.to_u32() + 50; w.players.push(Player.enter(sid, move o, c, 0)) }
+        let me = w.players[0].guid
+        let _ = w.players[1].seen.insert(me)
+        w.players[0].set(U_POWER1, 5)
+        w.give_xp(0, 100, 0, c)
+        assert w.players[0].c.level == 10 && w.players[0].stats.mana == 320 && w.players[0].fields[U_POWER1] == 320
+        assert ops_among(w, [SMSG_LEVELUP_INFO, SMSG_TALENTS_INFO, SMSG_POWER_UPDATE]) == [SMSG_LEVELUP_INFO, SMSG_TALENTS_INFO, SMSG_POWER_UPDATE]
+        for o in w.out { if o.packet.op == SMSG_POWER_UPDATE { assert o.to == [1, 2] } }
+        // Whose, mana, and how much there is now.
+        assert told_last(w, SMSG_POWER_UPDATE).ends_with("0040010000")
+        // Nothing for the dead.
+        w.out.clear()
+        w.players[0].set(U_POWER1, 5); w.players[0].set(U_HEALTH, 0)
+        w.reach_level(0, 12, c)
+        assert ops_among(w, [SMSG_LEVELUP_INFO, SMSG_POWER_UPDATE]) == [SMSG_LEVELUP_INFO]
+        // Nor for a warrior, who has neither.
+        let w = growing(mut c, 9)
+        w.give_xp(0, 100, 0, c)
+        assert w.players[0].c.level == 10 && ops_among(w, [SMSG_POWER_UPDATE]).is_empty()
+    }
+}
+
+test "skills that go by level end there, some are always there, and languages stay as they are" {
+    provide { nav.Ways.None } {
+        let c = plain(300.0)
+        c.trades.by_level.insert(162, false); c.trades.by_level.insert(95, false); c.trades.by_level.insert(118, true)
+        c.trades.skill_kinds.insert(98, content.KIND_TONGUE)
+        let w = growing(mut c, 59)
+        w.players[0].c.skills = [Known { id: 162, value: 7, max: 295, step: 0 }, Known { id: 95, value: 450, max: 450, step: 0 }, Known { id: 118, value: 5, max: 295, step: 0 }, Known { id: 98, value: 300, max: 300, step: 0 }, Known { id: 129, value: 280, max: 300, step: 4 }, Known { id: 415, value: 1, max: 1, step: 0 }]
+        for l in [60u32, 61, 62] {
+            w.give_xp(0, 100, 0, c)
+            let k = w.players[0].c.skills
+            assert w.players[0].c.level == l && [(x.value, x.max) for x in k] == [(7, l * 5), (450, 450), (l * 5, l * 5), (300, 300), (280, 300), (1, 1)]
+            assert w.players[0].fields[P_SKILL_INFO_1_1 + 7] == l * 5 | (l * 5) << 16
+        }
+        // As good as one can be at the last level isn't the most there is, and goes by the level again.
+        w.players[0].c.skills[1] = Known { id: 95, value: 400, max: 400, step: 0 }
+        w.give_xp(0, 100, 0, c)
+        assert w.players[0].c.level == 63 && w.players[0].c.skills[1].value == 400 && w.players[0].c.skills[1].max == 315
+        // Those who came by theirs before all this have it right when they come in.
+        w.players[0].c.skills[2].value = 5; w.players[0].c.skills[3].max = 315
+        let c2 = w.players[0].c.clone()
+        let p = Player.enter(1, move c2, c, 0)
+        assert p.c.skills[2].value == 315 && p.c.skills[3].max == 300 && p.c.skills[0].value == 7
+    }
+}
+
+test "from level 68 on everyone knows the way to the Shattered Sun" {
+    provide { nav.Ways.None } {
+        let c = plain(300.0)
+        let w = growing(mut c, 66)
+        assert !w.players[0].c.perches.is_empty()
+        w.give_xp(0, 100, 0, c)
+        assert w.players[0].c.level == 67 && !w.players[0].c.knows_perch(213)
+        w.give_xp(0, 100, 0, c)
+        assert w.players[0].c.level == 68 && w.players[0].c.knows_perch(213)
+        // And whoever was past it before.
+        let w = growing(mut c, 80)
+        w.wake_flights(0, c)
+        assert w.players[0].c.knows_perch(213)
+    }
+}
+
+test "the owner's command goes straight to a level, with no word of experience" {
+    provide { nav.Ways.None } {
+        let c = plain(300.0)
+        let w = growing(mut c, 9)
+        w.give_xp(0, 40, 0, c)
+        w.out.clear()
+        assert w.command(0, ".levelup 5", c)
+        assert w.players[0].c.level == 14 && w.players[0].c.xp == 0 && w.players[0].fields[P_XP] == 0
+        assert of_a_level(w) == [SMSG_LEVELUP_INFO, SMSG_TALENTS_INFO]
+        assert told_last(w, SMSG_LEVELUP_INFO).starts_with("0e00000064000000") && told_last(w, SMSG_TALENTS_INFO).starts_with("0005000000")
+        // No further than the last, and those who are dead as well.
+        w.players[0].set(U_HEALTH, 0)
+        assert w.command(0, ".levelup 4000000000", c)
+        assert w.players[0].c.level == 80 && !w.players[0].is_alive()
+        w.out.clear()
+        assert w.command(0, ".levelup", c)
+        assert w.players[0].c.level == 80 && of_a_level(w).is_empty()
+    }
+}
+
+/// One at `level` hands in quest 50, whose taker and all else stands ready in `c`.
+priv fn hands_in(mut c: content.Content, level: u32, rate: f32) -> World needs { nav.Ways } {
+    for l in [1u32, 9] { c.quests.xp.insert(l, [0u32, 1000, 0, 0, 0, 0, 0, 0, 0, 0]) }
+    c.quests.ends.insert(7, [50])
+    if c.kinds.get_cloned(7) is .Some(k) { k.faction = 1; k.npc_flags = NPC_QUESTS; c.kinds.insert(7, k) }
+    let w = growing(mut c, level)
+    w.quest_rate = rate
+    run(mut w, c, 1000)
+    let s = w.seeker(0, c)
+    if c.quests.all.get_view(50) is .Some(q) { let _ = w.players[0].c.quests.accept(q, s) }
+    w.out.clear()
+    let g = w.creatures[0].guid
+    w.receive(c, 1, CMSG_QUESTGIVER_CHOOSE_REWARD.to_u32(), body([(g & 0xFFFF_FFFF).to_u32(), (g >> 32).to_u32(), 50, 0]))
+    w
+}
+
+test "a quest pays by the level it brings, and says so after the level" {
+    provide { nav.Ways.None } {
+        let c = plain(3.0)
+        c.quests = content.Quests.new([content.Quest { id: 50, xp_class: 1, money: 3, money_class: 1, honor_kills: 10.0 }])
+        for l in 1..81u32 { c.quests.money.insert(l, [0u32, l * 100, 0, 0, 0, 0, 0, 0, 0, 0]) }
+        c.quests.honor = [l.to_f32() for l in 1..=80u32]
+        let w = hands_in(mut c, 4, 1.0)
+        // A thousand is ten levels of these.
+        assert w.players[0].c.level == 14 && w.players[0].c.money == 1400
+        let told = ops_among(w, [SMSG_LEVELUP_INFO, SMSG_QUESTGIVER_QUEST_COMPLETE])
+        assert told.len() == 11 && told[10] == SMSG_QUESTGIVER_QUEST_COMPLETE
+        // The quest, its experience, and the money that was given.
+        assert told_last(w, SMSG_QUESTGIVER_QUEST_COMPLETE).starts_with("32000000e803000078050000")
+    }
+}
+
+// Player::RewardQuest
+test "a quest brings fame, then its level, then a title and points, and last says it is done and what it gave" {
+    provide { nav.Ways.None } {
+        let c = plain(3.0)
+        c.quests = content.Quests.new([content.Quest { id: 50, level: 9, xp_class: 1, factions: [(10, 0, 25000), (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)], char_title: 7, talents: 1 }])
+        c.reputations = [content.Reputation { faction: 10, list: 1, races: [1791, 0, 0, 0], classes: [0, 0, 0, 0], base: [3000, 0, 0, 0], flags: [1, 0, 0, 0] }]
+        c.odds.titles.insert(7, 33)
+        // The world's own rate counts in what is told as well as in what is given.
+        let w = hands_in(mut c, 9, 0.15)
+        assert w.players[0].c.level == 10 && w.players[0].c.xp == 50
+        let order: Vec<u16> = [SMSG_SET_FACTION_STANDING, SMSG_LOG_XPGAIN, SMSG_LEVELUP_INFO, SMSG_TALENTS_INFO, SMSG_TITLE_EARNED, SMSG_TALENTS_INFO, SMSG_QUESTGIVER_QUEST_COMPLETE]
+        assert ops_among(w, order) == order
+        assert told_last(w, SMSG_QUESTGIVER_QUEST_COMPLETE).starts_with("3200000096000000")
+    }
+}
+
+test "the time played at a level begins with the level" {
+    provide { nav.Ways.None } {
+        let c = plain(300.0)
+        let w = growing(mut c, 9)
+        w.players[0].c.played_s = 500
+        w.now_ms = w.players[0].entered_ms + 30_000
+        w.receive(c, 1, CMSG_PLAYED_TIME.to_u32(), [1u8])
+        assert told_last(w, SMSG_PLAYED_TIME) == "120200001202000001"
+        w.give_xp(0, 100, 0, c)
+        w.now_ms += 5000
+        w.receive(c, 1, CMSG_PLAYED_TIME.to_u32(), [0u8])
+        assert told_last(w, SMSG_PLAYED_TIME) == "170200000500000000"
+    }
+}
+
+// KillRewarder::_RewardPlayer
+test "a kill gives its experience before its credit" {
+    provide { nav.Ways.None } {
+        let c = plain(3.0)
+        c.quests = content.Quests.new([content.Quest { id: 50, goals: [(7, 5), (0, 0), (0, 0), (0, 0)] }])
+        let w = growing(mut c, 9)
+        run(mut w, c, 1000)
+        let s = w.seeker(0, c)
+        assert if c.quests.all.get_view(50) is .Some(q) { w.players[0].c.quests.accept(q, s) } else { false }
+        let .Some(kind) = c.kinds.get_cloned(7) else { assert false; return }
+        w.creatures[0].level = 9
+        w.players[0].c.xp = 99
+        w.out.clear()
+        w.reward_kill(0, 0, [0], kind, 1.0, c)
+        assert ops_among(w, [SMSG_LOG_XPGAIN, SMSG_LEVELUP_INFO, SMSG_TALENTS_INFO, SMSG_QUESTUPDATE_ADD_KILL]) == [SMSG_LOG_XPGAIN, SMSG_LEVELUP_INFO, SMSG_TALENTS_INFO, SMSG_QUESTUPDATE_ADD_KILL]
+    }
+}

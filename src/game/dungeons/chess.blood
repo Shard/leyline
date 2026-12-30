@@ -1,0 +1,450 @@
+/// The chess game in Karazhan: the Echo of Medivh, the pieces, whom players may control, and the board under them.
+///
+/// Ported from AzerothCore's `boss_chess_event.cpp` and `instance_karazhan.cpp` (GPL-2.0-or-later). The encounter is
+/// kept as won, which it isn't there after a restart; a queen and a knight that Medivh moves go as far as they may,
+/// which there never happens. The pieces' blows come by a time of their own, not by an aura.
+namespace game
+
+pub fn chess(n: u32) -> Role {
+    match n {
+        0 => role("npc_echo_of_medivh", echo_of_medivh)
+        1 => role("npc_chesspiece", chess_piece)
+        2 => role("npc_chess_move_trigger", chess_square)
+        _ => no_role()
+    }
+}
+pub fn chess_spells(n: u32) -> SpellRole { match n { 0 => spell_role("spell_control_piece", controls_piece), _ => no_spell() } }
+
+priv const ECHO: u32 = 16816
+priv const SQUARE: u32 = 22519
+/// How far the game is: nobody plays, it is asked for but no king led yet, played, over; the same for a game of theirs
+/// against each other. And whose side the players are: 0 the Alliance's, 1 the Horde's, 2 both.
+priv const GAME: u32 = 35
+priv const GAME_TEAM: u32 = 33
+priv const NO_GAME: u32 = 0
+priv const GAME_ASKED: u32 = 1
+priv const GAME_ON: u32 = 2
+priv const GAME_WON: u32 = 4
+priv const DUEL_ASKED: u32 = 5
+priv const DUEL_ON: u32 = 6
+priv const RED_SIDE: u32 = 1689
+priv const BLUE_SIDE: u32 = 1690
+priv const IN_SESSION: u32 = 39331
+/// The pieces in the order of what Medivh says when one falls: a pawn, a rook, a knight, a bishop, a queen, a king.
+priv const BLUE_PIECES: [u32; 6] = [17211, 21160, 21664, 21682, 21683, 21684]
+priv const RED_PIECES: [u32; 6] = [17469, 21726, 21748, 21747, 21750, 21752]
+priv const BLUE_TEXTS: [u32; 6] = [8952, 10413, 10414, 10416, 10417, 10418]
+priv const RED_TEXTS: [u32; 6] = [10425, 10426, 10439, 10434, 10440, 10442]
+/// What stands on the first row, from column to column.
+priv const BACK_ROW: [u32; 8] = [1, 2, 3, 4, 5, 3, 2, 1]
+/// What each piece does at its first time and at its second: the spells of blue and red, whom they are for (0 itself
+/// or all about it, 1 the nearest foe before it, 2 any foe, 3 a hurt friend), and when.
+@derive(Copy)
+priv struct Trade { blue: u32, red: u32, aim: u32, low: u32, high: u32 }
+priv fn trade(sort: u32, second: bool) -> Trade {
+    match (sort, second) {
+        (0, false) => Trade { blue: 37414, red: 37416, aim: 0, low: 7000, high: 27_000 }
+        (0, true) => Trade { blue: 37406, red: 37413, aim: 0, low: 3000, high: 5000 }
+        (1, false) => Trade { blue: 37427, red: 37428, aim: 0, low: 7000, high: 15_000 }
+        (1, true) => Trade { blue: 37432, red: 37434, aim: 0, low: 7000, high: 27_000 }
+        (2, false) => Trade { blue: 37453, red: 37502, aim: 0, low: 7000, high: 15_000 }
+        (2, true) => Trade { blue: 37498, red: 37454, aim: 0, low: 7000, high: 27_000 }
+        (3, false) => Trade { blue: 37459, red: 37461, aim: 0, low: 7000, high: 15_000 }
+        (3, true) => Trade { blue: 37455, red: 37456, aim: 3, low: 15_000, high: 90_000 }
+        (4, false) => Trade { blue: 37462, red: 37463, aim: 1, low: 7000, high: 15_000 }
+        (4, true) => Trade { blue: 37465, red: 37469, aim: 2, low: 7000, high: 27_000 }
+        (5, false) => Trade { blue: 37471, red: 37472, aim: 0, low: 13_000, high: 15_000 }
+        _ => Trade { blue: 37474, red: 37476, aim: 0, low: 3000, high: 5000 }
+    }
+}
+/// Which way a piece may face, and what step of rows and columns that is.
+priv const FACES: [f32; 8] = [3.80908, 3.022091, 2.235102, 1.448113, 0.661124, 6.1724616, 5.385472, 4.598483]
+priv const STEPS: [(i32, i32); 8] = [(-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1)]
+priv const TO_BLUE: u32 = 0
+priv const TO_RED: u32 = 4
+
+/// A piece's sort and whether it is blue.
+priv fn piece_sort(kind: u32) -> Option<(u32, bool)> { for n in 0..6u64 { if BLUE_PIECES[n] == kind { return .Some((n.to_u32(), true)) }; if RED_PIECES[n] == kind { return .Some((n.to_u32(), false)) } }; .None }
+priv fn World.all_pieces(w: World, map: u32, data: content.Content) -> Vec<u64> { let v: Vec<u64> = []; for n in 0..6u64 { for e in [BLUE_PIECES[n], RED_PIECES[n]] { for k in w.mates(map, e, data) { v.push(k) } } }; v }
+/// Whether a piece is one of the players', or either is.
+priv fn is_theirs(kind: u32, team: u32) -> bool { if piece_sort(kind) is .Some(p) { team == 2 || p.1 == (team == 0) } else { false } }
+priv fn is_played(game: u32) -> bool { game == GAME_ON || game == DUEL_ON }
+
+// The board is what Medivh keeps: by its row times eight and its column a square's own creature and the piece on it.
+priv const SQUARES: u32 = 100
+priv const PIECES: u32 = 200
+priv const BLUE_LOST: u32 = 1
+priv const RED_LOST: u32 = 2
+priv fn World.piece_at(w: World, m: u64, row: i32, col: i32) -> u64 { if row < 0 || row > 7 || col < 0 || col > 7 { 0 } else { w.id_kept(m, PIECES + (row * 8 + col).to_u32()) } }
+priv fn World.cell_of(w: World, m: u64, guid: u64, from: u32) -> Option<(i32, i32)> { if guid == 0 { return .None }; for n in 0..64u32 { if w.id_kept(m, from + n) == guid { return .Some(((n / 8).to_i32(), (n % 8).to_i32())) } }; .None }
+/// Which way it is from a square to another: one of the eight, for anything up to three away.
+priv fn way_to(row: i32, col: i32) -> Option<u32> {
+    if row == 0 && col == 0 || row > 3 || row < -3 || col > 3 || col < -3 { return .None }
+    let r = if row > 0 { 1i32 } else if row < 0 { -1 } else { 0 }
+    let c = if col > 0 { 1i32 } else if col < 0 { -1 } else { 0 }
+    for n in 0..8u64 { if STEPS[n].0 == r && STEPS[n].1 == c { return .Some(n.to_u32()) } }
+    .None
+}
+/// Every piece is whole, back where it began, and faces the others.
+priv fn World.sets_pieces(mut w: World, map: u32, data: content.Content) {
+    for k in w.all_pieces(map, data) {
+        let g = w.creatures[k].guid
+        // Whoever leads it is told by the aura going.
+        w.strip_auras(.Beast(k), 30019, data)
+        w.frees(g, data)
+        w.shed(k, data)
+        let n = w.creatures[k].max_health
+        w.sets_health(k, n)
+        w.flag(k, 0x200_0000, false, data)
+        w.set_roles(k, 1)
+        w.cancel_all(k)
+        w.piece_begins(k)
+        let h = w.creatures[k].home
+        w.set_down(k, engine.Vec3 { x: h.x, y: h.y, z: h.z }, h.o)
+    }
+    for k in w.mates(map, 22521, data) { w.dismiss(k, 0, data) }
+}
+priv fn World.sets_board(mut w: World, m: u64, data: content.Content) {
+    let map = w.creatures[m].home.map
+    w.sets_pieces(map, data)
+    w.free_all(m, data)
+    w.set_num(m, BLUE_LOST, 0)
+    w.set_num(m, RED_LOST, 0)
+    let all = w.all_pieces(map, data)
+    for row in 0..8u32 { for col in 0..8u32 {
+        let n = row * 8 + col
+        let x = -11108.1 + 3.49 * col.to_f32() + 4.4 * row.to_f32()
+        let y = -1872.91 - 4.4 * col.to_f32() + 3.45 * row.to_f32()
+        if w.calls(m, SQUARE, [x, y, 220.667, 0.0], TILL_DISMISSED, 0, data) is .Some(t) { let g = w.creatures[t].guid; w.keep_id(m, SQUARES + n, g) }
+        let sort = BACK_ROW[col.to_u64()].to_u64()
+        let kind = match row { 0 => BLUE_PIECES[sort], 1 => BLUE_PIECES[0], 6 => RED_PIECES[0], 7 => RED_PIECES[sort], _ => 0 }
+        let on = 0u64
+        if kind != 0 { for k in all { let c = w.creatures[k]; if c.entry() == kind && flat(c.x, c.y, x, y) < 3.0 { on = c.guid } } }
+        w.keep_id(m, PIECES + n, on)
+    } }
+}
+/// The game stands as it does after a start of the dungeon.
+pub fn World.chess_opened(mut w: World, map: u32, data: content.Content) {
+    let won = w.encounter(map, CHESS_FIGHT) == OVER
+    w.note_fact(map, GAME, if won { GAME_WON } else { NO_GAME })
+    w.note_fact(map, GAME_TEAM, 2)
+    if won { w.door(map, 184277, true, data) }
+}
+priv fn World.game_over(mut w: World, map: u32, data: content.Content) {
+    w.sets_pieces(map, data)
+    for i in w.visitors(map) { w.strip_auras(.One(i), IN_SESSION, data) }
+}
+
+// ---- Medivh
+
+priv const HE_CHEATS: u32 = 1
+priv fn echo_of_medivh(mut w: World, k: u64, on: On, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let game = w.fact(map, GAME)
+    match on {
+        .Greeted(who) => if w.player(who) is .Some(i) {
+            let g = w.creatures[k].guid
+            let line: (u32, str) = match game { NO_GAME => (1, "We would like to play a game against you."), GAME_ON | DUEL_ON | GAME_ASKED | DUEL_ASKED => (2, "Let us start over."), _ => (3, "We would like to play against each other.") }
+            w.offers_words(i, g, 10506, [line], data)
+        }
+        .Picked(who, _, line) => {
+            let .Some(i) = w.player(who) else { return }
+            w.shuts_window(who)
+            w.set_fact(map, GAME_TEAM, if game >= GAME_WON { 2 } else if w.is_horde(i, data) { 1 } else { 0 }, data)
+            if line == 1 && game == NO_GAME || line == 3 && game == GAME_WON {
+                w.note_fact(map, GAME, if line == 1 { GAME_ASKED } else { DUEL_ASKED })
+                w.sets_board(k, data)
+                if line == 1 { w.set_encounter(map, CHESS_FIGHT, UNDER_WAY, data); let next = w.draw(45_000, 100_000); w.later(k, HE_CHEATS, next) }
+                for v in w.visitors(map) { let g = w.players[v].guid; let _ = w.cast_freely(.One(v), IN_SESSION, g, data) }
+                let _ = w.talk(k, 0, data)
+            }
+            if line == 2 {
+                w.set_num(k, BLUE_LOST, 0)
+                w.set_num(k, RED_LOST, 0)
+                w.note_fact(map, GAME, if game >= GAME_WON { GAME_WON } else { NO_GAME })
+                w.set_encounter(map, CHESS_FIGHT, NOT_BEGUN, data)
+                w.cancel(k, HE_CHEATS)
+                w.game_over(map, data)
+            }
+        }
+        .Time(HE_CHEATS) => {
+            let next = w.draw(45_000, 100_000)
+            w.later(k, HE_CHEATS, next)
+            if game == GAME_ON { w.cheats(k, data) }
+        }
+        _ => ()
+    }
+}
+/// His king is whole again, some of theirs stand in fire, or some of his rage.
+priv fn World.cheats(mut w: World, k: u64, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let team = w.fact(map, GAME_TEAM)
+    let _ = w.talk(k, 1, data)
+    let turn = w.draw(0, 2)
+    if turn == 0 { if w.mate(map, if team == 0 { RED_PIECES[5] } else { BLUE_PIECES[5] }, data) is .Some(n) { let most = w.creatures[n].max_health; w.sets_health(n, most) } } else {
+        let some: Vec<u64> = []
+        for n in 0..64u32 { if w.by_guid.lookup(w.id_kept(k, PIECES + n)) is .Some(p) { if is_theirs(w.creatures[p].entry(), team) == (turn == 1) { some.push(if turn == 1 { w.id_kept(k, SQUARES + n) } else { w.creatures[p].guid }) } } }
+        let most = if turn == 1 { 3 } else { w.draw(1, 4) }
+        for _n in 0..most { if some.is_empty() { break }; let at = w.draw(0, some.len().to_u32() - 1).to_u64(); let g = some[at]; some.retain { x => x != g }; let _ = w.cast_on(k, if turn == 1 { 39345 } else { 39339 }, g, true, data) }
+    }
+    let _ = w.talk(k, 2, data)
+}
+/// A piece fell: it stands beside the board from now on, and with a king the game is over.
+priv fn World.piece_falls(mut w: World, k: u64, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let .Some(m) = w.mate(map, ECHO, data) else { return }
+    let .Some(p) = piece_sort(w.creatures[k].entry()) else { return }
+    let g = w.creatures[k].guid
+    w.strip_auras(.Beast(k), 30019, data)
+    w.frees(g, data)
+    w.shed(k, data)
+    w.cancel_all(k)
+    let _ = w.halt(k)
+    w.creatures[k].mind.order = .None
+    let lost = if p.1 { BLUE_LOST } else { RED_LOST }
+    let n = w.num(m, lost)
+    w.set_num(m, lost, n + 1)
+    let far = 1.3 * (n % 8).to_f32()
+    let more: f32 = if n >= 8 { 1.0 } else { 0.0 }
+    let at = if p.1 { engine.Vec3 { x: -11078.116 + far * 2.148438 + more * 2.416992, y: -1908.4431 + far * 1.723755 - more * 2.889649, z: 221.0 } } else { engine.Vec3 { x: -11081.394 - far * 2.148438 - more * 2.416992, y: -1844.1941 - far * 1.723755 + more * 2.889649, z: 221.0 } }
+    w.set_down(k, at, if p.1 { FACES[2] } else { FACES[6] })
+    w.flag(k, 0x200_0000, true, data)
+    let most = w.creatures[k].max_health
+    w.sets_health(k, most)
+    if w.cell_of(m, g, PIECES) is .Some(c) { w.keep_id(m, PIECES + (c.0 * 8 + c.1).to_u32(), 0) }
+    let game = w.fact(map, GAME)
+    let team = w.fact(map, GAME_TEAM)
+    if !is_played(game) { return }
+    if p.0 == 5 {
+        if game == GAME_ON && is_theirs(w.creatures[k].entry(), team) {
+            // Theirs: they lost.
+            let _ = w.talk(m, 8, data)
+            w.note_fact(map, GAME, NO_GAME)
+            w.set_encounter(map, CHESS_FIGHT, NOT_BEGUN, data)
+        } else {
+            w.note_fact(map, GAME, GAME_WON)
+            if game == GAME_ON {
+                w.set_encounter(map, CHESS_FIGHT, OVER, data)
+                let _ = w.talk(m, 16, data)
+                for t in w.fittings(map, 185119, data) { w.unveil_thing(t, 86_400_000, data) }
+            }
+            w.door(map, 184277, true, data)
+        }
+        w.cancel(m, HE_CHEATS)
+        w.game_over(map, data)
+        return
+    }
+    // What he says of one of his own, or of one of theirs; of two sides of theirs, the red is his.
+    let his = if team == 2 { !p.1 } else { !is_theirs(w.creatures[k].entry(), team) }
+    let _ = w.talk(m, p.0 + if his { 9 } else { 3 }, data)
+}
+
+// ---- The pieces
+
+priv const PIECE_FACES: u32 = 1
+priv const PIECE_MOVES: u32 = 1
+priv const PIECE_TRADES: u32 = 2
+priv const PIECE_TRADES_TOO: u32 = 3
+priv const PIECE_STRIKES: u32 = 4
+priv fn World.piece_begins(mut w: World, k: u64) {
+    let .Some(p) = piece_sort(w.creatures[k].entry()) else { return }
+    w.set_num(k, PIECE_FACES, if p.1 { TO_RED.to_i64() } else { TO_BLUE.to_i64() })
+    let next = w.draw(8000, 20_000)
+    w.later(k, PIECE_MOVES, next)
+    let one = trade(p.0, false)
+    let two = trade(p.0, true)
+    w.set_num(k, PIECE_TRADES, w.draw(one.low, one.high).to_i64())
+    w.set_num(k, PIECE_TRADES_TOO, w.draw(two.low, two.high).to_i64())
+    w.later(k, PIECE_TRADES, w.num(k, PIECE_TRADES).to_u32())
+    w.later(k, PIECE_TRADES_TOO, w.num(k, PIECE_TRADES_TOO).to_u32())
+    w.always(k, PIECE_STRIKES, 3000, (3000, 3000))
+}
+priv fn chess_piece(mut w: World, k: u64, on: On, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let game = w.fact(map, GAME)
+    let team = w.fact(map, GAME_TEAM)
+    let kind = w.creatures[k].entry()
+    let me = w.creatures[k].guid
+    match on {
+        .Reset => { w.creatures[k].mind.react = PASSIVE; w.creatures[k].mind.placid = true; w.creatures[k].mind.floor = 1; w.creatures[k].mind.runs = false; w.creatures[k].heals = false; if w.creatures[k].flags & 0x200_0000 == 0 { w.piece_begins(k) } }
+        .Harmed(_, _) => if w.creatures[k].health <= 1 && w.creatures[k].flags & 0x200_0000 == 0 { w.piece_falls(k, data) }
+        .Greeted(who) => {
+            let .Some(i) = w.player(who) else { return }
+            let .Some(p) = piece_sort(kind) else { return }
+            let text = if p.1 { BLUE_TEXTS[p.0.to_u64()] } else { RED_TEXTS[p.0.to_u64()] }
+            // A king may be led as soon as they asked for a game: with that it begins.
+            let ready = is_played(game) || p.0 == 5 && (game == GAME_ASKED || game == DUEL_ASKED)
+            if !ready || !is_theirs(kind, team) || w.creatures[k].flags & 0x200_0000 != 0 || w.is_held(me) || w.bears(.One(i), 30529, 0) { w.offers_lines(who, me, text, 7421, [], data); return }
+            w.offers_words(i, me, text, [(1, "Control it.")], data)
+        }
+        .Picked(who, _, 1) => {
+            w.shuts_window(who)
+            let .Some(i) = w.player(who) else { return }
+            if w.is_held(me) || !is_theirs(kind, team) || w.bears(.One(i), 30529, 0) { return }
+            let _ = w.has_cast(.One(i), 30019, me, false, data)
+            if w.is_held(me) && (kind == BLUE_PIECES[5] || kind == RED_PIECES[5]) { if game == GAME_ASKED { w.note_fact(map, GAME, GAME_ON) }; if game == DUEL_ASKED { w.note_fact(map, GAME, DUEL_ON) } }
+        }
+        // It moves by a spell on one of the squares, or only turns there.
+        .HitFoe(who, spell) => match spell { 37146 | 37144 | 37148 | 37151 | 37152 | 37153 => w.piece_goes(k, who, false, data), 30284 => w.piece_turns(k, who, data), _ => () }
+        .Arrived(1) => {
+            if !w.is_held(me) { w.set_roles(k, 1); let next = w.draw(10_000, 20_000); w.later(k, PIECE_MOVES, next) }
+            if w.piece_near(k, data) is .Some(g) { w.piece_turns(k, g, data) }
+        }
+        // Nobody leads it: Medivh does, or it stands there.
+        .Time(PIECE_MOVES) => {
+            if !is_played(game) || w.is_held(me) || is_theirs(kind, team) && team != 2 || w.creatures[k].flags & 0x200_0000 != 0 { w.later(k, PIECE_MOVES, 1000); return }
+            w.later(k, PIECE_MOVES, 1000)
+            w.piece_led(k, data)
+        }
+        .Time(PIECE_TRADES) | .Time(PIECE_TRADES_TOO) => {
+            let .Time(id) = on else { return }
+            let own = is_theirs(kind, team) && team != 2
+            let more = if own { w.draw(6000, 12_000) } else { w.draw(3000, 6000) }
+            w.later(k, id, w.num(k, id).to_u32() + more)
+            if !is_played(game) || w.is_held(me) || w.creatures[k].flags & 0x200_0000 != 0 || w.is_casting(.Beast(k)) { return }
+            let .Some(p) = piece_sort(kind) else { return }
+            let t = trade(p.0, id == PIECE_TRADES_TOO)
+            let to = match t.aim { 0 => me, 1 => w.piece_seen(k, 20.0, true, false, data), 2 => w.piece_seen(k, 25.0, false, true, data), _ => w.piece_hurt(k, data) }
+            if to != 0 { let _ = w.cast_on(k, if p.1 { t.blue } else { t.red }, to, false, data) }
+        }
+        .Time(PIECE_STRIKES) => if is_played(game) && w.creatures[k].flags & 0x200_0000 == 0 { let to = w.piece_seen(k, 10.0, true, false, data); if to != 0 { let _ = w.cast_on(k, 32247, to, true, data) } }
+        _ => ()
+    }
+}
+/// Someone of the other side within so many yards: the nearest or any, before it or anywhere.
+priv fn World.piece_seen(mut w: World, k: u64, reach: f32, ahead: bool, any: bool, data: content.Content) -> u64 {
+    let map = w.creatures[k].home.map
+    let .Some(m) = w.mate(map, ECHO, data) else { return 0 }
+    let .Some(p) = piece_sort(w.creatures[k].entry()) else { return 0 }
+    let c = w.creatures[k].at()
+    let o = w.creatures[k].o
+    let some: Vec<u64> = []
+    let best = (0u64, reach)
+    for n in 0..64u32 {
+        let g = w.id_kept(m, PIECES + n)
+        let .Some(x) = w.by_guid.lookup(g) else { continue }
+        let .Some(q) = piece_sort(w.creatures[x].entry()) else { continue }
+        if q.1 == p.1 { continue }
+        let at = w.creatures[x].at()
+        if ahead && std.f32.cos(facing(c.x, c.y, at.x, at.y) - o) < 0.866 { continue }
+        let far = flat(c.x, c.y, at.x, at.y)
+        if far >= reach { continue }
+        some.push(g)
+        if far < best.1 { best = (g, far) }
+    }
+    if any { if some.is_empty() { 0 } else { some[w.draw(0, some.len().to_u32() - 1).to_u64()] } } else { best.0 }
+}
+/// The friend within twenty-five yards that misses most, at least five thousand.
+priv fn World.piece_hurt(w: World, k: u64, data: content.Content) -> u64 {
+    let .Some(m) = w.mate(w.creatures[k].home.map, ECHO, data) else { return 0 }
+    let .Some(p) = piece_sort(w.creatures[k].entry()) else { return 0 }
+    let c = w.creatures[k].at()
+    let best = (0u64, 5000u32)
+    for n in 0..64u32 {
+        let g = w.id_kept(m, PIECES + n)
+        let .Some(x) = w.by_guid.lookup(g) else { continue }
+        let .Some(q) = piece_sort(w.creatures[x].entry()) else { continue }
+        let at = w.creatures[x].at()
+        let less = w.creatures[x].max_health - w.creatures[x].health
+        if q.1 == p.1 && flat(c.x, c.y, at.x, at.y) < 25.0 && less > best.1 { best = (g, less) }
+    }
+    best.0
+}
+/// A foe on a square beside its own, those before it first and never one behind.
+priv fn World.piece_near(w: World, k: u64, data: content.Content) -> Option<u64> {
+    let .Some(m) = w.mate(w.creatures[k].home.map, ECHO, data) else { return .None }
+    let .Some(p) = piece_sort(w.creatures[k].entry()) else { return .None }
+    let .Some(c) = w.cell_of(m, w.creatures[k].guid, PIECES) else { return .None }
+    let face = w.num(k, PIECE_FACES).to_u32()
+    for turn in [6u32, 7, 1, 2] {
+        let s = STEPS[((face + turn) % 8).to_u64()]
+        let g = w.piece_at(m, c.0 + s.0, c.1 + s.1)
+        if w.by_guid.lookup(g) is .Some(x) { if piece_sort(w.creatures[x].entry()) is .Some(q) { if q.1 != p.1 { return .Some(w.id_kept(m, SQUARES + ((c.0 + s.0) * 8 + c.1 + s.1).to_u32())) } } }
+    }
+    .None
+}
+/// It turns to a square.
+priv fn World.piece_turns(mut w: World, k: u64, square: u64, data: content.Content) {
+    let .Some(m) = w.mate(w.creatures[k].home.map, ECHO, data) else { return }
+    if w.creatures[k].flags & 0x200_0000 != 0 { return }
+    let .Some(a) = w.cell_of(m, w.creatures[k].guid, PIECES) else { return }
+    let .Some(b) = w.cell_of(m, square, SQUARES) else { return }
+    let .Some(f) = way_to(b.0 - a.0, b.1 - a.1) else { return }
+    let _ = w.cast_now(k, 30543, .Me, data)
+    w.set_num(k, PIECE_FACES, f.to_i64())
+    w.turn_to(k, FACES[f.to_u64()])
+}
+/// It goes to a square that is free, as far as its sort may.
+priv fn World.piece_goes(mut w: World, k: u64, square: u64, led: bool, data: content.Content) {
+    let .Some(m) = w.mate(w.creatures[k].home.map, ECHO, data) else { return }
+    let .Some(p) = piece_sort(w.creatures[k].entry()) else { return }
+    let me = w.creatures[k].guid
+    if w.creatures[k].flags & 0x200_0000 != 0 { return }
+    let .Some(a) = w.cell_of(m, me, PIECES) else { return }
+    let .Some(b) = w.cell_of(m, square, SQUARES) else { return }
+    let far = std.num.max(std.num.max(b.0 - a.0, a.0 - b.0), std.num.max(b.1 - a.1, a.1 - b.1))
+    let most: i32 = match p.0 { 4 => 3, 2 => 2, _ => 1 }
+    if w.piece_at(m, b.0, b.1) != 0 || !led && far > most { return }
+    let .Some(f) = way_to(b.0 - a.0, b.1 - a.1) else { return }
+    w.keep_id(m, PIECES + (a.0 * 8 + a.1).to_u32(), 0)
+    w.keep_id(m, PIECES + (b.0 * 8 + b.1).to_u32(), me)
+    let _ = w.cast_now(k, 30543, .Me, data)
+    w.set_roles(k, 0)
+    w.set_num(k, PIECE_FACES, f.to_i64())
+    if w.by_guid.lookup(square) is .Some(t) { let at = w.creatures[t].at(); if w.creatures[k].keep.sort != 0 { w.creatures[k].keep.post = at }; w.goes(k, 1, at.x, at.y, at.z); let _ = w.cast_at(t, 32261, .Me, data) }
+}
+/// Medivh moves it a step the way it faces, straight or aslant.
+priv fn World.piece_led(mut w: World, k: u64, data: content.Content) {
+    let .Some(m) = w.mate(w.creatures[k].home.map, ECHO, data) else { return }
+    let .Some(p) = piece_sort(w.creatures[k].entry()) else { return }
+    let .Some(a) = w.cell_of(m, w.creatures[k].guid, PIECES) else { return }
+    let face = w.num(k, PIECE_FACES).to_u32()
+    // At the edge it turns back; else it may turn to someone beside it.
+    let ahead = STEPS[face.to_u64()]
+    if a.0 + ahead.0 < 0 || a.0 + ahead.0 > 7 || a.1 + ahead.1 < 0 || a.1 + ahead.1 > 7 { let s = w.id_kept(m, SQUARES + (std.num.clamp(a.0 - ahead.0, 0, 7) * 8 + std.num.clamp(a.1 - ahead.1, 0, 7)).to_u32()); w.piece_turns(k, s, data); return }
+    if w.draw(0, 1) == 1 && w.piece_near(k, data) is .Some(s) { w.piece_turns(k, s, data) }
+    let f: u32 = match face { 3 | 5 => 4, 1 | 7 => 0, _ => face }
+    let to = (a.0 + STEPS[f.to_u64()].0, a.1 + STEPS[f.to_u64()].1)
+    let aside = if p.0 == 4 { w.draw(1, 2).to_i32() } else { 1 }
+    let on = if p.0 == 4 { w.draw(0, 2).to_i32() } else if p.0 == 2 { w.draw(0, 1).to_i32() } else { 0 }
+    let along = f == 0 || f == 4
+    match w.draw(0, 2) {
+        0 => { if along { to.1 -= aside } else { to.0 -= aside } }
+        1 => { if along { to.1 += aside } else { to.0 += aside } }
+        _ => { to.0 += STEPS[f.to_u64()].0 * on; to.1 += STEPS[f.to_u64()].1 * on }
+    }
+    let row = std.num.clamp(to.0, 0, 7)
+    let col = std.num.clamp(to.1, 0, 7)
+    if w.piece_at(m, row, col) != 0 { return }
+    w.cancel(k, PIECE_MOVES)
+    let s = w.id_kept(m, SQUARES + (row * 8 + col).to_u32())
+    w.piece_goes(k, s, true, data)
+}
+priv fn chess_square(mut w: World, k: u64, on: On, data: content.Content) { if on is .Reset { w.creatures[k].mind.react = PASSIVE; w.creatures[k].mind.placid = true; w.creatures[k].mind.floor = w.creatures[k].max_health; w.flag(k, 2, true, data) } }
+/// Whoever leads a piece is out of the game themselves; when they no longer do they are back at its edge, and wait.
+priv fn controls_piece(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
+    match on {
+        .Puts(by, .Beast(k)) => {
+            let .Some(i) = w.player(by) else { return }
+            let map = w.creatures[k].home.map
+            let .Some(p) = piece_sort(w.creatures[k].entry()) else { return }
+            w.set_roles(k, 0)
+            let at = w.creatures[k].at()
+            w.creatures[k].keep.order = 0
+            w.creatures[k].keep.post = at
+            w.strip_auras(.One(i), IN_SESSION, data)
+            let team = w.fact(map, GAME_TEAM)
+            w.take_side(k, if team == 0 { BLUE_SIDE } else if team == 1 { RED_SIDE } else if p.1 { BLUE_SIDE } else { RED_SIDE }, data)
+        }
+        .Leaves(by, .Beast(k)) => {
+            w.set_roles(k, 1)
+            let next = w.draw(10_000, 20_000)
+            w.later(k, PIECE_MOVES, next)
+            let .Some(i) = w.player(by) else { return }
+            w.strip_auras(.One(i), 30019, data)
+            for s in [IN_SESSION, 30529u32] { let _ = w.cast_freely(.One(i), s, by, data) }
+            if w.players[i].c.map == w.creatures[k].home.map { w.teleport(i, content.Place { map: w.players[i].c.map, x: -11106.92, y: -1843.32, z: 229.626, o: 4.2331 }) }
+        }
+        _ => ()
+    }
+}

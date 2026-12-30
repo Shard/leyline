@@ -1,4 +1,7 @@
 // A flat C interface over Detour for Blood. Mesh and query handles are pointers as integers.
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include <cstring>
 #include <cstdint>
 #include <cstddef>
@@ -46,6 +49,16 @@ uint32_t ley_nav_add(uint64_t m, const uint8_t* d, size_t n) {
     for (int i = 0; t && i < t->header->polyCount; i++) t->polys[i].setArea((unsigned char)(FLAT + (int)std::lround(steep(t, &t->polys[i]) * STEPS)));
     return 1; }
   dtFree(c); return 0; }
+// Takes out a tile that ley_nav_add put in, by its place in the mesh. Ways that were found stay as they are.
+uint32_t ley_nav_drop(uint64_t m, int32_t x, int32_t y) {
+  dtNavMesh* mesh = (dtNavMesh*)m; dtTileRef r = mesh->getTileRefAt(x, y, 0);
+  return r && dtStatusSucceed(mesh->removeTile(r, nullptr, nullptr)) ? 1 : 0; }
+// What was freed goes back to the system, where the C library keeps it otherwise.
+void ley_nav_trim() {
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
+}
 void ley_nav_mesh_free(uint64_t m) { dtFreeNavMesh((dtNavMesh*)m); }
 uint64_t ley_nav_query(uint64_t m, int32_t nodes) {
   dtNavMeshQuery* q = dtAllocNavMeshQuery(); if (dtStatusFailed(q->init((const dtNavMesh*)m, nodes))) { dtFreeNavMeshQuery(q); return 0; } return (uint64_t)q; }
