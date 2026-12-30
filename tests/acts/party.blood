@@ -49,6 +49,13 @@ pub fn nods_to(mut w: game.World, c: content.Content, data: str, k: u64, times: 
     says_yes(mut w, c, data, 1, k)
     for _n in 1..times { picks(mut w, c, k, 0) }
 }
+/// Goes to a creature, greets it and picks the line with that number.
+pub fn chats_with(mut w: game.World, c: content.Content, data: str, k: u64, line: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    beside(mut w, c, k, 2.0)
+    hands.wait(mut w, c, data, 500)
+    w.receive(c, 1, 0x17B, hands.guid_body(w.creatures[k].guid))
+    picks(mut w, c, k, line)
+}
 /// A line of the window that is open.
 pub fn picks(mut w: game.World, c: content.Content, k: u64, line: u32) {
     let b = std.bytes.Bytes.new()
@@ -59,3 +66,65 @@ pub fn picks(mut w: game.World, c: content.Content, k: u64, line: u32) {
 pub fn is_open(w: game.World, c: content.Content, map: u32, kind: u32) -> bool { let all = w.fittings(map, kind, c); !all.is_empty() && all.all({ d => w.thing_state(d) != 1 }) }
 /// Whether one of a kind can be seen there.
 pub fn is_there(w: game.World, c: content.Content, map: u32, kind: u32) -> bool { w.fittings(map, kind, c).any({ d => w.is_out(d) }) || w.placed.any({ p => p.thing.kind == kind && p.thing.place.map == map }) }
+
+/// What was cast while one watched, as far as a client is told of it: by which kinds, which spells. Where only an
+/// aura or a wound shows, the kind is zero.
+pub struct Seen { pub casts: Vec<(u32, u32)> = [] }
+pub fn Seen.has(s: Seen, spell: u32) -> bool { s.casts.any({ x => x.1 == spell }) }
+priv fn casts_in(w: game.World, mut seen: Seen) {
+    for o in w.out {
+        if o.sid != 1 { continue }
+        if ![0x131u32, 0x132, 0x250, 0x496].any({ n => n == o.packet.op.to_u32() }) { continue }
+        let cast = what_shows(o.packet.op.to_u32(), o.packet.body.view_of()) catch { wire.Short { .. } => continue }
+        let kind = if w.by_guid.lookup(cast.0) is .Some(k) { w.creatures[k].entry() } else { 0 }
+        if !seen.casts.contains((kind, cast.1)) { seen.casts.push((kind, cast.1)) }
+    }
+}
+priv fn what_shows(op: u32, b: [u8]) -> (u64, u32) fails { wire.Short } {
+    let r = wire.Reader.new([x for x in b])
+    let _ = r.packed()?
+    let by = if op == 0x496 { 0 } else { r.packed()? }
+    if op != 0x250 { let _ = r.u8()? }
+    (by, r.u32()?)
+}
+/// So many seconds pass, and what is cast is kept.
+pub fn goes_by(mut w: game.World, c: content.Content, data: str, s: u64, mut seen: Seen) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for _n in 0..s * 20 { let to = w.now_ms + 50; w.step(c, to); loader.load(mut w.ground, data); hands.arrive(mut w, c); casts_in(w, mut seen); w.out.clear() }
+}
+/// A boss is fought: it goes down to each part of its health and is left there for so many seconds, and dies at the end.
+/// Its encounter must be under way and then over, and these spells cast by someone meanwhile. What it called falls
+/// before each part but the first.
+pub fn bout(mut t: Told, mut w: game.World, c: content.Content, data: str, map: u32, k: u64, nth: u32, parts: [(u64, u64)], wants: [u32], what: str) needs { nav.Ways, nav.Detour, std.sys.Stdio, std.sys.Fs } {
+    let seen = Seen {}
+    let guid = w.creatures[k].guid
+    takes_on(mut w, c, k)
+    goes_by(mut w, c, data, 1, mut seen)
+    ask(mut t, w.encounter(map, nth) == 1, "$what fights: ${w.encounter(map, nth)}")
+    let first = true
+    for p in parts {
+        let .Some(n) = w.by_guid.lookup(guid) else { ask(mut t, false, "$what is there at ${p.0}"); return }
+        ask(mut t, w.creatures[n].mode == .Fight, "$what still fights at ${p.0}")
+        if !first { for g in w.creatures[n].mind.summons.clone() { if w.by_guid.lookup(g) is .Some(x) { if w.lives(.Beast(x)) && w.creatures[x].flags & 0x200_0102 == 0 { let h = w.creatures[x].health; let me = w.players[at_sid(w, 1)].guid; w.lose_health(x, h, me, c) } } } }
+        first = false
+        wears_down(mut w, c, n, p.0)
+        goes_by(mut w, c, data, p.1, mut seen)
+    }
+    if w.by_guid.lookup(guid) is .Some(n) { wears_down(mut w, c, n, 0) }
+    goes_by(mut w, c, data, 2, mut seen)
+    ask(mut t, w.encounter(map, nth) == 3, "$what is dead: ${w.encounter(map, nth)}")
+    for s in wants { ask(mut t, seen.has(s), "$what: $s is cast") }
+}
+/// More of them join the raid, mages, up to this one, and go where the others went.
+pub fn more_come(mut w: game.World, c: content.Content, data: str, at: str, last: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let names = ["", "", "", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth"]
+    for sid in 3u64..last + 1 { hands.come_in(mut w, c, sid, "A$sid", names[sid], 1, 8) }
+    hands.wait(mut w, c, data, 1000)
+    for sid in 3u64..last + 1 { hands.join(mut w, c, 1, sid, names[sid]); hands.say(mut w, c, sid, ".levelup 79"); puts(mut w, c, sid, at); let me = w.players[at_sid(w, sid)].guid; w.spare(me, 1_000_000_000) }
+    hands.wait(mut w, c, data, 1000)
+}
+/// Those who cast stand off, and are in the fight too.
+pub fn stands_off(mut w: game.World, c: content.Content, k: u64, from: u64, far: f32) {
+    let p = w.creatures[k].at()
+    let map = ground.land(w.creatures[k].home.map)
+    for sid in from..from + 8 { if w.player_of(sid) is .Some(i) { let g = w.players[i].guid; puts(mut w, c, sid, "${p.x + far} ${p.y + 3.0 * (sid - from).to_f32()} ${p.z + 0.5} $map"); w.sets_on(k, g, 10.0, c) } }
+}
