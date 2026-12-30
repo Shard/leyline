@@ -40,6 +40,9 @@ pub enum On {
     Hit(u64, u32)
     HitFoe(u64, u32)
     Harmed(u64, u32)
+    /// It hurt someone so much, or was healed by someone.
+    HarmedFoe(u64, u32)
+    Healed(u64, u32)
     Called(u64)
     Summoned(u64)
     SummonDied(u64)
@@ -60,9 +63,9 @@ pub enum On {
     WalkedIn(u64)
     /// Someone got into it, or out.
     Boarded(u64)
-    Alighted(u64)
-    /// Someone clicked it, and the spell tied to that went off.
+    /// Someone clicked it, and what that casts was cast.
     Clicked(u64)
+    Alighted(u64)
 }
 
 pub struct Role {
@@ -73,6 +76,8 @@ pub struct Role {
     pub sees: bool = false
     /// Its script says when the encounter begins, not its fight.
     pub late: bool = false
+    /// It is a player's, and follows its script besides them.
+    pub owned: bool = false
     pub act: fn(mut World, u64, On, content.Content) -> ()
 }
 pub fn role(name: str, act: fn(mut World, u64, On, content.Content) -> ()) -> Role { Role { name: name.clone(), act: act } }
@@ -137,7 +142,7 @@ priv fn inert(mut _w: World, _spell: u32, _on: Spelled, _data: content.Content) 
 @derive(keep.Keep)
 pub struct Book { pub roles: Vec<Entry> = [], pub by_name: Map<str, u32> = [], pub plans: Map<str, u32> = [], pub spells: Map<str, u32> = [] }
 @derive(Copy, keep.Keep)
-pub struct Entry { pub hall: u32, pub nth: u32, pub boss: Option<u32>, pub sees: bool, pub late: bool = false }
+pub struct Entry { pub hall: u32, pub nth: u32, pub boss: Option<u32>, pub sees: bool, pub late: bool = false, pub owned: bool = false }
 
 pub fn Book.new() -> Book {
     let b = Book {}
@@ -145,7 +150,7 @@ pub fn Book.new() -> Book {
         for n in 0..256u32 {
             let r = role_in(h, n)
             if r.name.is_empty() { break }
-            b.roles.push(Entry { hall: h, nth: n, boss: r.boss, sees: r.sees, late: r.late })
+            b.roles.push(Entry { hall: h, nth: n, boss: r.boss, sees: r.sees, late: r.late, owned: r.owned })
             b.by_name.insert(r.name, b.roles.len().to_u32())
         }
         for n in 0..256u32 { let s = spell_in(h, n); if s.name.is_empty() { break }; b.spells.insert(s.name, h << 8 | n + 1) }
@@ -194,6 +199,8 @@ pub struct Part {
     pub marks: Vec<u32> = []
     pub nums: Vec<(u32, i64)> = []
     pub ids: Vec<(u32, u64)> = []
+    /// Quests it doesn't offer for now.
+    pub withheld: Vec<u32> = []
 }
 
 // ---- Hearing
@@ -210,6 +217,9 @@ pub fn World.play(mut w: World, k: u64, event: u32, by: u64, a: u32, b: u32, spe
         SPELL_HIT => .Hit(by, spell)
         SPELL_HIT_FOE => .HitFoe(by, spell)
         HARMED => .Harmed(by, a)
+        HARMED_FOE => .HarmedFoe(by, a)
+        HEALED => .Healed(by, a)
+        CLICKED => { if a == 0 { return }; .Clicked(by) }
         WAS_SUMMONED => .Called(by)
         SUMMONED_ONE => { if w.creatures[k].mode == .Fight && w.is_boss(k) { if w.by_guid.lookup(by) is .Some(n) && w.creatures[n].mind.react != PASSIVE { w.all_in(n, data) } }; .Summoned(by) }
         SUMMON_DIED => .SummonDied(by)
@@ -228,7 +238,6 @@ pub fn World.play(mut w: World, k: u64, event: u32, by: u64, a: u32, b: u32, spe
         STATE_CHANGED => .Turned(by, a)
         WALKED_IN => .WalkedIn(by)
         BOARDED => .Boarded(by)
-        CLICKED => { if a == 0 { return }; .Clicked(by) }
         DESCENDED => .Alighted(by)
         _ => return
     }
@@ -279,7 +288,7 @@ pub fn World.keep_time(mut w: World, k: u64, data: content.Content) {
     for _t in 0..16 {
         let c = w.creatures[k]
         if c.guid != guid || c.mode == .Gone { return }
-        let fighting = c.mode == .Fight
+        let fighting = c.mode == .Fight && c.mind.alone_ms == 0
         let busy = w.held_by_cast(k) || c.magic.flags & 0x4_0000 != 0
         if fighting && !busy {
             let part = c.health.to_u64() * 100
@@ -314,6 +323,8 @@ pub fn World.every(mut w: World, k: u64, id: u32, first: (u32, u32), again: (u32
 pub fn World.later(mut w: World, k: u64, id: u32, ms: u32) { let at = w.now_ms + ms.to_u64(); w.set_clock(k, Clock { id: id, at_ms: at, low: 0, high: 0, spell: 0, aim: .Nobody, calm: true }); w.stir(k) }
 /// `.Time(id)` again and again, whatever it is doing.
 pub fn World.always(mut w: World, k: u64, id: u32, first: u32, again: (u32, u32)) { let at = w.now_ms + first.to_u64(); w.set_clock(k, Clock { id: id, at_ms: at, low: again.0, high: std.num.max(again.1, 1), spell: 0, aim: .Nobody, calm: true }) }
+/// The same with a first time that differs, as `every` has it.
+pub fn World.every_calm(mut w: World, k: u64, id: u32, first: (u32, u32), again: (u32, u32)) { let ms = w.draw(first.0, first.1); w.always(k, id, ms, again) }
 /// Forgets a time, by its id or its spell.
 pub fn World.cancel(mut w: World, k: u64, id: u32) { w.creatures[k].mind.part.clocks.retain { c => c.id != id } }
 pub fn World.cancel_all(mut w: World, k: u64) { w.creatures[k].mind.part.clocks.retain { c => c.id == BOUNDS } }
@@ -321,6 +332,8 @@ pub fn World.cancel_all(mut w: World, k: u64) { w.creatures[k].mind.part.clocks.
 pub fn World.put_off(mut w: World, k: u64, ms: u64) { for c in mut w.creatures[k].mind.part.clocks { if !c.calm && c.id != BOUNDS { c.at_ms += ms } } }
 /// Puts off some of it, by their ids or spells.
 pub fn World.put_off_these(mut w: World, k: u64, ids: [u32], ms: u64) { for c in mut w.creatures[k].mind.part.clocks { if !c.calm && ids.any({ n => n == c.id }) { c.at_ms += ms } } }
+/// None of these comes sooner than this from now.
+pub fn World.holds_back(mut w: World, k: u64, ids: [u32], ms: u64) { let at = w.now_ms + ms; for c in mut w.creatures[k].mind.part.clocks { if !c.calm && ids.any({ n => n == c.id }) { c.at_ms = std.num.max(c.at_ms, at) } } }
 /// None of its times comes sooner than this from now.
 pub fn World.no_sooner(mut w: World, k: u64, ms: u64) { let at = w.now_ms + ms; for c in mut w.creatures[k].mind.part.clocks { if !c.calm && c.id != BOUNDS { c.at_ms = std.num.max(c.at_ms, at) } } }
 /// Asks to hear `.Below` when its health falls below parts of a hundred, once each.
@@ -397,16 +410,7 @@ pub fn World.cast_on(mut w: World, k: u64, spell: u32, to: u64, free: bool, data
 }
 
 /// Casts something that would reach all around at a number of them at most, whoever chance picks.
-pub fn World.cast_most(mut w: World, k: u64, spell: u32, most: u32, data: content.Content) -> bool {
-    if w.depth > 6 { return false }
-    w.may_again(k, spell, data)
-    let c = Cast.of(spell, 0, Targets.none())
-    c.most = most
-    w.depth += 1
-    let ok = w.begin_cast(.Beast(k), move c, data)
-    w.depth -= 1
-    ok
-}
+pub fn World.cast_most(mut w: World, k: u64, spell: u32, most: u32, data: content.Content) -> bool { w.cast_few(k, spell, 0, most, false, data) }
 /// Casts something that would reach all around at one of them alone.
 pub fn World.cast_only(mut w: World, k: u64, spell: u32, to: u64, data: content.Content) -> bool {
     if w.depth > 6 || w.who(to).is_none() { return false }
@@ -560,10 +564,10 @@ pub fn World.calls_group(mut w: World, k: u64, group: u32, data: content.Content
 }
 /// Whether any it called lives.
 pub fn World.any_called(w: World, k: u64) -> bool { for g in w.creatures[k].mind.summons { if w.by_guid.lookup(g) is .Some(n) && w.lives(.Beast(n)) { return true } }; false }
+/// How much of its health is left after a blow it was told of, which hasn't landed yet.
+pub fn World.part_after(w: World, k: u64, blow: u32) -> u32 { let c = w.creatures[k]; ((c.health - std.num.min(blow, c.health)).to_u64() * 100 / std.num.max(c.max_health, 1).to_u64()).to_u32() }
 /// The part of its health it has left, of a hundred.
 pub fn World.part_left(w: World, k: u64) -> u32 { let c = w.creatures[k]; (c.health.to_u64() * 100 / std.num.max(c.max_health, 1).to_u64()).to_u32() }
-/// The same once a blow it hears of has done its harm: `.Harmed` comes before that.
-pub fn World.left_after(w: World, k: u64, much: u32) -> u32 { let c = w.creatures[k]; ((c.health - std.num.min(much, c.health)).to_u64() * 100 / std.num.max(c.max_health, 1).to_u64()).to_u32() }
 
 /// It goes for good, or until its time to come back, after a while.
 pub fn World.goes_away(mut w: World, k: u64, ms: u64) { w.creatures[k].mind.leaves_ms = w.now_ms + std.num.max(ms, 1); w.creatures[k].mind.back_s = 0; w.creatures[k].mind.wake_ms = w.now_ms; w.stir(k) }
@@ -572,9 +576,11 @@ pub fn World.offers(mut w: World, who: u64, guid: u64, text: u32, lines: [str], 
     let .Some(i) = w.player(who) else { return }
     let all: Vec<content.Choice> = []
     for l in lines { all.push(content.Choice { id: all.len().to_u32(), icon: 0, kind: 1, flags: 0, text: (l.clone(), l.clone()), box: ("", "") }) }
+    let ids_shown = [c.id for c in all]
     let p = gossip_message(guid, OWN_MENU, text, all, [], false, data.quests)
     w.players[i].talking = guid
     w.players[i].menu = OWN_MENU
+    w.players[i].lines = ids_shown
     let sid = w.players[i].sid
     w.send(sid, p)
 }
@@ -584,9 +590,11 @@ pub fn World.offers_lines(mut w: World, who: u64, guid: u64, text: u32, menu: u3
     let .Some(m) = data.npcs.menus.get_view(menu) else { return }
     let all = [c.clone() for c in m.choices if ids.find_index({ n => n == c.id }).is_some()]
     let rows = if w.giver(i, guid, NPC_QUESTS, data) is .Some(g) { let s = w.seeker(i, data); quests_of(g, w.players[i].c.quests, s, data.quests) } else { [] }
+    let ids_shown = [c.id for c in all]
     let p = gossip_message(guid, OWN_MENU, text, all, rows, false, data.quests)
     w.players[i].talking = guid
     w.players[i].menu = OWN_MENU
+    w.players[i].lines = ids_shown
     let sid = w.players[i].sid
     w.send(sid, p)
 }
@@ -594,18 +602,22 @@ pub fn World.offers_lines(mut w: World, who: u64, guid: u64, text: u32, menu: u3
 pub fn World.offers_choices(mut w: World, i: u64, guid: u64, lines: Vec<content.Choice>, data: content.Content) {
     let text = w.window_text(i, guid, data)
     let rows = if w.giver(i, guid, 0, data) is .Some(g) { let s = w.seeker(i, data); quests_of(g, w.players[i].c.quests, s, data.quests) } else { [] }
+    let ids_shown = [c.id for c in lines]
     let p = gossip_message(guid, OWN_MENU, text, lines, rows, false, data.quests)
     w.players[i].talking = guid
     w.players[i].menu = OWN_MENU
+    w.players[i].lines = ids_shown
     let sid = w.players[i].sid
     w.send(sid, p)
 }
 /// The same with lines of its own, by the number that comes back.
 pub fn World.offers_words(mut w: World, i: u64, guid: u64, text: u32, lines: Vec<(u32, str)>, data: content.Content) {
     let all = [content.Choice { id: l.0, icon: 0, kind: 1, flags: 0, text: (l.1.clone(), l.1.clone()), box: ("", "") } for l in lines]
+    let ids_shown = [c.id for c in all]
     let p = gossip_message(guid, OWN_MENU, text, all, [], false, data.quests)
     w.players[i].talking = guid
     w.players[i].menu = OWN_MENU
+    w.players[i].lines = ids_shown
     let sid = w.players[i].sid
     w.send(sid, p)
 }
@@ -615,6 +627,8 @@ pub fn World.takes_away(mut w: World, i: u64, item: u32, count: u32, data: conte
 pub fn World.shows_sign(mut w: World, map: u32, id: u32, value: u32) { for i in w.visitors(map) { w.tell_state(i, id, value) } }
 /// No menu of the tables has this number.
 priv const OWN_MENU: u32 = 0xFFFF_FF00
+/// Whether a line was among those that a script showed them; what the tables show is looked up again.
+pub fn World.was_shown(w: World, i: u64, line: u32) -> bool { w.players[i].menu != OWN_MENU || w.players[i].lines.any({ n => n == line }) }
 pub fn World.shuts_window(mut w: World, who: u64) { if w.player(who) is .Some(i) { let sid = w.players[i].sid; w.send(sid, gossip_complete()) } }
 
 /// Changes whose side it is on.
@@ -646,6 +660,8 @@ pub fn World.now_worth(mut w: World, v: Who, spell: u32, k: u64, amount: i32, da
     for x in w.auras_of(v).list { if x.spell == spell && x.parts[k].amount != amount { let a = w.lift_auras(v); a.retune(spell, x.caster, k, amount); w.put_auras(v, a) } }
     w.reckon(v, data)
 }
+/// How high an aura was piled that went just now, for the scripts that hear of it or of what went with it.
+pub fn World.stacks_had(w: World, spell: u32) -> u32 { for x in w.went { if x.spell == spell { return std.num.max(x.stacks.to_u32(), 1) } }; 0 }
 /// The first amount of an aura on someone.
 pub fn World.amount_on(w: World, v: Who, spell: u32) -> i32 { for x in w.auras_of(v).list { if x.spell == spell { return x.parts[0].amount } }; 0 }
 

@@ -19,7 +19,7 @@ priv const AGENT_DOOR: u64 = 1 << 43
 /// The most that one request may move a held clock.
 priv const ADVANCE_MOST: u64 = 3_600_000
 
-priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, owners: Vec<str>, pvp: bool, mods: str, seasons: bool, grasp: bool, fronts: bool, field_min: u64, field_ready: u64, finder_min: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32, rates: game.Rates, loot: f32, last_level: u32 }
+priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, notices: str, notice_minutes: u64, commands: bool, owners: Vec<str>, pvp: bool, mods: str, seasons: bool, grasp: bool, fronts: bool, field_min: u64, field_ready: u64, finder_min: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32, rates: game.Rates, loot: f32, last_level: u32, rules: content.Rules }
 
 priv fn setting(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? other.clone() }
 priv fn number(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -45,7 +45,7 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         // The address to listen on, and the one clients are sent to for the world.
         address: setting("LEYLINE_ADDRESS", listen), listen: listen
         login_port: port("LEYLINE_LOGIN_PORT", 3725), world_port: port("LEYLINE_WORLD_PORT", 8086)
-        name: setting("LEYLINE_NAME", "Leyline"), motd: setting("LEYLINE_MOTD", "Welcome to Leyline.")
+        name: setting("LEYLINE_NAME", "Leyline"), motd: setting("LEYLINE_MOTD", "Welcome to Leyline."), notices: setting("LEYLINE_NOTICES", ""), notice_minutes: number("LEYLINE_NOTICE_MINUTES") ?? 10
         // Lets anyone type commands such as .levelup into chat; for a server of one's own.
         commands: setting("LEYLINE_COMMANDS", "") == "1"
         // Accounts that are told in the game what goes wrong with mods; with commands for all and nobody named, all are.
@@ -88,6 +88,14 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         epoch: number("LEYLINE_EPOCH")
         // How many must sign a charter for a guild.
         signatures: std.num.min(number("LEYLINE_SIGNATURES") ?? 9, 9).to_u32()
+        // With what one begins, whether the sides mix, and how often arena points are paid out.
+        rules: content.Rules {
+            start_level: std.num.clamp(number("LEYLINE_START_LEVEL") ?? 1, 1, 80).to_u32(), start_money: std.num.min(number("LEYLINE_START_MONEY") ?? 0, 2_000_000_000).to_u32()
+            together: setting("LEYLINE_BOTH_SIDES", "") == "1"
+            characters: std.num.clamp(number("LEYLINE_CHARACTERS") ?? 10, 1, 10).to_u32(), knight_from: std.num.min(number("LEYLINE_KNIGHT_FROM") ?? 0, 80).to_u32()
+            mail_s: std.num.min(number("LEYLINE_MAIL_DELAY") ?? 3600, 2_592_000).to_u32()
+            arena_days: std.num.min(number("LEYLINE_ARENA_DAYS") ?? 7, 365).to_u32()
+        }
     }
 }
 
@@ -131,6 +139,8 @@ priv struct Host {
     /// Whoever asked for the tables to be read again.
     asked: u64 = 0
     mods_at_ms: u64
+    /// When the ground is next looked over for what nobody needs any more, in seconds of the world's time.
+    forgets_s: u32 = 0
     door: door.Door
     /// Where a held clock's time went, in nanoseconds: the world, the door, the sockets.
     spent: [u64; 3]
@@ -277,11 +287,12 @@ priv fn mix(set: Settings, orders: std.sync.Channel<Order>, done: std.sync.Chann
 /// The game's content with mods' work in it, from a folder of whole tables when there is any.
 priv fn mixed(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>, mut said: Vec<str>) -> content.Content needs { std.sys.Fs } fails { std.sys.IoError, content.BadContent } {
     for x in t.make(made, mut right)? { said.push(x.clone()) }
-    if !t.is_changed() { let plain = content.load(set.content, "${set.data}/dbc")?; plain.drop_more(set.loot); return plain }
+    if !t.is_changed() { let plain = content.load(set.content, "${set.data}/dbc")?; plain.drop_more(set.loot); plain.rules = set.rules; return plain }
     t.write("${set.state}/content")?
     let data = content.load("${set.state}/content", "${set.data}/dbc")?
     data.own = t.own()
     data.drop_more(set.loot)
+    data.rules = set.rules
     data
 }
 
@@ -512,11 +523,16 @@ priv fn Host.event(mut h: Host, mut poll: std.sys.Poller, ev: std.sys.PollEvent)
     if open { h.conns.insert(fd, c) } else { h.hang_up(mut poll, fd, move c) }
 }
 
+/// How long the ground stays loaded after the last who was near it.
+priv const GROUND_STAYS_S: u32 = 900
+
 /// Moves the world on to a time, with all that hangs on it.
 priv fn Host.move_on(mut h: Host, to_ms: u64) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs, std.sys.Clock } {
     let a = std.sys.Clock.now()
     h.world.step(h.data, to_ms)
     loader.load(mut h.world.ground, h.set.data)
+    // Ground that nobody has been near for a while is let go, a look a minute.
+    if h.world.ground.clock >= h.forgets_s { h.forgets_s = h.world.ground.clock + 60; h.world.ground.stays_s = GROUND_STAYS_S; let _ = h.world.ground.forget() }
     let b = std.sys.Clock.now()
     h.door.tick(mut h.world, h.data)
     h.mods.hear(mut h.world, h.data)
@@ -634,6 +650,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     }
     for x in amiss { say(x) }
     let data = if move first is .Some(d) { d } else { let d = content.load(set.content, "${set.data}/dbc")?; d.drop_more(set.loot); d }
+    data.rules = set.rules
     let wall = set.epoch ?? (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     let seed = set.seed ?? std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
     let agents = set.agent_port != 0 && door.is_strong(set.agent_secret)
@@ -667,6 +684,10 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     let (login, world, agent) = (doors[0], doors[1], doors[2])
     let poll = std.sys.Poll.open()?
     if move before is .Some(b) { Host.take_over(mut h, move b, mut poll) }
+    h.world.notices = game.Notices {
+        lines: if set.notices.is_empty() { [] } else { game.notice_lines(std.sys.Fs.read_text(set.notices) ?? { say("leyline: can't read the notices in ${set.notices}"); "" }) }
+        every_ms: std.num.min(set.notice_minutes, 1440) * 60_000
+    }
     // A world from before the last build may know other tables.
     h.world.take_tables(h.data)
     h.read_mods(found)
@@ -681,7 +702,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
         if !now.is_empty() { let t = ""; for n in now { if !t.is_empty() { t.push("; ") }; t.push(n) }; say("leyline: on today: $t") }
     }
     say("leyline: login on ${set.listen}:${set.login_port}, world on ${set.address}:${set.world_port}")
-    if agents && !loader.load_looks(mut h.world.ground, set.data) { say("leyline: no usable GameObjectModels.dtree among the vmaps; agents walk through doors") }
+    if !loader.load_looks(mut h.world.ground, set.data) { say("leyline: no usable GameObjectModels.dtree among the vmaps; shut doors stop neither sight nor agents") }
     if agents { say("leyline: agents on ${set.listen}:${set.agent_port}${if set.held { ", the clock held" } else { "" }}") }
     h.door.rules = set.agent_rules.clone()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(256)

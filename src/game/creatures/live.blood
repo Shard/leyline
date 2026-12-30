@@ -207,7 +207,7 @@ pub fn World.heal_creature(mut w: World, k: u64) {
 /// was turned into a beast gets its health back all the same.
 priv fn World.catch_breath(mut w: World, k: u64, kind: content.Kind, data: content.Content) {
     if w.now_ms < w.creatures[k].regen_ms { return }
-    if w.creatures[k].magic.flags & 0x40_0000 != 0 && w.creatures[k].shown != w.creatures[k].display { w.heal_creature(k); return }
+    if w.creatures[k].magic.flags & 0x40_0000 != 0 && w.creatures[k].magic.auras.list.any({ a => a.parts.any { p => p.kind == content.AURA_MOD_CONFUSE } && a.parts.any { p => p.kind == content.AURA_TRANSFORM } }) { w.heal_creature(k); return }
     w.creatures[k].regen_ms = w.now_ms + REGEN_MS
     let c = w.creatures[k]
     if c.mana >= c.max_mana || c.flags2 & MANA_BY_ITSELF == 0 || w.now_ms < c.spent_ms + 5000 { return }
@@ -306,12 +306,13 @@ pub fn eyes(p: engine.Vec3) -> engine.Vec3 { engine.Vec3 { x: p.x, y: p.y, z: p.
 pub fn World.notices(mut w: World, k: u64, i: u64, data: content.Content) -> bool {
     let c = w.creatures[k]
     if c.mode != .Rest || c.hidden || c.phase & w.players[i].phase == 0 || c.keep.sort != 0 || c.mind.react != AGGRESSIVE || w.now_ms < c.born_ms + 5000 || c.flags & UNTOUCHABLE != 0 { return false }
+    if c.mind.ring.is_some() && w.passes_over(k, .One(i)) { return false }
     let .Some(kind) = data.kinds.get_view(c.kind) else { return false }
     if kind.flags_extra & CIVILIAN != 0 || kind.detection < 1.0 || !w.players[i].is_alive() || w.players[i].is_master() || w.players[i].ride.is_some() || w.players[i].magic.auras.has(LEFT_ALONE) { return false }
     let a = c.at()
     let b = w.players[i].at()
     if std.f32.abs(a.z - b.z) > 3.0 + c.reach * c.size || ground.apart(a, b) > w.sight_of(k, kind.detection + w.wariness(k, i), w.players[i].c.level) || !w.makes_out(k, i) { return false }
-    w.hates(.Beast(k), .One(i), data) && w.ground.sees(c.home.map, eyes(a), eyes(b))
+    w.hates(.Beast(k), .One(i), data) && w.sees_across(c.home.map, eyes(a), eyes(b))
 }
 
 pub fn World.set_fighting(mut w: World, i: u64, on: bool) {
@@ -407,7 +408,14 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
     if gone.len() > 0 { w.creatures[k].foes.retain { f => !gone.contains(f.guid) } }
     if w.creatures[k].mind.evades { w.give_up(k, data); return }
     let target = w.best_foe(k, data)
-    if target == 0 { w.give_up(k, data); return }
+    if target == 0 {
+        if !w.creatures[k].mind.lasts { w.give_up(k, data); return }
+        // Its script stands still meanwhile, except for what it does at rest too.
+        if w.creatures[k].mind.alone_ms == 0 { w.creatures[k].mind.alone_ms = w.now_ms; w.creatures[k].target = 0; w.show_state(k, data) }
+        let _ = w.obey(k, data)
+        return
+    }
+    if w.creatures[k].mind.alone_ms != 0 { let ms = w.now_ms - w.creatures[k].mind.alone_ms; w.creatures[k].mind.alone_ms = 0; w.put_off(k, ms) }
     let taunt = if w.creatures[k].mind.heedless { 0u64 } else { w.creatures[k].taunted_by() }
     if taunt != 0 && w.creatures[k].foes.any({ f => f.guid == taunt }) { target = taunt }
     if target != w.creatures[k].target { w.creatures[k].target = target; w.creatures[k].next_ms = 0; w.show_state(k, data) }
@@ -431,10 +439,12 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
     let d = ground.apart(me, it)
     // A caster stands off as far as its spell reaches, while it sees whom it casts at.
     let keep = w.creatures[k].mind.keep
-    if keep > 0.0 && w.now_ms >= w.creatures[k].next_ms { w.creatures[k].mind.clear = w.ground.sees(map, eyes(me), eyes(it)) }
+    if keep > 0.0 && w.now_ms >= w.creatures[k].next_ms { w.creatures[k].mind.clear = w.sees_across(map, eyes(me), eyes(it)) }
     let off = if keep > 0.0 && w.creatures[k].mind.clear { std.num.max(keep + size + their, reach) } else { reach }
     if d >= off {
-        if w.now_ms < w.creatures[k].next_ms || !w.creatures[k].mind.chases || w.creatures[k].mind.rooted { return }
+        // Whoever stands still on purpose hasn't lost its way.
+        if !w.creatures[k].mind.chases || w.creatures[k].mind.rooted { w.creatures[k].lost_ms = 0; return }
+        if w.now_ms < w.creatures[k].next_ms { return }
         w.creatures[k].next_ms = w.now_ms + 400
         // Already on its way to about where they are.
         if w.way_end(k) is .Some(e) && ground.apart(e, it) < off - 0.5 { return }
@@ -448,8 +458,8 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
         let near = !whole && way.len() > 1 && ground.apart(way[way.len() - 1], me) < 1.0
         if whole { cut(mut way, if off > reach { off - 1.0 } else { std.num.min(reach - 1.5, 2.5) }) }
         if way.len() < 2 {
-            // With no way to them for long it goes home.
-            if w.creatures[k].lost_ms == 0 { w.creatures[k].lost_ms = w.now_ms } else if w.now_ms > w.creatures[k].lost_ms + LOST_MS { w.give_up(k, data) }
+            // With no way to them for long it goes home. Whoever fights players in a raid stays, and gets better meanwhile.
+            if w.creatures[k].lost_ms == 0 { w.creatures[k].lost_ms = w.now_ms } else if w.now_ms > w.creatures[k].lost_ms + LOST_MS { if data.halls.get_view(ground.land(map)) is .Some(h) && h.raid && w.master_of(v) is .One(_) { w.heal_creature(k) } else { w.give_up(k, data) } }
             return
         }
         if near { w.creatures[k].lost_ms = 0; w.halt(k); w.creatures[k].o = facing(me.x, me.y, it.x, it.y); return }
@@ -685,7 +695,7 @@ pub fn World.give_xp(mut w: World, i: u64, xp: u32, from: u64, data: content.Con
 
 /// `rate` is what being in a party added, which the client shows.
 pub fn World.give_xp_at(mut w: World, i: u64, xp: u32, from: u64, rate: f32, data: content.Content) {
-    if xp == 0 || w.players[i].c.level >= w.last_level { return }
+    if xp == 0 || w.players[i].c.level >= w.last_level || w.players[i].c.habits.learns_no_more { return }
     // The dead learn nothing, but where they are soon up again to fight.
     if !w.players[i].is_alive() && w.match_of(w.players[i].guid).is_none() { return }
     let sid = w.players[i].sid
@@ -697,22 +707,35 @@ pub fn World.give_xp_at(mut w: World, i: u64, xp: u32, from: u64, rate: f32, dat
     if from != 0 { p.u32(xp); p.f32(rate) }
     p.u8(0)
     w.send(sid, p)
-    if from != 0 { w.teach_pet(i, xp, data) }
     w.players[i].c.xp += xp + more
     loop {
         let l = w.players[i].c.level.to_u64()
         if l >= w.last_level.to_u64() || l >= data.xp.len() || w.players[i].c.xp < data.xp[l] { break }
         w.players[i].c.xp -= data.xp[l]
-        let o = w.players[i].level_up(data)
-        w.unsaved = true
-        w.send(sid, o)
-        w.report("level", w.players[i].guid, [.Num(w.players[i].c.level.to_f64())])
-        w.players[i].givers_stale = true
-        w.pet_keeps_up(i, data)
-        w.write_at_level(i, data)
-        continue
+        w.reach_level(i, l.to_u32() + 1, data)
     }
     w.players[i].set(P_XP, w.players[i].c.xp)
+}
+
+/// Mana and energy, which a level fills up.
+priv const FILLED: [u32; 2] = [0, 3]
+fn power_now(guid: u64, kind: u32, n: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_POWER_UPDATE); p.packed(guid); p.u8(kind.to_u8()); p.u32(n); p }
+
+/// A player comes to a higher level, and hears what that brings in the order of `Player::GiveLevel`.
+pub fn World.reach_level(mut w: World, i: u64, level: u32, data: content.Content) {
+    let sid = w.players[i].sid
+    let had = [w.players[i].power_of(k) for k in FILLED]
+    let o = w.players[i].level_up(level, data)
+    w.players[i].c.level_at_s = w.players[i].played_s(w.now_ms)
+    w.unsaved = true
+    w.send(sid, o)
+    w.show_talents(i)
+    // `Unit::SetPower` tells everyone near at once. Elsewhere here the fields alone do.
+    for n in 0..FILLED.len() { let now = w.players[i].power_of(FILLED[n]); if now != had[n] { w.around(w.players[i].guid, power_now(w.players[i].guid, FILLED[n], now), true) } }
+    w.report("level", w.players[i].guid, [.Num(level.to_f64())])
+    w.players[i].givers_stale = true
+    w.pet_keeps_up(i, data)
+    w.write_at_level(i, data)
 }
 
 pub fn World.hurt_player(mut w: World, i: u64, damage: u32) {
@@ -737,10 +760,12 @@ pub fn World.die(mut w: World, i: u64) {
     for k in [content.GOAL_DEATH_ON_MAP, content.GOAL_DEATH, content.GOAL_DEATH_IN_HALL] { w.players[i].did(k, 1, 0, 0) }
     w.players[i].broke(WITHOUT_DYING, 0)
     w.players[i].fell = true
+    w.leaves_insignia(i)
     w.drinks(i, -100, 0)
     let target = w.players[i].attacking
     if target != 0 { w.stop_attack(i, target) }
     w.players[i].leave_at_ms = .None
+    w.players[i].early.clear()
     w.set_fighting(i, false)
     w.order(i, SMSG_FORCE_MOVE_ROOT)
     if w.players[i].stats.power == 1 { w.players[i].set_power(0) }
@@ -764,7 +789,7 @@ pub fn World.release(mut w: World, i: u64, data: content.Content) {
     w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] | GHOST)
     w.players[i].set(PF_BYTES, w.players[i].fields[PF_BYTES] & ~0x8u32)
     w.players[i].set(U_HEALTH, 1)
-    w.order(i, SMSG_MOVE_WATER_WALK)
+    w.ghost_walks(i, true)
     w.order(i, SMSG_FORCE_MOVE_UNROOT)
     let p = wire.Packet.new(SMSG_CORPSE_RECLAIM_DELAY)
     p.u32(RECLAIM_MS.to_u32())
@@ -809,11 +834,13 @@ pub fn World.revive(mut w: World, i: u64, share: f32) {
     w.players[i].c.ghost = false
     w.players[i].forget_return()
     w.players[i].c.corpse = []
+    w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] & ~0x400_0000)
     w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] & ~GHOST)
     w.players[i].set(PF_BYTES, w.players[i].fields[PF_BYTES] & ~0x8u32)
     w.players[i].set(U_HEALTH, std.num.max((w.players[i].stats.health.to_f32() * share).to_u32(), 1))
     if w.players[i].stats.power == 0 || w.players[i].stats.power == 3 { w.players[i].set_power((w.players[i].stats.max_power().to_f32() * share).to_u32()) }
-    w.order(i, SMSG_MOVE_LAND_WALK)
+    w.ghost_walks(i, false)
+    w.players[i].held = false
     w.order(i, SMSG_FORCE_MOVE_UNROOT)
     w.players[i].look_at_ms = 0
 }
@@ -831,6 +858,8 @@ pub fn World.teleport(mut w: World, i: u64, to: content.Place) {
     w.end_ride(i)
     let m = Movement.at(to)
     m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+    // A client goes on with the flags it is put there with.
+    m.flags = w.players[i].moves_as()
     w.players[i].move_ = m
     w.players[i].is_put()
     w.players[i].fall_z = m.z
@@ -864,6 +893,12 @@ pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
         w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | 0x400)
         return
     }
+    if w.bones_for(i, guid) is .Some(l) {
+        w.send(sid, l.packet(guid, w.players[i].guid, data))
+        w.players[i].looting = guid
+        w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | 0x400)
+        return
+    }
     if w.by_guid.lookup(guid) is .Some(k) {
         let c = w.creatures[k]
         ok = w.players[i].is_alive() && c.mode == .Dead && c.is_open_to(w.players[i].guid) && c.has_for(w.players[i].guid) && ground.apart(c.at(), w.players[i].at()) < TAKE_REACH
@@ -882,6 +917,7 @@ pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
 pub fn World.loot_of(w: World, guid: u64) -> Option<Loot> {
     if w.by_guid.lookup(guid) is .Some(k) { return .Some(w.creatures[k].loot.clone()) }
     if w.used.get_view(guid) is .Some(u) { return .Some(u.loot.clone()) }
+    for b in w.bones { if b.guid == guid { return .Some(b.loot.clone()) } }
     // Something carried that was opened.
     for p in w.players { if p.looting == guid && p.c.find_held(guid) is .Some(n) { return p.c.items[n].inside.clone() } }
     .None
@@ -889,6 +925,7 @@ pub fn World.loot_of(w: World, guid: u64) -> Option<Loot> {
 
 pub fn World.put_loot(mut w: World, guid: u64, l: Loot) {
     if w.by_guid.lookup(guid) is .Some(k) { w.creatures[k].loot = l.clone() } else if w.used.index_of_opt(guid) is .Some(n) { w.used.with_value_mut(n) { u => u.loot = l.clone() } }
+    else if w.bones.find_index({ b => b.guid == guid }) is .Some(n) { w.bones[n].loot = l.clone() }
     else { for p in mut w.players { if p.looting == guid && p.c.find_held(guid) is .Some(n) { p.c.items[n].inside = .Some(l.clone()) } } }
 }
 
@@ -950,6 +987,7 @@ pub fn World.close_loot(mut w: World, i: u64, data: content.Content) {
         if w.creatures[k].loot.is_empty() { w.emptied(k); w.bare(k, data) }
         w.show_marks(k, data)
     }
+    else if guid >> 48 == CORPSE_ID >> 48 { w.shuts_bones(guid) }
     else if left is .Some(l) {
         let me = w.players[i].guid
         if w.used.index_of_opt(guid) is .Some(x) { w.used.with_value_mut(x) { u => if u.turn == me { u.turn = 0 } } }

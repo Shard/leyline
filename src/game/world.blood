@@ -61,6 +61,7 @@ pub struct World {
     pub page: Vec<u32>
     /// Whether chat takes commands; see `commands.blood`.
     pub commands: bool
+    pub orders: Orders = Orders { all: [] }
     pub rng: engine.Rng
     pub sessions: Vec<Session>
     pub players: Vec<Player>
@@ -136,6 +137,8 @@ pub struct World {
     pub shown: Map<u64, u64> = []
     /// The amount the next free cast has in place of its spell's.
     pub next_worth: Option<i32> = .None
+    /// Which effect that is for, or all.
+    pub next_part: Option<u64> = .None
     pub copies_ms: u64
     /// Up to when dungeons' resets were looked at, or zero.
     pub resets_s: u64 = 0
@@ -190,6 +193,8 @@ pub struct World {
     pub only: Vec<Only> = []
     /// The aura that is answering right now, or zero: what it puts on goes with it.
     pub answering: u32 = 0
+    /// The spell that set it off, or zero for a blow.
+    pub behind: u32 = 0
     /// Whose part of the enmity they make goes to someone else: who, by which spell, to whom, and the share in percent.
     pub turned: Vec<(u64, u32, u64, i32)> = []
     /// Who took how much of others' pain upon themselves by which spell, and until when that counts.
@@ -227,14 +232,53 @@ pub struct World {
     pub instead: Option<(u64, i32)> = .None
     pub refusal: u8 = 0
     pub refusal_of: u32 = 0
+    /// To how many of those it could reach a spell's script keeps it, chosen by lot; zero leaves them all.
+    pub reaches_only: u32 = 0
+    /// Where the spell was aimed whose script hears that it was cast, and with which item, if with any.
+    pub aimed_at: Option<engine.Vec3> = .None
+    pub used_item: u32 = 0
+    /// The Scourge's invasion as it goes on now, and the weather of the zones that players are in.
+    pub onslaught: Onslaught = Onslaught {}
+    pub skies: Map<u32, Sky> = []
+    pub skies_ms: u64 = 0
+    /// How many players somebody reported in battlegrounds, and until when that counts.
+    pub blamed: Map<u64, (u64, u32)> = []
+    /// When places that rest for a while may do again what they do.
+    pub places_ms: Map<u32, u64> = []
+    pub shows_ms: u64 = 0
+    /// Bones of players whose insignia were taken.
+    pub bones: Vec<Bones> = []
+    pub next_bones: u32 = 0
+    /// Bonfires of Midsummer that are out: zone and side.
+    pub doused: Vec<u32> = []
     /// Whether the aura whose script hears that it left had run its time.
     pub ran_down: bool = false
+    /// What a spell someone cast sends its other with: by whom, which, and how much.
+    pub brings: Vec<(u64, u32, i32)> = []
+    /// Players in the air, and when they come down.
+    pub aloft: Vec<(u64, u64)> = []
+    /// How often it was on them.
+    pub had_stacks: u32 = 0
     /// And how much of it was left.
     pub had_ms: u64 = 0
+    /// And all that went together with it.
+    pub went: Vec<Aura> = []
+    /// What stands about and hides those behind it, besides the walls that are always there.
+    pub screens: Vec<Screen> = []
+    /// How many of them Sindragosa's fury finds.
+    pub fury_finds: u32 = 0
     /// Tips each account was shown, and whether what accounts keep has changed.
     pub tips: Map<str, Vec<u32>> = []
     /// Those who look for a dungeon, and those the finder took to one.
     pub finder: Lookout = Lookout {}
+    /// What each ship did last, when that is looked at again, and when the tour from Westguard Keep is called out.
+    pub pier_events: Vec<u32> = []
+    pub piers_ms: u64 = 0
+    pub tour_ms: u64 = 0
+    pub notices: Notices = Notices {}
+    /// What is shut, by map, on those that have someone on them; and when it is looked at again.
+    pub barriers: Map<u32, Vec<Barrier>> = []
+    pub barriers_ms: u64 = 0
     pub browser: Browser = Browser {}
     /// Vehicles with someone in them.
     pub rides: Vec<Carriage> = []
@@ -316,6 +360,7 @@ pub fn World.leave(mut w: World, sid: u64) {
     w.stop_waiting(guid)
     if !w.finder.seeks.is_empty() || !w.finder.calls.is_empty() { w.finder.parted.push((guid, 0, true)) }
     w.leave_channels(i)
+    let fled = w.flees_match(i)
     let _ = w.drop_mate(guid)
     w.parts_from_battle(i)
     w.parts_from_front(guid)
@@ -324,6 +369,7 @@ pub fn World.leave(mut w: World, sid: u64) {
     let id = c.id
     let name = c.name.clone()
     c.left_s = w.clock_s()
+    if fled { c.fled() }
     w.report("logout", guid, [.Text(c.name.clone())])
     w.characters.insert(c.id, c)
     w.unsaved = true
@@ -357,7 +403,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
     let .Some(s) = w.session(sid) else { return }
     if w.handle_tips(sid, op, mut r)? { return }
     if w.sessions[s].guid == 0 {
-        if w.handle_mirror(sid, op, mut r)? { return }
+        if w.handle_mirror(sid, op, mut r)? || w.handle_turning(sid, op, mut r, data)? { return }
         match op {
             CMSG_CHAR_ENUM => w.list_characters(sid, data)
             CMSG_CHAR_CREATE => w.create_character(sid, data, mut r)?
@@ -370,12 +416,12 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
     let .Some(i) = w.player_of(sid) else { return }
     if is_movement(op) { if w.players[i].ride.is_none() { w.moved(i, op, mut r, data)?; w.moves(i, data); w.watch_door(i, data) }; return }
     if w.is_aloft(i, op, mut r, data)? || w.is_powerless(i, op, mut r, data)? { return }
-    if w.handle_tickets(i, op, mut r)? || w.handle_saved(i, op, mut r, data)? || w.handle_battle(i, op, mut r, data)? || w.handle_matches(i, op, mut r, data)? || w.handle_vehicles(i, op, mut r, data)? || w.handle_finder(i, op, mut r, data)? || w.handle_browser(i, op, mut r, data)? || w.handle_queues(i, op, mut r, data)? || w.handle_teams(i, op, mut r, data)? || w.handle_odds(i, op, mut r, data)? || w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_crafts(i, op, mut r, data)? || w.handle_works(i, op, mut r, data)? || w.handle_bank(i, op, mut r, data)? || w.handle_mail(i, op, mut r, data)? || w.handle_auction(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? || w.handle_rolls(i, op, mut r, data)? || w.handle_raid(i, op, mut r, data)? || w.handle_duels(i, op, mut r, data)? || w.handle_friends(i, op, mut r, data)? || w.handle_guild(i, op, mut r, data)? { return }
+    if w.handle_tickets(i, op, mut r)? || w.handle_saved(i, op, mut r, data)? || w.handle_battle(i, op, mut r, data)? || w.handle_matches(i, op, mut r, data)? || w.handle_vehicles(i, op, mut r, data)? || w.handle_shared_mounts(i, op, mut r, data)? || w.handle_finder(i, op, mut r, data)? || w.handle_browser(i, op, mut r, data)? || w.handle_queues(i, op, mut r, data)? || w.handle_teams(i, op, mut r, data)? || w.handle_odds(i, op, mut r, data)? || w.handle_arcs(i, op, mut r, data)? || w.handle_magic(i, op, mut r, data)? || w.handle_talk(i, op, mut r, data)? || w.handle_travel(i, op, mut r, data)? || w.handle_trade(i, op, mut r, data)? || w.handle_crafts(i, op, mut r, data)? || w.handle_works(i, op, mut r, data)? || w.handle_bank(i, op, mut r, data)? || w.handle_mail(i, op, mut r, data)? || w.handle_auction(i, op, mut r, data)? || w.handle_group(i, op, mut r, data)? || w.handle_flights(i, op, mut r, data)? || w.handle_copies(i, op, mut r, data)? || w.handle_rolls(i, op, mut r, data)? || w.handle_raid(i, op, mut r, data)? || w.handle_duels(i, op, mut r, data)? || w.handle_friends(i, op, mut r, data)? || w.handle_guild(i, op, mut r, data)? { return }
     match op {
         CMSG_NAME_QUERY => w.name_answer(sid, r.u64()?)
         CMSG_CREATURE_QUERY => w.send(sid, creature_answer(r.u32()?, data))
         CMSG_ITEM_QUERY_SINGLE => w.send(sid, item_answer(r.u32()?, data))
-        CMSG_GAMEOBJECT_QUERY => w.send(sid, thing_answer(r.u32()?, data.things))
+        CMSG_GAMEOBJECT_QUERY => { let id = r.u32()?; w.send(sid, thing_answer(id, data.things, data.npcs.object_holds.lookup(id) ?? [0u32; 6])) }
         CMSG_TIME_SYNC_RESP => {
             let count = r.u32()?
             let theirs = r.u32()?
@@ -446,9 +492,9 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
         CMSG_LOGOUT_CANCEL => { w.players[i].leave_at_ms = .None; w.send(sid, wire.Packet.new(SMSG_LOGOUT_CANCEL_ACK)) }
         CMSG_PLAYED_TIME => {
             let show = r.u8()?
-            let t = w.players[i].save(w.now_ms).played_s
+            let t = w.players[i].played_s(w.now_ms)
             let p = wire.Packet.new(SMSG_PLAYED_TIME)
-            p.u32(t); p.u32(t); p.u8(show)
+            p.u32(t); p.u32(t - std.num.min(w.players[i].c.level_at_s, t)); p.u8(show)
             w.send(sid, p)
         }
         _ => w.handle_anywhere(sid, op, mut r)?
@@ -558,7 +604,7 @@ pub fn World.list_characters(mut w: World, sid: u64, data: content.Content) {
         p.u32(if c.first { 0 } else { c.zone }); p.u32(c.map); p.f32(at.x); p.f32(at.y); p.f32(at.z)
         p.u32(0)
         // No declined names, what else marks it, whether it may be made over, then whether the intro is still to come and no pet.
-        p.u32(0x200_0000 | c.marks() | if w.is_banned(c.name) { 0x100_0000 } else { 0 }); p.u32(if c.habits.may_remake { 1 } else { 0 }); p.u8(if c.first { 1 } else { 0 }); p.zeros(12)
+        p.u32(0x200_0000 | c.marks() | if w.is_banned(c.name) { 0x100_0000 } else { 0 }); p.u32(c.habits.turning() | if c.habits.may_remake { 1 } else { 0 }); p.u8(if c.first { 1 } else { 0 }); p.zeros(12)
         for slot in 0..23u32 {
             let it: Option<content.Item> = .None
             if c.item_at(slot) is .Some(i) { it = data.items.lookup(c.items[i].entry) }
@@ -588,7 +634,11 @@ pub fn World.create_character(mut w: World, sid: u64, data: content.Content, mut
     let code: u8 = 0x2F
     if proper(raw) is .Some(n) { m.name = n } else { code = 0x5C }
     if m.gender > 1 { code = 0x31 }
-    if w.owned(sid).len() >= 10 { code = 0x35 }
+    let have = [w.characters.get_view(n) for n in w.owned(sid)]
+    if have.len() >= data.rules.characters.to_u64() { code = 0x35 }
+    if m.class == 6 && data.rules.knight_from > 0 && code == 0x2F {
+        if have.any({ x => x is .Some(o) && o.class == 6 }) { code = 0x3C } else if !have.any({ x => x is .Some(o) && o.level >= data.rules.knight_from }) { code = 0x3B }
+    }
     for c in w.characters.values_view() { if c.name == m.name { code = 0x32 } }
     if code == 0x2F {
         let id = w.next_character + 1
@@ -706,6 +756,7 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     w.seat()
     let i = w.players.len() - 1
     w.show_master(i, data)
+    w.minds_carried(i, data)
     w.show_self(i, data)
     let _ = w.players[i].take_changed()
     let p = wire.Packet.new(SMSG_INIT_WORLD_STATES)
@@ -718,6 +769,8 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     w.wake_magic(i, away_s, data)
     w.wake_spells(i, data)
     w.wear_gear(i, data)
+    // A body lies where it fell. All else was told as the auras came.
+    if w.players[i].fields[U_HEALTH] == 0 { w.order(i, SMSG_FORCE_MOVE_ROOT) }
     w.count_quests(i, data)
     w.tell_works(i)
     w.players[i].givers_stale = true
@@ -741,7 +794,7 @@ pub fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: cont
         return
     }
     // Whoever sits in a vehicle goes where it goes.
-    if w.ridden_by(guid).is_some() || w.players[i].astray.lost { return }
+    if !w.rides.is_empty() && w.seat_of(guid).is_some() || w.players[i].astray.lost { return }
     let m = Movement.read_with(mut r, w.players[i].grants)?
     if !m.is_sane() { return }
     if m.flags & ON_TRANSPORT != 0 && !w.may_ride(i, m, data) { return }
@@ -750,6 +803,7 @@ pub fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: cont
     let at = if w.players[i].clock is .Some(d) { m.time.to_i64() + d } else { now }
     m.time = (std.num.clamp(at, std.num.max(now - 2000, 0), now + 2000) & 0xFFFF_FFFF).to_u32()
     w.players[i].move_ = m
+    w.carries_along(i)
     w.fall(i, op)
     // Walking off cancels sitting and a logout already asked for only when the client says so.
     if op == CMSG_MOVE_FALL_RESET || op == CMSG_MOVE_CHNG_TRANSPORT || op == CMSG_MOVE_SET_FLY { return }
@@ -769,6 +823,13 @@ pub fn World.wake(mut w: World, data: content.Content, cell: u64) {
     let map = (cell >> 32).to_u32()
     if is_deck(map, data) { return }
     for i in list { if w.is_chosen(map, content.member_key(content.POOL_SPAWN, i.to_u64()), data) { w.wake_spawn(i, map, data) } }
+}
+
+/// Makes what lives around a place live, for a creature whose work goes on where no player looks.
+pub fn World.wakes_around(mut w: World, map: u32, at: engine.Vec3, reach: f32, data: content.Content) {
+    for a in content.cell_index(at.x - reach)..content.cell_index(at.x + reach) + 1 {
+        for b in content.cell_index(at.y - reach)..content.cell_index(at.y + reach) + 1 { w.wake(data, content.cell_of(map, a, b)) }
+    }
 }
 
 pub fn World.wake_spawn(mut w: World, i: u32, map: u32, data: content.Content) {
@@ -824,12 +885,14 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
     w.look_at_flags(data, map, x, y, w.players[i].seen, mut now, mut u)
     w.look_at_props(data, map, w.players[i].seen, mut now, mut u)
     w.look_at_corpses(me, phase, map, x, y, w.players[i].seen, mut now, mut u, data)
+    w.look_at_bones(map, x, y, w.players[i].seen, mut now, mut u)
     w.look_at_traps(phase, map, x, y, w.players[i].seen, mut now, mut u, data)
     w.look_at_areas(phase, map, x, y, w.players[i].seen, mut now, mut u)
     // What carries someone has to be there before them; and a wheel is only for those who may use it.
     let no_wheel: Vec<u64> = []
     let last: Vec<u64> = []
     for g in new { if w.by_guid.lookup(g) is .Some(k) { if w.creatures[k].on != 0 { last.push(g) }; if w.creatures[k].roles & CLICKABLE != 0 && !w.shows_wheel(i, k, data) { no_wheel.push(g) } } }
+    if !w.rides.is_empty() { for g in new { if w.player(g).is_some() && w.seat_of(g).is_some() { last.push(g) } } }
     if last.len() > 0 { new.retain { g => !last.contains(g) }; for g in last { new.push(g) } }
     let lost: Vec<u64> = []
     for g in w.players[i].seen.items_view() { if !now.contains(g) { lost.push(g) } }
@@ -846,7 +909,10 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
                 u.create_unit(g, TYPE_UNIT, false, b, f, if c.ride != 0 { DRIVABLE } else { 0 })
             } }
         } else if w.player(g) is .Some(k) {
-            u.create_unit(g, TYPE_PLAYER, false, w.players[k].shape(w.now_ms), w.players[k].fields)
+            let b = w.players[k].shape(w.now_ms)
+            let ride = w.players[k].carries
+            if ride != 0 { b.push_u32_le(ride); b.push_u32_le(w.players[k].move_.o.to_bits()) }
+            u.create_unit(g, TYPE_PLAYER, false, b, w.players[k].fields, if ride != 0 { DRIVABLE } else { 0 })
         }
     }
     w.players[i].seen = now
@@ -979,8 +1045,13 @@ pub fn World.name_answer(mut w: World, sid: u64, guid: u64) {
 /// Moves the world to `to_ms`.
 pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.Ways } {
     if to_ms > w.now_ms { w.now_ms = to_ms }
+    w.ground.clock = (w.now_ms / 1000 & 0xFFFF_FFFF).to_u32()
     w.plugins_step(data)
     w.turn_seasons(data)
+    w.turns_skies(data)
+    w.shoots_fireworks(data)
+    w.tend_arena_week(data)
+    w.clears_bones()
     w.tend_closing()
     w.tend_planted(data)
     let leaving: Vec<u64> = []
@@ -996,7 +1067,7 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
             w.send(sid, p)
         }
         if w.players[i].away { continue }
-        if w.players[i].ride.is_some() { w.fly(i); if w.players[i].away { continue }; if w.players[i].ride.is_none() { w.pet_returns(i, data) } }
+        if w.players[i].ride.is_some() { w.fly(i, data); if w.players[i].away { continue }; if w.players[i].ride.is_none() { w.pet_returns(i, data) } }
         if w.players[i].look_at_ms <= w.now_ms {
             w.players[i].look_at_ms = w.now_ms + LOOK_MS
             w.look(data, i)
@@ -1004,6 +1075,7 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
         w.tend_astray(i, data)
         w.live_player(i, data)
         w.tend_magic(.One(i), data)
+        if !w.players[i].early.is_empty() { w.tend_early(i, data) }
         if w.players[i].givers_stale { w.players[i].givers_stale = false; w.show_givers(i, data) }
     }
     w.live(data)
@@ -1020,12 +1092,16 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
     w.tend_groups()
     w.tend_vaults()
     w.tend_boats(data)
+    w.tend_piers(data)
+    w.tend_notices()
     w.tend_rides(data)
+    w.tend_shared_mounts(data)
     w.tend_copies(data)
     w.tend_rolls(data)
     w.tend_duels(data)
     w.tend_war(data)
     w.tend_grasp(data)
+    w.tend_barriers(data)
     w.tend_strife(data)
     w.tend_finder(data)
     w.tend_browser(data)

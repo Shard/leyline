@@ -77,6 +77,8 @@ pub struct Character {
     pub played_s: u32
     /// How drunk, up to 100.
     pub drunk: u32 = 0
+    /// What that was when this level came.
+    pub level_at_s: u32 = 0
     pub buttons: Vec<u32>
     pub items: Vec<Held>
     pub skills: Vec<Known> = []
@@ -175,7 +177,7 @@ pub fn Character.create(id: u32, account: str, m: Making, c: content.Content, mu
     let ch = Character {
         id: id, account: account.clone(), name: m.name.clone(), race: m.race, class: m.class, gender: m.gender
         skin: m.looks[0].to_u32(), face: m.looks[1].to_u32(), hair: m.looks[2].to_u32(), hair_color: m.looks[3].to_u32(), facial: m.looks[4].to_u32()
-        level: if m.class == 6 { 55 } else { 1 }, xp: 0, money: 0, map: start.place.map, zone: start.zone, place: []
+        level: std.num.max(if m.class == 6 { 55 } else { 1 }, c.rules.start_level), xp: 0, money: c.rules.start_money, map: start.place.map, zone: start.zone, place: []
         health: 0, power: 0, first: true, played_s: 0, buttons: move buttons, items: []
         skills: known(start), spells: start.spells.clone()
     }
@@ -245,6 +247,8 @@ pub struct Player {
     /// Who is being talked to, their menu that is open, and the stock they show.
     pub talking: u64
     pub menu: u32
+    /// The lines a script showed them last.
+    pub lines: Vec<u32> = []
     pub stock: u32
     pub sold: Vec<Sold>
     /// The marks over quest givers need another look.
@@ -269,10 +273,10 @@ pub struct Player {
     /// Between two maps.
     pub away: bool
     pub around_ms: u64
+    /// The spells of what they carry that works on them.
+    pub burdens: Vec<u32> = []
     /// Whether they carry anything that won't last.
     pub fleets: bool = false
-    /// Who said in this battle that they do nothing.
-    pub reported: Vec<u64> = []
     /// Those of them that their client hasn't heard the time of.
     pub fresh: Vec<u64> = []
     /// When they are a little more sober.
@@ -283,6 +287,8 @@ pub struct Player {
     pub spent_ms: u64
     /// Kinds of item that wait, and until when.
     pub item_waits: Vec<(u32, u64)>
+    /// Casts that came a little too early; see `early.blood`.
+    pub early: Vec<Early> = []
     /// Rooted or stunned, as the client was told.
     pub held: bool
     /// What moving is like, as the client was told: `MOVES_` bits.
@@ -321,6 +327,10 @@ pub struct Player {
     /// Until when the other side may attack them, and until when they are in a fight with a player.
     pub flag_ms: u64 = 0
     pub fought_ms: u64 = 0
+    /// When they last spoke, how often in a row, and until when they may not after too much of it.
+    pub spoke_ms: u64 = 0
+    pub spoke_times: u32 = 0
+    pub gagged_ms: u64 = 0
     /// What someone away or busy answers, and the guild that asked them to join.
     pub excuse: str = ""
     /// Who dealt the last blow, in a match, and the arena team that asked them to join.
@@ -371,6 +381,8 @@ pub struct Player {
     /// What a command made of their looks: another body, a mount, another size.
     pub guise: u32 = 0
     pub steed: u32 = 0
+    /// The vehicle that their mount is, for others to get on.
+    pub carries: u32 = 0
     pub grown: f32 = 1.0
     /// Where a command took them from.
     pub recall: Option<content.Place> = .None
@@ -578,6 +590,7 @@ pub fn Player.enter(sid: u64, move c: Character, data: content.Content, now_ms: 
     p.set(PF_MAX_LEVEL, 80)
     for i in 0..7u64 { p.set_f(PF_MOD_DAMAGE_DONE_PCT + i, 1.0) }
     if p.c.skills.is_empty() && data.starts.get_view(content.pair(p.c.race, p.c.class)) is .Some(start) { p.c.skills = known(start); p.c.spells = start.spells.clone() }
+    p.c.stretch_skills(data)
     p.show_skills()
     p.show_level(data)
     p.show_glyphs(data)
@@ -596,26 +609,40 @@ pub fn Player.enter(sid: u64, move c: Character, data: content.Content, now_ms: 
 }
 
 pub const GHOST: u32 = 0x10
+/// The most a skill can be, as in `World::GetConfigMaxSkillValue`; more than the last level's 400.
+priv const MOST_SKILL: u32 = 450
 
-/// One level up: more of everything, and full of it. Returns what grew, for the client's message.
-pub fn Player.level_up(mut p: Player, data: content.Content) -> wire.Packet {
+/// Takes skills that end where the level does to there, as in `Player::UpdateSkillsForLevel`: on a new level, and on
+/// coming in. One that was given the most there is stays, and languages, which once grew here, go back to 300.
+priv fn Character.stretch_skills(mut c: Character, data: content.Content) {
+    let most = c.level * 5
+    for k in mut c.skills {
+        if k.step != 0 || k.max <= 1 { continue }
+        if data.trades.by_level.lookup(k.id) is .Some(full) { if full { k.value = most; k.max = most } else if k.max != MOST_SKILL { k.max = most } }
+        else if k.max > 300 && data.trades.skill_kinds.lookup(k.id) == .Some(content.KIND_TONGUE) { k.max = 300 }
+    }
+}
+
+/// Up to a level: more of everything, and full of it. Returns what grew, for the client's message.
+pub fn Player.level_up(mut p: Player, level: u32, data: content.Content) -> wire.Packet {
     let was = p.stats
-    p.c.level += 1
-    // Skills that end where the level does.
-    for k in mut p.c.skills { if k.step == 0 && k.max == (p.c.level - 1) * 5 { k.max = p.c.level * 5 } }
+    p.c.level = level
+    p.c.stretch_skills(data)
+    p.c.level_perches()
     p.did(content.GOAL_LEVEL, 0, 0, 0)
     p.show_skills()
     p.show_level(data)
     if p.is_alive() {
-        p.set(U_HEALTH, p.stats.health)
+        // Mana as well when a shape hides it.
+        p.set(U_HEALTH, p.stats.health); p.set(U_POWER1, p.stats.mana)
         if p.stats.power != 1 && p.stats.power != 6 { p.set_power(p.stats.full_power()) }
     }
-    p.set(P_CHARACTER_POINTS1, p.c.points_left())
     p.show_glyphs(data)
-    // Some classes have less at a level than at the one before; the client takes these as signed.
+    // What the level itself gives, without what is worn and borne. Some classes have less at a level than at the one before;
+    // the client takes these as signed.
     let o = wire.Packet.new(SMSG_LEVELUP_INFO)
     o.u32(p.c.level); o.u32(p.stats.base.health.wrapping_sub(was.base.health)); o.u32(p.stats.base.mana.wrapping_sub(was.base.mana)); o.zeros(24)
-    for i in 0..5u64 { o.u32(std.num.max(p.stats.stats[i], was.stats[i]) - was.stats[i]) }
+    for i in 0..5u64 { o.u32(p.stats.base.stats[i].wrapping_sub(was.base.stats[i])) }
     o
 }
 

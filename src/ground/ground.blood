@@ -12,7 +12,13 @@ priv struct Maze { mesh: nav.Mesh, query: nav.Query }
 pub struct Ground {
     priv tiles: Map<u64, terrain.Tile>
     priv mazes: Map<u32, Maze>
-    priv known: Set<u64>
+    /// What was asked for, and at which `clock` last.
+    priv known: Map<u64, u32>
+    /// Where in its mesh each tile's part of the navmesh is.
+    priv paved: Map<u64, (i32, i32)>
+    /// The world's time in seconds, and for how many of those a tile stays that nobody asks for; zero for ever.
+    pub clock: u32
+    pub stays_s: u32
     pub wanted: Vec<Spot>
     /// Buildings and trees; it has a `wanted` of its own.
     pub sight: sight.Sight
@@ -39,7 +45,7 @@ pub struct Point {
 /// The map a dungeon's copy is of: the copy's number is above the map's. Everything here takes either.
 pub fn land(map: u32) -> u32 { map & 0xFFFF }
 
-pub fn Ground.new() -> Ground { Ground { tiles: Map.new(), mazes: Map.new(), known: Set.new(), wanted: [], sight: sight.Sight.new(), level: false, fields: [], pools: [] } }
+pub fn Ground.new() -> Ground { Ground { tiles: Map.new(), mazes: Map.new(), known: Map.new(), paved: Map.new(), clock: 0, stays_s: 0, wanted: [], sight: sight.Sight.new(), level: false, fields: [], pools: [] } }
 pub fn Ground.level() -> Ground { let g = Ground.new(); g.level = true; g }
 
 priv fn grid(v: f32) -> u32 { let g = (32.0 - v / terrain.GRID).to_i64(); if g < 0 { 0 } else if g > 63 { 63 } else { g.to_u32() } }
@@ -51,7 +57,10 @@ pub fn Ground.ask(mut g: Ground, map: u32, x: f32, y: f32, reach: f32) {
     let map = land(map)
     g.sight.ask(map, x, y, reach)
     for gx in grid(x + reach)..grid(x - reach) + 1 { for gy in grid(y + reach)..grid(y - reach) + 1 {
-        if g.known.insert(key(map, gx, gy)) { g.wanted.push(Spot { map: map, gx: gx, gy: gy }) }
+        let k = key(map, gx, gy)
+        let last = g.known.lookup(k)
+        if last.is_none() { g.wanted.push(Spot { map: map, gx: gx, gy: gy }) }
+        if last != .Some(g.clock) { g.known.insert(k, g.clock) }
     } }
 }
 
@@ -77,10 +86,35 @@ pub fn Ground.put_mesh(mut g: Ground, map: u32, file: [u8]) -> bool needs { nav.
     true
 }
 pub fn Ground.has_mesh(g: Ground, map: u32) -> bool { g.mazes.contains(map) }
-pub fn Ground.put_mesh_tile(mut g: Ground, map: u32, file: [u8]) -> bool needs { nav.Detour } {
-    let .Some(m) = g.mazes.get_view(map) else { return false }
-    (try m.mesh.add(file)).is_ok()
+pub fn Ground.put_mesh_tile(mut g: Ground, s: Spot, file: [u8]) -> bool needs { nav.Detour } {
+    let .Some(m) = g.mazes.get_view(s.map) else { return false }
+    if !(try m.mesh.add(file)).is_ok() { return false }
+    if nav.place_of(file) is .Some(p) { g.paved.insert(key(s.map, s.gx, s.gy), p) }
+    true
 }
+/// Whether a point lies where the map's mesh has nothing at all, as at the Frozen Throne: there one goes straight on.
+priv fn Ground.is_unmeshed(g: Ground, map: u32, p: engine.Vec3) -> bool {
+    let k = key(map, grid(p.x), grid(p.y))
+    g.known.contains(k) && !g.paved.contains(k) && !g.wanted.any({ s => key(s.map, s.gx, s.gy) == k })
+}
+
+/// Lets go of the tiles that nobody has asked for in a while, terrain and navmesh: most of what the ground holds.
+/// Buildings stay, for many tiles share them. Whoever comes again asks again. Gives how many went.
+pub fn Ground.forget(mut g: Ground) -> u64 needs { nav.Detour } {
+    if g.stays_s == 0 { return 0 }
+    let old: Vec<u64> = []
+    for (k, at) in g.known.entries() { if at + g.stays_s < g.clock { old.push(k) } }
+    old.sort()
+    for k in old {
+        let _ = g.known.remove(k)
+        let _ = g.tiles.remove(k)
+        if g.paved.remove(k) is .Some(p) { if g.mazes.get_view((k >> 16).to_u32()) is .Some(m) { let _ = m.mesh.drop(p) } }
+    }
+    if old.len() > 0 { nav.Detour.trim() }
+    old.len()
+}
+/// How many tiles it holds.
+pub fn Ground.held(g: Ground) -> u64 { g.tiles.len() }
 
 /// Terrain height, without buildings.
 pub fn Ground.height(g: Ground, map: u32, x: f32, y: f32) -> Option<f32> {
@@ -161,12 +195,13 @@ pub fn Ground.plan_so(mut g: Ground, map: u32, from: engine.Vec3, to: engine.Vec
     if g.level || is_bare(map, from) && is_bare(map, to) { return Plan { points: [from, to], whole: true } }
     let corners: Vec<engine.Vec3> = []
     let .Some(i) = g.mazes.index_of_opt(land(map)) else { return Plan { points: [], whole: false } }
-    let whole = false
-    g.mazes.with_value_mut(i) { m =>
+    let straight = g.is_unmeshed(map, from) || g.is_unmeshed(map, to)
+    let whole = straight
+    if straight { corners = [from, to] } else { g.mazes.with_value_mut(i) { m =>
         let r = if gentle { nav.Ways.gentle(mut m.query, (from.x, from.y, from.z), (to.x, to.y, to.z), bars) } else { nav.Ways.way(mut m.query, (from.x, from.y, from.z), (to.x, to.y, to.z)) }
         whole = !r.partial
         for p in r.points { corners.push(engine.Vec3 { x: p.0, y: p.1, z: p.2 }) }
-    }
+    } }
     if corners.len() < 2 { return Plan { points: [], whole: false } }
     // The mesh may start and end the way a little off; the walker is where it is.
     corners[0] = from
