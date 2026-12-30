@@ -105,7 +105,7 @@ Not there at all:
 
 Only basic boss fights, without their scripted abilities:
 
-- These raids: Blackwing Lair, both Ahn'Qiraj raids, Ulduar and the Trial of the Crusader
+- These raids: Ulduar and the Trial of the Crusader
 
 Good to know:
 

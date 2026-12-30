@@ -1,7 +1,7 @@
 /// What the acts of raids and world bosses share: a band of players nothing can kill, and what their foes cast and said.
 namespace acts
 
-pub struct Band { pub casts: Map<(u32, u32), u32>, pub words: Map<u32, u32>, pub size: u64 }
+pub struct Band { pub casts: Map<(u32, u32), u32>, pub harms: Map<(u32, u32), u32>, pub words: Map<u32, u32>, pub size: u64 }
 priv fn who_casts(b: [u8]) -> (u64, u32) fails { wire.Short } {
     let r = wire.Reader.new([x for x in b])
     let _ = r.packed()?
@@ -9,12 +9,20 @@ priv fn who_casts(b: [u8]) -> (u64, u32) fails { wire.Short } {
     let _ = r.u8()?
     (by, r.u32()?)
 }
+priv fn who_harms(b: [u8]) -> (u64, u32) fails { wire.Short } {
+    let r = wire.Reader.new([x for x in b])
+    let _ = r.packed()?
+    let by = r.packed()?
+    (by, r.u32()?)
+}
+/// How often a spell of theirs did harm, also one that isn't seen to be cast.
+pub fn Band.hurt(b: Band, kind: u32, spell: u32) -> u32 { b.harms.lookup((kind, spell)) ?? 0 }
 /// How often a kind of creature cast a spell since the band last forgot, and how often it spoke.
 pub fn Band.cast(b: Band, kind: u32, spell: u32) -> u32 { b.casts.lookup((kind, spell)) ?? 0 }
 pub fn Band.said(b: Band, kind: u32) -> u32 { b.words.lookup(kind) ?? 0 }
 /// Whether it cast all of these; those it didn't are told.
 pub fn Band.saw(b: Band, mut t: Told, kind: u32, spells: [u32], what: str) needs { std.sys.Stdio } { for s in spells { ask(mut t, b.cast(kind, s) > 0, "$what casts $s") } }
-pub fn Band.forgets(mut b: Band) { b.casts.clear(); b.words.clear() }
+pub fn Band.forgets(mut b: Band) { b.casts.clear(); b.harms.clear(); b.words.clear() }
 priv fn Band.hears(mut b: Band, mut w: game.World) {
     for o in w.out {
         if o.sid != 1 { continue }
@@ -22,6 +30,11 @@ priv fn Band.hears(mut b: Band, mut w: game.World) {
             let x = o.packet.body.view_of()
             // A creature's words name it at once.
             if x.len() > 13 { let g = 0u64; for n in 0..8u64 { g |= x[5 + n].to_u64() << (n * 8).to_u32() }; if w.by_guid.lookup(g) is .Some(k) { let e = w.creatures[k].entry(); b.words.insert(e, b.said(e) + 1) } }
+        }
+        if o.packet.op == 0x250 {
+            let x = who_harms(o.packet.body.view_of()) catch { wire.Short { .. } => continue }
+            if w.by_guid.lookup(x.0) is .Some(k) { let key = (w.creatures[k].entry(), x.1); b.harms.insert(key, (b.harms.lookup(key) ?? 0) + 1) }
+            continue
         }
         if o.packet.op != 0x132 { continue }
         let cast = who_casts(o.packet.body.view_of()) catch { wire.Short { .. } => continue }
@@ -36,15 +49,16 @@ pub fn Band.waits(mut b: Band, mut w: game.World, c: content.Content, data: str,
     b.hears(mut w)
     for _n in 0..ms / 50 { let to = w.now_ms + 50; w.step(c, to); loader.load(mut w.ground, data); hands.arrive(mut w, c); b.hears(mut w) }
 }
-/// A band of humans of these classes, all in one party as far as it goes.
+/// A band of the Alliance of these classes, all in one party, or a raid when they are more than five.
 pub fn band_of(mut w: game.World, c: content.Content, data: str, classes: [u8]) -> Band needs { nav.Ways, nav.Detour, std.sys.Fs } {
-    let names = ["Aaa", "Bbb", "Ccc", "Ddd", "Eee"]
+    let names = ["Aaa", "Bbb", "Ccc", "Ddd", "Eee", "Fff", "Ggg", "Hhh", "Iii", "Jjj"]
     w.commands = true
-    let b = Band { casts: Map.new(), words: Map.new(), size: classes.len() }
-    for n in 0..classes.len() { hands.come_in(mut w, c, n + 1, names[n], names[n], 1, classes[n]) }
+    let b = Band { casts: Map.new(), harms: Map.new(), words: Map.new(), size: classes.len() }
+    for n in 0..classes.len() { hands.come_in(mut w, c, n + 1, names[n], names[n], match classes[n] { 3 => 3, 7 => 11, 11 => 4, _ => 1 }, classes[n]) }
     b.waits(mut w, c, data, 500)
-    for n in 1..classes.len() { hands.join(mut w, c, 1, n + 1, names[n]) }
-    for n in 0..classes.len() { hands.say(mut w, c, n + 1, ".levelup 79") }
+    for n in 0..classes.len() { hands.say(mut w, c, n + 1, ".levelup 79"); hands.say(mut w, c, n + 1, ".maxskill") }
+    // More than five make a raid.
+    for n in 1..classes.len() { if n == 5 { w.receive(c, 1, 0x28E, []) }; hands.join(mut w, c, 1, n + 1, names[n]) }
     b.guards(mut w)
     b
 }
@@ -66,6 +80,15 @@ pub fn wounds(mut w: game.World, c: content.Content, k: u64, part: u32) {
     let has = w.creatures[k].health
     if has > left { w.hurt_by(k, .One(at(w, 1)), has - left, 1.0, c) }
 }
+/// One of them looks at a creature.
+pub fn faces(mut w: game.World, sid: u64, k: u64) { let i = at(w, sid); let c = w.creatures[k]; let m = w.players[i].move_; w.players[i].move_.o = std.f32.atan2(c.y - m.y, c.x - m.x) }
+/// Those who fell stand up again.
+pub fn Band.rises(mut b: Band, mut w: game.World, c: content.Content, data: str) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if w.players.all({ p => p.is_alive() }) { return }
+    for n in 1..b.size + 1 { hands.say(mut w, c, n, ".revive") }
+    b.guards(mut w)
+    b.waits(mut w, c, data, 200)
+}
 /// Something kills one of them, who then stands up again.
 pub fn Band.loses(mut b: Band, mut w: game.World, c: content.Content, data: str, sid: u64, to: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let i = at(w, sid)
@@ -81,3 +104,5 @@ pub fn Band.loses(mut b: Band, mut w: game.World, c: content.Content, data: str,
     w.spare(g, 1_000_000_000)
     b.sends(mut w, c, data, sid, map & 0xFFFF, m.x, m.y, m.z)
 }
+/// The things of a kind that somebody put up in a copy.
+pub fn put_up(w: game.World, map: u32, kind: u32) -> Vec<content.Thing> { [p.thing for p in w.placed if p.thing.kind == kind && p.thing.place.map == map] }
