@@ -76,7 +76,7 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 
 ## Features
 
-- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas, four battlegrounds, Wintergrasp and the dungeon finder.
+- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas, five battlegrounds, Wintergrasp and the dungeon finder.
 - **Mods:** write them in Lua, JSON or Blood. Save a file and the running server picks it up, without a restart. See [docs/MODDING.md](docs/MODDING.md).
 - **AI agents:** programs can play over HTTP and WebSocket, using the same API as [wrath-mcp](https://github.com/Shard/wrath-mcp). See [docs/AGENT-API.md](docs/AGENT-API.md).
 - **Training:** small, fast environments for reinforcement learning, with a Python package. See [training/python](training/python/README.md).
@@ -85,7 +85,7 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 
 Not there at all:
 
-- Alterac Valley and Isle of Conquest
+- Alterac Valley
 - The raid browser
 
 Only basic boss fights, without their scripted abilities:
