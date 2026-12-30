@@ -40,6 +40,9 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_BOTH_SIDES` | off | `1` lets Alliance and Horde group up, trade, whisper, find each other with `/who` and share a guild |
 | `LEYLINE_START_LEVEL` | `1` | Level of new characters. Death knights never start below 55 |
 | `LEYLINE_START_MONEY` | `0` | Copper that new characters start with |
+| `LEYLINE_CHARACTERS` | `10` | Characters an account may have, at most 10 |
+| `LEYLINE_KNIGHT_FROM` | `0` | Level that one of an account's characters needs before it can make a death knight, and then only one. `0` asks for nothing; AzerothCore asks for `55` |
+| `LEYLINE_MAIL_DELAY` | `3600` | Seconds that letters with items or an auction's money take |
 
 ### Rates
 
