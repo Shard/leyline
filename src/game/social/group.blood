@@ -69,7 +69,7 @@ pub fn Group.has(g: Group, guid: u64) -> bool { g.members.any { m => m.guid == g
 
 /// The party someone is in, once it has more than one member.
 pub fn World.group_of(w: World, guid: u64) -> Option<u64> {
-    if w.war.matches.len() > 0 && w.groups.find_index({ g => g.field != 0 && g.has(guid) }) is .Some(n) { return .Some(n) }
+    if (w.war.matches.len() > 0 || w.battle.war) && w.groups.find_index({ g => g.field != 0 && g.has(guid) }) is .Some(n) { return .Some(n) }
     w.groups.find_index { g => g.members.len() > 1 && g.has(guid) }
 }
 
@@ -99,15 +99,18 @@ pub fn World.tell_group(mut w: World, n: u64) {
     w.groups[n].sent += 1
     w.unsaved = true
     let g = w.groups[n].clone()
+    let run: Option<Delving> = if w.finder.runs.find_index({ r => r.group == g.id }) is .Some(x) { .Some(w.finder.runs[x].clone()) } else { .None }
     for m in g.members {
         let .Some(k) = w.player(m.guid) else { continue }
         // Those who fight on a field are told of their raid there and not of this.
-        if g.field == 0 && w.match_of(m.guid).is_some() { continue }
+        if g.field == 0 && (w.match_of(m.guid).is_some() || w.battle.war && w.battle.fights(m.guid)) { continue }
         let p = wire.Packet.new(SMSG_GROUP_LIST)
-        p.u8(if g.field != 0 { 3 } else if g.raid { 2 } else { 0 }); p.u8(m.sub); p.u8(m.flags); p.u8(0); p.u64(g.id); p.u32(g.sent); p.u32(g.members.len().to_u32() - 1)
+        p.u8(if run.is_some() { 8 } else { 0 } | if g.field != 0 { 3 } else if g.raid { 2 } else { 0 }); p.u8(m.sub); p.u8(m.flags); p.u8(part_in(run, m.guid))
+        if run is .Some(x) { p.u8(if x.done { 2 } else { 0 }); p.u32(x.dungeon) }
+        p.u64(g.id); p.u32(g.sent); p.u32(g.members.len().to_u32() - 1)
         for o in g.members {
             if o.guid == m.guid { continue }
-            p.text(o.name); p.u64(o.guid); p.u8(if w.player(o.guid).is_some() { 1 } else { 0 }); p.u8(o.sub); p.u8(o.flags); p.u8(0)
+            p.text(o.name); p.u64(o.guid); p.u8(if w.player(o.guid).is_some() { 1 } else { 0 }); p.u8(o.sub); p.u8(o.flags); p.u8(part_in(run, o.guid))
         }
         p.u64(g.leader)
         if g.members.len() > 1 { p.u8(g.method); p.u64(if g.method == BY_MASTER { g.master } else { 0 }); p.u8(g.threshold); p.u8(w.players[k].c.rigor.to_u8()); p.u8(w.players[k].c.raid_rigor.to_u8()); p.u8(if w.players[k].c.raid_rigor > 1 { 1 } else { 0 }) }
@@ -176,13 +179,14 @@ priv fn World.join(mut w: World, i: u64) {
     w.unbind(me)
     w.follow_leader(i)
     w.mind_guest(me, true)
+    w.joined_party(me, w.groups[m].id)
     w.tell_group(m)
     w.tell_stats(i, true)
     for k in w.party(i) { if k != i { w.tell_stats(k, true) } }
 }
 
 /// Drops parties nobody is left in and nobody will join.
-priv fn World.tidy_groups(mut w: World) { w.groups.retain { g => g.members.len() + g.invited.len() > 1 } }
+priv fn World.tidy_groups(mut w: World) { w.groups.retain { g => g.members.len() + g.invited.len() > 1 || g.field != 0 && !g.members.is_empty() } }
 
 /// Takes someone out of their party; the last one left has none either.
 pub fn World.part(mut w: World, guid: u64, thrown_out: bool) {
@@ -193,6 +197,7 @@ pub fn World.part(mut w: World, guid: u64, thrown_out: bool) {
     w.tell_alone(guid, id)
     w.unbind(guid)
     w.mind_guest(guid, false)
+    w.left_party(guid, id, thrown_out)
     if w.groups[n].members.len() < 2 {
         let last = [m.guid for m in w.groups[n].members]
         let _ = try w.groups.remove(n)
@@ -201,6 +206,7 @@ pub fn World.part(mut w: World, guid: u64, thrown_out: bool) {
             w.tell_alone(g, id)
             w.unbind(g)
             w.mind_guest(g, false)
+            w.left_party(g, id, true)
         }
         return
     }
@@ -375,6 +381,7 @@ pub fn World.handle_group(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
             let name = if op == CMSG_GROUP_UNINVITE { proper(r.text()?) ?? "" } else { "" }
             let guid = if op == CMSG_GROUP_UNINVITE { 0 } else { r.u64()? }
             let .Some(n) = w.group_of(me) else { return true }
+            if guid != 0 && w.run_of(me).is_some() && w.ask_out(i, guid, r.text() ?? "") { return true }
             if !w.groups[n].leads(me) { w.party_result(i, 1, "", NOT_LEADER); return true }
             let .Some(m) = w.groups[n].members.find_index { m => m.guid == guid || m.name == name } else { w.party_result(i, 1, name, NOT_IN_GROUP); return true }
             let out = w.groups[n].members[m].guid
