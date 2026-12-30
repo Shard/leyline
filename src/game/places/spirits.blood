@@ -12,6 +12,7 @@ namespace game
 /// What a thing's state changed to, as event 70 has it: 1 ready, 2 working, 3 done.
 pub const STATE_CHANGED: u32 = 70
 pub const EVENT_BEGUN: u32 = 71
+pub const SEASON_BEGAN: u32 = 68
 pub const WALKED_IN: u32 = 46
 pub const WORKING: u32 = 2
 priv const TRAP: u32 = 6
@@ -400,6 +401,20 @@ pub fn World.spell_steps(mut w: World, sp: content.Spell, n: u64, from: Who, to:
     }
 }
 
+/// A creature is at the `n`th point of a route: it turns the way it is to face, and does what is to be done there.
+pub fn World.reaches_stop(mut w: World, k: u64, route: u32, n: u64, data: content.Content) {
+    let .Some(x) = data.plots.stops.lookup(content.stop_key(route, n)) else { return }
+    if x.faces { let o = if w.deck_of(k) is .Some(d) { d.o + x.o } else { x.o }; w.turn_to(k, o) }
+    if x.event == 0 || w.rng.next() % 100 >= x.chance.to_u64() { return }
+    let .Some(steps) = data.plots.stop_steps.get_view(x.event) else { return }
+    let guid = w.creatures[k].guid
+    let map = w.creatures[k].home.map
+    for s in steps {
+        let d = Due { at_ms: w.now_ms + std.num.min(s.after_s, 86400).to_u64() * 1000, step: s, from: guid, to: 0, map: map }
+        if s.after_s == 0 && w.depth < 4 { w.depth += 1; w.take_step(d, data); w.depth -= 1 } else if w.due.len() < 10_000 { w.due.push(d) }
+    }
+}
+
 pub fn World.tend_events(mut w: World, data: content.Content) {
     if w.due.is_empty() { return }
     let now = w.now_ms
@@ -415,8 +430,19 @@ priv fn World.take_step(mut w: World, d: Due, data: content.Content) {
     let i: Option<u64> = if w.player(d.from) is .Some(n) { .Some(n) } else { w.player(d.to) }
     let k: Option<u64> = if w.by_guid.lookup(d.from) is .Some(n) { .Some(n) } else { w.by_guid.lookup(d.to) }
     match s.deed {
+        // What a creature says: aloud, in a yell, or as something it does.
+        0 => if s.b & 1 == 0 && k is .Some(n) { if w.lives(.Beast(n)) { w.speak(n, match s.a { 1 => MONSTER_YELL, 2 => MONSTER_EMOTE, 3 => BOSS_EMOTE, 4 => MONSTER_WHISPER, 5 => BOSS_WHISPER, _ => MONSTER_SAY }, 0, 0, data.npcs.aside(s.c.to_u32()), d.to, data) } }
+        3 => if k is .Some(n) {
+            let to = engine.Vec3 { x: s.at[0], y: s.at[1], z: s.at[2] }
+            if s.b == 0 { let o = w.creatures[n].o; w.set_down(n, to, o) } else if w.lives(.Beast(n)) {
+                let from = w.creatures[n].at()
+                let _ = w.go(n, [from, to], std.num.max(ground.apart(from, to) * 1000.0 / s.b.to_f32(), 0.1))
+            }
+        }
         1 => if k is .Some(n) { if s.b & 1 != 0 { w.show(n, [(U_NPC_EMOTESTATE, s.a)]) } else { w.gesture(.Beast(n), s.a) } }
-        6 => if s.b & 1 == 0 && i is .Some(n) { w.move_to(n, content.Place { map: s.a, x: s.at[0], y: s.at[1], z: s.at[2], o: s.at[3] }, data) }
+        6 => if s.b & 1 == 0 { if i is .Some(n) { w.move_to(n, content.Place { map: s.a, x: s.at[0], y: s.at[1], z: s.at[2], o: s.at[3] }, data) } } else if k is .Some(n) {
+            w.set_down(n, engine.Vec3 { x: s.at[0], y: s.at[1], z: s.at[2] }, s.at[3])
+        }
         7 => if i is .Some(n) { w.happened(n, s.a, data) }
         8 => if i is .Some(n) && data.kinds.get_view(s.a) is .Some(o) { let at = w.place_of(.One(n)); let all: Vec<u64> = if s.b & 1 != 0 { w.sharers(n, at.0, at.1) } else { [n] }; for m in all { w.credit_kill(m, 0, o, data) } }
         9 => if data.things.find(s.a) is .Some(n) {
@@ -445,6 +471,21 @@ priv fn World.take_step(mut w: World, d: Due, data: content.Content) {
         17 => if i is .Some(n) { let _ = w.give_item(n, s.a, std.num.max(s.b, 1), .Made, data) }
         // The one it was done to rather than the one who did it.
         18 => if (if w.by_guid.lookup(d.to) is .Some(n) { Option.Some(n) } else { k }) is .Some(n) { w.goes_away(n, s.a.to_u64()) }
+        30 => if w.by_guid.lookup(d.from) is .Some(n) {
+            w.halt(n)
+            if s.b & 1 == 0 { w.turn_to(n, s.at[3]) } else if w.who(d.to) is .Some(u) { let at = w.place_of(u).1; let me = w.creatures[n].at(); w.turn_to(n, facing(me.x, me.y, at.x, at.y)) }
+        }
+        31 => if w.by_guid.lookup(d.from) is .Some(n) { w.arm(n, s.a, data) }
+        32 => if w.by_guid.lookup(d.from) is .Some(n) { w.looks_like(n, s.a) }
+        // From now on it stands, strolls about or goes a way of its own.
+        35 => if w.by_guid.lookup(d.from) is .Some(n) { if w.lives(.Beast(n)) {
+            w.halt(n)
+            w.creatures[n].mind.order = .None
+            w.creatures[n].mind.walk = .None
+            w.creatures[n].mind.roams = .Some(if s.a == 1 { s.b.to_f32() } else { 0.0 })
+            w.creatures[n].next_ms = w.now_ms
+            if s.a == 2 { w.send_along(n, Walk { path: s.c.to_u32(), ours: false, escort: false, repeats: false, at: 0, going: false, waits_ms: 0, quest: 0, then_ms: 0, roles: 0, check_ms: NO_TIME }, 0, data) }
+        } }
         TAKE_AWAY => if w.thing_of(d.from, data) is .Some(t) && w.is_out(t) { w.take_thing(t, s.a, data) }
         _ => ()
     }
