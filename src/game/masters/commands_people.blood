@@ -1,0 +1,830 @@
+/// Commands about characters: where they are, what they have and are, and what is done to them.
+///
+/// Ported from AzerothCore's `cs_misc.cpp`, `cs_modify.cpp`, `cs_character.cpp`, `cs_cast.cpp`, `cs_learn.cpp`,
+/// `cs_reset.cpp`, `cs_quest.cpp`, `cs_titles.cpp`, `cs_honor.cpp`, `cs_achievement.cpp`, `cs_group.cpp`,
+/// `cs_guild.cpp`, `cs_send.cpp` and `cs_cheat.cpp` (GPL-2.0-or-later). They mean the chosen player, or whoever typed
+/// them, unless a name is given. Left out: pets' talents, copying characters to files, and deleted characters, which
+/// aren't kept.
+namespace game
+
+/// The spells of freezing somebody where they are, and of taking a creature over.
+priv const FROZEN_BY_MASTER: u32 = 9454
+priv const POSSESSES: u32 = 530
+priv const TONGUES: [u32; 15] = [668, 669, 670, 671, 672, 813, 814, 815, 816, 817, 7340, 7341, 17737, 29932, 668]
+
+priv fn says_ok(mut w: World, t: Typed, k: u64, what: str) { w.tell(t.sid, "${w.players[k].c.name}: $what") }
+
+// ---- Places
+
+priv fn appear_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let to = if w.player(id.to_u64()) is .Some(k) { let m = w.players[k].move_; content.Place { map: w.players[k].c.map, x: m.x, y: m.y, z: m.z, o: m.o } } else if w.characters.get_view(id) is .Some(c) { c.place_of() } else { return }
+    go_to(mut w, t.i, to, data)
+}
+/// Takes a player somewhere, for a command, and remembers where they were for `.recall`.
+pub fn go_to(mut w: World, k: u64, to: content.Place, data: content.Content) {
+    let m = w.players[k].move_
+    let safe = Movement.at(to)
+    if !safe.is_sane() { return }
+    w.players[k].recall = .Some(content.Place { map: w.players[k].c.map, x: m.x, y: m.y, z: m.z, o: m.o })
+    w.end_ride(k)
+    w.move_to(k, to, data)
+}
+/// Two yards before whoever typed it, facing them.
+priv fn beside_master(w: World, i: u64) -> content.Place {
+    let m = w.players[i].move_
+    content.Place { map: w.players[i].c.map, x: m.x + std.f32.cos(m.o) * 2.0, y: m.y + std.f32.sin(m.o) * 2.0, z: m.z + 0.5, o: m.o + 3.1415927 }
+}
+priv fn summon_order(mut w: World, t: Typed, data: content.Content) {
+    let to = beside_master(w, t.i)
+    if t.has(0) && w.named(proper(t.at(0)) ?? "") is .Some(id) && w.player(id.to_u64()).is_none() {
+        // One who isn't here will be when they come.
+        let .Some(id) = w.character_meant(t, 0) else { return }
+        if to.map > 0xFFFF { w.tell(t.sid, "They can't wait inside a dungeon."); return }
+        w.alter(id, { c => c.map = to.map; c.put(to.x, to.y, to.z, to.o); c.back = [] })
+        w.tell(t.sid, "They will be here when they come into the world.")
+        return
+    }
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    if k == t.i { w.tell(t.sid, "That is you."); return }
+    go_to(mut w, k, to, data)
+}
+priv fn summon_party(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    let to = beside_master(w, t.i)
+    let me = w.players[t.i].guid
+    let some = [w.players[n].guid for n in w.party(k)]
+    for g in some { if g != me && w.player(g) is .Some(n) { go_to(mut w, n, to, data) } }
+}
+priv fn recall_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    if w.players[k].recall is .Some(p) { go_to(mut w, k, p, data) } else { w.tell(t.sid, "There is nowhere to go back to.") }
+}
+priv fn unstuck_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    let to = w.players[k].c.home_of(data).0
+    go_to(mut w, k, to, data)
+}
+priv fn gps_order(mut w: World, t: Typed, data: content.Content) {
+    let u = if t.has(0) { if w.player_meant(t, 0) is .Some(k) { Who.One(k) } else { return } } else { w.chosen(t.i) }
+    let (map, at) = w.place_of(u)
+    let base = ground.land(map)
+    let area = w.ground.area(map, at.x, at.y)
+    let zone = if data.places.areas.lookup(area) is .Some(a) && a.zone != 0 { a.zone } else { area }
+    w.tell(t.sid, "Map $base ${content.name_in(data.names.maps, base)}${if map > 0xFFFF { ", copy ${map >> 16}" } else { "" }}. Zone $zone ${data.places.names.get_cloned(zone) ?? ""}, area $area ${data.places.names.get_cloned(area) ?? ""}. Phase ${w.phase_of(u)}.")
+    let o = match u { .One(k) => w.players[k].move_.o, .Beast(k) => w.creatures[k].o }
+    w.tell(t.sid, "X ${at.x} Y ${at.y} Z ${at.z}, facing $o. Floor ${w.ground.floor(map, at) ?? -100000.0}.")
+}
+priv fn distance_order(mut w: World, t: Typed, _data: content.Content) {
+    let me = w.players[t.i].at()
+    let there = w.place_of(w.chosen(t.i))
+    if there.0 != w.players[t.i].c.map { w.tell(t.sid, "Not on this map."); return }
+    let (dx, dy) = (there.1.x - me.x, there.1.y - me.y)
+    w.tell(t.sid, "${ground.apart(me, there.1)} yards, ${std.f32.sqrt(dx * dx + dy * dy)} along the ground.")
+}
+
+// ---- Life and death
+
+priv fn die_order(mut w: World, t: Typed, data: content.Content) {
+    match w.chosen(t.i) {
+        .One(_) => { let k = w.chosen_one(t.i); let h = w.players[k].fields[U_HEALTH]; if h > 0 { w.hurt_player(k, h) } }
+        .Beast(k) => { let h = w.creatures[k].health; if h > 0 { w.hurt_creature(k, t.i, h, data) } }
+    }
+}
+priv fn revive_order(mut w: World, t: Typed, data: content.Content) {
+    if t.has(0) && w.named(proper(t.at(0)) ?? "") is .Some(id) && w.player(id.to_u64()).is_none() {
+        let .Some(id) = w.character_meant(t, 0) else { return }
+        w.alter(id, { c => c.ghost = false; c.corpse = []; c.health = std.num.max(c.health, 1) })
+        return
+    }
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    if w.players[k].fields[U_HEALTH] == 0 { w.release(k, data) }
+    w.revive(k, 1.0)
+}
+priv fn damage_order(mut w: World, t: Typed, data: content.Content) {
+    let n = t.num(0)
+    match w.chosen(t.i) {
+        .One(_) => { let k = w.chosen_one(t.i); if w.players[k].is_alive() { w.hurt_player(k, n) } }
+        .Beast(k) => if w.creatures[k].health > 0 { w.hurt_creature(k, t.i, std.num.min(n, w.creatures[k].health), data) }
+    }
+}
+priv fn combat_order(mut w: World, t: Typed, _data: content.Content) { if w.player_meant(t, 0) is .Some(k) { w.combat_ends(k) } }
+priv fn freeze_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    if k == t.i { w.tell(t.sid, "That is you."); return }
+    let g = w.players[k].guid
+    w.combat_ends(k)
+    let _ = w.set_off(.One(t.i), FROZEN_BY_MASTER, g, .None, data)
+    says_ok(mut w, t, k, "frozen")
+}
+priv fn thaw_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    w.take_aura(.One(k), FROZEN_BY_MASTER, 0, data)
+    says_ok(mut w, t, k, "free")
+}
+priv fn dismount_order(mut w: World, t: Typed, data: content.Content) {
+    if w.players[t.i].ride.is_some() { return }
+    w.players[t.i].steed = 0
+    w.take_auras(.One(t.i), { x => x.parts.any({ p => p.kind == content.AURA_MOUNTED }) }, data)
+    w.change_shape(.One(t.i), data)
+}
+priv fn save_order(mut w: World, t: Typed, _data: content.Content) { w.unsaved = true; w.tell(t.sid, "Saved.") }
+
+// ---- Spells
+
+priv fn aura_order(mut w: World, t: Typed, data: content.Content) {
+    let u = w.chosen(t.i)
+    let v = if u is .One(_) { Who.One(w.chosen_one(t.i)) } else { u }
+    if data.spells.get(t.num(0)).is_none() { w.tell(t.sid, "There is no such spell."); return }
+    let g = w.guid_of(v)
+    let _ = w.set_off(v, t.num(0), g, .None, data)
+}
+priv fn unaura_order(mut w: World, t: Typed, data: content.Content) {
+    let v = w.chosen(t.i)
+    let id = t.num(0)
+    if t.at(0) == "all" { w.take_auras(v, { x => !x.passive }, data) } else { w.take_aura(v, id, 0, data) }
+}
+/// At the chosen unit, and at the ground it stands on. With `triggered` it needs nothing and takes no time.
+priv fn cast_order(mut w: World, t: Typed, data: content.Content) {
+    let u = w.who(w.players[t.i].target)
+    let at = w.place_of(u ?? .One(t.i)).1
+    if t.at(1).starts_with("t") && u is .Some(v) { let g = w.guid_of(v); let _ = w.set_off(.One(t.i), t.num(0), g, .None, data); return }
+    let c = Cast.of(t.num(0), 0, Targets.unit(w.players[t.i].target))
+    c.targets.mask |= AT_GROUND
+    c.targets.ground = Spot { ship: 0, at: at }
+    if u.is_none() { c.targets.mask = AT_GROUND }
+    let _ = w.begin_cast(.One(t.i), move c, data)
+}
+priv fn cast_self(mut w: World, t: Typed, data: content.Content) { let v = w.chosen(t.i); let g = w.guid_of(v); let _ = w.set_off(v, t.num(0), g, .None, data) }
+priv fn cast_back(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let me = w.players[t.i].guid
+    let _ = w.set_off(.Beast(k), t.num(0), me, .None, data)
+}
+priv fn cast_target(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let g = w.creatures[k].target
+    if g == 0 { w.tell(t.sid, "It fights nobody."); return }
+    let _ = w.set_off(.Beast(k), t.num(0), g, .None, data)
+}
+priv fn cooldown_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let id = t.num(0)
+    w.refresh(k, { s => id == 0 || s.id == id }, data)
+    if id == 0 { w.players[k].magic.waits = Cooldowns.new(); w.players[k].item_waits = [] }
+}
+priv fn possess_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.chosen_beast(t) else { return }
+    let g = w.creatures[k].guid
+    let _ = w.set_off(.One(t.i), POSSESSES, g, .None, data)
+}
+priv fn unpossess_order(mut w: World, t: Typed, _data: content.Content) { let g = w.players[t.i].guid; w.lets_all_go(g) }
+
+// ---- What they know
+
+priv fn learn_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    if data.spells.get(t.num(0)).is_none() { w.tell(t.sid, "There is no such spell."); return }
+    w.teach(k, t.num(0), data)
+}
+priv fn unlearn_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    if !w.players[k].c.spells.contains(t.num(0)) { w.tell(t.sid, "They don't know that."); return }
+    w.unlearn(k, t.num(0), data)
+}
+/// Everything the class's trainers teach up to now.
+priv fn learn_class(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let c = w.players[k].c.clone()
+    for x in data.spells.learnable(c.race, c.class, c.level, c.spells) { w.teach(k, x, data) }
+}
+priv fn learn_tongues(mut w: World, t: Typed, data: content.Content) { let k = w.chosen_one(t.i); for s in TONGUES { if !w.players[k].c.spells.contains(s) { w.teach(k, s, data) } } }
+/// All recipes of a skill, by its number or a part of its name.
+priv fn learn_recipes(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let word = t.rest.ascii_lower_str()
+    let id = t.num(0)
+    if id == 0 { for s in data.names.skills { if word.len() > 2 && s.1.ascii_lower_str().contains(word) && data.trades.of_skill.contains(s.0) { id = s.0; break } } }
+    let .Some(list) = data.trades.of_skill.get_view(id) else { w.tell(t.sid, "There is no such skill."); return }
+    let c = w.players[k].c.clone()
+    let n = 0u64
+    for a in list { if let_learn(a, c, data) { w.teach(k, a.spell, data); n += 1 } }
+    says_ok(mut w, t, k, "$n recipes")
+}
+priv fn let_learn(a: content.Ability, c: Character, data: content.Content) -> bool {
+    if c.spells.contains(a.spell) || !data.spells.suits(a.spell, c.race, c.class) { return false }
+    if data.spells.get(a.spell) is .Some(sp) { !sp.is_passive() && !sp.has_effect(content.EFFECT_SKILL) && sp.effects.any({ e => e.kind == 24 || e.kind == 53 || e.kind == 54 || e.kind == 157 }) } else { false }
+}
+/// A skill at any value, learned if need be.
+priv fn skill_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let value = std.num.clamp(t.num(1), 1, 450)
+    let most = std.num.clamp(t.num(2), value, 450)
+    let id = t.num(0)
+    if !data.trades.skill_kinds.contains(id) { w.tell(t.sid, "There is no such skill."); return }
+    let tier = (most + 74) / 75
+    w.set_tier(k, id, tier, data)
+    // The spell that a trainer gives along with the skill.
+    if data.trades.of_skill.get_view(id) is .Some(list) { for a in list { if data.spells.get(a.spell) is .Some(sp) && sp.effects.any({ e => e.kind == content.EFFECT_SKILL && e.misc == id.to_i32() && e.least() == tier.to_i32() }) { w.teach(k, a.spell, data); break } } }
+    for s in mut w.players[k].c.skills { if s.id == id { s.value = value; s.max = std.num.max(s.max, most) } }
+    w.players[k].show_skills()
+    w.players[k].did(content.GOAL_SKILL, id, 0, 0)
+    w.skill_spells(k, id, data)
+}
+/// Every skill at the most it can be now.
+priv fn max_skills(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let top = w.players[k].c.level * 5
+    for s in mut w.players[k].c.skills { if s.step == 0 && s.max > 1 && s.max < 451 && s.max < top { s.max = top }; if s.value < s.max { s.value = s.max } }
+    w.players[k].show_skills()
+    w.reckon(.One(k), data)
+}
+
+// ---- Level
+
+/// A character at any level, up or down, whether they are here or not.
+pub fn World.set_level(mut w: World, id: u32, to: u32, data: content.Content) {
+    let n = std.num.clamp(to, 1, 80)
+    let .Some(k) = w.player(id.to_u64()) else { w.alter(id, { c => c.level = n; c.xp = 0; for s in mut c.skills { if s.step == 0 && s.max > 1 && s.max < 451 { s.max = n * 5; s.value = std.num.min(s.value, s.max) } } }); return }
+    if w.players[k].c.level == n { return }
+    let sid = w.players[k].sid
+    if n < w.players[k].c.level {
+        for s in mut w.players[k].c.skills { if s.step == 0 && s.max == w.players[k].c.level * 5 { s.max = n * 5; s.value = std.num.min(s.value, s.max) } }
+        w.players[k].c.level = n
+        // Points that aren't there any more can't stay spent.
+        let spent = 0u32
+        for x in w.players[k].c.talents { spent += x.rank + 1 }
+        if spent > w.players[k].c.talent_points() { let _ = w.wipe_talents(k, true, data); w.show_talents(k) }
+        w.players[k].show_skills()
+        w.players[k].show_level(data)
+        let s = w.players[k].stats
+        if w.players[k].is_alive() { w.players[k].set(U_HEALTH, s.health); w.players[k].set_power(s.full_power()) }
+        let o = wire.Packet.new(SMSG_LEVELUP_INFO)
+        o.u32(n); o.zeros(52)
+        w.send(sid, o)
+    } else {
+        while w.players[k].c.level < n { let o = w.players[k].level_up(data); w.send(sid, o) }
+    }
+    w.players[k].c.xp = 0
+    w.players[k].show_level(data)
+    w.players[k].show_glyphs(data)
+    w.players[k].givers_stale = true
+    w.reckon(.One(k), data)
+    w.show_talents(k)
+    w.pet_keeps_up(k, data)
+    w.report("level", w.players[k].guid, [.Num(n.to_f64())])
+    w.write_at_level(k, data)
+    w.unsaved = true
+}
+priv fn levelup_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some((k, at)) = w.player_first(t) else { return }
+    let by = if t.has(at) { std.num.clamp(t.signed(at), -80, 80) } else { 1 }
+    let l = w.players[k].c.level
+    let id = w.players[k].c.id
+    // The way up goes by experience, so that whatever listens for it hears.
+    if by > 0 {
+        for _n in 0..by { let l = w.players[k].c.level.to_u64(); if l < 80 && l < data.xp.len() { let left = data.xp[l] - w.players[k].c.xp; let was = l; w.give_xp(k, left, 0, data); if w.players[k].c.level.to_u64() == was { w.set_level(id, l.to_u32() + 1, data) } } }
+    } else { w.set_level(id, std.num.max(l.to_i64() + by, 1).to_u32(), data) }
+}
+priv fn level_order(mut w: World, t: Typed, data: content.Content) {
+    let named = t.has(1)
+    let .Some(id) = (if named { w.character_meant(t, 0) } else { w.character_meant(t, 9) }) else { return }
+    let n = t.num(if named { 1 } else { 0 })
+    if n == 0 || n > 80 { w.tell(t.sid, "Levels go from 1 to 80."); return }
+    w.set_level(id, n, data)
+}
+
+// ---- What they have
+
+priv fn additem_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let id = t.num(0)
+    let n = if t.has(1) { std.num.clamp(t.signed(1, 1), -100_000, 100_000) } else { 1 }
+    if n < 0 {
+        let take = std.num.min((-n).to_u32(), w.players[k].c.count(id))
+        if take > 0 { let _ = w.players[k].c.take(id, take); w.show_things(k, data) }
+        says_ok(mut w, t, k, "$take taken")
+        return
+    }
+    if !w.give_item(k, id, std.num.max(n, 1).to_u32(), .Made, data) { w.tell(t.sid, "There is no such item, or no room.") }
+}
+priv fn additem_set(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let id = t.num(0)
+    let all = [it.entry for it in data.items.values_view() if id != 0 && it.set == id]
+    if all.is_empty() { w.tell(t.sid, "There is no such set."); return }
+    all.sort()
+    for e in all { if !w.give_item(k, e, 1, .Made, data) { w.tell(t.sid, "No room for item $e.") } }
+}
+/// An amount of money, plain or as `1g2s3c`.
+pub fn coins_of(text: str) -> i64 {
+    if whole_number(text) is .Some(n) { return std.num.clamp(n, -2_000_000_000, 2_000_000_000) }
+    let sum = 0i64
+    let n = 0i64
+    for k in 0..text.len() {
+        let c = text.byte(k)
+        if c >= '0' && c <= '9' { n = std.num.min(n * 10 + (c - '0').to_i64(), 2_000_000_000) } else { sum = std.num.min(sum + n * (match c { 'g' => 10_000, 's' => 100, 'c' => 1, _ => 0 }), 2_000_000_000); n = 0 }
+    }
+    if text.starts_with("-") { -sum } else { sum }
+}
+priv fn money_order(mut w: World, t: Typed, _data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let n = coins_of(t.at(0))
+    if n >= 0 { w.give_money(k, n.to_u32()) } else { let m = std.num.min((-n).to_u32(), w.players[k].c.money); let _ = w.pay(k, m) }
+    says_ok(mut w, t, k, "${w.players[k].c.money} copper")
+}
+priv fn hp_order(mut w: World, t: Typed, data: content.Content) {
+    let n = std.num.clamp(t.num(0), 1, 0x7FFF_FFFF)
+    match w.chosen(t.i) {
+        .One(_) => { let k = w.chosen_one(t.i); w.players[k].set(U_HEALTH, std.num.min(n, w.players[k].stats.health)) }
+        .Beast(k) => { if n > w.creatures[k].max_health { w.sets_most(k, n) }; w.sets_health(k, n) }
+    }
+}
+priv fn power_order(mut w: World, t: Typed, _data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let kind = match t.name { "modify mana" => 0u32, "modify rage" => 1, "modify energy" => 3, _ => 6 }
+    // Rage and runic power are counted in tenths.
+    w.players[k].change_power(kind, std.num.min(t.num(0), 100_000) * if kind == 1 || kind == 6 { 10 } else { 1 })
+}
+priv fn speed_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let n = t.real(0)
+    if !(n >= 0.1 && n <= 50.0) { w.tell(t.sid, "From 0.1 to 50, where 1 is as ever."); return }
+    w.players[k].quick = n
+    w.reckon(.One(k), data)
+    w.show_wings(k)
+    says_ok(mut w, t, k, "speed $n")
+}
+priv fn scale_order(mut w: World, t: Typed, data: content.Content) {
+    let n = t.real(0)
+    if !(n >= 0.1 && n <= 10.0) { w.tell(t.sid, "From 0.1 to 10."); return }
+    match w.chosen(t.i) { .One(_) => { let k = w.chosen_one(t.i); w.players[k].grown = n; w.show_rare(k, data) }, .Beast(k) => w.resizes(k, n) }
+}
+priv fn morph_order(mut w: World, t: Typed, data: content.Content) {
+    let n = if t.name == "morph reset" || t.name == "demorph" { 0 } else { t.num(0) }
+    match w.chosen(t.i) {
+        .One(_) => { let k = w.chosen_one(t.i); w.players[k].guise = n; w.change_shape(.One(k), data) }
+        .Beast(k) => { let look = if n == 0 { w.creatures[k].display } else { n }; w.creatures[k].shown = look; w.show(k, [(U_DISPLAYID, look)]) }
+    }
+}
+priv fn mount_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    w.players[k].steed = t.num(0)
+    if t.has(1) { let n = t.real(1); if n >= 0.1 && n <= 50.0 { w.players[k].quick = n } }
+    w.change_shape(.One(k), data)
+    w.reckon(.One(k), data)
+}
+priv fn honor_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let n = t.signed(0)
+    if n >= 0 { w.give_honor(k, std.num.min(n, 75_000).to_u32(), .Some((0, 0))); return }
+    w.players[k].c.honor.points -= std.num.min((-std.num.max(n, -75_000)).to_u32(), w.players[k].c.honor.points)
+    w.players[k].show_honor()
+}
+priv fn arena_points(mut w: World, t: Typed, _data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let n = std.num.clamp(w.players[k].c.honor.arena.to_i64() + std.num.clamp(t.signed(0), -100_000, 100_000), 0, 10_000)
+    w.players[k].c.honor.arena = n.to_u32()
+    w.players[k].show_honor()
+}
+/// Exactly so many points with a faction, or the beginning of a rank by its name.
+priv fn reputation_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let faction = t.num(0)
+    let .Some(n) = data.reputations.find_index { r => r.faction == faction } else { w.tell(t.sid, "There is no such faction."); return }
+    let word = t.at(1).ascii_lower_str()
+    let to = whole_number(word) ?? 0
+    if whole_number(word).is_none() {
+        let at = -42_000i64
+        let steps: [i64; 8] = [36_000, 3_000, 3_000, 3_000, 6_000, 12_000, 21_000, 0]
+        let names = ["hated", "hostile", "unfriendly", "neutral", "friendly", "honored", "revered", "exalted"]
+        let hit = false
+        for r in 0..8u64 { if !word.is_empty() && names[r].starts_with(word) { hit = true; break }; at += steps[r] }
+        if !hit { w.tell(t.sid, "Give points, or a rank such as friendly."); return }
+        to = at + t.num(2).to_i64()
+    }
+    let now = w.players[k].c.stands(data.reputations[n]).to_i64()
+    w.spread(k, faction, (std.num.clamp(to, -42_000, 42_999) - now).to_f32(), .None, false, data)
+    says_ok(mut w, t, k, "${content.name_in(data.names.factions, faction)} ${w.players[k].c.stands(data.reputations[n])}")
+}
+priv fn talent_points(mut w: World, t: Typed, _data: content.Content) {
+    let k = w.chosen_one(t.i)
+    w.players[k].c.talents_won = std.num.min(t.num(0), 71)
+    w.show_talents(k)
+}
+priv fn phase_order(mut w: World, t: Typed, data: content.Content) {
+    let n = t.num(0)
+    match w.chosen(t.i) { .One(_) => { let k = w.chosen_one(t.i); if n == 0 { w.mind_phase(.One(k), data) } else { w.rephase(.One(k), n) } }, .Beast(k) => w.rephase(.Beast(k), std.num.max(n, 1)) }
+}
+priv fn gender_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let g = match t.at(0).ascii_lower_str() { "male" | "0" => 0u32, "female" | "1" => 1, _ => { w.tell(t.sid, "male or female"); return } }
+    if w.players[k].c.gender == g { return }
+    w.players[k].c.gender = g
+    // Looks that the other doesn't have.
+    w.players[k].c.facial = 0; w.players[k].c.hair = 0; w.players[k].c.face = 0
+    let id = w.players[k].c.id
+    w.players[k].show_looks()
+    let b = w.players[k].fields[U_BYTES_0] & 0xFF00_FFFF | g << 16
+    w.players[k].set(U_BYTES_0, b)
+    if data.races.lookup(w.players[k].c.race) is .Some(r) { let look = if g == 0 { r.male } else { r.female }; w.players[k].set(U_NATIVEDISPLAYID, look) }
+    w.change_shape(.One(k), data)
+    w.unsaved = true
+    says_ok(mut w, t, k, "$id shows it to others when they see them next")
+}
+priv fn stand_order(mut w: World, t: Typed, _data: content.Content) { let k = w.chosen_one(t.i); w.players[k].set(U_NPC_EMOTESTATE, std.num.min(t.num(0), 500)) }
+priv fn area_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let .Some(a) = data.places.areas.lookup(t.num(0)) else { w.tell(t.sid, "There is no such area."); return }
+    if a.bit >= 4096 { return }
+    let on = t.name == "showarea"
+    if on { if !w.players[k].c.found.contains(a.bit) { w.players[k].c.found.push(a.bit) } } else { w.players[k].c.found.retain { b => b != a.bit } }
+    let f = P_EXPLORED_ZONES_1 + (a.bit / 32).to_u64()
+    let was = w.players[k].fields[f]
+    let bit = 1u32 << (a.bit % 32)
+    w.players[k].set(f, if on { was | bit } else { was & ~bit })
+}
+priv fn repair_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    for h in mut w.players[k].c.items { h.wear = 0 }
+    w.show_things(k, data)
+}
+
+// ---- Taking it back
+
+priv fn reset_talents(mut w: World, t: Typed, data: content.Content) {
+    if w.player_meant(t, 0) is .Some(k) { let _ = w.wipe_talents(k, true, data); w.show_talents(k) }
+}
+priv fn reset_spells(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    let c = w.players[k].c.clone()
+    let born: Vec<u32> = if data.starts.get_view(content.pair(c.race, c.class)) is .Some(s) { s.spells.clone() } else { [] }
+    for s in c.spells { if !born.contains(s) { w.unlearn(k, s, data) } }
+    for s in born { if !w.players[k].c.spells.contains(s) { w.teach(k, s, data) } }
+}
+priv fn reset_level(mut w: World, t: Typed, data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    let id = w.players[k].c.id
+    w.set_level(id, if w.players[k].c.class == 6 { 55 } else { 1 }, data)
+}
+priv fn reset_honor(mut w: World, t: Typed, _data: content.Content) { if w.player_meant(t, 0) is .Some(k) { w.players[k].c.honor = Honor { day: w.players[k].c.honor.day }; w.players[k].show_honor() } }
+priv fn reset_deeds(mut w: World, t: Typed, _data: content.Content) { if w.player_meant(t, 0) is .Some(k) { w.players[k].c.deeds = Record {}; w.unsaved = true } }
+priv fn reset_stats(mut w: World, t: Typed, data: content.Content) { if w.player_meant(t, 0) is .Some(k) { w.players[k].show_level(data); w.reckon(.One(k), data) } }
+/// `talents` or `spells` of everyone who is here.
+priv fn reset_all(mut w: World, t: Typed, data: content.Content) {
+    let what = t.at(0)
+    if what != "talents" && what != "spells" { w.tell(t.sid, "talents or spells"); return }
+    for k in 0..w.players.len() {
+        let one = Typed { i: t.i, sid: t.sid, name: t.name.clone(), words: [w.players[k].c.name.clone()], rest: "" }
+        if what == "talents" { reset_talents(mut w, one, data) } else { reset_spells(mut w, one, data) }
+    }
+}
+
+// ---- Quests, titles and deeds
+
+priv fn quest_add(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let .Some(q) = data.quests.all.get_view(t.num(0)) else { w.tell(t.sid, "There is no such quest."); return }
+    // Whatever it asks for first.
+    if q.start_item != 0 { let _ = w.give_item(k, q.start_item, std.num.max(q.start_count, 1), .Bought, data) }
+    let s = w.seeker(k, data)
+    if !w.players[k].c.quests.accept(q, s) { w.tell(t.sid, "The log is full, or it is there.") }
+    w.players[k].show_quests()
+    w.players[k].givers_stale = true
+}
+/// All that it asks for is done, as far as items and deeds can be given.
+priv fn quest_complete_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let id = t.num(0)
+    let .Some(q) = data.quests.all.get_view(id) else { w.tell(t.sid, "There is no such quest."); return }
+    let .Some(n) = w.players[k].c.quests.find(id) else { w.tell(t.sid, "It isn't in the log."); return }
+    for x in q.items { if x.0 != 0 { let has = w.players[k].c.count(x.0); if has < x.1 { let _ = w.give_item(k, x.0, x.1 - has, .Bought, data) } } }
+    for x in 0..4u64 { w.players[k].c.quests.taken[n].counts[x] = q.goals[x].1 }
+    w.players[k].c.quests.taken[n].slain = q.players
+    if q.money < 0 && w.players[k].c.money < (-q.money).to_u32() { w.give_money(k, (-q.money).to_u32() - w.players[k].c.money) }
+    w.happened(k, id, data)
+    w.players[k].c.quests.taken[n].explored = true
+    let s = w.seeker(k, data)
+    let _ = w.players[k].c.quests.refresh(s, data.quests)
+    w.players[k].show_quests()
+    w.count_quests(k, data)
+    w.players[k].givers_stale = true
+}
+priv fn quest_remove(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let id = t.num(0)
+    if w.players[k].c.quests.find(id) is .Some(n) { let slot = w.players[k].c.quests.taken[n].slot; let _ = w.players[k].c.quests.abandon(slot, data.quests) }
+    // And as if it had never been done.
+    w.players[k].c.quests.done.retain { q => q != id }
+    w.players[k].c.quests.today.retain { q => q != id }
+    w.players[k].c.quests.this_week.retain { q => q != id }
+    w.players[k].c.quests.this_month.retain { q => q != id }
+    w.players[k].c.quests.feasts.retain { f => f.quest != id }
+    w.players[k].show_quests()
+    w.players[k].givers_stale = true
+    w.unsaved = true
+}
+priv fn quest_reward_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let id = t.num(0)
+    let .Some(q) = data.quests.all.get_view(id) else { w.tell(t.sid, "There is no such quest."); return }
+    let s = w.seeker(k, data)
+    if !can_reward(q, w.players[k].c.quests, s, data.quests) { w.tell(t.sid, "It isn't complete."); return }
+    if !w.pay_quest(k, q, 0, .None, data) { w.tell(t.sid, "Their bags are full.") }
+}
+priv fn quest_state_order(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let id = t.num(0)
+    let l = w.players[k].c.quests
+    let is = if l.find(id).is_some() { match l.status_of(id, data.quests) { .Ready => "complete", .Failed => "failed", _ => "in the log" } } else if l.was_done(id) { "handed in" } else { "never taken" }
+    says_ok(mut w, t, k, "quest $id is $is")
+}
+priv fn title_add(mut w: World, t: Typed, data: content.Content) { let k = w.chosen_one(t.i); if !data.odds.titles.contains(t.num(0)) { w.tell(t.sid, "There is no such title.") } else { w.give_title(k, t.num(0), data) } }
+priv fn title_remove(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let .Some(bit) = data.odds.titles.lookup(t.num(0)) else { w.tell(t.sid, "There is no such title."); return }
+    w.players[k].c.habits.titles.retain { b => b != bit }
+    if w.players[k].c.habits.title == bit { w.players[k].c.habits.title = 0 }
+    w.players[k].show_habits()
+    let p = wire.Packet.new(0x373)
+    p.u32(bit); p.u32(0)
+    let sid = w.players[k].sid
+    w.send(sid, p)
+}
+priv fn title_current(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let .Some(bit) = data.odds.titles.lookup(t.num(0)) else { w.tell(t.sid, "There is no such title."); return }
+    w.give_title(k, t.num(0), data)
+    w.players[k].c.habits.title = bit
+    w.players[k].show_habits()
+}
+priv fn titles_of(mut w: World, t: Typed, data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(c) = w.sheet(id) else { return }
+    let v = ["${x.0} ${x.1.replace("%s", c.name)}" for x in data.names.titles if c.is_titled(x.0, data)]
+    if v.is_empty() { w.tell(t.sid, "No titles.") } else { w.tell_list(t.sid, "Titles:", v) }
+}
+priv fn reputation_of(mut w: World, t: Typed, data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(c) = w.sheet(id) else { return }
+    let v = ["${content.name_in(data.names.factions, e.faction)} ${if data.reputations.find_index({ r => r.faction == e.faction }) is .Some(n) { c.stands(data.reputations[n]) } else { e.points }}" for e in c.standing if e.points != 0]
+    if v.is_empty() { w.tell(t.sid, "No reputation.") } else { w.tell_list(t.sid, "Reputation:", v) }
+}
+priv fn deed_add(mut w: World, t: Typed, data: content.Content) {
+    let k = w.chosen_one(t.i)
+    let .Some(d) = data.deeds.all.get_view(t.num(0)) else { w.tell(t.sid, "There is no such achievement."); return }
+    w.earn_deed(k, d, data)
+}
+
+// ---- Parties and guilds
+
+priv fn group_list(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(n) = w.group_of(id.to_u64()) else { w.tell(t.sid, "In no party."); return }
+    let lead = w.groups[n].leader
+    let v = ["${m.name}${if m.guid == lead { " (leads)" } else { "" }}" for m in w.groups[n].members]
+    w.tell_list(t.sid, "Party ${w.groups[n].id}:", v)
+}
+priv fn group_leader(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    let g = w.players[k].guid
+    if w.group_of(g) is .Some(n) { w.lead(n, g); w.tell_group(n) } else { w.tell(t.sid, "In no party.") }
+}
+priv fn group_remove(mut w: World, t: Typed, _data: content.Content) { if w.character_meant(t, 0) is .Some(id) { w.part(id.to_u64(), true) } }
+priv fn group_disband(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(n) = w.group_of(id.to_u64()) else { w.tell(t.sid, "In no party."); return }
+    let all = [m.guid for m in w.groups[n].members]
+    for g in all { w.part(g, true) }
+}
+/// One word, or what is between quotes.
+priv fn guild_by(mut w: World, t: Typed, n: u64) -> Option<u64> {
+    let name = (if t.quoted { t.at(n) } else { t.from(n) }).ascii_lower_str()
+    let g = w.guilds.find_index { x => x.name.ascii_lower_str() == name }
+    if g.is_none() { w.tell(t.sid, "There is no guild called ${t.at(n)}.") }
+    g
+}
+/// `NAME` for whoever is chosen, or as AzerothCore has it, a leader's name and the guild's in quotes.
+priv fn guild_create(mut w: World, t: Typed, _data: content.Content) {
+    let led = t.quoted && t.words.len() > 1
+    let k = if led { if w.player_meant(t, 0) is .Some(k) { k } else { return } } else { w.chosen_one(t.i) }
+    if !w.found_guild(k, if led { t.at(1) } else { t.rest.trim().clone() }) { w.tell(t.sid, "That name can't be had, or they are in a guild.") }
+}
+priv fn guild_delete(mut w: World, t: Typed, _data: content.Content) { if guild_by(mut w, t, 0) is .Some(n) { w.disband_guild(n) } }
+priv fn guild_invite_order(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(n) = guild_by(mut w, t, 1) else { return }
+    if w.guild_of(id).is_some() { w.tell(t.sid, "They are in a guild."); return }
+    w.take_in(n, id)
+}
+priv fn guild_uninvite(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(n) = w.guild_of(id) else { w.tell(t.sid, "They are in no guild."); return }
+    if w.guilds[n].mates.len() < 2 { w.disband_guild(n) } else if w.guilds[n].leader() == id { w.tell(t.sid, "They lead it.") } else { w.part_guild(n, id) }
+}
+priv fn guild_rank(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(n) = w.guild_of(id) else { w.tell(t.sid, "They are in no guild."); return }
+    let r = t.num(1)
+    if r.to_u64() >= w.guilds[n].ranks.len() || r == 0 { w.tell(t.sid, "Ranks go from 1 to ${w.guilds[n].ranks.len() - 1}; 0 leads and is handed on by its leader."); return }
+    if w.guilds[n].leader() == id { w.tell(t.sid, "They lead it."); return }
+    if w.guilds[n].mate(id) is .Some(m) { w.guilds[n].mates[m].rank = r }
+    w.show_rank(id)
+    w.unsaved = true
+}
+priv fn guild_info(mut w: World, t: Typed, _data: content.Content) {
+    let n = 0u64
+    if t.has(0) { if guild_by(mut w, t, 0) is .Some(g) { n = g } else { return } } else if w.guild_of(w.players[w.chosen_one(t.i)].c.id) is .Some(g) { n = g } else { w.tell(t.sid, "In no guild."); return }
+    let g = w.guilds[n]
+    let lead = if w.characters.get_view(g.leader()) is .Some(c) { c.name.clone() } else { "nobody" }
+    w.tell(t.sid, "Guild ${g.id} ${g.name}, led by $lead, ${g.mates.len()} members. ${g.motd}")
+}
+
+// ---- Letters and words
+
+priv fn enclosed(mut w: World, mut l: Letter, data: content.Content, t: Typed, from: u64) -> bool {
+    for n in from..t.words.len() {
+        let at = t.words[n].split(":")
+        let id = ((std.num.parse_u64(at[0]) ?? 0) & 0xFFFF_FFFF).to_u32()
+        let .Some(it) = data.items.lookup(id) else { w.tell(t.sid, "There is no item ${at[0]}."); return false }
+        let left = std.num.clamp(if at.len() > 1 { std.num.parse_u64(at[1]) ?? 1 } else { 1 }, 1, 10_000).to_u32()
+        while left > 0 {
+            if l.items.len() >= 12 { w.tell(t.sid, "No more than twelve things go in a letter."); return false }
+            let some = std.num.min(left, std.num.max(it.stack, 1))
+            w.next_item += 1
+            l.items.push(Held { id: w.next_item, entry: id, count: some, slot: NOWHERE })
+            left -= some
+        }
+    }
+    !l.items.is_empty()
+}
+/// `NAME "subject" "text"`, and what goes with it.
+priv fn send_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    if !t.quoted || t.words.len() < 3 { w.tell(t.sid, "NAME \"subject\" \"text\""); return }
+    let l = Letter.from(FROM_PLAYER, w.players[t.i].c.id, clipped(t.at(1), 128))
+    l.body = clipped(t.at(2), 1000)
+    l.marks = if l.body.is_empty() { 0 } else { HAS_BODY }
+    if t.name == "send items" { if !enclosed(mut w, mut l, data, t, 3) { return } }
+    if t.name == "send money" { let n = coins_of(t.at(3)); if n <= 0 { w.tell(t.sid, "How much?"); return }; l.money = n.to_u32() }
+    w.post(id, move l, 0)
+    w.tell(t.sid, "Sent.")
+}
+priv fn clipped(text: str, most: u64) -> str { let n = std.num.min(text.len(), most); while n > 0 && n < text.len() && text.byte(n) & 0xC0 == 0x80 { n -= 1 }; text[0..n].clone() }
+priv fn send_words(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(k) = w.player_meant(t, 0) else { return }
+    let sid = w.players[k].sid
+    w.notify(sid, t.from(1))
+}
+/// Words across the middle of the screen.
+pub fn World.notify(mut w: World, sid: u64, text: str) { let p = wire.Packet.new(SMSG_NOTIFICATION); p.text(text); w.send(sid, p) }
+
+// ---- Who they are
+
+priv fn guid_order(mut w: World, t: Typed, _data: content.Content) { let g = w.players[t.i].target; w.tell(t.sid, if g == 0 { "Nothing is chosen." } else { "GUID $g: kind ${g >> 24 & 0xFF_FFFF}, number ${g & 0xFF_FFFF}, high ${g >> 48}" }) }
+priv fn pinfo_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(c) = w.sheet(id) else { return }
+    let here = w.player(id.to_u64())
+    let now = w.clock_s()
+    w.tell(t.sid, "${c.name} (number $id), ${if here.is_some() { "in the world" } else { "not in the world" }}. Account ${c.account}, level of rights ${w.level_of_account(c.account)}${if here is .Some(k) { ", address ${address_text(w.address_of(w.players[k].sid))}" } else { "" }}.")
+    w.tell(t.sid, "Level ${c.level}, ${c.xp} experience, race ${c.race}, class ${c.class}. ${c.money / 10_000}g ${c.money / 100 % 100}s ${c.money % 100}c. Played ${c.played_s / 3600} h.")
+    let at = if here is .Some(k) { w.players[k].c.map } else { c.map }
+    w.tell(t.sid, "Map ${ground.land(at)} ${content.name_in(data.names.maps, ground.land(at))}, zone ${c.zone} ${data.places.names.get_cloned(c.zone) ?? ""}. ${if w.guild_of(id) is .Some(n) { "Guild ${w.guilds[n].name}." } else { "No guild." }}")
+    for b in w.ledger.bans { if b.holds(now) && (b.kind == .Account && b.what == c.account || b.kind == .Character && b.what == c.name) { w.tell(t.sid, "Banned by ${b.by}: ${b.why}") } }
+    if w.muted_for(c.account) is .Some(m) { w.tell(t.sid, "Muted by ${m.by}: ${m.why}") }
+}
+priv fn rename_order(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let whole = t.name == "character customize"
+    w.alter(id, { c => if whole { c.habits.may_remake = true } else { c.habits.may_rename = true } })
+    w.tell(t.sid, "They will be asked when they next choose a character.")
+}
+priv fn erase_order(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    if w.player(id.to_u64()).is_some() { w.tell(t.sid, "They are in the world."); return }
+    if w.guild_of(id) is .Some(n) && w.guilds[n].leader() == id { w.tell(t.sid, "They lead a guild."); return }
+    w.erase_character(id)
+    w.tell(t.sid, "Gone for good.")
+}
+priv fn count_order(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(c) = w.sheet(id) else { return }
+    let bank = t.name == "character check bank"
+    let v = ["${h.entry}x${h.count}" for h in c.items if is_banked(h.slot) == bank]
+    if v.is_empty() { w.tell(t.sid, "Nothing.") } else { w.tell_list(t.sid, "Items:", v) }
+}
+priv fn trades_order(mut w: World, t: Typed, data: content.Content) {
+    let .Some(id) = w.character_meant(t, 0) else { return }
+    let .Some(c) = w.sheet(id) else { return }
+    let v = ["${content.name_in(data.names.skills, s.id)} ${s.value}/${s.max}" for s in c.skills if (data.trades.skill_kinds.lookup(s.id) ?? 0) is 9 | 11]
+    if v.is_empty() { w.tell(t.sid, "None.") } else { w.tell_list(t.sid, "Professions:", v) }
+}
+
+priv fn people_orders() -> Vec<Command> {
+    [
+        order_of(MODERATOR, "appear", "NAME: go to a player", appear_order)
+        order_of(GAME_MASTER, "summon", "NAME: a player comes to you", summon_order)
+        order_of(GAME_MASTER, "groupsummon", "NAME: a player and all of their party come to you", summon_party)
+        order_of(GAME_MASTER, "recall", "[NAME]: back to where a command last took them from", recall_order)
+        order_of(GAME_MASTER, "unstuck", "[NAME]: to where their hearthstone leads", unstuck_order)
+        order_of(MODERATOR, "gps", "[NAME]: where they are", gps_order)
+        order_of(MODERATOR, "distance", ": how far the chosen one is", distance_order)
+        order_of(GAME_MASTER, "die", ": the chosen one, or you, dies", die_order)
+        order_of(GAME_MASTER, "revive", "[NAME]: alive again", revive_order)
+        order_of(GAME_MASTER, "damage", "N: hurts the chosen one", damage_order)
+        order_of(GAME_MASTER, "combatstop", "[NAME]: nobody fights them any more", combat_order)
+        order_of(GAME_MASTER, "freeze", "[NAME]: they can do nothing", freeze_order)
+        order_of(GAME_MASTER, "unfreeze", "[NAME]: and now they can", thaw_order)
+        order_of(ANYONE, "dismount", ": off your mount", dismount_order)
+        order_of(ANYONE, "save", ": your character is saved", save_order)
+        order_of(MODERATOR, "saveall", ": all are saved", save_order)
+        order_of(GAME_MASTER, "aura", "SPELL: puts it on the chosen one", aura_order)
+        order_of(GAME_MASTER, "unaura", "SPELL|all: takes it off", unaura_order)
+        order_of(GAME_MASTER, "cast", "SPELL [triggered]: at the chosen one", cast_order)
+        order_of(GAME_MASTER, "cast self", "SPELL: the chosen one casts it at themself", cast_self)
+        order_of(GAME_MASTER, "cast back", "SPELL: the chosen creature casts it at you", cast_back)
+        order_of(GAME_MASTER, "cast target", "SPELL: the chosen creature casts it at whom it fights", cast_target)
+        order_of(GAME_MASTER, "cooldown", "[SPELL]: it can be cast again, or all can", cooldown_order)
+        order_of(GAME_MASTER, "possess", ": the chosen creature does as you do", possess_order)
+        order_of(GAME_MASTER, "unpossess", ": let it go", unpossess_order)
+        order_of(GAME_MASTER, "learn", "SPELL", learn_order)
+        order_of(GAME_MASTER, "learn all my class", ": what their trainers teach up to their level", learn_class)
+        order_of(GAME_MASTER, "learn all my spells", ": the same", learn_class)
+        order_of(GAME_MASTER, "learn all lang", ": every language", learn_tongues)
+        order_of(GAME_MASTER, "learn all recipes", "SKILL: by its number or name", learn_recipes)
+        order_of(GAME_MASTER, "unlearn", "SPELL", unlearn_order)
+        order_of(GAME_MASTER, "setskill", "SKILL VALUE [MOST]", skill_order)
+        order_of(GAME_MASTER, "maxskill", ": every skill as high as it goes now", max_skills)
+        order_of(GAME_MASTER, "levelup", "[NAME] [N]: so many levels, down when below zero", levelup_order)
+        order_of(GAME_MASTER, "character level", "[NAME] LEVEL", level_order)
+        order_of(GAME_MASTER, "character rename", "[NAME]: they choose a new name", rename_order)
+        order_of(GAME_MASTER, "character customize", "[NAME]: they choose new looks and a name", rename_order)
+        order_of(GAME_MASTER, "character reputation", "[NAME]: how factions regard them", reputation_of)
+        order_of(GAME_MASTER, "character titles", "[NAME]: their titles", titles_of)
+        order_of(GAME_MASTER, "character check bank", "[NAME]: what is in their bank", count_order)
+        order_of(GAME_MASTER, "character check bag", "[NAME]: what they carry", count_order)
+        order_of(GAME_MASTER, "character check profession", "[NAME]", trades_order)
+        realm_order(OPERATOR, "character erase", "NAME: gone for good", erase_order)
+        order_of(GAME_MASTER, "additem", "ITEM [N]: N below zero takes them", additem_order)
+        order_of(GAME_MASTER, "additem set", "SET: one of each piece", additem_set)
+        order_of(GAME_MASTER, "modify hp", "N", hp_order)
+        order_of(GAME_MASTER, "modify mana", "N", power_order)
+        order_of(GAME_MASTER, "modify rage", "N", power_order)
+        order_of(GAME_MASTER, "modify energy", "N", power_order)
+        order_of(GAME_MASTER, "modify runicpower", "N", power_order)
+        order_of(GAME_MASTER, "modify money", "N: copper or 1g2s3c, below zero takes it", money_order)
+        order_of(GAME_MASTER, "modify speed", "N: times as fast, 1 as ever", speed_order)
+        order_of(GAME_MASTER, "modify speed all", "N", speed_order)
+        order_of(GAME_MASTER, "modify speed fly", "N", speed_order)
+        order_of(GAME_MASTER, "modify scale", "N: how big, 1 as ever", scale_order)
+        order_of(GAME_MASTER, "modify mount", "LOOK [SPEED]: 0 to get off", mount_order)
+        order_of(GAME_MASTER, "modify honor", "N: below zero takes it", honor_order)
+        order_of(GAME_MASTER, "modify arenapoints", "N: below zero takes them", arena_points)
+        order_of(GAME_MASTER, "modify reputation", "FACTION POINTS|RANK", reputation_order)
+        order_of(GAME_MASTER, "modify talentpoints", "N: so many more than their level gives", talent_points)
+        order_of(GAME_MASTER, "modify phase", "BITS: 0 as their quests have it", phase_order)
+        order_of(GAME_MASTER, "modify gender", "male|female", gender_order)
+        order_of(GAME_MASTER, "modify standstate", "EMOTE", stand_order)
+        order_of(GAME_MASTER, "morph", "LOOK: the chosen one looks like that", morph_order)
+        order_of(GAME_MASTER, "morph target", "LOOK", morph_order)
+        order_of(GAME_MASTER, "morph reset", ": as ever", morph_order)
+        order_of(GAME_MASTER, "demorph", ": as ever", morph_order)
+        order_of(GAME_MASTER, "showarea", "AREA: they have been there", area_order)
+        order_of(GAME_MASTER, "hidearea", "AREA: they haven't", area_order)
+        order_of(GAME_MASTER, "repairitems", "[NAME]: all as new", repair_order)
+        order_of(OPERATOR, "reset talents", "[NAME]", reset_talents)
+        order_of(OPERATOR, "reset spells", "[NAME]: those they began with", reset_spells)
+        order_of(OPERATOR, "reset level", "[NAME]: to where they began", reset_level)
+        order_of(OPERATOR, "reset honor", "[NAME]", reset_honor)
+        order_of(OPERATOR, "reset achievements", "[NAME]", reset_deeds)
+        order_of(OPERATOR, "reset stats", "[NAME]: reckoned again", reset_stats)
+        order_of(OPERATOR, "reset all", "talents|spells: of everyone in the world", reset_all)
+        order_of(GAME_MASTER, "quest add", "QUEST", quest_add)
+        order_of(GAME_MASTER, "quest complete", "QUEST: all it asks for is done", quest_complete_order)
+        order_of(GAME_MASTER, "quest remove", "QUEST: as if never taken", quest_remove)
+        order_of(GAME_MASTER, "quest reward", "QUEST: handed in", quest_reward_order)
+        order_of(GAME_MASTER, "quest status", "QUEST", quest_state_order)
+        order_of(GAME_MASTER, "titles add", "TITLE", title_add)
+        order_of(GAME_MASTER, "titles remove", "TITLE", title_remove)
+        order_of(GAME_MASTER, "titles current", "TITLE: worn now", title_current)
+        order_of(GAME_MASTER, "achievement add", "ACHIEVEMENT", deed_add)
+        order_of(GAME_MASTER, "honor add", "N", honor_order)
+        order_of(MODERATOR, "group list", "[NAME]", group_list)
+        order_of(GAME_MASTER, "group leader", "[NAME]: leads their party", group_leader)
+        order_of(GAME_MASTER, "group remove", "[NAME]: out of their party", group_remove)
+        order_of(GAME_MASTER, "group disband", "[NAME]: their party is no more", group_disband)
+        order_of(GAME_MASTER, "guild create", "[LEADER] \"NAME\"", guild_create)
+        order_of(GAME_MASTER, "guild delete", "\"NAME\"", guild_delete)
+        order_of(GAME_MASTER, "guild invite", "PLAYER \"GUILD\"", guild_invite_order)
+        order_of(GAME_MASTER, "guild uninvite", "[NAME]", guild_uninvite)
+        order_of(GAME_MASTER, "guild rank", "NAME RANK", guild_rank)
+        order_of(GAME_MASTER, "guild info", "[\"NAME\"]", guild_info)
+        order_of(GAME_MASTER, "send mail", "NAME \"subject\" \"text\"", send_order)
+        order_of(GAME_MASTER, "send items", "NAME \"subject\" \"text\" ITEM[:N]...", send_order)
+        order_of(GAME_MASTER, "send money", "NAME \"subject\" \"text\" COPPER", send_order)
+        order_of(OPERATOR, "send message", "NAME TEXT: across their screen", send_words)
+        order_of(GAME_MASTER, "guid", ": what is chosen", guid_order)
+        order_of(GAME_MASTER, "pinfo", "[NAME]: who they are", pinfo_order)
+    ]
+}

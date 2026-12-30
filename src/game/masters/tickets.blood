@@ -1,0 +1,283 @@
+/// Tickets: what players write to game masters, and the commands to deal with it.
+///
+/// Ported from AzerothCore's `TicketHandler.cpp`, `TicketMgr.cpp` and `cs_ticket.cpp` (GPL-2.0-or-later). Left out:
+/// the log of what others said that a report comes with, reports of lag, and the survey afterwards.
+namespace game
+
+priv const CMSG_TICKET_CREATE: u16 = 0x205
+priv const SMSG_TICKET_CREATE: u16 = 0x206
+priv const CMSG_TICKET_UPDATE: u16 = 0x207
+priv const SMSG_TICKET_UPDATE: u16 = 0x208
+priv const CMSG_TICKET_GET: u16 = 0x211
+priv const SMSG_TICKET_GET: u16 = 0x212
+priv const CMSG_TICKET_DELETE: u16 = 0x217
+priv const SMSG_TICKET_DELETE: u16 = 0x218
+priv const CMSG_TICKET_STATUS: u16 = 0x21A
+priv const SMSG_TICKET_STATUS: u16 = 0x21B
+priv const SMSG_RESPONSE: u16 = 0x4EF
+priv const CMSG_RESPONSE_RESOLVE: u16 = 0x4F0
+priv const SMSG_RESPONSE_STATUS: u16 = 0x4F1
+
+priv const TICKET_MADE: u32 = 2
+priv const TICKET_NOT_MADE: u32 = 3
+priv const TICKET_CHANGED: u32 = 4
+priv const TICKET_NOT_CHANGED: u32 = 5
+priv const TICKET_GONE: u32 = 9
+/// So long may one be, and an answer; the client takes four pieces of under 4000.
+priv const TICKET_MOST: u64 = 2000
+priv const ANSWER_MOST: u64 = 7900
+/// Closed ones are kept to look back at, up to so many.
+priv const CLOSED_MOST: u64 = 500
+
+@derive(std.Json, keep.Keep)
+pub struct Ticket {
+    pub id: u32
+    pub who: u32
+    pub name: str
+    pub text: str
+    pub made_s: u64
+    pub changed_s: u64
+    pub at: content.Place
+    /// They wrote of an answer they had that it wasn't enough.
+    pub again: bool = false
+    pub assigned: str = ""
+    pub comment: str = ""
+    pub answer: str = ""
+    /// Its answer waits for the player; and whoever closed it, empty while it is open.
+    pub complete: bool = false
+    pub closed: str = ""
+    pub escalated: bool = false
+    pub seen: bool = false
+}
+
+priv fn World.ticket_of(w: World, who: u32) -> Option<u64> { if w.ledger.tickets.is_empty() { .None } else { w.ledger.tickets.find_index { t => t.who == who && t.closed.is_empty() } } }
+priv fn World.tell_masters(mut w: World, text: str) { let to = [q.sid for q in w.players if w.level_of_account(q.c.account) >= MODERATOR]; for s in to { w.tell(s, "|cff00ff00[Ticket]|r $text") } }
+priv fn days_ago(w: World, s: u64) -> f32 { let now = w.clock_s(); (now - std.num.min(s, now)).to_f32() / 86_400.0 }
+
+priv fn World.show_ticket(mut w: World, i: u64) {
+    let sid = w.players[i].sid
+    let p = wire.Packet.new(SMSG_TICKET_GET)
+    if w.ticket_of(w.players[i].c.id) is .Some(n) {
+        let t = w.ledger.tickets[n].clone()
+        if t.complete { w.show_answer(sid, t); return }
+        let oldest = t.changed_s
+        let last = 0u64
+        for x in w.ledger.tickets { if x.closed.is_empty() { oldest = std.num.min(oldest, x.changed_s) }; last = std.num.max(last, x.changed_s) }
+        p.u32(6); p.u32(t.id); p.text(t.text); p.u8(if t.again { 1 } else { 0 })
+        p.f32(days_ago(w, t.changed_s)); p.f32(days_ago(w, oldest)); p.f32(days_ago(w, last))
+        p.u8(if t.escalated { 2 } else if t.assigned.is_empty() { 0 } else { 1 }); p.u8(if t.seen { 1 } else { 0 })
+    } else { p.u32(10) }
+    w.send(sid, p)
+}
+priv fn World.show_answer(mut w: World, sid: u64, t: Ticket) {
+    let p = wire.Packet.new(SMSG_RESPONSE)
+    p.u32(1); p.u32(t.id); p.text(t.text)
+    let from = 0u64
+    for _n in 0..4u64 {
+        let end = std.num.min(from + 3900, t.answer.len())
+        while end > from && !t.answer.is_char_boundary(end) { end -= 1 }
+        p.text(t.answer[from..end])
+        from = end
+    }
+    w.send(sid, p)
+}
+priv fn World.ticket_says(mut w: World, i: u64, op: u16, code: u32) { let p = wire.Packet.new(op); p.u32(code); let sid = w.players[i].sid; w.send(sid, p) }
+priv fn World.close_ticket(mut w: World, n: u64, by: str) {
+    w.ledger.tickets[n].closed = by.clone()
+    w.ledger.tickets[n].changed_s = w.clock_s()
+    while w.ledger.tickets.count({ t => !t.closed.is_empty() }) > CLOSED_MOST { let .Some(k) = w.ledger.tickets.find_index({ t => !t.closed.is_empty() }) else { break }; let _ = try w.ledger.tickets.remove(k) }
+    w.unsaved = true
+}
+
+/// What a client asks about its ticket. False when it is about something else.
+pub fn World.handle_tickets(mut w: World, i: u64, op: u16, mut r: wire.Reader) -> bool fails { wire.Short } {
+    let me = w.players[i].c.id
+    match op {
+        CMSG_TICKET_STATUS => w.ticket_says(i, SMSG_TICKET_STATUS, if w.ledger.deaf { 0 } else { 1 })
+        CMSG_TICKET_GET => w.show_ticket(i)
+        CMSG_TICKET_CREATE => {
+            if w.ledger.deaf { return true }
+            let at = content.Place { map: r.u32()?, x: r.f32()?, y: r.f32()?, z: r.f32()?, o: 0.0 }
+            let text = r.text()?
+            let _ = r.u32()?
+            let again = r.u8()? != 0
+            if w.ticket_of(me) is .Some(n) && w.ledger.tickets[n].complete { let who = w.players[i].c.name.clone(); w.close_ticket(n, who) }
+            if w.ticket_of(me).is_some() || text.trim().is_empty() || text.len() > TICKET_MOST { w.ticket_says(i, SMSG_TICKET_CREATE, TICKET_NOT_MADE); return true }
+            // A client says where it is; the world knows better.
+            let m = w.players[i].move_
+            at = content.Place { map: w.players[i].c.map, x: m.x, y: m.y, z: m.z, o: m.o }
+            w.ledger.next += 1
+            let t = Ticket { id: w.ledger.next, who: me, name: w.players[i].c.name.clone(), text: text, made_s: w.clock_s(), changed_s: w.clock_s(), at: at, again: again }
+            w.tell_masters("${t.name} wrote ticket ${t.id}.")
+            w.ledger.tickets.push(move t)
+            w.unsaved = true
+            w.ticket_says(i, SMSG_TICKET_CREATE, TICKET_MADE)
+        }
+        CMSG_TICKET_UPDATE => {
+            let text = r.text()?
+            let n = w.ticket_of(me)
+            if n is .Some(k) && !text.trim().is_empty() && text.len() <= TICKET_MOST {
+                w.ledger.tickets[k].text = text
+                w.ledger.tickets[k].changed_s = w.clock_s()
+                w.unsaved = true
+                w.tell_masters("${w.players[i].c.name} changed ticket ${w.ledger.tickets[k].id}.")
+                w.ticket_says(i, SMSG_TICKET_UPDATE, TICKET_CHANGED)
+            } else { w.ticket_says(i, SMSG_TICKET_UPDATE, TICKET_NOT_CHANGED) }
+        }
+        CMSG_TICKET_DELETE => if w.ticket_of(me) is .Some(n) {
+            w.ticket_says(i, SMSG_TICKET_DELETE, TICKET_GONE)
+            w.tell_masters("${w.players[i].c.name} gave up ticket ${w.ledger.tickets[n].id}.")
+            let who = w.players[i].c.name.clone()
+            w.close_ticket(n, who)
+            w.show_ticket(i)
+        }
+        CMSG_RESPONSE_RESOLVE => if w.ticket_of(me) is .Some(n) {
+            let p = wire.Packet.new(SMSG_RESPONSE_STATUS)
+            p.u8(0)
+            let sid = w.players[i].sid
+            w.send(sid, p)
+            w.ticket_says(i, SMSG_TICKET_DELETE, TICKET_GONE)
+            let who = w.players[i].c.name.clone()
+            w.close_ticket(n, who)
+            w.show_ticket(i)
+        }
+        _ => return false
+    }
+    true
+}
+/// One who comes in with an answer waiting sees it.
+pub fn World.greet_ticket(mut w: World, i: u64) { if w.ticket_of(w.players[i].c.id) is .Some(n) && w.ledger.tickets[n].complete { w.show_ticket(i) } }
+
+// ---- For game masters
+
+priv fn World.ticket_meant(mut w: World, t: Typed) -> Option<u64> {
+    let id = t.num(0)
+    let n = w.ledger.tickets.find_index { x => x.id == id && id != 0 }
+    if n.is_none() { w.tell(t.sid, "There is no ticket ${t.at(0)}.") }
+    n
+}
+priv fn World.show_if_here(mut w: World, n: u64) { let who = w.ledger.tickets[n].who; if w.player(who.to_u64()) is .Some(k) { w.show_ticket(k) } }
+priv fn ticket_line(w: World, t: Ticket) -> str {
+    let now = w.clock_s()
+    "${t.id} by ${t.name}, ${span_text(now - std.num.min(t.made_s, now))} old${if t.assigned.is_empty() { "" } else { ", for ${t.assigned}" }}${if t.escalated { ", escalated" } else { "" }}${if !t.closed.is_empty() { ", closed by ${t.closed}" } else if t.complete { ", answered" } else { "" }}"
+}
+priv fn ticket_list(mut w: World, t: Typed, _data: content.Content) {
+    let v = [x.clone() for x in w.ledger.tickets if match t.name { "ticket closedlist" => !x.closed.is_empty(), "ticket onlinelist" => x.closed.is_empty() && !x.complete && w.player(x.who.to_u64()).is_some(), "ticket escalatedlist" => x.closed.is_empty() && x.escalated, _ => x.closed.is_empty() && !x.complete }]
+    w.tell(t.sid, "${v.len()} tickets.")
+    for x in v[0..std.num.min(v.len(), 50)] { w.tell(t.sid, ticket_line(w, x)) }
+}
+priv fn ticket_view(mut w: World, t: Typed, _data: content.Content) {
+    let n = 0u64
+    if t.name == "ticket viewname" {
+        let name = proper(t.at(0)) ?? ""
+        if w.ledger.tickets.find_index({ x => x.name == name && x.closed.is_empty() }) is .Some(k) { n = k } else { w.tell(t.sid, "$name has none open."); return }
+    } else if w.ticket_meant(t) is .Some(k) { n = k } else { return }
+    w.ledger.tickets[n].seen = true
+    w.unsaved = true
+    let x = w.ledger.tickets[n].clone()
+    w.tell(t.sid, ticket_line(w, x))
+    w.tell(t.sid, "Says: ${x.text}")
+    if !x.comment.is_empty() { w.tell(t.sid, "Note: ${x.comment}") }
+    if !x.answer.is_empty() { w.tell(t.sid, "Answer: ${x.answer}") }
+    w.show_if_here(n)
+}
+priv fn ticket_assign(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(n) = w.ticket_meant(t) else { return }
+    if !w.ledger.tickets[n].closed.is_empty() { w.tell(t.sid, "It is closed."); return }
+    if t.name == "ticket unassign" { w.ledger.tickets[n].assigned = "" } else {
+        let who = if t.has(1) { proper(t.at(1)) ?? "" } else { w.players[t.i].c.name.clone() }
+        let ok = if w.named(who) is .Some(id) { w.level_of_account(w.account_of(id)) >= MODERATOR } else { false }
+        if !ok { w.tell(t.sid, "$who has no rights."); return }
+        w.ledger.tickets[n].assigned = who
+    }
+    w.unsaved = true
+    w.tell_masters(ticket_line(w, w.ledger.tickets[n]))
+    w.show_if_here(n)
+}
+priv fn ticket_note(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(n) = w.ticket_meant(t) else { return }
+    w.ledger.tickets[n].comment = clipped(t.from(1), 500)
+    w.unsaved = true
+    w.tell(t.sid, "Noted.")
+}
+priv fn ticket_answer(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(n) = w.ticket_meant(t) else { return }
+    if t.name == "ticket response show" { let a = w.ledger.tickets[n].answer.clone(); w.tell(t.sid, "Answer: $a"); return }
+    if t.name == "ticket response delete" { w.ledger.tickets[n].answer = ""; w.unsaved = true; w.tell(t.sid, "Gone."); return }
+    let a = "${w.ledger.tickets[n].answer}${t.from(1)}${if t.name.ends_with("ln") { "\n" } else { "" }}"
+    if a.len() > ANSWER_MOST { w.tell(t.sid, "That is too long."); return }
+    w.ledger.tickets[n].answer = a
+    w.unsaved = true
+    w.tell(t.sid, "Added. .ticket complete sends it.")
+}
+priv fn ticket_complete(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(n) = w.ticket_meant(t) else { return }
+    if !w.ledger.tickets[n].closed.is_empty() { w.tell(t.sid, "It is closed."); return }
+    if t.has(1) { w.ledger.tickets[n].answer = clipped("${w.ledger.tickets[n].answer}${t.from(1)}", ANSWER_MOST) }
+    w.ledger.tickets[n].complete = true
+    w.unsaved = true
+    w.show_if_here(n)
+    w.tell(t.sid, "Answered.")
+}
+priv fn ticket_close(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(n) = w.ticket_meant(t) else { return }
+    if !w.ledger.tickets[n].closed.is_empty() { w.tell(t.sid, "It is closed."); return }
+    let who = w.ledger.tickets[n].who
+    let by = w.players[t.i].c.name.clone()
+    w.close_ticket(n, by)
+    if w.player(who.to_u64()) is .Some(k) { w.ticket_says(k, SMSG_TICKET_DELETE, TICKET_GONE); w.show_ticket(k) }
+    w.tell(t.sid, "Closed.")
+}
+priv fn ticket_escalate(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(n) = w.ticket_meant(t) else { return }
+    w.ledger.tickets[n].escalated = true
+    w.unsaved = true
+    w.tell_masters(ticket_line(w, w.ledger.tickets[n]))
+    w.show_if_here(n)
+}
+priv fn ticket_delete(mut w: World, t: Typed, _data: content.Content) {
+    let .Some(n) = w.ticket_meant(t) else { return }
+    if w.ledger.tickets[n].closed.is_empty() { w.tell(t.sid, "Close it first."); return }
+    let _ = try w.ledger.tickets.remove(n)
+    w.unsaved = true
+    w.tell(t.sid, "Gone.")
+}
+priv fn ticket_reset(mut w: World, t: Typed, _data: content.Content) {
+    let had = w.ledger.tickets.len()
+    w.ledger.tickets.retain { x => x.closed.is_empty() }
+    w.unsaved = true
+    w.tell(t.sid, "${had - w.ledger.tickets.len()} closed tickets are gone.")
+}
+priv fn ticket_toggle(mut w: World, t: Typed, _data: content.Content) {
+    let to = !w.ledger.deaf
+    w.ledger.deaf = to
+    w.unsaved = true
+    for i in 0..w.players.len() { w.ticket_says(i, SMSG_TICKET_STATUS, if to { 0 } else { 1 }) }
+    w.tell(t.sid, if to { "Tickets aren't taken now." } else { "Tickets are taken." })
+}
+priv fn ticket_go(mut w: World, t: Typed, data: content.Content) { if w.ticket_meant(t) is .Some(n) { let to = w.ledger.tickets[n].at; go_to(mut w, t.i, to, data) } }
+
+priv fn ticket_orders() -> Vec<Command> {
+    [
+        realm_order(GAME_MASTER, "ticket list", ": those open", ticket_list)
+        realm_order(GAME_MASTER, "ticket onlinelist", ": of players who are here", ticket_list)
+        realm_order(GAME_MASTER, "ticket closedlist", ": those closed", ticket_list)
+        realm_order(GAME_MASTER, "ticket escalatedlist", ": those escalated", ticket_list)
+        realm_order(GAME_MASTER, "ticket viewid", "TICKET", ticket_view)
+        realm_order(GAME_MASTER, "ticket viewname", "PLAYER", ticket_view)
+        realm_order(GAME_MASTER, "ticket assign", "TICKET [GAME MASTER]", ticket_assign)
+        realm_order(GAME_MASTER, "ticket unassign", "TICKET", ticket_assign)
+        realm_order(GAME_MASTER, "ticket comment", "TICKET TEXT: a note for other game masters", ticket_note)
+        realm_order(GAME_MASTER, "ticket response append", "TICKET TEXT: more of the answer", ticket_answer)
+        realm_order(GAME_MASTER, "ticket response appendln", "TICKET TEXT: the same, and a new line", ticket_answer)
+        realm_order(GAME_MASTER, "ticket response show", "TICKET", ticket_answer)
+        realm_order(GAME_MASTER, "ticket response delete", "TICKET", ticket_answer)
+        realm_order(GAME_MASTER, "ticket complete", "TICKET [TEXT]: the player gets the answer", ticket_complete)
+        realm_order(GAME_MASTER, "ticket close", "TICKET", ticket_close)
+        realm_order(GAME_MASTER, "ticket escalate", "TICKET", ticket_escalate)
+        realm_order(OPERATOR, "ticket delete", "TICKET: a closed one", ticket_delete)
+        realm_order(OPERATOR, "ticket reset", ": all closed ones are gone", ticket_reset)
+        realm_order(OPERATOR, "ticket togglesystem", ": whether any are taken", ticket_toggle)
+        realm_order(GAME_MASTER, "go ticket", "TICKET: where it was written", ticket_go)
+    ]
+}
