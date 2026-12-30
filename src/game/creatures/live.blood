@@ -78,18 +78,20 @@ pub fn World.put(mut w: World, k: u64, at: engine.Vec3, o: f32) {
 
 /// Sends a creature along a way, or leaves it standing when there is none.
 pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32, eyes_on: u64 = 0, back: bool = false) -> bool {
-    if points.len() < 2 || w.creatures[k].is_thrown(w.now_ms) || w.creatures[k].on != 0 || w.creatures[k].driver != 0 && w.creatures[k].mind.walk.is_none() || w.creatures[k].magic.auras.has(content.AURA_MOD_ROOT) { return false }
+    let deck = w.deck_of(k)
+    if points.len() < 2 || w.creatures[k].is_thrown(w.now_ms) || w.creatures[k].on != 0 && deck.is_none() || w.creatures[k].driver != 0 && w.creatures[k].mind.walk.is_none() || w.creatures[k].magic.auras.has(content.AURA_MOD_ROOT) { return false }
     // The client is told each way in one piece, and a piece has a longest length.
     let far: f32 = 0.0
     let n: u64 = 1
     while n < points.len() { far += ground.apart(points[n - 1], points[n]); n += 1; if far > LONGEST { break } }
     points.truncate(n)
+    if deck is .Some(d) { for n in 0..points.len() { points[n] = on_deck(points[n], d) } }
     w.next_path += 1
     let p = Path.new(move points, speed * w.creatures[k].magic.speed, w.now_ms, w.next_path)
     p.eyes_on = eyes_on
     p.back = back
     let guid = w.creatures[k].guid
-    w.around(guid, p.packet(guid), false)
+    w.around(guid, p.packet(guid, if deck.is_some() { w.creatures[k].on } else { 0 }), false)
     w.creatures[k].path = .Some(p)
     true
 }
@@ -99,7 +101,7 @@ pub fn World.follow(mut w: World, k: u64) -> bool {
     let at: Option<(engine.Vec3, f32, bool)> = .None
     if w.creatures[k].path is .Some(p) { let q = p.place(w.now_ms); at = .Some((q.0, q.1, p.is_over(w.now_ms))) }
     let .Some(a) = at else { return false }
-    w.put(k, a.0, a.1)
+    if w.deck_of(k) is .Some(d) { w.creatures[k].off = [a.0.x, a.0.y, a.0.z, a.1]; w.put(k, off_deck(a.0, d), d.o + a.1) } else { w.put(k, a.0, a.1) }
     if a.2 { w.creatures[k].path = .None }
     !a.2
 }
@@ -109,7 +111,7 @@ pub fn World.halt(mut w: World, k: u64) {
     w.creatures[k].path = .None
     w.next_path += 1
     let c = w.creatures[k]
-    let p = stop_packet(c.guid, c.at(), w.next_path)
+    let p = if is_ship(c.on) { stop_packet(c.guid, engine.Vec3 { x: c.off[0], y: c.off[1], z: c.off[2] }, w.next_path, c.on) } else { stop_packet(c.guid, c.at(), w.next_path) }
     let guid = c.guid
     w.around(guid, p, false)
 }
@@ -166,6 +168,7 @@ pub fn World.respawn(mut w: World, k: u64, data: content.Content) {
     w.grid.push_entry(c.cell, k.to_u32())
     c.near_ms = near
     c.active = w.creatures[k].active
+    if w.deck_of(k) is .Some(d) { c.board(w.creatures[k].on, d) }
     if w.has_own_window(c.guid) { c.roles |= NPC_GOSSIP }
     w.creatures[k] = c
     if w.creatures[k].mind.part.role != 0 || w.role_of(w.creatures[k].kind, spawn, data) != 0 { w.begin_mind(k, data) }
@@ -257,12 +260,13 @@ pub fn World.stroll(mut w: World, k: u64, data: content.Content) needs { nav.Way
             if w.creatures[k].mode != .Rest || !(w.creatures[k].mind.order is .None) || w.creatures[k].mind.walk.is_some() || w.now_ms < w.creatures[k].next_ms { return }
         }
         let to = engine.Vec3 { x: r[i].x, y: r[i].y, z: r[i].z }
+        if w.deck_of(k) is .Some(d) { to = off_deck(to, d) }
         let from = w.creatures[k].at()
         w.creatures[k].step = ((i + 1) % r.len()).to_u32()
         w.creatures[k].strolls = 1
         if ground.apart(from, to) < 0.5 { w.creatures[k].next_ms = w.now_ms + std.num.max(r[i].delay_ms.to_u64(), 100); return }
         w.ground.ask(map, to.x, to.y, 0.0)
-        let way = w.ground.route(map, from, to)
+        let way = w.way_of(k, from, to)
         // Routes were walked once by hand, so where the mesh has a gap the straight line will do.
         if way.len() < 2 { way = [from, to] }
         let _ = w.go(k, move way, if r[i].runs { 7.0 * kind.run } else { 2.5 * kind.walk })
@@ -307,9 +311,8 @@ pub fn World.reel(mut w: World, k: u64, data: content.Content) needs { nav.Ways 
     let me = w.creatures[k].at()
     let map = w.creatures[k].home.map
     let to = engine.Vec3 { x: me.x + std.f32.cos(angle) * far, y: me.y + std.f32.sin(angle) * far, z: me.z }
-    let .Some(z) = w.ground.floor(map, to) else { return }
-    to.z = z
-    let way = w.ground.route(map, me, to)
+    if !is_ship(w.creatures[k].on) { let .Some(z) = w.ground.floor(map, to) else { return }; to.z = z }
+    let way = w.way_of(k, me, to)
     if way.len() < 2 { return }
     let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
     let _ = w.go(k, move way, if runs { 7.0 * kind.run } else { 2.5 * kind.walk })
@@ -347,8 +350,7 @@ pub fn World.give_up(mut w: World, k: u64, data: content.Content) needs { nav.Wa
     let from = w.creatures[k].at()
     let to = w.creatures[k].left
     if ground.apart(from, to) < 1.0 { return }
-    let map = w.creatures[k].home.map
-    let way = w.ground.route(map, from, to)
+    let way = w.way_of(k, from, to)
     if way.len() < 2 { way = [from, to] }
     let _ = w.go(k, move way, w.creatures[k].run)
 }
@@ -409,9 +411,9 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
         if w.now_ms < w.creatures[k].next_ms || !w.creatures[k].mind.chases || w.creatures[k].mind.rooted { return }
         w.creatures[k].next_ms = w.now_ms + 400
         // Already on its way to about where they are.
-        if w.creatures[k].path is .Some(p) && ground.apart(p.end(), it) < off - 0.5 { return }
+        if w.way_end(k) is .Some(e) && ground.apart(e, it) < off - 0.5 { return }
         w.ground.ask(map, it.x, it.y, 0.0)
-        let way = w.ground.route(map, me, it)
+        let way = w.way_of(k, me, it)
         cut(mut way, if off > reach { off - 1.0 } else { std.num.min(reach - 1.5, 2.5) })
         if way.len() < 2 {
             // With no way to them for long it goes home.
@@ -577,7 +579,7 @@ pub fn World.hurt_creature_as(mut w: World, k: u64, i: u64, damage: u32, threat:
 pub fn World.fell(mut w: World, k: u64, data: content.Content) {
     w.halt(k)
     w.empty_seats(k)
-    if w.creatures[k].on != 0 { let guid = w.creatures[k].guid; w.unseat(guid, true) }
+    if w.creatures[k].on != 0 && !is_ship(w.creatures[k].on) { let guid = w.creatures[k].guid; w.unseat(guid, true) }
     let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
     let guid = w.creatures[k].guid
     let s = data.spawns[w.creatures[k].spawn.to_u64()]

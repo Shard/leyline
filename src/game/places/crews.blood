@@ -1,0 +1,186 @@
+/// The crews of ships and zeppelins: creatures whose place is on a deck, and who go where it goes.
+///
+/// Clients move whoever is aboard by themselves, so nothing is sent as a ship sails. A crew is only
+/// in the world while a player is near enough to see its ship: it comes aboard then, and goes again
+/// a little after the last one is out of sight. The dead come back when they would have anyway.
+///
+/// Ported from AzerothCore's `Transport.cpp` (`LoadStaticPassengers`, `CreateNPCPassenger`,
+/// `UpdatePassengerPositions`), `MoveSplineInit.cpp` and `MovementPacketBuilder.cpp`
+/// (GPL-2.0-or-later). There a crew is always in the world, wherever its ship is. Not ported: the
+/// chairs and the one anvil aboard.
+namespace game
+
+/// How far from a ship's middle its crew may stand.
+priv const DECK: f32 = 80.0
+/// How long a crew stays once nobody is near.
+priv const AWAY_MS: u64 = 5000
+
+@derive(keep.Keep)
+pub struct Crew {
+    pub ship: u64
+    /// Where the ship was at the last step, by which its crew was placed.
+    pub at: content.Place
+    pub near_ms: u64
+    pub hands: Vec<u64>
+    /// Spawns whose creature is dead, and when each is back; time goes on for them while nobody is near.
+    pub dead: Vec<(u32, u64)>
+}
+
+/// A point on a deck, given a place in the world.
+pub fn on_deck(p: engine.Vec3, ship: content.Place) -> engine.Vec3 {
+    let c = std.f32.cos(ship.o)
+    let s = std.f32.sin(ship.o)
+    let x = p.x - ship.x
+    let y = p.y - ship.y
+    engine.Vec3 { x: x * c + y * s, y: y * c - x * s, z: p.z - ship.z }
+}
+/// And the other way round.
+pub fn off_deck(p: engine.Vec3, ship: content.Place) -> engine.Vec3 { quarter_turn((p.x, p.y, p.z), ship) }
+
+pub fn is_ship(guid: u64) -> bool { guid >> 48 == SHIP_ID >> 48 }
+
+/// Where the ship is whose crew this creature belongs to; nothing for all others.
+pub fn World.deck_of(w: World, k: u64) -> Option<content.Place> {
+    let on = w.creatures[k].on
+    if !is_ship(on) { return .None }
+    for c in w.crews { if c.ship == on { return .Some(c.at) } }
+    .None
+}
+
+/// A creature's way over the ground, or straight over a deck, where there is no ground.
+pub fn World.way_of(mut w: World, k: u64, from: engine.Vec3, to: engine.Vec3) -> Vec<engine.Vec3> needs { nav.Ways } {
+    if is_ship(w.creatures[k].on) { return [from, to] }
+    w.ground.route(w.creatures[k].home.map, from, to)
+}
+
+/// Where the way it walks now ends.
+pub fn World.way_end(w: World, k: u64) -> Option<engine.Vec3> {
+    let .Some(p) = w.creatures[k].path else { return .None }
+    let e = p.end()
+    if w.deck_of(k) is .Some(d) { .Some(off_deck(e, d)) } else { .Some(e) }
+}
+
+/// Puts a creature that was just made from its spawn on the deck, where the spawn says.
+pub fn Creature.board(mut c: Creature, ship: u64, at: content.Place) {
+    let h = c.home
+    c.on = ship
+    c.seat = 255
+    c.off = [h.x, h.y, h.z, h.o]
+    let p = off_deck(engine.Vec3 { x: h.x, y: h.y, z: h.z }, at)
+    c.x = p.x; c.y = p.y; c.z = p.z; c.o = at.o + h.o
+    c.home = content.Place { map: at.map, x: p.x, y: p.y, z: p.z, o: c.o }
+    c.left = p
+    c.cell = content.cell(at.map, p.x, p.y)
+}
+
+/// Moves a creature along with its ship.
+priv fn World.ride_along(mut w: World, k: u64, was: content.Place, at: content.Place, data: content.Content) {
+    let off = w.creatures[k].off
+    let turn = w.creatures[k].o - was.o
+    let left = off_deck(on_deck(w.creatures[k].left, was), at)
+    w.creatures[k].off[3] = turn
+    w.creatures[k].left = left
+    let s = data.spawns[w.creatures[k].spawn.to_u64()].place
+    let h = off_deck(engine.Vec3 { x: s.x, y: s.y, z: s.z }, at)
+    w.creatures[k].home = content.Place { map: at.map, x: h.x, y: h.y, z: h.z, o: at.o + s.o }
+    w.put(k, off_deck(engine.Vec3 { x: off[0], y: off[1], z: off[2] }, at), at.o + turn)
+}
+
+/// The spawns aboard a ship. Its deck is a map of its own in the tables, with its middle at zero.
+priv fn hands_of(b: content.Boat, data: content.Content) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let .Some(k) = data.things.kinds.get_view(b.entry) else { return all }
+    if k.data[6] == 0 { return all }
+    let (low, high) = (content.cell_index(0.0 - DECK), content.cell_index(DECK))
+    for x in low..high + 1 { for y in low..high + 1 { if data.cells.get_view(content.cell_of(k.data[6], x, y)) is .Some(list) { for i in list { all.push(i) } } } }
+    all
+}
+
+/// One of a crew comes aboard.
+priv fn World.sign_on(mut w: World, n: u64, i: u32, data: content.Content) {
+    let map = data.spawns[i.to_u64()].place.map
+    let at = w.crews[n].at
+    if !w.is_chosen(map, content.member_key(content.POOL_SPAWN, i.to_u64()), data) { return }
+    let .Some(c) = w.spawned(i, map, 0, data) else { return }
+    if w.by_guid.contains(c.guid) { return }
+    c.board(w.crews[n].ship, at)
+    c.roles |= w.season_roles(i, data)
+    w.crews[n].hands.push(c.guid)
+    let _ = w.seat_creature(c)
+}
+
+/// Takes a crew out of the world. Whoever is dead stays so until their time is up.
+priv fn World.sign_off(mut w: World, n: u64, data: content.Content) {
+    let hands = std.mem.take(mut w.crews[n].hands)
+    let gone: Set<u32> = Set.new()
+    for g in hands {
+        let .Some(k) = w.by_guid.lookup(g) else { continue }
+        let c = w.creatures[k]
+        if c.mode == .Dead || c.mode == .Gone { w.crews[n].dead.push((c.spawn, c.back_ms)) }
+        w.dismiss(k, 0, data)
+        w.forget(k)
+        let _ = gone.insert(k.to_u32())
+    }
+    w.active.retain { k => !gone.contains(k) }
+}
+
+/// Whether a player is where they can see the ship, or someone at its rail.
+priv fn World.is_watched(w: World, at: content.Place) -> bool {
+    for i in 0..w.players.len() {
+        if w.players[i].away || w.players[i].c.map != at.map { continue }
+        let eye = w.viewpoint(i)
+        if near(eye.x, eye.y, at.x, at.y, SIGHT + DECK) { return true }
+    }
+    false
+}
+
+/// Mans the ships that someone can see, and clears those that nobody has seen for a while. `berths` is about where each is.
+pub fn World.man_ships(mut w: World, berths: [content.Berth], data: content.Content) {
+    for m in 0..data.boats.len() {
+        let b = data.boats[m]
+        let guid = SHIP_ID | b.id.to_u64()
+        let watched = w.is_watched(berths[m].place)
+        let n = w.crews.find_index({ c => c.ship == guid }) ?? w.crews.len()
+        if n == w.crews.len() {
+            if !watched { continue }
+            w.crews.push(Crew { ship: guid, at: berths[m].place, near_ms: 0, hands: [], dead: [] })
+        }
+        if !watched {
+            if w.crews[n].near_ms + AWAY_MS > w.now_ms { continue }
+            if !w.crews[n].hands.is_empty() { w.sign_off(n, data) }
+            let now = w.now_ms
+            w.crews[n].dead.retain { d => d.1 > now }
+            if w.crews[n].dead.is_empty() { w.crews.retain { c => c.ship != guid } }
+            continue
+        }
+        w.crews[n].near_ms = w.now_ms
+        if w.crews[n].hands.is_empty() {
+            w.crews[n].at = berth_told(b, w.now_ms)
+            for i in hands_of(b, data) { if !w.crews[n].dead.any({ d => d.0 == i && d.1 > w.now_ms }) { w.sign_on(n, i, data) } }
+            let now = w.now_ms
+            w.crews[n].dead.retain { d => d.1 > now }
+        } else if !w.crews[n].dead.is_empty() {
+            let now = w.now_ms
+            let back = [d.0 for d in w.crews[n].dead if d.1 <= now]
+            w.crews[n].dead.retain { d => d.1 > now }
+            for i in back { w.sign_on(n, i, data) }
+        }
+    }
+}
+
+/// Moves the crews that are in the world, and players beside them who stand still, along with their ships.
+pub fn World.sail_crews(mut w: World, data: content.Content) {
+    if w.crews.is_empty() { return }
+    for n in 0..w.crews.len() {
+        if w.crews[n].hands.is_empty() { continue }
+        let guid = w.crews[n].ship
+        let .Some(m) = data.boats.find_index({ b => SHIP_ID | b.id.to_u64() == guid }) else { continue }
+        let was = w.crews[n].at
+        let at = berth_told(data.boats[m], w.now_ms)
+        // On another map it has a crew of its own, and nobody there has seen this one.
+        if at.map != was.map { w.sign_off(n, data); w.crews[n].at = at; continue }
+        w.crews[n].at = at
+        for g in w.crews[n].hands.clone() { if w.by_guid.lookup(g) is .Some(k) { if w.creatures[k].on == guid { w.ride_along(k, was, at, data) } } }
+        for i in 0..w.players.len() { if w.players[i].move_.on == guid && !w.players[i].away { w.sail(i, data) } }
+    }
+}

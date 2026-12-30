@@ -1,0 +1,136 @@
+namespace game
+
+priv const CREW_SHIP: u64 = SHIP_ID | 3
+priv const CABIN: u32 = 582
+
+/// A ship that goes round on one map and has two aboard: one who stands, and one who walks between two points.
+priv fn manned() -> content.Content {
+    let c = plain(5000.0)
+    let way: Vec<content.Step> = []
+    for p in [(0.0f32, 0.0f32 - 60.0), (60.0, 0.0 - 60.0), (80.0, 0.0), (60.0, 60.0), (0.0 - 60.0, 60.0), (0.0 - 80.0, 0.0), (0.0 - 60.0, 0.0 - 60.0), (0.0, 0.0 - 60.0)] {
+        way.push(content.Step { map: 0, x: p.0, y: p.1, z: 0.0, flags: if p.0 == 80.0 { 2 } else { 0 }, wait_s: if p.0 == 80.0 { 5 } else { 0 } })
+    }
+    c.kinds.insert(8, content.Kind.plain(8, 1))
+    let d = [0u32; 24]
+    d[6] = CABIN
+    c.things.kinds.insert(9, content.ThingKind { entry: 9, kind: 15, display: 1, name: "The Tub", icon: "", caption: "", note: "", size: 1.0, data: d, faction: 0, flags: 0, money: (0, 0) })
+    if content.Boat.new(9, 3, way, 20.0, 5.0) is .Some(b) { c.boats.push(b) }
+    let s = c.spawns[1]
+    for n in 0..2u32 {
+        let at = content.Place { map: CABIN, x: 10.0 * n.to_f32() - 5.0, y: 2.0, z: 6.0, o: 1.0 }
+        c.spawns.push(content.Spawn { id: 900 + n, kind: 8, place: at, movement: if n == 1 { 2 } else { 0 }, route: 77, respawn_s: 60, ..s })
+        c.cells.push_entry(content.cell(CABIN, at.x, at.y), (c.spawns.len() - 1).to_u32())
+    }
+    c.routes.insert(77, [content.Waypoint { x: 5.0, y: 2.0, z: 6.0, delay_ms: 0, runs: false }, content.Waypoint { x: 5.0, y: -8.0, z: 6.0, delay_ms: 0, runs: false }])
+    c
+}
+priv fn crewman(w: World, id: u64) -> Option<u64> { for c in w.creatures { if c.on == CREW_SHIP && c.guid & 0xFF_FFFF == id { return w.by_guid.lookup(c.guid) } }; .None }
+/// Where on its deck a creature stands, reckoned from where it is in the world.
+priv fn stands(w: World, k: u64, c: content.Content) -> engine.Vec3 { on_deck(w.creatures[k].at(), berth_told(c.boats[0], w.now_ms)) }
+
+test "a crew stands on its deck wherever the ship is, and only while someone is near" {
+    provide { nav.Ways.None } {
+        let c = manned()
+        let w = entered(c, 5)
+        run(mut w, c, 1000)
+        assert w.crews.len() == 1 && w.crews[0].hands.len() == 2
+        let .Some(a) = crewman(w, 900) else { assert false; return }
+        let guid = w.creatures[a].guid
+        assert w.players[0].seen.contains(guid) && w.creatures[a].seat == 255
+        // Aboard with it all the way round.
+        let told = 0u64
+        let far = 0.0f32
+        for _n in 0..400 {
+            w.players[0].move_.on = CREW_SHIP; w.players[0].move_.off = [0.0, 0.0, 6.0, 0.0]
+            run(mut w, c, 100)
+            let p = stands(w, a, c)
+            far = std.num.max(far, ground.apart(p, engine.Vec3 { x: 0.0 - 5.0, y: 2.0, z: 6.0 }))
+            assert w.creatures[a].home.map == 0 && ground.apart(w.creatures[a].at(), w.players[0].at()) < 7.0
+        }
+        assert far < 0.1
+        // The client moves who stands there by itself.
+        for o in w.out { if o.packet.op == SMSG_MONSTER_MOVE { told += 1 } }
+        assert told == 0
+        // Nobody near: the crew is gone, and back when someone is.
+        w.players[0].move_.on = 0
+        w.players[0].move_.x = 4000.0; w.players[0].move_.y = 4000.0
+        run(mut w, c, 7000)
+        assert w.crews.is_empty() && crewman(w, 900).is_none() && !w.by_guid.contains(guid)
+        let s = berth_told(c.boats[0], w.now_ms)
+        w.players[0].move_.x = s.x; w.players[0].move_.y = s.y
+        run(mut w, c, 1000)
+        assert crewman(w, 900).is_some() && w.crews[0].hands.len() == 2
+    }
+}
+
+test "one of a crew walks its round on the deck" {
+    provide { nav.Ways.None } {
+        let c = manned()
+        let w = entered(c, 5)
+        run(mut w, c, 500)
+        let .Some(b) = crewman(w, 901) else { assert false; return }
+        let low = 100.0f32
+        let high = 0.0 - 100.0f32
+        for _n in 0..300 {
+            w.players[0].move_.on = CREW_SHIP; w.players[0].move_.off = [0.0, 0.0, 6.0, 0.0]
+            run(mut w, c, 100)
+            let p = stands(w, b, c)
+            assert std.f32.abs(p.x - 5.0) < 0.2 && std.f32.abs(p.z - 6.0) < 0.1
+            low = std.num.min(low, p.y); high = std.num.max(high, p.y)
+        }
+        assert low < 0.0 - 7.5 && high > 1.5
+        let ways = 0u64
+        for o in w.out { if o.packet.op == SMSG_MONSTER_MOVE_TRANSPORT { ways += 1 } }
+        assert ways > 1
+    }
+}
+
+test "one of a crew that dies stays dead for its time, seen or not, and wakes on its deck" {
+    provide { nav.Ways.None } {
+        let c = manned()
+        let w = entered(c, 5)
+        run(mut w, c, 1000)
+        let .Some(a) = crewman(w, 900) else { assert false; return }
+        let health = w.creatures[a].health
+        w.hurt_creature(a, 0, health, c)
+        assert w.creatures[a].mode == .Dead && w.creatures[a].on == CREW_SHIP
+        let until = w.creatures[a].back_ms
+        w.players[0].move_.x = 4000.0; w.players[0].move_.y = 4000.0
+        run(mut w, c, 7000)
+        assert w.crews.len() == 1 && w.crews[0].hands.is_empty() && w.crews[0].dead.len() == 1
+        let back = false
+        while w.now_ms < until + 3000 {
+            let s = berth_told(c.boats[0], w.now_ms)
+            w.players[0].move_.x = s.x; w.players[0].move_.y = s.y
+            run(mut w, c, 500)
+            if w.now_ms + 500 < until { assert crewman(w, 900).is_none() } else if crewman(w, 900) is .Some(k) && !w.creatures[k].is_dead() { back = true; assert ground.apart(stands(w, k, c), engine.Vec3 { x: 0.0 - 5.0, y: 2.0, z: 6.0 }) < 0.1 }
+        }
+        assert back
+    }
+}
+
+test "a guard aboard fights on the deck as it sails, and goes back to its post" {
+    provide { nav.Ways.None } {
+        let c = manned()
+        for n in 0..c.spawns.len() { if c.spawns[n].id == 900 { c.spawns[n].kind = 7 } }
+        c.class_levels.insert(content.pair(1, 1), content.ClassLevel { health: 5000, mana: 0, stats: [20, 20, 20, 20, 20] })
+        let w = entered(c, 5)
+        run(mut w, c, 6500)
+        let .Some(a) = crewman(w, 900) else { assert false; return }
+        let blows = times_sent(w, SMSG_ATTACKERSTATEUPDATE)
+        // Eight yards along the deck from the guard.
+        for _n in 0..80 {
+            w.players[0].move_.on = CREW_SHIP; w.players[0].move_.off = [3.0, 2.0, 6.0, 0.0]
+            run(mut w, c, 100)
+        }
+        assert w.creatures[a].mode == .Fight && ground.apart(w.creatures[a].at(), w.players[0].at()) < 5.0
+        assert times_sent(w, SMSG_ATTACKERSTATEUPDATE) > blows
+        assert times_sent(w, SMSG_MONSTER_MOVE_TRANSPORT) > 0 && times_sent(w, SMSG_MONSTER_MOVE) == 0
+        // They jump overboard and get away.
+        w.players[0].move_.on = 0
+        w.players[0].move_.off = [0.0, 0.0, 0.0, 0.0]
+        w.players[0].c.ghost = true
+        for _n in 0..100 { let s = berth_told(c.boats[0], w.now_ms); w.players[0].move_.x = s.x + 60.0; w.players[0].move_.y = s.y; run(mut w, c, 100) }
+        assert w.creatures[a].mode == .Rest && ground.apart(stands(w, a, c), engine.Vec3 { x: 0.0 - 5.0, y: 2.0, z: 6.0 }) < 1.1
+    }
+}
