@@ -102,7 +102,7 @@ Not there at all:
 
 Only basic boss fights, without their scripted abilities:
 
-- All raids except Molten Core, Onyxia's Lair and Zul'Gurub
+- All raids except Molten Core, Onyxia's Lair, Zul'Gurub, Icecrown Citadel and the Ruby Sanctum
 - Old Hillsbrad and the Black Morass
 - The world bosses
 
