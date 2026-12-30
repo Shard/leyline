@@ -89,8 +89,8 @@ static void answer(std::string const& data, char const* file, bool each) {
             PositionFullTerrainStatus s; m.GetFullTerrainStatusForPosition(1, p[0], p[1], p[2], DEFAULT_COLLISION_HEIGHT, s);
             uint32 zone = s.areaId; if (auto a = sAreaTableStore.LookupEntry(s.areaId)) if (a->zone) zone = a->zone;
             bool water = (s.liquidInfo.Status & MAP_LIQUID_STATUS_SWIMMING) != 0;
-            mix(s.areaId); mix(zone); mix(s.outdoors); mix(water); in += !s.outdoors; wet += water; areas.insert(s.areaId);
-            if (each) printf("%u %u %u %u: %u %u %d %d\n", h[0], h[1], h[2], i, s.areaId, zone, s.outdoors, water);
+            mix(s.areaId); mix(zone); mix(s.outdoors); mix(water); mix(s.liquidInfo.Entry); mix(s.liquidInfo.Flags); in += !s.outdoors; wet += water; areas.insert(s.areaId);
+            if (each) printf("%u %u %u %u: %u %u %d %d %u %u\n", h[0], h[1], h[2], i, s.areaId, zone, s.outdoors, water, s.liquidInfo.Entry, s.liquidInfo.Flags);
         }
         if (!each) printf("%u %u %u inside %u wet %u areas %zu of %u %lu\n", h[0], h[1], h[2], in, wet, areas.size(), h[3], (unsigned long)sum);
     }

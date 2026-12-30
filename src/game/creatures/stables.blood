@@ -1,0 +1,127 @@
+/// The stable, where a hunter keeps the beasts that don't come along: the list that the client shows, putting one
+/// in, taking one out or in exchange, and buying places.
+///
+/// Ported from AzerothCore's `NPCHandler.cpp` and `PetHandler.cpp` (GPL-2.0-or-later).
+namespace game
+
+priv const MSG_LIST_STABLED_PETS: u16 = 0x26F
+priv const CMSG_STABLE_PET: u16 = 0x270
+priv const CMSG_UNSTABLE_PET: u16 = 0x271
+priv const CMSG_BUY_STABLE_SLOT: u16 = 0x272
+priv const SMSG_STABLE_RESULT: u16 = 0x273
+priv const CMSG_STABLE_SWAP_PET: u16 = 0x275
+priv const NPC_STABLES: u32 = 0x40_0000
+/// The most places there are.
+priv const STALLS: u32 = 4
+
+/// What came of it, by the client's numbers.
+priv const STALL_TOO_DEAR: u8 = 1
+priv const STABLE_REFUSED: u8 = 6
+priv const STABLE_FILLED: u8 = 8
+priv const STABLE_EMPTIED: u8 = 9
+priv const STALL_BOUGHT: u8 = 10
+priv const STABLE_TOO_RARE: u8 = 12
+
+/// The beast that goes with a hunter, whether it is out or not.
+pub fn Character.pet_with(c: Character) -> Option<u64> { c.pets.find_index { p => p.stall == 0 } }
+
+/// Whether someone may see to their beasts here: at a stable master, or with the spell that calls one's stable.
+priv fn World.at_stable(w: World, i: u64, npc: u64, data: content.Content) -> bool {
+    if npc == w.players[i].guid { return w.players[i].magic.auras.has(content.AURA_OPEN_STABLE) }
+    w.giver(i, npc, NPC_STABLES, data).is_some()
+}
+
+pub fn World.show_stable(mut w: World, i: u64, npc: u64, data: content.Content) {
+    if !w.at_stable(i, npc, data) { return }
+    w.on_ones_feet(i, true, data)
+    w.note_pet(i)
+    let p = wire.Packet.new(MSG_LIST_STABLED_PETS)
+    let c = w.players[i].c
+    // Whom others than hunters have at their side is no business of a stable's.
+    let list: Vec<(u32, u64)> = if c.class == 3 { [(c.pets[n].stall, n) for n in 0..c.pets.len()] } else { [] }
+    list.sort()
+    p.u64(npc); p.u8(list.len().to_u8()); p.u8(c.stalls.to_u8())
+    for x in list {
+        let b = c.pets[x.1]
+        p.u32(b.number); p.u32(b.entry); p.u32(b.level); p.text(b.name); p.u8(if x.0 == 0 { 1 } else { 2 })
+    }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// Whoever sees to their beasts is not lying dead, and to look at them not in the saddle.
+priv fn World.on_ones_feet(mut w: World, i: u64, off_steed: bool, data: content.Content) {
+    let a = w.players[i].magic.auras
+    if !a.has(FEIGNS) && !(off_steed && a.has(content.AURA_MOUNTED)) { return }
+    let a = w.lift_auras(.One(i))
+    let gone = a.take { x => x.parts.any({ p => p.kind == FEIGNS || off_steed && p.kind == content.AURA_MOUNTED }) }
+    w.put_auras(.One(i), a)
+    w.lost_auras(.One(i), gone, data)
+}
+
+/// Whether the beast that goes with them may go into the stable: alive, and at their side or put by, but not
+/// waiting for its hunter to get off something.
+priv fn World.may_stable(w: World, i: u64) -> bool {
+    let .Some(n) = w.players[i].c.pet_with() else { return false }
+    let p = w.players[i].c.pets[n]
+    if w.pet(i) is .Some(k) { return w.lives(.Beast(k)) && w.creatures[k].keep.tamed && w.creatures[k].keep.number == p.number }
+    p.health > 0 && !p.out
+}
+
+priv fn World.stable_pet(mut w: World, i: u64, npc: u64, data: content.Content) -> u8 {
+    if !w.players[i].is_alive() || !w.at_stable(i, npc, data) { return STABLE_REFUSED }
+    w.on_ones_feet(i, false, data)
+    if w.players[i].c.class != 3 || !w.may_stable(i) { return STABLE_REFUSED }
+    for s in 1..w.players[i].c.stalls + 1 {
+        if w.players[i].c.pets.any({ p => p.stall == s }) { continue }
+        w.put_pet_by(i, false)
+        let .Some(n) = w.players[i].c.pet_with() else { return STABLE_REFUSED }
+        w.players[i].c.pets[n].stall = s
+        return STABLE_FILLED
+    }
+    STABLE_REFUSED
+}
+
+/// Takes a beast out; the one that goes with its hunter, if any, gets its place.
+priv fn World.unstable_pet(mut w: World, i: u64, npc: u64, number: u32, data: content.Content) -> u8 {
+    if !w.at_stable(i, npc, data) { return STABLE_REFUSED }
+    w.on_ones_feet(i, false, data)
+    if w.players[i].c.class != 3 { return STABLE_REFUSED }
+    let .Some(n) = w.players[i].c.pets.find_index { p => p.number == number && p.stall != 0 } else { return STABLE_REFUSED }
+    let .Some(kind) = data.kinds.get_view(w.players[i].c.pets[n].entry) else { return STABLE_REFUSED }
+    if kind.type_flags & 1 == 0 || kind.kind != 1 || kind.family == 0 { return STABLE_REFUSED }
+    if kind.type_flags & EXOTIC != 0 && !w.players[i].magic.auras.has(TAMES_EXOTIC) { return STABLE_TOO_RARE }
+    let with = w.players[i].c.pet_with()
+    if with.is_some() && !w.may_stable(i) { return STABLE_REFUSED }
+    w.put_pet_by(i, false)
+    let stall = w.players[i].c.pets[n].stall
+    if with is .Some(o) { w.players[i].c.pets[o].stall = stall }
+    w.players[i].c.pets[n].stall = 0
+    if w.call_pet(i, n, data) { STABLE_EMPTIED } else { STABLE_REFUSED }
+}
+
+priv fn World.buy_stall(mut w: World, i: u64, npc: u64, data: content.Content) -> u8 {
+    if !w.at_stable(i, npc, data) { return STABLE_REFUSED }
+    w.on_ones_feet(i, false, data)
+    let have = w.players[i].c.stalls
+    if have >= STALLS || have.to_u64() >= data.trades.stalls.len() { return STABLE_REFUSED }
+    if !w.pay(i, data.trades.stalls[have.to_u64()]) { return STALL_TOO_DEAR }
+    w.players[i].c.stalls = have + 1
+    STALL_BOUGHT
+}
+
+/// Messages about the stable. False when it is about something else.
+pub fn World.handle_stable(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let said = match op {
+        MSG_LIST_STABLED_PETS => { w.show_stable(i, r.u64()?, data); return true }
+        CMSG_STABLE_PET => w.stable_pet(i, r.u64()?, data)
+        CMSG_UNSTABLE_PET | CMSG_STABLE_SWAP_PET => { let npc = r.u64()?; w.unstable_pet(i, npc, r.u32()?, data) }
+        CMSG_BUY_STABLE_SLOT => w.buy_stall(i, r.u64()?, data)
+        _ => return false
+    }
+    let p = wire.Packet.new(SMSG_STABLE_RESULT)
+    p.u8(said)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    true
+}

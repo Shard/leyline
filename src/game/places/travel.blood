@@ -1,8 +1,9 @@
-/// Getting about: finding new areas, falling, holding one's breath, resting at an inn, and going
+/// Getting about: finding new areas, falling, holding one's breath, the deep sea, lava, resting at an inn, and going
 /// through doors that lead to other places and other maps.
 ///
 /// Ported from AzerothCore's `Player.cpp`, `PlayerUpdates.cpp`, `MiscHandler.cpp` and
-/// `MovementHandler.cpp` (GPL-2.0-or-later). Not ported: fatigue, lava and slime.
+/// `MovementHandler.cpp` (GPL-2.0-or-later). As there, slime hurts nobody but where it has a spell of its own.
+/// Not ported: what liquids do to companions, and how tall each steed is.
 namespace game
 
 priv const SMSG_TRANSFER_PENDING: u16 = 0x03F
@@ -15,8 +16,16 @@ priv const MSG_MOVE_FALL_LAND: u16 = 0xC9
 priv const P_REST: u64 = 1169
 pub const RESTING: u32 = 0x20
 priv const BREATH: u32 = 1
-/// How long one can hold it, and how fast it comes back.
+priv const VIGOR: u32 = 0
+/// How long one can hold it, how long one can swim out at sea, and how often lava burns.
 priv const BREATH_MS: i64 = 180_000
+priv const VIGOR_MS: i64 = 60_000
+priv const LAVA_MS: i64 = 2020
+/// What ends auras: being in the water, and being out of it.
+priv const BY_WATER: u32 = 0x80
+priv const BY_AIR: u32 = 0x100
+/// What a steed adds to the height of who sits on it, about.
+priv const SADDLE: f32 = 1.9
 priv const LEAST_FALL: f32 = 13.48
 priv const SAFE_FALL: u32 = 144
 priv const LETS_FLY: u32 = 201
@@ -26,17 +35,20 @@ priv const DIVINE_PROTECTION: u32 = 498
 priv const INN_REACH: f32 = 60.0
 
 @derive(Copy, keep.Keep)
-pub enum Mishap { Drowning, Fall }
+pub enum Mishap { Exhausted, Drowning, Fall, Lava }
+priv fn Mishap.number(m: Mishap) -> u8 { match m { .Exhausted => 0, .Drowning => 1, .Fall => 2, .Lava => 3 } }
 
 /// Hurts a player by something other than a foe, and tells everyone near.
-pub fn World.harm(mut w: World, i: u64, how: Mishap, damage: u32) {
+pub fn World.harm(mut w: World, i: u64, how: Mishap, damage: u32) { w.harm_so(i, how, damage, 0, 0) }
+priv fn World.harm_so(mut w: World, i: u64, how: Mishap, damage: u32, resisted: u32, absorbed: u32) {
     let guid = w.players[i].guid
-    if damage == 0 || !w.players[i].is_alive() || w.is_spared(guid) { return }
+    // Proof against any school is proof against all of these.
+    if damage + resisted + absorbed == 0 || !w.players[i].is_alive() || w.is_spared(guid) || w.players[i].magic.auras.has(PROOF) { return }
     let p = wire.Packet.new(SMSG_ENVIRONMENTAL_DAMAGE_LOG)
-    p.u64(guid); p.u8(match how { .Drowning => 1, .Fall => 2 }); p.u32(damage); p.u32(0); p.u32(0)
+    p.u64(guid); p.u8(how.number()); p.u32(damage); p.u32(resisted); p.u32(absorbed)
     w.around(guid, p, true)
     w.hurt_player(i, damage)
-    if !w.players[i].is_alive() { w.players[i].did(content.GOAL_MISHAP, 1, match how { .Drowning => 1, .Fall => 2 }, 0) }
+    if !w.players[i].is_alive() { w.players[i].did(content.GOAL_MISHAP, 1, how.number().to_u32(), 0) }
 }
 
 /// What a fall from so high does to someone of so much health, from `Player::HandleFall`.
@@ -68,7 +80,6 @@ pub fn World.look_around(mut w: World, i: u64, ms: u64, data: content.Content) {
     w.mind_trade(i)
     let m = w.players[i].move_
     let map = w.players[i].c.map
-    let sid = w.players[i].sid
     w.tread(i, data)
     let area = w.players[i].stand.area
     let zone = w.players[i].stand.zone
@@ -77,38 +88,82 @@ pub fn World.look_around(mut w: World, i: u64, ms: u64, data: content.Content) {
     w.mind_deeds(i)
     if w.players[i].is_alive() && area != 0 && data.places.areas.lookup(area) is .Some(a) { w.find(i, area, a, data) }
 
-    let deep = w.ground.water(map, m.x, m.y) is .Some(level) && m.flags & SWIMMING != 0 && level > m.z + 2.0 && w.players[i].is_alive() && !w.players[i].magic.auras.has(content.AURA_WATER_BREATHING)
-    let left = w.players[i].breath
-    if deep {
-        if left >= BREATH_MS || !w.players[i].deep {
-            let p = wire.Packet.new(SMSG_START_MIRROR_TIMER)
-            p.u32(BREATH); p.u32(std.num.max(left, 0).to_u32()); p.u32(BREATH_MS.to_u32()); p.u32(0xFFFF_FFFF); p.u8(0); p.u32(0)
-            w.send(sid, p)
-        }
-        w.players[i].breath = left - ms.to_i64()
-        if w.players[i].breath < 0 {
-            w.players[i].breath = 0
-            let level = w.players[i].c.level.to_u64()
-            let more = (w.rng.next() % std.num.max(level, 1)).to_u32()
-            w.harm(i, .Drowning, w.players[i].stats.health / 5 + more)
-        }
-    } else if left < BREATH_MS {
-        w.players[i].breath = std.num.min(left + 10 * ms.to_i64(), BREATH_MS)
-        let full = w.players[i].breath >= BREATH_MS || !w.players[i].is_alive()
-        if full { w.players[i].breath = BREATH_MS }
-        if full || w.players[i].deep {
-            let p = wire.Packet.new(if full { SMSG_STOP_MIRROR_TIMER } else { SMSG_START_MIRROR_TIMER })
-            p.u32(BREATH)
-            if !full { p.u32(left.to_u32()); p.u32(BREATH_MS.to_u32()); p.u32(10); p.u8(0); p.u32(0) }
-            w.send(sid, p)
-        }
-    }
-    w.players[i].deep = deep
+    w.mind_liquid(i, ms, data)
 
     if w.players[i].inn is .Some(t) {
         let stays = if data.places.triggers.lookup(t) is .Some(x) { near(m.x, m.y, x.place.x, x.place.y, INN_REACH) && x.place.map == ground.land(map) } else { false }
         if stays { w.players[i].rested(ms.to_f32() / 1000.0, false, data) } else { w.players[i].inn = .None; w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] & ~RESTING) }
     }
+}
+
+/// What the liquid they are in or over does to them (`Player::ProcessTerrainStatusUpdate` and `HandleDrowning`).
+priv fn World.mind_liquid(mut w: World, i: u64, ms: u64, data: content.Content) {
+    let s = w.players[i].stand
+    let me = w.players[i].guid
+    let c = w.players[i].c.race
+    let on_foot = if data.races.lookup(c) is .Some(r) { r.tall[std.num.min(w.players[i].c.gender, 1).to_u64()] } else { 2.03 }
+    let tall = if w.players[i].fields[U_MOUNTDISPLAYID] != 0 { on_foot / 2.0 + SADDLE } else { on_foot }
+    let alive = w.players[i].is_alive()
+    if w.players[i].move_.flags & FLYING == 0 && s.known {
+        let ends = if s.deep > tall * 0.75 { BY_WATER } else { BY_AIR }
+        if w.players[i].magic.auras.list.any({ x => x.interrupts & ends != 0 }) { w.wear(.One(i), ends, 0, data) }
+        let spell = if s.wet && data.lands.liquids.lookup(s.liquid) is .Some(l) { l.1 } else { 0 }
+        if spell != w.players[i].steeped {
+            let had = std.mem.replace(mut w.players[i].steeped, spell)
+            if had != 0 { w.strip_auras(.One(i), had, data) }
+            if spell != 0 { let _ = w.set_off(.One(i), spell, me, .None, data) }
+        }
+    }
+
+    let deep = s.deep > tall && alive && !w.players[i].magic.auras.has(content.AURA_WATER_BREATHING)
+    let r = w.run_down(i, BREATH, BREATH_MS, w.players[i].breath, w.players[i].deep, deep, ms)
+    w.players[i].breath = r.0
+    w.players[i].deep = deep
+    if r.1 { let n = w.worn_out(i); w.harm(i, .Drowning, n) }
+
+    // Even for who flies over it, but for who is carried.
+    let out = s.sort & IS_DARK != 0 && w.players[i].move_.on == 0 && (w.ridden_by(me).is_none() || w.driven_by(me).is_some())
+    let r = w.run_down(i, VIGOR, VIGOR_MS, w.players[i].vigor, w.players[i].far_out, out, ms)
+    w.players[i].vigor = r.0
+    w.players[i].far_out = out
+    if r.1 { if w.players[i].is_alive() { let n = w.worn_out(i); w.harm(i, .Exhausted, n) } else if w.players[i].c.ghost { w.to_graveyard(i, data) } }
+
+    if s.sort & IS_MAGMA == 0 || s.deep <= -0.1 || w.players[i].steeped != 0 || !w.players[i].is_alive() { w.players[i].scald = -1; return }
+    if w.players[i].scald < 0 { w.players[i].scald = LAVA_MS; return }
+    w.players[i].scald -= ms.to_i64()
+    if w.players[i].scald >= 0 { return }
+    w.players[i].scald = std.num.max(w.players[i].scald + LAVA_MS, 0)
+    let all = 600 + (w.rng.next() % 101).to_u32()
+    let a = w.actor(.One(i), data)
+    let resisted = resisted_plain(LAVA_SCHOOL, all, a, w.players[i].magic.auras, a, mut w.rng)
+    let r = w.soak(.One(i), .None, all - resisted, LAVA_SCHOOL, data)
+    w.harm_so(i, .Lava, r.left, resisted, r.absorbed)
+}
+priv const PROOF: u32 = 39
+priv const LAVA_SCHOOL: u32 = 4
+/// A fifth of one's health and a little more.
+priv fn World.worn_out(mut w: World, i: u64) -> u32 { let level = w.players[i].c.level.to_u64(); w.players[i].stats.health / 5 + (w.rng.next() % std.num.max(level, 1)).to_u32() }
+/// A bar that runs down while something lasts, and fills again ten times as fast; true when it is empty, once a second.
+priv fn World.run_down(mut w: World, i: u64, bar: u32, most: i64, left: i64, was: bool, lasts: bool, ms: u64) -> (i64, bool) {
+    let sid = w.players[i].sid
+    if lasts {
+        if left >= most || !was {
+            let p = wire.Packet.new(SMSG_START_MIRROR_TIMER)
+            p.u32(bar); p.u32(std.num.max(left, 0).to_u32()); p.u32(most.to_u32()); p.u32(0xFFFF_FFFF); p.u8(0); p.u32(0)
+            w.send(sid, p)
+        }
+        let now = left - ms.to_i64()
+        return (std.num.max(now, 0), now < 0)
+    }
+    if left >= most { return (most, false) }
+    let now = std.num.min(left + 10 * ms.to_i64(), most)
+    if now >= most || !w.players[i].is_alive() { let p = wire.Packet.new(SMSG_STOP_MIRROR_TIMER); p.u32(bar); w.send(sid, p); return (most, false) }
+    if was {
+        let p = wire.Packet.new(SMSG_START_MIRROR_TIMER)
+        p.u32(bar); p.u32(left.to_u32()); p.u32(most.to_u32()); p.u32(10); p.u8(0); p.u32(0)
+        w.send(sid, p)
+    }
+    (now, false)
 }
 
 /// Adds what so many seconds of rest are worth: a full level's in twenty hours, less out in the wild.

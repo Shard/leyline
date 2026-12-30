@@ -64,7 +64,6 @@ By default the server only accepts connections from your own machine. That and e
 Not there at all:
 
 - The dungeon finder
-- Pet stables
 - Phasing, which about 115 quests need, mostly in Northrend
 - Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp
 

@@ -1,0 +1,116 @@
+/// What water, the deep sea and lava do, on a plain with pools laid across it.
+namespace game
+
+/// Ten yards of each from x = 100 on: a lake, the deep sea, lava, and a liquid with a spell of its own.
+priv fn wetlands() -> content.Content fails { std.sys.IoError, content.BadContent } {
+    let c = arena([
+        (800, [(28, 1), (40, 3), (71, 6), (95, 137), (80, 9), (74, 1), (86, 1)])
+        (801, [(28, 1), (40, 3), (71, 6), (95, content.AURA_MOUNTED), (32, 0x80), (86, 1)])
+        (802, [(28, 1), (40, 3), (71, 6), (95, 39), (110, 1), (86, 1)])
+    ], [800, 801, 802])?
+    c.lands.liquids.insert(1, (0, 0)); c.lands.liquids.insert(2, (1, 0)); c.lands.liquids.insert(3, (2, 0)); c.lands.liquids.insert(21, (3, 800))
+    c
+}
+priv fn World.at_pools(mut w: World) {
+    w.ground.lay_pool(100.0, 110.0, 10.0, 1)
+    w.ground.lay_pool(110.0, 120.0, 0.5, 2 | 0x12 << 24)
+    w.ground.lay_pool(120.0, 130.0, 0.05, 3)
+    w.ground.lay_pool(130.0, 140.0, 1.0, 21)
+}
+priv fn World.wades(mut w: World, c: content.Content, x: f32, z: f32, ms: u64) needs { nav.Ways } { w.players[0].move_.x = x; w.players[0].move_.z = z; w.pass(c, ms) }
+priv fn World.hurts(w: World, how: u8) -> u64 { let n: u64 = 0; for o in w.out { if o.packet.op == 0x1FC && o.packet.body.clone().into_vec()[8] == how { n += 1 } }; n }
+
+// Player::HandleDrowning.
+test "who swims out to sea tires in a minute, and rests ashore" {
+    provide { nav.Ways.None } {
+        let c = wetlands()?
+        let w = begun(c)
+        w.at_pools()
+        w.out.clear()
+        w.wades(c, 115.0, 0.0, 2000)
+        // The bar of fatigue, full and falling.
+        let b = last_body(w, 0x1D9)
+        assert b.len() == 21 && b[0] == 0 && std.bytes.load_u32_le(b, 4) == 60000 && std.bytes.load_u32_le(b, 12) == 0xFFFF_FFFF
+        w.pass(c, 56000)
+        assert w.hurts(0) == 0
+        w.pass(c, 5000)
+        assert w.hurts(0) >= 2 && w.hurts(1) == 0
+        // Whoever comes back is rested six seconds later, and the bar goes.
+        w.players[0].set(U_HEALTH, w.players[0].stats.health)
+        w.out.clear()
+        w.wades(c, 0.0, 0.0, 8000)
+        assert w.hurts(0) == 0 && last_body(w, 0x1DB) == [0u8, 0, 0, 0] && w.players[0].vigor == 60000
+        // Aboard a ship nobody tires, and in a lake neither.
+        w.players[0].move_.x = 115.0
+        w.players[0].move_.on = 5
+        for _n in 0..3 { w.look_around(0, 1000, c) }
+        assert w.players[0].vigor == 60000
+        w.players[0].move_.on = 0
+        w.wades(c, 105.0, 9.0, 3000)
+        assert w.players[0].vigor == 60000 && w.players[0].breath == 180_000
+        // Under its face one holds one's breath.
+        w.wades(c, 105.0, 0.0, 3000)
+        assert w.players[0].breath < 180_000
+    }
+}
+
+test "a spirit out at sea is taken to a graveyard" {
+    provide { nav.Ways.None } {
+        let c = wetlands()?
+        c.graves.push(content.Grave { zone: 7, team: 0, place: content.Place { map: 0, x: -40.0, y: 0.0, z: 0.0, o: 0.0 } })
+        let w = begun(c)
+        w.at_pools()
+        w.ground.lay_field(-1000.0, 1000.0, 7, false)
+        w.hurt_player(0, 99999)
+        w.release(0, c)
+        assert w.players[0].c.ghost && w.players[0].move_.x == -40.0
+        w.wades(c, 115.0, 0.0, 58000)
+        assert w.players[0].move_.x == 115.0
+        w.pass(c, 5000)
+        assert w.players[0].move_.x == -40.0 && w.hurts(0) == 0
+    }
+}
+
+test "lava burns every other second whoever touches it, and no one who is proof against harm" {
+    provide { nav.Ways.None } {
+        let c = wetlands()?
+        let w = begun(c)
+        w.at_pools()
+        w.out.clear()
+        // Its face is a hand above the ground here, and to stand on it is enough.
+        w.wades(c, 125.0, 0.1, 2000)
+        assert w.hurts(3) == 0
+        w.pass(c, 3000)
+        assert w.hurts(3) == 1
+        let b = last_body(w, 0x1FC)
+        let n = std.bytes.load_u32_le(b, 9) + std.bytes.load_u32_le(b, 13)
+        assert n >= 600 && n <= 700
+        w.players[0].set(U_HEALTH, w.players[0].stats.health)
+        assert w.does(c, 802, false)
+        w.out.clear()
+        w.pass(c, 6000)
+        assert w.hurts(3) == 0
+        w.strip_auras(.One(0), 802, c)
+        // A jump over it is enough to begin anew.
+        w.wades(c, 125.0, 3.0, 1500)
+        assert w.players[0].scald == -1
+    }
+}
+
+// Unit::ProcessTerrainStatusUpdate.
+test "a liquid with a spell casts it on who is in it, and deep water ends a ride" {
+    provide { nav.Ways.None } {
+        let c = wetlands()?
+        let w = begun(c)
+        w.at_pools()
+        w.wades(c, 135.0, 0.0, 1100)
+        assert w.has_on(.One(0), 800)
+        w.wades(c, 0.0, 0.0, 1100)
+        assert !w.has_on(.One(0), 800)
+        assert w.does(c, 801, false)
+        w.wades(c, 135.0, 0.0, 1100)
+        assert w.has_on(.One(0), 801)
+        w.wades(c, 105.0, 5.0, 1100)
+        assert !w.has_on(.One(0), 801)
+    }
+}

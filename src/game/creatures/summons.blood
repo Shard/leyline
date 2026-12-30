@@ -3,8 +3,7 @@
 /// `summon.blood`, and how it fights in `foes.blood`; one of these has a `Keep`, and heeds its owner.
 ///
 /// Ported from AzerothCore's `Pet.cpp`, `PetAI.cpp`, `Totem.cpp`, `TotemAI.cpp`, `TemporarySummon.cpp`,
-/// `CharmInfo.cpp`, `StatSystem.cpp` and `PetHandler.cpp` (GPL-2.0-or-later). Not ported: the
-/// stable, declined names, and
+/// `CharmInfo.cpp`, `StatSystem.cpp` and `PetHandler.cpp` (GPL-2.0-or-later). Not ported: declined names, and
 /// spells that a companion casts on its owner by itself.
 namespace game
 
@@ -39,6 +38,8 @@ pub struct Companion {
     pub named: bool = false
     /// The spells of its talents.
     pub talents: Vec<u32> = []
+    /// Its place in the stable, from 1, or zero for one that isn't there; see `stables.blood`.
+    pub stall: u32 = 0
 }
 
 /// How a creature belongs to its master, and what it was told.
@@ -420,7 +421,7 @@ pub fn World.note_pet(mut w: World, i: u64) {
     let old = w.players[i].c.pets[at].clone()
     w.players[i].c.pets[at] = Companion {
         number: old.number, entry: old.entry, spell: old.spell, name: c.keep.name.clone(), level: c.level, xp: c.keep.xp, health: if c.mode == .Dead { 0 } else { c.health }, mana: c.mana, mood: c.keep.mood
-        react: c.keep.react, bar: c.keep.bar.clone(), eager: c.keep.eager.clone(), display: c.display, out: old.out, named: c.keep.named, talents: c.keep.talents.clone()
+        react: c.keep.react, bar: c.keep.bar.clone(), eager: c.keep.eager.clone(), display: c.display, out: old.out, named: c.keep.named, talents: c.keep.talents.clone(), stall: old.stall
     }
 }
 /// Sends a companion away; `leaving` when it should be there again on the owner's return.
@@ -447,10 +448,10 @@ pub fn World.pet_waits(mut w: World, i: u64) {
 /// One's companion comes along into the world.
 pub fn World.pet_returns(mut w: World, i: u64, data: content.Content) {
     if w.pet(i).is_some() || w.players[i].ride.is_some() || w.players[i].magic.auras.has(content.AURA_MOUNTED) || w.ridden_by(w.players[i].guid).is_some() { return }
-    if w.players[i].c.pets.find_index({ p => p.out && p.health > 0 }) is .Some(n) { let had = w.players[i].linked; let _ = w.call_pet(i, n, data); if had { w.players[i].linked = true; w.tend_pet_auras(i, data) } }
+    if w.players[i].c.pets.find_index({ p => p.out && p.health > 0 && p.stall == 0 }) is .Some(n) { let had = w.players[i].linked; let _ = w.call_pet(i, n, data); if had { w.players[i].linked = true; w.tend_pet_auras(i, data) } }
 }
 
-/// A new companion joins those a player has. Hunters have one at a time, for want of a stable.
+/// A new companion joins those a player has. Hunters have one with them, and others only in the stable.
 priv fn World.gain(mut w: World, i: u64, entry: u32, spell: u32, level: u32, display: u32, data: content.Content) -> u64 {
     let .Some(kind) = data.kinds.get_view(entry) else { return 0 }
     let number = (w.players[i].c.id << 8 | w.rng.next().to_u32() & 0xFF) & 0xFF_FFFF
@@ -458,7 +459,7 @@ priv fn World.gain(mut w: World, i: u64, entry: u32, spell: u32, level: u32, dis
     let name = kind.name.clone()
     if data.kits.names.get_view(entry) is .Some(n) && w.players[i].c.class == 9 && n.0.len() > 0 && n.1.len() > 0 { let a = w.rng.next() % n.0.len(); let b = w.rng.next() % n.1.len(); name = "${n.0[a]}${n.1[b]}" }
     // A beast is called after its family until it gets a name of its own.
-    if w.players[i].c.class == 3 { w.players[i].c.pets.clear(); if data.kits.families.get_view(kind.family) is .Some(f) && f.name != "" { name = f.name.clone() } }
+    if w.players[i].c.class == 3 { w.players[i].c.pets.retain { p => p.stall != 0 }; if data.kits.families.get_view(kind.family) is .Some(f) && f.name != "" { name = f.name.clone() } }
     w.players[i].c.pets.push(Companion { number: number, entry: entry, spell: spell, name: name, level: level, health: 0xFFFF_FFFF, mana: 0xFFFF_FFFF, display: display })
     w.players[i].c.pets.len() - 1
 }
@@ -466,7 +467,7 @@ priv fn World.gain(mut w: World, i: u64, entry: u32, spell: u32, level: u32, dis
 /// "Summon Imp" and "Call Pet".
 pub fn World.summon_pet(mut w: World, i: u64, sp: content.Spell, n: u64, data: content.Content) {
     let entry = sp.effects[n].misc.to_u32()
-    if entry == 0 { if w.players[i].c.pets.len() > 0 && w.pet(i).is_none() { let _ = w.call_pet(i, 0, data) }; return }
+    if entry == 0 { if w.pet(i).is_none() && w.players[i].c.pet_with() is .Some(n) { let _ = w.call_pet(i, n, data) }; return }
     let at = w.players[i].c.pets.find_index({ p => p.entry == entry }) ?? w.gain(i, entry, sp.id, w.players[i].c.level, 0, data)
     if at >= w.players[i].c.pets.len() { return }
     // A demon always comes back whole.
@@ -485,7 +486,7 @@ pub fn World.untamable(w: World, i: u64, v: Option<Who>, data: content.Content) 
     let c = w.creatures[k]
     let .Some(kind) = data.kinds.get_view(c.kind) else { return .Some(1) }
     if c.level > w.players[i].c.level { return .Some(4) }
-    if w.pet(i).is_some() || w.players[i].c.pets.any({ p => p.health > 0 }) { return .Some(3) }
+    if w.pet(i).is_some() || w.players[i].c.pets.any({ p => p.health > 0 && p.stall == 0 }) { return .Some(3) }
     if c.master() != 0 { return .Some(2) }
     if kind.type_flags & 1 == 0 || kind.kind != 1 || kind.family == 0 { return .Some(5) }
     if kind.type_flags & EXOTIC != 0 && !w.players[i].magic.auras.has(TAMES_EXOTIC) { return .Some(10) }
@@ -516,7 +517,7 @@ priv fn visual(guid: u64, kit: u32) -> wire.Packet { let p = wire.Packet.new(0x1
 /// A beast that died stands up again.
 pub fn World.revive_pet(mut w: World, i: u64, share: u32, data: content.Content) {
     w.put_pet_by(i, false)
-    let .Some(n) = w.players[i].c.pets.find_index({ p => p.health == 0 }) else { return }
+    let .Some(n) = w.players[i].c.pets.find_index({ p => p.health == 0 && p.stall == 0 }) else { return }
     w.players[i].c.pets[n].health = 1
     if !w.call_pet(i, n, data) { return }
     let .Some(k) = w.pet(i) else { return }
@@ -1046,7 +1047,7 @@ pub fn World.handle_pets(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
         }
         CMSG_REQUEST_PET_INFO => if w.follower(i) is .Some(k) { w.show_bar(i, k, data) }
         CMSG_TOTEM_DESTROYED => { let s = r.u8()?; if s < 4 && w.totem(i, s.to_u32() + 1) is .Some(k) { w.send_off(k) } }
-        _ => return w.handle_beasts(i, op, mut r, data)?
+        _ => return if w.handle_stable(i, op, mut r, data)? { true } else { w.handle_beasts(i, op, mut r, data)? }
     }
     true
 }
