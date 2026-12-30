@@ -36,6 +36,22 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
 | `LEYLINE_SIGNATURES` | `9` | Signatures needed to found a guild |
 
+### Rates
+
+These multiply AzerothCore's default values. `2` means twice as much, `0.5` half.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_RATE_XP_KILL` | `1` | Experience from kills |
+| `LEYLINE_RATE_XP_QUEST` | `1` | Experience from quests |
+| `LEYLINE_RATE_XP_EXPLORE` | `1` | Experience from finding new places |
+| `LEYLINE_RATE_LOOT` | `1` | Chance of each item that creatures and chests can drop |
+| `LEYLINE_RATE_MONEY` | `1` | Money that creatures drop |
+| `LEYLINE_RATE_REPUTATION` | `1` | Reputation gained |
+| `LEYLINE_RATE_HONOR` | `1` | Honor gained |
+| `LEYLINE_RATE_SKILL` | `1` | Points a skill rises at a time |
+| `LEYLINE_MAX_LEVEL` | `80` | Highest level players can reach |
+
 ### Game masters
 
 Each account has a level. It decides which commands it may use, and nobody can touch an account above their own.
