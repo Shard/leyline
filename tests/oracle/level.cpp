@@ -58,7 +58,7 @@ struct Hooks {
     void OnPlayerLevelChanged(Player*, uint8) {} void OnPlayerBeforeGetLevelForXPGain(Player*, uint8&) {} void OnPlayerCalculateTalentsPoints(Player const*, uint32&) {}
 } static hooks, *sScriptMgr = &hooks;
 enum { CONFIG_MAX_PLAYER_LEVEL, CONFIG_TRIAL_LEVEL_CAP, CONFIG_MAX_RECRUIT_A_FRIEND_BONUS_PLAYER_LEVEL, CONFIG_ALWAYS_MAXSKILL, CONFIG_ALWAYS_MAX_SKILL_FOR_LEVEL, RATE_TALENT };
-struct World { uint32 getIntConfig(int c) const { return c == CONFIG_MAX_PLAYER_LEVEL ? 80 : 0; } bool getBoolConfig(int) const { return false; } float getRate(int) const { return 1.0f; } uint16 GetConfigMaxSkillValue() const { return 400; } } static world, *sWorld = &world;
+struct World { uint32 getIntConfig(int c) const { return c == CONFIG_MAX_PLAYER_LEVEL ? 80 : 0; } bool getBoolConfig(int) const { return false; } float getRate(int) const { return 1.0f; } uint16 GetConfigMaxSkillValue() const { uint16 lvl = uint16(getIntConfig(CONFIG_MAX_PLAYER_LEVEL)); return lvl > 60 ? 300 + ((lvl - 60) * 75) / 10 : lvl * 5; } /* as World.h has it */ } static world, *sWorld = &world;
 struct WorldSession { bool IsTrialAccount() const { return false; } uint32 GetRecruiterId() const { return 0; } bool HasPermission(int) const { return false; } bool PlayerLoading() const { return false; } };
 namespace rbac { enum { RBAC_PERM_SKIP_CHECK_MORE_TALENTS_THAN_ALLOWED }; }
 struct { int BeginTransaction() { return 0; } void CommitTransaction(int) {} } static CharacterDatabase; typedef int CharacterDatabaseTransaction; enum { MAIL_CREATURE };
@@ -103,6 +103,8 @@ int main(int argc, char** argv)
         PlayerLevelInfo i; PlayerClassLevelInfo c; tables.GetPlayerLevelInfo(p.race, p.clas, p.GetLevel(), &i); tables.GetPlayerClassLevelInfo(p.clas, p.GetLevel(), &c);
         for (int k = 0; k < 5; ++k) p.stats[k] = i.stats[k]; p.SetCreateHealth(c.basehealth); p.SetCreateMana(c.basemana); p.SetUInt32Value(PLAYER_NEXT_LEVEL_XP, tables.GetXPForLevel(p.GetLevel()));
         for (auto& s : first) if ((!s[0] || (s[0] & p.getRaceMask())) && (!s[1] || (s[1] & (1 << (p.clas - 1))))) p.LearnDefaultSkill(s[2], s[3]);
+        // By command they begin with more Defense than their level allows: the best of the last level, or the most there is.
+        if (way > 1) p.f[PLAYER_SKILL_VALUE_INDEX(p.mSkillStatus.at(SKILL_DEFENSE).pos)] = way == 2 ? MAKE_SKILL_VALUE(400, 400) : MAKE_SKILL_VALUE(450, 450);
         while (true)
         {
             uint32 was = p.GetLevel(); p.told.clear();
