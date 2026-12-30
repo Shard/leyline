@@ -219,6 +219,7 @@ This is version 1 of the API.
 - `flag_returned(player)`
 - `flag_captured(player, [score])`
 - `base_taken(player, base)`
+- `relic_taken(player)`: The attackers reached the relic in Strand of the Ancients.
 - `grasp_began(nobody, side)`: The battle begins; `side` holds the keep.
 - `grasp_joined(player)`
 - `grasp_workshop(nobody, workshop, side)`: A side took a workshop.
