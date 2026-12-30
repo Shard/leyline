@@ -1,6 +1,6 @@
 # Contributing
 
-You need Linux, Docker and git. The Blood compiler runs in a container through `tools/dev`, so you don't install it. A few tools also need Python 3.11 or [Bun](https://bun.sh).
+You need Linux, Docker and git, or [a Mac](#on-a-mac). The Blood compiler runs through `tools/dev`, so you don't install it. A few tools also need Python 3.11 or [Bun](https://bun.sh).
 
 ```sh
 tools/dev tools/native   # once: builds the C and C++ parts
@@ -16,6 +16,20 @@ Read [AGENTS.md](../AGENTS.md) for the code rules. The two that matter most:
 - Never commit game data.
 
 Contributions are licensed under GPL-3.0-or-later, like the rest.
+
+## On a Mac
+
+You need Apple silicon, macOS 15 or later and Apple's command line tools (`xcode-select --install`). `./setup` also needs MySQL 8.4, as in the [README](../README.md#on-a-mac).
+
+There is no container, so `tools/dev` runs commands directly: with your own rights, and with your network. It downloads the pinned Blood once, checks it, and keeps it in `~/.cache/leyline-dev`. Everything else comes from Apple, so scripts have to work with bash 3.2 and with Apple's `awk`, `sed` and `clang`, and can't use `/proc`. Scripts that run through `tools/dev` find the game data at `${LEYLINE_DATA:-/data}` and AzerothCore at `${LEYLINE_AC:-/ac}`, which is right in both places.
+
+The `python3` that comes with a Mac is too old for the Python gym. Without 3.11 or later in your `PATH`, `tools/check` skips the gym's Python tests and says so.
+
+These only work on Linux:
+
+- `tools/wrathbench/run`
+- `tools/trial profile` and the instruction counts of `leyline_gym.bench`, which need `perf`
+- `SERVER_CONTAINERS` in `tools/versus.ts`. On a Mac, use `SERVER_PID`
 
 ## Folders
 

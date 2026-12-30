@@ -105,7 +105,9 @@ class _Runner:
         return first
 
     def memory(self) -> float:
-        """Megabytes in use, at most, until now."""
+        """Megabytes in use, at most, until now; on a Mac just now, as it doesn't tell more."""
+        if sys.platform == "darwin":
+            return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(self.process.pid)])) / 1024
         status = Path(f"/proc/{self.process.pid}/status").read_text()
         return int(status.partition("VmHWM:")[2].split()[0]) / 1024
 

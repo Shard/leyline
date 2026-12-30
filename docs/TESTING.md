@@ -14,6 +14,8 @@
 | `tools/trial` | Speed tests, below |
 | `tools/sweep` | Quest tests, below |
 
+They run on Linux and on a Mac, except `tools/wrathbench/run`, which is for Linux. On a Mac, `tools/versus.ts` can't measure a server that runs in Docker.
+
 ## Speed tests
 
 Use `tools/trial` when you make something faster. It plays the scenarios in `tests/trial/scenarios` without a network and reports the cost of each, plus a checksum of everything that happened.
@@ -24,7 +26,7 @@ tools/trial keep     # save the current results
 tools/trial          # compare
 ```
 
-The cost should go down and the checksum should stay the same. If the checksum changes, you changed the game, not just its speed.
+The cost should go down and the checksum should stay the same. If the checksum changes, you changed the game, not just its speed. On a Mac the cost goes up and down by up to about three percent by itself.
 
 | Scenario | What it is |
 |---|---|

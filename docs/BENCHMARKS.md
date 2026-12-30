@@ -58,7 +58,7 @@ You need [Bun](https://bun.sh), a checkout of wrath-mcp, and for the AzerothCore
 ```sh
 export WRATH_MCP=/path/to/wrath-mcp
 export MODULE_URL=http://127.0.0.1:PORT MODULE_SECRET=...
-export SERVER_PID=...            # or SERVER_CONTAINERS=name, if it runs in Docker
+export SERVER_PID=...            # or SERVER_CONTAINERS=name, if it runs in Docker (on Linux only)
 
 bun tools/versus.ts load walk 120 45      # test, players, seconds
 ```

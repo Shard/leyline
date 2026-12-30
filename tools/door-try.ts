@@ -65,10 +65,12 @@ export async function down() {
   if (!existsSync(file)) return;
   const pid = Number(readFileSync(file, "utf8"));
   // Only what was started here: a number may have passed to something else since.
-  const ours = await Bun.file(`/proc/${pid}/environ`).text().then((t) => t.includes(HOME), () => false);
+  const ours = process.platform === "darwin" ? Bun.spawnSync(["ps", "-E", "-ww", "-o", "command=", "-p", `${pid}`]).stdout.toString().includes(HOME)
+    : await Bun.file(`/proc/${pid}/environ`).text().then((t) => t.includes(HOME), () => false);
+  const there = () => { try { return process.kill(pid, 0); } catch { return false; } };
   if (ours) {
     process.kill(pid, "SIGTERM");
-    for (let i = 0; i < 50 && existsSync(`/proc/${pid}`); i++) await Bun.sleep(100);
+    for (let i = 0; i < 50 && there(); i++) await Bun.sleep(100);
   }
   rmSync(file);
 }
