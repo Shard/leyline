@@ -1,0 +1,94 @@
+/// Walls, gates and towers that are shot to pieces, and built up again.
+///
+/// Ported from AzerothCore's `GameObject.cpp` and `SpellEffects.cpp` (GPL-2.0-or-later). Not ported: what
+/// they keep from sight while they stand.
+namespace game
+
+priv const SMSG_DESTRUCTIBLE_BUILDING_DAMAGE: u16 = 0x032
+pub const IS_DAMAGED: u32 = 0x200
+pub const IS_DESTROYED: u32 = 0x400
+
+/// How far gone one is, as AzerothCore counts it.
+pub const INTACT: u8 = 0
+pub const DAMAGED: u8 = 1
+pub const DESTROYED: u8 = 2
+pub const REBUILT: u8 = 3
+
+/// One that isn't as it was built.
+@derive(Copy, keep.Keep)
+pub struct Wall {
+    pub health: u32
+    pub stage: u8 = 0
+    /// Whose it is, when that isn't as its kind says.
+    pub faction: u32 = 0
+}
+
+pub fn wall_health(k: content.ThingKind) -> u32 { k.data[0] + k.data[5] }
+pub fn World.standing_wall(w: World, guid: u64, k: content.ThingKind) -> Wall { w.walls.lookup(guid) ?? Wall { health: wall_health(k) } }
+
+/// What a client is told of a wall: how it looks, whose it is, its flags, and what is left of it, up to 255.
+pub fn Wall.shown(a: Wall, k: content.ThingKind) -> (u32, u32, u32, u32) {
+    let most = std.num.max(wall_health(k), 1)
+    let look = if a.stage == INTACT { 0 } else { k.ruins[(a.stage - 1).to_u64()] }
+    let left = if wall_health(k) == 0 { 255 } else { (a.health.to_u64() * 255 / most.to_u64()).to_u32() }
+    (if look != 0 { look } else { k.display }, if a.faction != 0 { a.faction } else { k.faction }, if a.stage == DAMAGED { IS_DAMAGED } else if a.stage == DESTROYED { IS_DESTROYED } else { 0 }, left)
+}
+
+/// Whether a place is within `reach` of a thing, by the box around how it looks. The box lies as
+/// AzerothCore lays it, whose x and y are the wrong way round.
+pub fn within_box(t: content.Thing, k: content.ThingKind, at: engine.Vec3, reach: f32, data: content.Content) -> bool {
+    let .Some(b) = data.things.boxes.lookup(k.display) else { return ground.apart(at, engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }) <= reach }
+    let s = std.f32.sin(t.place.o)
+    let c = std.f32.cos(t.place.o)
+    let dx = at.x - t.place.x
+    let dy = at.y - t.place.y
+    let dz = at.z - t.place.z
+    if dx * dx + dy * dy < 0.0001 { return true }
+    let x = c * dy + s * dx
+    let y = c * dx - s * dy
+    x < b[3] * k.size + reach && x > b[0] * k.size - reach && y < b[4] * k.size + reach && y > b[1] * k.size - reach && dz < b[5] * k.size + reach && dz > b[2] * k.size - reach
+}
+
+/// Takes from a wall what a spell of `u` does to it, or gives it back below zero.
+pub fn World.batter(mut w: World, t: content.Thing, k: content.ThingKind, u: Who, harm: i32, spell: u32, data: content.Content) {
+    let most = wall_health(k)
+    let guid = thing_guid(t)
+    let a = w.standing_wall(guid, k)
+    if k.kind != content.WALL || most == 0 || harm == 0 || harm > 0 && a.health == 0 { return }
+    let left = std.num.clamp(a.health.to_i64() - harm.to_i64(), 0, most.to_i64()).to_u32()
+    a.health = left
+    w.walls.insert(guid, a)
+    let by = w.master_of(u)
+    if by is .One(i) {
+        let p = wire.Packet.new(SMSG_DESTRUCTIBLE_BUILDING_DAMAGE)
+        p.packed(guid); p.packed(w.guid_of(u)); p.packed(w.players[i].guid); p.u32((harm.to_i64() & 0xFFFF_FFFF).to_u32()); p.u32(spell)
+        let sid = w.players[i].sid
+        w.send(sid, p)
+    }
+    let was = if a.stage == REBUILT { INTACT } else { a.stage }
+    let now = if left == 0 { DESTROYED } else if left <= k.data[5] { DAMAGED } else if left == most { INTACT } else { was }
+    if now == was { w.show_thing(t, k) } else { w.ruin(t, k, now, false, .Some(by), data) }
+}
+
+/// Puts a wall in a stage, and what is left of it as well when `fully`, and tells whoever has to know.
+pub fn World.ruin(mut w: World, t: content.Thing, k: content.ThingKind, stage: u8, fully: bool, by: Option<Who>, data: content.Content) {
+    if k.kind != content.WALL || stage > REBUILT { return }
+    let guid = thing_guid(t)
+    let a = w.standing_wall(guid, k)
+    a.stage = stage
+    if fully { a.health = match stage { DAMAGED => k.data[5], DESTROYED => 0, _ => wall_health(k) } }
+    if a.stage == INTACT && a.health == wall_health(k) && a.faction == 0 { let _ = w.walls.remove(guid) } else { w.walls.insert(guid, a) }
+    w.show_thing(t, k)
+    let event = match stage { DAMAGED => k.data[9], DESTROYED => k.data[14], REBUILT => k.data[19], _ => 0 }
+    if event == 0 { return }
+    let from = if by is .Some(u) { w.guid_of(u) } else { 0 }
+    w.hear_thing(t, EVENT_BEGUN, from, event, 0, data)
+    if w.copy_plan(t.place.map) is .Some(n) { w.tell_plan(n, .Event(event, from), data) }
+}
+
+/// Whether a spell of `u` harms a wall: not one of its own side.
+pub fn World.batters(w: World, u: Who, t: content.Thing, k: content.ThingKind, data: content.Content) -> bool {
+    let mine = match w.master_of(u) { .One(i) => w.players[i].fields[U_FACTIONTEMPLATE], .Beast(n) => w.creatures[n].faction }
+    let .Some(theirs) = data.factions.lookup(w.standing_wall(thing_guid(t), k).shown(k).1) else { return true }
+    if data.factions.lookup(mine) is .Some(f) { !f.likes(theirs) } else { false }
+}
