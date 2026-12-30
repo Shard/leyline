@@ -20,7 +20,7 @@ In every table, 100% CPU is one full core.
 
 **Why ships matter:** AzerothCore's 20 boats and zeppelins load the map along their whole route, and the creatures there keep running with no players around. That is most of what an empty server costs. "Ships off" is `IsContinentTransport.Enabled = 0` in its config, which removes them from the game.
 
-Leyline's ships are on in every test. It works out where a ship is from the time, so it doesn't load anything along the route.
+Leyline's ships are on in every test. It works out where a ship is from the time, so it doesn't load anything along the route. A ship's crew is only in the world while a player is near. (These tests were run before crews were added.)
 
 ## Same update rate
 
@@ -48,7 +48,7 @@ By default AzerothCore runs its main loop up to 1,000 times a second. Leyline up
 - **AzerothCore's database is not counted.** Its CPU and memory would come on top. Leyline's saving is included.
 - **Nothing above 120 players has been tested.**
 - **The machine was also doing other work**, so expect the numbers to vary a little.
-- **Leyline does less.** Its ships don't have crews yet, and some other features are [still missing](../README.md#whats-missing).
+- **Leyline does less.** Some features are [still missing](../README.md#whats-missing).
 - **Leyline's memory grows** as players explore, up to about 3 GB if they visit the whole world.
 
 ## Run it yourself
