@@ -77,7 +77,6 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 Not there at all:
 
 - The dungeon finder
-- Phasing, which about 115 quests need, mostly in Northrend
 - Alterac Valley, Strand of the Ancients, Isle of Conquest and Wintergrasp
 
 Only basic boss fights, without their scripted abilities:
@@ -88,7 +87,7 @@ Only basic boss fights, without their scripted abilities:
 
 Good to know:
 
-- **Quests:** about 90% of open-world quests can be completed: 99% up to level 20, 95% from 21 to 40, and 78% from 71 up. An automated test checks this. It proves a quest can be finished, not that it plays well.
+- **Quests:** about 91% of open-world quests can be completed: 99% up to level 20, 95% from 21 to 40, and 82% from 71 up. An automated test checks this. It proves a quest can be finished, not that it plays well.
 - **Clients:** it has only been tested with WrathPlus so far, not with Blizzard's own client.
 - **Memory:** map areas stay loaded once visited. The whole world takes about 3 GB.
 - **Mind control:** creatures and players can't mind-control a player.
