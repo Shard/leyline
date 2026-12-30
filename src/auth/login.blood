@@ -1,7 +1,7 @@
 /// The login server's side of one connection: password proof, then the realm list.
 ///
 /// Ported from AzerothCore's `src/server/apps/authserver/Server/AuthSession.cpp`
-/// (GPL-2.0-or-later). Not ported: reconnecting, bans, one-time codes and the client file check.
+/// (GPL-2.0-or-later). Not ported: reconnecting, one-time codes and the client file check.
 namespace auth
 
 pub struct Account {
@@ -10,12 +10,20 @@ pub struct Account {
     pub verifier: [u8; 32]
     /// Set by a password login and needed by the world login. Never written to disk.
     pub key: Option<[u8; 40]>
+    /// What its players may do: 0 plays, 1 moderates, 2 is a game master, 3 runs the realm.
+    pub rank: u8 = 0
 }
 
 pub struct Realm { pub name: str, pub address: str, pub pvp: bool = false }
 
 /// Accounts by name in capitals.
-pub struct Accounts { pub all: Map<str, Account> }
+pub struct Accounts {
+    pub all: Map<str, Account>
+    /// Those that may not come in now, and whether that is for good.
+    pub barred: Map<str, bool> = []
+    /// Lower levels may not come into the world.
+    pub least: u8 = 0
+}
 
 pub fn Accounts.new() -> Accounts { Accounts { all: Map.new() } }
 
@@ -26,11 +34,11 @@ pub fn Account.new(name: str, password: str, salt: [u8; 32]) -> Account {
 
 priv fn push_hex(mut out: str, b: [u8]) { out.push(std.enc.hex_str(b)) }
 
-/// One line per account: name, salt, verifier.
+/// One line per account: name, salt, verifier, and its level if it has one.
 pub fn Accounts.save(a: Accounts) -> str {
     let out = ""
     for v in a.all.values_view() {
-        out.push(v.name); out.push("\t"); push_hex(mut out, v.salt); out.push("\t"); push_hex(mut out, v.verifier); out.push("\n")
+        out.push(v.name); out.push("\t"); push_hex(mut out, v.salt); out.push("\t"); push_hex(mut out, v.verifier); if v.rank > 0 { out.push("\t${v.rank}") }; out.push("\n")
     }
     out
 }
@@ -51,12 +59,15 @@ pub fn Accounts.load(mut a: Accounts, text: str) -> u64 {
     for line in text.lines() {
         if line.is_empty() { continue }
         let f = line.split("\t")
-        if f.len() != 3 { bad += 1; continue }
+        if f.len() != 3 && f.len() != 4 { bad += 1; continue }
+        let rank = if f.len() == 4 { std.num.parse_u64(f[3]) ?? 9 } else { 0 }
+        // Rights that can't be read are none.
+        if rank > 3 { bad += 1; continue }
         let .Some(salt) = unhex(f[1]) else { bad += 1; continue }
         let .Some(v) = unhex(f[2]) else { bad += 1; continue }
         let key: Option<[u8; 40]> = .None
         if a.all.get_view_str(f[0]) is .Some(old) { key = old.key }
-        a.all.insert(f[0].clone(), Account { name: f[0].clone(), salt: salt, verifier: v, key: key })
+        a.all.insert(f[0].clone(), Account { name: f[0].clone(), salt: salt, verifier: v, key: key, rank: rank.to_u8() })
     }
     bad
 }
@@ -66,6 +77,8 @@ priv const PROOF: u8 = 1
 priv const REALMS: u8 = 16
 priv const UNKNOWN_ACCOUNT: u8 = 4
 priv const BAD_VERSION: u8 = 9
+priv const BANNED: u8 = 3
+priv const SUSPENDED: u8 = 12
 pub const BUILD: u16 = 12340
 
 /// One login connection. Feed it bytes; it takes whole messages and leaves the rest.
@@ -94,6 +107,7 @@ pub fn Login.feed(mut l: Login, mut inbox: std.bytes.Bytes, mut accounts: Accoun
             out.push_byte(CHALLENGE); out.push_byte(0)
             if build != BUILD { out.push_byte(BAD_VERSION); return true }
             let .Some(acc) = accounts.all.get_view_str(name) else { out.push_byte(UNKNOWN_ACCOUNT); return true }
+            if accounts.barred.lookup_str(name) is .Some(b) { out.push_byte(if b { BANNED } else { SUSPENDED }); return true }
             let x = Exchange.new(acc.name, acc.salt, acc.verifier, random)
             out.push_byte(0)
             x.offer(mut out)

@@ -1,0 +1,304 @@
+namespace game
+
+/// Two players side by side: `hero` of account A and `other` of account B.
+priv fn realm_of_two(c: content.Content) -> World {
+    let w = entered(c, 5)
+    w.connect(2, "B")
+    let b = std.bytes.Bytes.new()
+    b.push_str("other"); b.push_byte(0)
+    for v in [1u8, 1, 0, 0, 0, 0, 0, 0, 0] { b.push_byte(v) }
+    w.receive(c, 2, CMSG_CHAR_CREATE.to_u32(), b.into_vec())
+    w.receive(c, 2, CMSG_PLAYER_LOGIN.to_u32(), body([2, 0]))
+    for k in 0..2u64 { w.players[k].c.skills.push(Known { id: 98, value: 300, max: 300, step: 0 }) }
+    w.accounts.insert("A", 0); w.accounts.insert("B", 0)
+    w.out.clear()
+    w
+}
+priv fn typed(mut w: World, c: content.Content, sid: u64, text: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(1); b.push_u32_le(7); b.push_str(text); b.push_byte(0)
+    w.receive(c, sid, CMSG_MESSAGECHAT.to_u32(), b.into_vec())
+}
+priv fn whispered(mut w: World, c: content.Content, sid: u64, to: str, text: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(7); b.push_u32_le(7); b.push_str(to); b.push_byte(0); b.push_str(text); b.push_byte(0)
+    w.receive(c, sid, CMSG_MESSAGECHAT.to_u32(), b.into_vec())
+}
+/// Whether something sent to a session since holds a text.
+priv fn was_told(w: World, sid: u64, text: str) -> bool {
+    let want = std.bytes.of_str(text)
+    for o in w.out {
+        if o.sid != sid && !o.to.contains(sid) || o.packet.body.len() < want.len() { continue }
+        for at in 0..o.packet.body.len() - want.len() + 1 { let same = true; for k in 0..want.len() { if o.packet.body.byte(at + k) != want[k] { same = false; break } }; if same { return true } }
+    }
+    false
+}
+
+test "commands are found by the beginning of their words, and only by those who may use them" {
+    let all = all_commands()
+    for k in 0..all.len() {
+        assert !all[k].help.is_empty() && all[k].name == all[k].name.ascii_lower_str()
+        // Each can be reached by its whole name, and there is one of it.
+        assert find_command(all, all[k].name.split(" "), { _ => true }) is .Row(n, _) && n == k
+    }
+    assert find_command(all, ["mod", "mon", "5"], { _ => true }) is .Row(n, 2) && all[n].name == "modify money"
+    assert find_command(all, ["go", "1", "2", "3"], { _ => true }) is .Row(n, 1) && all[n].name == "go"
+    assert find_command(all, ["gm", "off"], { _ => true }) is .Row(n, 1) && all[n].name == "gm"
+    assert find_command(all, ["ban"], { _ => true }) is .Many(v) && v.contains("ban account") && v.contains("ban ip")
+    assert find_command(all, ["nonsense"], { _ => true }) is .Unknown
+    assert find_command(all, ["additem", "5"], { x => x.rank == ANYONE }) is .Unknown
+    assert words_of("a \"b c\"  d") == ["a", "b c", "d"]
+    assert unlinked("additem |cffffffff|Hitem:49623:0:0:0|h[Some Axe]|h|r 2") == "additem 49623 2" && unlinked("say |cff") == "say |cff"
+}
+
+test "an ordinary account can use none of a game master's commands" {
+    let c = plain(300.0)
+    let w = realm_of_two(c)
+    let before = (w.players[0].c.money, w.players[0].c.level, w.players[0].move_.x)
+    // Every last one of them, with something that could be meant by it.
+    for x in all_commands() {
+        if x.rank == ANYONE { continue }
+        w.players[0].target = 2
+        typed(mut w, c, 1, ".${x.name} other 5 5")
+        typed(mut w, c, 1, "!${x.name} 5 5 5")
+    }
+    assert w.errands.is_empty() && w.ledger.bans.is_empty() && w.ledger.planted.is_empty() && w.ledger.mutes.is_empty() && w.closing.is_none()
+    assert (w.players[0].c.money, w.players[0].c.level, w.players[0].move_.x) == before && w.players[0].c.gm == 0 && w.players[0].cheats == 0 && w.players[1].c.level == 1 && w.players[1].is_alive()
+    // What they typed was simply said.
+    assert was_told(w, 2, ".kick other 5 5")
+    w.out.clear()
+    typed(mut w, c, 1, ".server info")
+    assert was_told(w, 1, "Leyline. 2 in the world") && !was_told(w, 2, ".server info")
+    // A realm where everyone may use commands doesn't let them at accounts and bans.
+    w.commands = true
+    w.players[0].target = 0
+    typed(mut w, c, 1, ".modify money 1g2s3c")
+    assert w.players[0].c.money == before.0 + 10_203
+    typed(mut w, c, 1, ".ban account B -1 no")
+    typed(mut w, c, 1, ".server shutdown 5")
+    typed(mut w, c, 1, ".account set gmlevel A 2")
+    typed(mut w, c, 1, ".kick other")
+    assert w.ledger.bans.is_empty() && w.closing.is_none() && w.errands.is_empty()
+}
+
+test "each level has its own commands, and nobody reaches above themselves" {
+    let c = plain(300.0)
+    let w = realm_of_two(c)
+    w.accounts.insert("A", 1)
+    typed(mut w, c, 1, ".gm on")
+    assert w.players[0].is_master()
+    typed(mut w, c, 1, ".levelup 1")
+    assert w.players[0].c.level == 1
+    w.accounts.insert("A", 2)
+    typed(mut w, c, 1, ".levelup 1")
+    assert w.players[0].c.level == 2
+    typed(mut w, c, 1, ".levelup other 1")
+    assert w.players[1].c.level == 2
+    typed(mut w, c, 1, ".levelup other -1")
+    assert w.players[1].c.level == 1
+    // The other stands higher now.
+    w.accounts.insert("B", 3)
+    typed(mut w, c, 1, ".levelup other 1")
+    typed(mut w, c, 1, ".kick other out")
+    w.players[0].target = 2
+    typed(mut w, c, 1, ".die")
+    assert w.players[1].c.level == 1 && !w.errands.any({ e => e is .HangUp(_) }) && w.players[1].is_alive() && !w.players[0].is_alive()
+    // And decides who else has rights, but not of their own level.
+    typed(mut w, c, 2, ".account set gmlevel A 3")
+    assert !w.errands.any({ e => e is .Rank(_, _, _) })
+    typed(mut w, c, 2, ".account set gmlevel a 1")
+    assert w.errands.any({ e => e is .Rank(2, n, 1) && n == "A" })
+    // A right that is taken away takes the mode with it at the next login.
+    w.accounts.insert("A", 0)
+    w.disconnect(1); w.connect(1, "A")
+    w.receive(c, 1, CMSG_PLAYER_LOGIN.to_u32(), body([1, 0]))
+    let .Some(i) = w.player_of(1) else { assert false; return }
+    assert !w.players[i].is_master() && w.players[i].fields[P_FLAGS] & 8 == 0
+}
+
+test "creatures and players leave a game master alone, and others needn't see them" {
+    provide { nav.Ways.None } {
+        let c = plain(10.0)
+        if c.kinds.get_cloned(7) is .Some(k) { k.health = 1000.0; c.kinds.insert(7, k) }
+        let w = realm_of_two(c)
+        w.accounts.insert("A", 2)
+        w.players[1].move_.x = -60.0
+        run(mut w, c, 8000)
+        assert w.creatures[0].mode == .Fight && w.creatures[0].target == 1
+        typed(mut w, c, 1, ".gm on")
+        run(mut w, c, 6000)
+        assert w.creatures[0].mode != .Fight && w.players[0].fields[U_FACTIONTEMPLATE] == 35 && w.players[0].phase == 0xFFFF_FFFF
+        w.players[1].move_.x = 1.0
+        w.players[1].look_at_ms = 0
+        run(mut w, c, 500)
+        assert w.players[1].seen.contains(1)
+        typed(mut w, c, 1, ".gm visible off")
+        run(mut w, c, 1500)
+        assert !w.players[1].seen.contains(1) && w.sign_of(1) == 0
+        typed(mut w, c, 1, ".gm visible on")
+        typed(mut w, c, 1, ".gm off")
+        run(mut w, c, 1500)
+        assert w.players[1].seen.contains(1) && w.players[0].fields[U_FACTIONTEMPLATE] == 1 && w.players[0].phase != 0xFFFF_FFFF
+        // Nothing hurts one who is beyond harm.
+        typed(mut w, c, 1, ".cheat god on")
+        let h = w.players[0].fields[U_HEALTH]
+        run(mut w, c, 8000)
+        assert w.players[0].fields[U_HEALTH] >= h
+    }
+}
+
+test "a game master at work hears whispers only if they want to" {
+    let c = plain(300.0)
+    let w = realm_of_two(c)
+    w.accounts.insert("A", 2)
+    typed(mut w, c, 1, ".gm on")
+    w.out.clear()
+    whispered(mut w, c, 2, "Hero", "psst")
+    assert !was_told(w, 1, "psst")
+    typed(mut w, c, 1, ".whispers on")
+    whispered(mut w, c, 2, "Hero", "again")
+    assert was_told(w, 1, "again")
+    typed(mut w, c, 1, ".whispers off")
+    whispered(mut w, c, 1, "Other", "what is it")
+    whispered(mut w, c, 2, "Hero", "answer")
+    assert was_told(w, 1, "answer")
+}
+
+test "bans, silence and being sent away" {
+    let c = plain(300.0)
+    let w = realm_of_two(c)
+    w.accounts.insert("A", 3)
+    typed(mut w, c, 1, ".mute other 10 shouting")
+    w.out.clear()
+    typed(mut w, c, 2, "hello")
+    assert !was_told(w, 1, "hello") && was_told(w, 2, "shouting")
+    typed(mut w, c, 1, ".unmute other")
+    typed(mut w, c, 2, "hello")
+    assert was_told(w, 1, "hello")
+    typed(mut w, c, 1, ".kick other")
+    assert w.errands.any({ e => e is .HangUp(2) })
+    w.errands.clear()
+    typed(mut w, c, 1, ".ban account b 1h30m rude")
+    let m = w.barred()
+    assert m.lookup_str("B") == .Some(false) && w.errands.any({ e => e is .HangUp(2) }) && w.ledger.bans[0].until_s == w.clock_s() + 5400
+    w.now_ms += 5_401_000
+    assert w.barred().is_empty()
+    typed(mut w, c, 1, ".ban character other -1 rude")
+    w.disconnect(2); w.connect(2, "B")
+    w.receive(c, 2, CMSG_PLAYER_LOGIN.to_u32(), body([2, 0]))
+    assert w.player_of(2).is_none()
+    typed(mut w, c, 1, ".unban character other")
+    w.receive(c, 2, CMSG_PLAYER_LOGIN.to_u32(), body([2, 0]))
+    assert w.player_of(2).is_some()
+    typed(mut w, c, 1, ".ban ip 192.0.2.1 -1 rude")
+    assert w.is_barred_from(0xC000_0201) && !w.is_barred_from(0xC000_0202)
+    // Nobody bans themselves by mistake, and a time has to be one.
+    let had = w.ledger.bans.len()
+    typed(mut w, c, 1, ".ban account a -1 oops")
+    typed(mut w, c, 1, ".ban account b soon oops")
+    assert w.ledger.bans.len() == had && span_of("1d2h3m4s") == .Some(93_784) && span_of("5") is .None && span_text(93_784) == "1 day 2 hours 3 minutes 4 seconds"
+}
+
+test "the server is told to stop when the time comes, after warnings" {
+    provide { nav.Ways.None } {
+        let c = plain(300.0)
+        let w = realm_of_two(c)
+        w.accounts.insert("A", 3)
+        typed(mut w, c, 1, ".server restart 20")
+        assert was_told(w, 2, "20 seconds")
+        w.out.clear()
+        run(mut w, c, 10_000)
+        assert was_told(w, 2, "15 seconds") && !w.errands.any({ e => e is .Stop(_) })
+        typed(mut w, c, 1, ".server restart cancel")
+        run(mut w, c, 20_000)
+        assert !w.errands.any({ e => e is .Stop(_) })
+        typed(mut w, c, 1, ".server shutdown 2")
+        run(mut w, c, 3000)
+        assert w.errands.any({ e => e is .Stop(false) })
+    }
+}
+
+test "what is put up by hand is there for good, and what was taken away stays gone" {
+    provide { nav.Ways.None } {
+        let c = plain(100.0)
+        if c.kinds.get_cloned(7) is .Some(k) { k.health = 1000.0; k.faction = 1; c.kinds.insert(7, k) }
+        let w = realm_of_two(c)
+        w.accounts.insert("A", 3)
+        run(mut w, c, 500)
+        let before = w.creatures.count({ x => x.kind == 7 && x.mode != .Gone })
+        typed(mut w, c, 1, ".npc add 7")
+        run(mut w, c, 500)
+        assert w.creatures.count({ x => x.kind == 7 && x.mode != .Gone }) == before + 1 && w.ledger.planted.len() == 1
+        let .Some(k) = w.creatures.find_index({ x => x.kind == 7 && x.stay.kind != 0 }) else { assert false; return }
+        // Killed, it comes back in its time.
+        w.players[0].target = w.creatures[k].guid
+        typed(mut w, c, 1, ".npc set spawntime 5")
+        typed(mut w, c, 1, ".die")
+        assert w.creatures[k].mode == .Dead
+        run(mut w, c, 9000)
+        assert w.creatures.count({ x => x.kind == 7 && x.stay.kind != 0 && x.mode == .Rest }) == 1
+        // The world is made anew from what is kept.
+        let kept = std.json.decode<Ledger>(std.json.encode(w.ledger)) ?? Ledger {}
+        let v = realm_of_two(c)
+        v.restore_ledger(move kept)
+        run(mut v, c, 1500)
+        assert v.creatures.count({ x => x.kind == 7 && x.stay.kind != 0 }) == 1
+        // One of the tables' own goes for good, until all such are brought back.
+        let .Some(own) = w.creatures.find_index({ x => x.kind == 7 && x.stay.kind == 0 }) else { assert false; return }
+        w.players[0].target = w.creatures[own].guid
+        typed(mut w, c, 1, ".npc delete")
+        run(mut w, c, 60_000)
+        assert w.creatures[own].mode == .Gone
+        typed(mut w, c, 1, ".npc restore")
+        run(mut w, c, 500)
+        assert w.creatures[own].mode != .Gone
+    }
+}
+
+test "a ticket goes to game masters, and their answer back" {
+    let c = plain(300.0)
+    let w = realm_of_two(c)
+    w.accounts.insert("A", 3)
+    let b = std.bytes.Bytes.new()
+    for _n in 0..4 { b.push_u32_le(0) }
+    b.push_str("I am stuck"); b.push_byte(0); b.push_u32_le(17); b.push_byte(0); b.push_u32_le(0); b.push_u32_le(0)
+    w.receive(c, 2, 0x205, b.clone().into_vec())
+    assert w.ledger.tickets.len() == 1 && was_told(w, 1, "Other wrote ticket")
+    // One at a time.
+    w.receive(c, 2, 0x205, b.into_vec())
+    assert w.ledger.tickets.len() == 1
+    let id = w.ledger.tickets[0].id
+    typed(mut w, c, 1, ".ticket viewid $id")
+    assert was_told(w, 1, "I am stuck") && w.ledger.tickets[0].seen
+    typed(mut w, c, 1, ".ticket response append $id Use your hearthstone.")
+    typed(mut w, c, 1, ".ticket complete $id")
+    assert was_told(w, 2, "Use your hearthstone.") && w.out.any({ o => o.sid == 2 && o.packet.op == 0x4EF })
+    w.receive(c, 2, 0x4F0, [])
+    assert !w.ledger.tickets[0].closed.is_empty()
+    w.out.clear()
+    w.receive(c, 2, 0x211, [])
+    assert w.out.any({ o => o.packet.op == 0x212 && o.packet.body.byte(0) == 10 })
+    typed(mut w, c, 2, ".ticket list")
+    assert !was_told(w, 2, "tickets.")
+}
+
+test "junk after a command does no harm" {
+    provide { nav.Ways.None } {
+        let c = plain(20.0)
+        let junk = ["", "0", "-1", "99999999999999999999", "4294967295", "nan", "inf", "-inf", "\"", "\"\" \"\"", "|cffffffff|Hitem:", "$$", "other", "other 4294967295 -5", "1 2 3 4 5 6 7 8 9", "-99999999999 1e38 1e39", "all", "a \"b\" \"c\" 1:1 2:99999999999 :", "é ö"]
+        let w = realm_of_two(c)
+        w.accounts.insert("A", 3)
+        run(mut w, c, 300)
+        let stayed = 0u64
+        for x in all_commands() {
+            for n in 0..junk.len() {
+                w.players[0].target = match n % 3 { 0 => 2u64, 1 => w.creatures[0].guid, _ => 0 }
+                typed(mut w, c, 1, ".${x.name} ${junk[n]}")
+                if w.player_of(1).is_some() && w.player_of(2).is_some() { stayed += 1 }
+            }
+            w.errands.clear(); w.out.clear(); w.closing = .None
+            run(mut w, c, 100)
+        }
+        assert stayed == all_commands().len() * junk.len()
+    }
+}
