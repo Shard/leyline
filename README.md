@@ -6,7 +6,18 @@ A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built 
 
 ## Performance
 
-Being measured again. Our first numbers had AzerothCore's ships and zeppelins running, which use a lot of CPU and memory even on an empty server, so they weren't a fair comparison.
+| | AzerothCore | AzerothCore, ships off | Leyline |
+|---|---:|---:|---:|
+| CPU, empty server | 86% | 7% | 0% |
+| CPU, 120 players standing around | 95% | 47% | 3% |
+| CPU, 120 players walking | 124% | 98% | 12% |
+| CPU, 120 players killing mobs | 118% | 105% | 10% |
+| CPU, 120 players hitting a raid dummy | 116% | 86% | 10% |
+| Memory | 2.1 GB | 1.0 GB | 0.3 GB |
+
+100% is one full CPU core. "Ships" are the boats and zeppelins: AzerothCore keeps the map loaded along their routes even when nobody is there. Leyline's ships are on.
+
+Test setup and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Getting started
 
