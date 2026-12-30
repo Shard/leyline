@@ -1,0 +1,88 @@
+/// Taking the insignia of a player who fell in a battleground or in Wintergrasp: their spirit is let go if it is still
+/// there, their body turns to bones, and those hold some copper and, in places, what the fight there is about.
+///
+/// Ported from AzerothCore's `Player::RemovedInsignia`, `Player::SendLoot` and `Map::ConvertCorpseToBones`
+/// (GPL-2.0-or-later).
+namespace game
+
+/// The effect of the spell that does it.
+pub const TAKES_INSIGNIA: u32 = 116
+priv const BONES_LAST_MS: u64 = 3_600_000
+/// A body's field says that it is bones; another that there is something in them; a third that a body has an insignia.
+priv const IS_BONES: u32 = 0x5
+priv const HOLDS_LOOT: u32 = 0x1
+pub const HAS_INSIGNIA: u32 = 0x20
+priv const CAN_BE_SKINNED: u32 = 0x400_0000
+
+@derive(keep.Keep)
+pub struct Bones { pub guid: u64, pub map: u32, pub at: engine.Vec3, pub o: f32, pub fields: Vec<u32>, pub whose: u64, pub loot: Loot, pub until_ms: u64 }
+
+/// Whether those who fall there leave an insignia. Arenas have none.
+pub fn World.has_insignia(w: World, i: u64) -> bool {
+    let map = w.players[i].c.map
+    if w.match_on(map) is .Some(n) { return !w.war.matches[n].is_arena() }
+    w.in_grasp(i)
+}
+/// Someone fell. Whoever comes by may take their insignia, if this is a place for it.
+pub fn World.leaves_insignia(mut w: World, i: u64) { if w.has_insignia(i) { w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | CAN_BE_SKINNED) } }
+
+/// What a cast at a body does, if it is that spell.
+pub fn World.takes_insignia(mut w: World, i: u64, v: u64, data: content.Content) {
+    if w.players[v].is_alive() && !w.players[v].c.ghost || !w.has_insignia(v) && w.players[v].c.corpse.len() != 5 { return }
+    if !w.players[v].c.ghost { w.release(v, data) }
+    let c = w.players[v].c.corpse.clone()
+    if c.len() != 5 || w.match_on(c[0]).is_none() && !w.in_grasp(v) { return }
+    let f = body_fields(w.players[v], data)
+    w.players[v].c.corpse = []
+    w.next_bones = (w.next_bones + 1) & 0xFF_FFFF
+    // Apart from the bodies, which go by their players' numbers.
+    let guid = CORPSE_ID | 0xFF00_0000 | w.next_bones.to_u64()
+    f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32()
+    f[C_OWNER] = 0; f[C_FLAGS] = IS_BONES; f[C_DYNAMIC_FLAGS] = HOLDS_LOOT
+    for n in 0..19u64 { f[C_ITEM + n] = 0 }
+    let team = team_of(w.players[i], data)
+    let table: Vec<content.Drop> = data.trades.insignia.get_cloned(if team == 7 { 0 } else { 1 }) ?? []
+    let l = Loot.of(table, 6, data, { _x => false }, mut w.rng)
+    l.lots = [x for x in l.lots if w.may_have(i, x.item, x.asks, data)]
+    let level = w.players[v].c.level.to_f64()
+    l.money = ((50 + w.rng.next() % 101).to_f64() * 0.016 * std.f64.pow(level / 5.76, 2.5)).to_u32()
+    let at = engine.Vec3 { x: std.f32.from_bits(c[1]), y: std.f32.from_bits(c[2]), z: std.f32.from_bits(c[3]) }
+    w.bones.push(Bones { guid: guid, map: c[0], at: at, o: std.f32.from_bits(c[4]), fields: move f, whose: w.players[i].guid, loot: move l, until_ms: w.now_ms + BONES_LAST_MS })
+    for q in mut w.players { if q.c.map == c[0] { q.look_at_ms = 0 } }
+    w.open_loot(i, guid, data)
+}
+
+/// The bones near a player, for `World.look`.
+pub fn World.look_at_bones(w: World, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates) {
+    for b in w.bones {
+        if b.map != map || !near(x, y, b.at.x, b.at.y, SIGHT) { continue }
+        let _ = now.insert(b.guid)
+        if !seen.contains(b.guid) { u.create_still(b.guid, TYPE_CORPSE, LIES, lying_at(b.at, b.o, (b.guid & 0xFFFF_FFFF).to_u32()), b.fields) }
+    }
+}
+/// What is in some bones, if they are this one's to look into.
+pub fn World.bones_for(w: World, i: u64, guid: u64) -> Option<Loot> {
+    let .Some(n) = w.bones.find_index({ b => b.guid == guid }) else { return .None }
+    let b = w.bones[n]
+    if b.whose != w.players[i].guid || b.map != w.players[i].c.map || !w.players[i].is_alive() || ground.apart(b.at, w.players[i].at()) > 10.0 { return .None }
+    .Some(b.loot.clone())
+}
+/// Bones that were looked into: once empty there is nothing to see in them any more.
+pub fn World.shuts_bones(mut w: World, guid: u64) {
+    let .Some(n) = w.bones.find_index({ b => b.guid == guid }) else { return }
+    if !w.bones[n].loot.is_empty() { return }
+    w.bones[n].fields[C_DYNAMIC_FLAGS] = 0
+    w.bones[n].whose = 0
+    let u = Updates.new()
+    u.values(guid, [(C_DYNAMIC_FLAGS, 0u32)])
+    let p = u.packet()
+    let to = [q.sid for q in w.players if q.seen.contains(guid)]
+    for t in to { w.send(t, p.clone()) }
+}
+/// Bones go after an hour, or with the battleground they lie in.
+pub fn World.clears_bones(mut w: World) {
+    if w.bones.is_empty() { return }
+    let now = w.now_ms
+    let over = [b.map for b in w.bones if b.map > 0xFFFF && w.match_on(b.map).is_none()]
+    w.bones.retain { b => b.until_ms > now && !over.contains(b.map) }
+}
