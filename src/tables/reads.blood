@@ -1,0 +1,306 @@
+/// Carries out the statements of AzerothCore's SQL files, those that its world tables need. Whatever isn't known
+/// here ends the reading: a statement is never passed over because it wasn't understood. Statements for
+/// tables that nobody asked for are passed over, as long as it is plain that they are for those alone.
+namespace tables
+
+/// Where the reading ended, and why.
+pub struct Fault { pub file: str, pub line: u64, pub statement: str, pub why: str }
+pub enum Ended { At(Fault), Needs { table: str } }
+
+/// Reads a file. What it sets with `SET @name` is gone after it, as when each file has a `mysql` of its own.
+pub fn World.read(mut world: World, file: str, text: str) fails { Ended } {
+    world.vars = Map.new()
+    world.zero_stays = false
+    let w = Words.new(text)
+    let from = 0u64
+    let r = try {
+        w.next()?
+        while w.kind != .End {
+            from = w.from
+            if w.take_mark(";")? { continue }
+            statement(mut world, mut w)?
+            if !w.over() { fail w.odd("the end of the statement") }
+        }
+    }
+    if r is .Err(h) {
+        match h {
+            .Needs { table } => fail .Needs { table: table.clone() }
+            .Stop { why } => {
+                let line = 1u64
+                let b: [u8] = text
+                for i in 0..std.num.min(w.from, b.len()) { if b[i] == '\n' { line += 1 } }
+                let end = std.num.min(from + 300, b.len())
+                fail .At(Fault { file: file.clone(), line: line, statement: std.text.from_utf8_lossy(b[from..end]), why: why.clone() })
+            }
+        }
+    }
+}
+
+/// Goes to the end of a statement for a table that nobody asked for.
+priv fn pass(mut world: World, mut w: Words) fails { Halt } { while !w.over() { w.next()? }; world.passed += 1 }
+
+priv fn World.there(world: World, name: str) -> u64 fails { Halt } { world.has(name) ?? fail .Stop { why: "there is no table $name" } }
+
+priv fn statement(mut world: World, mut w: Words) fails { Halt } {
+    if w.take("INSERT")? {
+        let easy = w.take("IGNORE")?
+        let _ = w.take("INTO")?
+        let name = w.name()?
+        if !world.wanted.contains(name) { return pass(mut world, mut w)? }
+        if easy { fail .Stop { why: "INSERT IGNORE isn't known here" } }
+        insert(mut world, mut w, world.there(name)?)?
+    } else if w.take("DELETE")? {
+        w.need("FROM")?
+        let name = w.name()?
+        // Not for more than one table.
+        if !w.over() && !w.is("WHERE") { fail w.odd("WHERE") }
+        if !world.wanted.contains(name) { return pass(mut world, mut w)? }
+        let i = world.there(name)?
+        let rows = world.where_(mut w, world.tables[i])?
+        for r in rows { world.tables[i].gone[r] = true }
+    } else if w.take("UPDATE")? {
+        let name = w.name()?
+        w.need("SET")?
+        if !world.wanted.contains(name) { return pass(mut world, mut w)? }
+        update(mut world, mut w, world.there(name)?)?
+    } else if w.take("SET")? { set(mut world, mut w)? }
+    else if w.take("CREATE")? {
+        w.need("TABLE")?
+        let easy = w.take("IF")?
+        if easy { w.need("NOT")?; w.need("EXISTS")? }
+        let name = w.name()?
+        if !world.wanted.contains(name) { return pass(mut world, mut w)? }
+        if world.has(name).is_some() {
+            if !easy { fail .Stop { why: "there is a table $name already" } }
+            while !w.over() { w.next()? }
+            return
+        }
+        let t = made(mut w, name)?
+        world.tables.push(t)
+    } else if w.take("DROP")? {
+        w.need("TABLE")?
+        let easy = w.take("IF")?
+        if easy { w.need("EXISTS")? }
+        while true {
+            let name = w.name()?
+            if !world.wanted.contains(name) { world.passed += 1 }
+            else if world.has(name) is .Some(i) { let _ = try world.tables.remove(i) }
+            else if !easy { fail .Stop { why: "there is no table $name" } }
+            if !w.take_mark(",")? { break }
+        }
+    } else if w.take("ALTER")? {
+        w.need("TABLE")?
+        let name = w.name()?
+        if !world.wanted.contains(name) { return pass(mut world, mut w)? }
+        let i = world.there(name)?
+        alter(mut world.tables[i], mut w)?
+    } else if w.take("TRUNCATE")? {
+        let _ = w.take("TABLE")?
+        let name = w.name()?
+        if !w.over() { fail w.odd("the end of the statement") }
+        if !world.wanted.contains(name) { world.passed += 1; return }
+        let i = world.there(name)?
+        for r in 0..world.tables[i].n { world.tables[i].gone[r] = true }
+        world.tables[i].next = 1
+    } else if w.take("LOCK")? { w.need("TABLES")?; while !w.over() { w.next()? } }
+    else if w.take("UNLOCK")? { w.need("TABLES")? }
+    else if w.take("START")? { w.need("TRANSACTION")? }
+    else if w.take("COMMIT")? {}
+    else { fail w.odd("a statement that is known here") }
+}
+
+/// Settings that change nothing for these tables, or that are checked in `set`.
+priv const SETTINGS: [str; 8] = ["CHARACTER_SET_CLIENT", "CHARACTER_SET_RESULTS", "COLLATION_CONNECTION", "SQL_NOTES", "UNIQUE_CHECKS", "FOREIGN_KEY_CHECKS", "SQL_MODE", "NAMES"]
+
+priv fn set(mut world: World, mut w: Words) fails { Halt } {
+    // They all see what the variables were before the statement.
+    let news: Vec<(str, Val)> = []
+    while true {
+        if w.kind == .Var {
+            let name = w.text().lower()
+            if name.starts_with("@@") { fail w.odd("a variable") }
+            w.next()?
+            if !w.take_mark(":=")? { w.need_mark("=")? }
+            // A dump puts away the settings it changes, to put them back at its end.
+            if w.kind == .Var && w.text().starts_with("@@") { news.push((name, .Text(w.text().upper()))); w.next()? }
+            else {
+                let a = ask(mut w, world, Table { name: "" })?
+                let .Known(v) = a else { fail .Stop { why: "a variable that is set to something unknown" } }
+                if v is .Hex(_) { fail .Stop { why: "a variable that is set to a hexadecimal number, which MySQL keeps as a text" } }
+                news.push((name, v.clone()))
+            }
+        } else {
+            let name = w.text().upper()
+            if w.kind != .Word || !SETTINGS.any({ x => x == name }) { fail w.odd("a variable, or a setting that is known here") }
+            w.next()?
+            if name != "NAMES" { w.need_mark("=")? }
+            // Put back to what it was.
+            let back = w.kind == .Var
+            let to = if w.kind == .Text { w.plain()? } else { w.text() }
+            if back { if !(world.vars.lookup(to.lower()) is .Some(_)) { fail w.odd("a value") } }
+            if name == "SQL_MODE" {
+                if !back && to != "NO_AUTO_VALUE_ON_ZERO" { fail .Stop { why: "the SQL_MODE $to isn't known here" } }
+                world.zero_stays = !back
+            }
+            if (name == "NAMES" || name == "CHARACTER_SET_CLIENT") && !back && to.lower() != "utf8mb4" { fail .Stop { why: "letters in $to, not in utf8mb4" } }
+            w.next()?
+        }
+        if !w.take_mark(",")? { break }
+    }
+    for x in move news { world.vars.insert(x.0, x.1) }
+}
+
+/// Puts the word at hand into a new row, if it is a plain one for this column. That is so for nearly all there is.
+priv fn quick(mut c: Col, w: Words) -> bool fails { Halt } {
+    if c.counts { return false }
+    let row = c.nulls.len()
+    if w.kind == .Number && c.sort == .Float {
+        // A few digits with a point among them: both numbers are exact, so their quotient is the nearest there is.
+        let v = 0u64
+        let by: f64 = 1.0
+        let point = false
+        if w.to - w.from > 15 { return false }
+        for i in w.from..w.to {
+            let b = w.src[i]
+            if b == '.' { point = true; continue }
+            if b < '0' || b > '9' { return false }
+            v = v * 10 + (b - '0').to_u64()
+            if point { by *= 10.0 }
+        }
+        c.put(row, .Real(v.to_f64() / by))
+        return true
+    }
+    if w.kind == .Number && c.sort == .Int && w.to - w.from <= 18 {
+        let v = 0i64
+        for i in w.from..w.to { let b = w.src[i]; if b < '0' || b > '9' { return false }; v = v * 10 + (b - '0').to_i64() }
+        if c.high != 0 && v.to_u64() > c.high { return false }
+        c.put(row, .Int(v))
+        return true
+    }
+    if w.kind == .Text && c.sort == .Text { c.put(row, c.fit(.Text(w.plain()?))?); return true }
+    false
+}
+
+priv fn insert(mut world: World, mut w: Words, i: u64) fails { Halt } {
+    let from = world.tables[i].n
+    // Which columns are given, in what order.
+    let given: Vec<u64> = []
+    let bare = Table { name: "" }
+    let named = false
+    if w.is_mark("(") {
+        let ahead = w
+        ahead.next()?
+        named = !ahead.is("SELECT")
+    }
+    if named {
+        w.next()?
+        while true {
+            let c = world.tables[i].col(w.name()?)?
+            if given.contains(c) { fail .Stop { why: "a column that is given twice" } }
+            given.push(c)
+            if !w.take_mark(",")? { break }
+        }
+        w.need_mark(")")?
+    } else { for c in 0..world.tables[i].cols.len() { given.push(c) } }
+    if w.take("VALUES")? || w.take("VALUE")? {
+        while true {
+            w.need_mark("(")?
+            for k in 0..given.len() {
+                if k > 0 { w.need_mark(",")? }
+                let c = given[k]
+                if w.alone() && quick(mut world.tables[i].cols[c], w)? { w.next()?; continue }
+                let a = ask(mut w, world, bare)?
+                let .Known(v) = a else { fail .Stop { why: "a value that isn't known" } }
+                give(mut world, i, c, v)?
+            }
+            w.need_mark(")")?
+            finish(mut world.tables[i], given)?
+            if !w.take_mark(",")? { break }
+        }
+    } else if w.is("SELECT") || w.is_mark("(") {
+        let held = w.take_mark("(")?
+        // In what order the rows come would matter then.
+        if !world.tables[i].laid_out()? || world.tables[i].cols.any({ c => c.counts }) { fail .Stop { why: "INSERT ... SELECT into a table without a key, or one that counts its rows" } }
+        for row in move chosen(mut w, world)? {
+            if row.len() != given.len() { fail .Stop { why: "${row.len()} values for ${given.len()} columns" } }
+            let k = 0u64
+            for v in move row { give(mut world, i, given[k], v)?; k += 1 }
+            finish(mut world.tables[i], given)?
+        }
+        if held { w.need_mark(")")? }
+    } else { fail w.odd("VALUES") }
+    checked(world, i, [r for r in from..world.tables[i].n])?
+    world.tables[i].clash(from)?
+}
+
+/// A value for a column of a new row.
+priv fn give(mut world: World, i: u64, c: u64, move v: Val) fails { Halt } {
+    let zero = v is .Int(n) && n == 0
+    let counts = world.tables[i].cols[c].counts && (v is .Null || zero && !world.zero_stays)
+    if counts { v = .Uint(world.tables[i].next) }
+    let row = world.tables[i].cols[c].nulls.len()
+    let fits = world.tables[i].cols[c].fit(v)?
+    world.tables[i].cols[c].put(row, fits)
+}
+
+/// What the row wasn't given, and the row itself.
+priv fn finish(mut t: Table, given: Vec<u64>) fails { Halt } {
+    let n = t.n
+    if given.len() < t.cols.len() {
+        for c in 0..t.cols.len() {
+            if given.contains(c) { continue }
+            let v = if t.cols[c].counts { Val.Uint(t.next) } else { t.cols[c].fallback.clone() ?? fail .Stop { why: "${t.name} needs a value for ${t.cols[c].name}" } }
+            let fits = t.cols[c].fit(v)?
+            t.cols[c].put(n, fits)
+        }
+    }
+    t.gone.push(false)
+    t.n += 1
+    t.count(n)
+}
+
+/// The next number comes after the greatest there was.
+priv fn Table.count(mut t: Table, row: u64) {
+    for c in 0..t.cols.len() { if t.cols[c].counts && t.cols[c].ints[row] >= 0 { t.next = std.num.max(t.next, t.cols[c].ints[row].to_u64() + 1) } }
+}
+
+/// Fails if one of these rows isn't as the table's CHECKs want it. What is NULL passes.
+priv fn checked(world: World, i: u64, rows: Vec<u64>) fails { Halt } {
+    let t = world.tables[i]
+    for k in t.checks {
+        let w = Words.new(k)
+        w.next()?
+        let a = ask(mut w, world, t)?
+        if w.kind != .End { fail w.odd("the end of a CHECK") }
+        let not = Ask.One { op: .Not, a: move a }
+        if !t.meeting(not, rows.clone())?.is_empty() { fail .Stop { why: "a row that the table's CHECK $k doesn't allow" } }
+    }
+}
+
+priv fn update(mut world: World, mut w: Words, i: u64) fails { Halt } {
+    let to: Vec<(u64, Ask)> = []
+    while true {
+        let name = w.name()?
+        if w.take_mark(".")? { if name != world.tables[i].name { fail .Stop { why: "$name isn't the table that this is about" } }; name = w.name()? }
+        let c = world.tables[i].col(name)?
+        w.need_mark("=")?
+        to.push((c, ask(mut w, world, world.tables[i])?))
+        if !w.take_mark(",")? { break }
+    }
+    let rows = world.where_(mut w, world.tables[i])?
+    if !w.over() { fail w.odd("the end of the statement") }
+    for r in rows {
+        // From left to right, each seeing what those before it did.
+        for x in to {
+            let v = x.1.value(world.tables[i], r)?
+            let fits = world.tables[i].cols[x.0].fit(v)?
+            world.tables[i].cols[x.0].put(r, fits)
+        }
+        world.tables[i].count(r)
+    }
+    checked(world, i, rows)?
+    // MySQL looks after each row, so it also refuses numbers that move up into each other's place, depending on
+    // which it takes first. Here it is enough that they are apart in the end.
+    let t = world.tables[i]
+    if t.keys.any({ k => k.unique && k.cols.any({ n => to.any({ x => same_name(t.cols[x.0].name, n) }) }) }) { t.clash(0)? }
+}

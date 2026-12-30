@@ -1,0 +1,261 @@
+/// CREATE TABLE and ALTER TABLE.
+namespace tables
+
+/// `(a, b(20))`. An index on a part of a text isn't whole.
+priv fn parts(mut w: Words) -> (Vec<str>, bool) fails { Halt } {
+    w.need_mark("(")?
+    let cols: Vec<str> = []
+    let whole = true
+    while true {
+        cols.push(w.name()?)
+        if w.take_mark("(")? { whole = false; w.next()?; w.need_mark(")")? }
+        if w.is("DESC") { fail w.odd("no index that counts down") }
+        let _ = w.take("ASC")?
+        if !w.take_mark(",")? { break }
+    }
+    w.need_mark(")")?
+    if w.take("USING")? { w.need("BTREE")? }
+    (cols, whole)
+}
+
+/// What comes after `KEY` or `INDEX`: a name, or none, and its columns.
+priv fn index(mut w: Words, unique: bool, whole: bool) -> Key fails { Halt } {
+    let _ = w.take("KEY")? || w.take("INDEX")?
+    let name = if w.is_mark("(") { "" } else { w.name()? }
+    if w.take("USING")? { w.need("BTREE")? }
+    let p = parts(mut w)?
+    // MySQL calls one without a name after its first column.
+    if name == "" { name = p.0[0].clone() }
+    Key { name: name, cols: p.0, primary: false, unique: unique, whole: whole && p.1 }
+}
+
+priv fn number_in(mut w: Words) -> u64 fails { Halt } {
+    w.need_mark("(")?
+    if w.kind != .Number { fail w.odd("a number") }
+    let n = std.num.parse_u64(w.text()) ?? fail w.odd("a whole number")
+    w.next()?
+    w.need_mark(")")?
+    n
+}
+
+priv fn whole_number(move c: Col, bytes: u64) -> Col {
+    let top = 1u64 << (bytes * 8 - 1)
+    Col { sort: .Int, low: if bytes == 8 { std.i64.MIN } else { -(top.to_i64()) }, high: top - 1, size: bytes, ..c }
+}
+priv fn words_of(move c: Col, chars: u64, bytes: u64) -> Col { Col { sort: .Text, chars: chars, bytes: bytes, size: chars * 4 + 2, ..c } }
+
+priv fn fold_named(name: str) -> Fold { if name == "utf8mb4_unicode_ci" { Fold.Unicode } else if name == "utf8mb4_general_ci" { Fold.General } else { Fold.None } }
+/// In quotes or not.
+priv fn letters_named(mut w: Words) fails { Halt } { if !same_name(w.text(), "utf8mb4") { fail w.odd("utf8mb4") }; w.next()? }
+
+/// A column's name and what it is. `inner` is its place in the primary key or among the indexes, when it is said here.
+priv fn column(mut w: Words, mut inner: Vec<Key>, fold: Option<Fold>) -> (Col, bool) fails { Halt } {
+    let name = w.name()?
+    let base = Col { name: name.clone(), sort: .Int }
+    let what = w.text().upper()
+    if w.kind != .Word { fail w.odd("a type") }
+    w.next()?
+    let c = match what {
+        "TINYINT" | "BOOL" | "BOOLEAN" => whole_number(move base, 1)
+        "SMALLINT" => whole_number(move base, 2)
+        "MEDIUMINT" => whole_number(move base, 3)
+        "INT" | "INTEGER" => whole_number(move base, 4)
+        "BIGINT" => whole_number(move base, 8)
+        "FLOAT" => Col { sort: .Float, size: 4, ..move base }
+        "VARCHAR" => { let n = number_in(mut w)?; words_of(move base, n, 65535) }
+        "CHAR" => { let n = number_in(mut w)?; Col { trims: true, ..words_of(move base, n, 65535) } }
+        "TINYTEXT" => words_of(move base, 255, 255)
+        "TEXT" => words_of(move base, 65535, 65535)
+        "MEDIUMTEXT" => words_of(move base, 0xFF_FFFF, 0xFF_FFFF)
+        "LONGTEXT" => words_of(move base, 0xFFFF_FFFF, 0xFFFF_FFFF)
+        "TIMESTAMP" => Col { sort: .Time, size: 4, ..move base }
+        "ENUM" => {
+            w.need_mark("(")?
+            let v: Vec<str> = []
+            while true { v.push(w.plain()?); w.next()?; if !w.take_mark(",")? { break } }
+            w.need_mark(")")?
+            Col { choices: v, ..words_of(move base, 65535, 65535) }
+        }
+        _ => fail .Stop { why: "the type $what isn't known here" }
+    }
+    // How wide it is shown, which is nothing to us.
+    if c.sort == .Int && w.is_mark("(") { let _ = number_in(mut w)? }
+    let said = false
+    let given: Option<Val> = .None
+    let own = false
+    while true {
+        if w.take("UNSIGNED")? { if c.sort != .Int { fail .Stop { why: "a type without a sign that isn't a whole number" } }; c.low = 0; c.high = if c.size == 8 { 0 } else { c.high * 2 + 1 } }
+        else if w.take("NOT")? { w.need("NULL")?; c.nullable = false }
+        else if w.take("NULL")? { c.nullable = true }
+        else if w.take("AUTO_INCREMENT")? { c.counts = true; c.nullable = false }
+        else if w.take("COMMENT")? { let _ = w.plain()?; w.next()? }
+        else if w.take("COLLATE")? { c.fold = fold_named(w.text()); own = true; w.next()? }
+        // Without a COLLATE after it, that is `utf8mb4_0900_ai_ci`, whatever the table has.
+        else if w.take("CHARACTER")? { w.need("SET")?; letters_named(mut w)?; own = true }
+        else if w.take("DEFAULT")? {
+            said = true
+            // The time of the setup is nothing that a table should have.
+            if w.take("CURRENT_TIMESTAMP")? { continue }
+            let below = w.take_mark("-")?
+            given = .Some(if w.kind == .Text { Val.Text(w.plain()?) } else if w.kind == .Number { Val.Dec(if below { "-${w.text()}" } else { w.text() }) } else if w.is("NULL") { Val.Null } else { fail w.odd("a default that is known here") })
+            w.next()?
+        }
+        else if w.take("PRIMARY")? { w.need("KEY")?; inner.push(Key { name: "PRIMARY", cols: [name.clone()], primary: true, unique: true, whole: true }) }
+        else if w.take("UNIQUE")? { let _ = w.take("KEY")?; inner.push(Key { name: name.clone(), cols: [name.clone()], primary: false, unique: true, whole: true }) }
+        else { break }
+    }
+    if given is .Some(v) { c.fallback = .Some(c.fit(v)?) } else if !said && c.nullable { c.fallback = .Some(.Null) }
+    if !own && fold is .Some(f) { c.fold = f }
+    (c, own)
+}
+
+/// What follows the closing bracket of a table.
+priv fn options(mut t: Table, mut w: Words) fails { Halt } {
+    while !w.over() {
+        let _ = w.take_mark(",")?
+        let _ = w.take("DEFAULT")?
+        let what = w.text().upper()
+        w.next()?
+        if what == "CHARACTER" { w.need("SET")?; what = "CHARSET" }
+        let _ = w.take_mark("=")?
+        if what == "CHARSET" { letters_named(mut w)?; continue }
+        if what == "ENGINE" { w.need("InnoDB")?; continue }
+        if what == "COLLATE" { t.fold = fold_named(w.text()) }
+        else if what == "AUTO_INCREMENT" { t.next = std.num.max(t.next, std.num.parse_u64(w.text()) ?? fail w.odd("a number")) }
+        else if what != "COMMENT" && what != "PACK_KEYS" && what != "ROW_FORMAT" && what != "CHECKSUM" { fail .Stop { why: "the table option $what isn't known here" } }
+        w.next()?
+    }
+}
+
+/// `CHECK (...)`, with a name before it or without, kept as written.
+priv fn check(mut w: Words) -> str fails { Halt } {
+    if w.take("CONSTRAINT")? { if !w.is("CHECK") { let _ = w.name()? } }
+    w.need("CHECK")?
+    let from = w.from
+    let end = from
+    w.need_mark("(")?
+    let depth = 1u64
+    while depth > 0 {
+        if w.kind == .End { fail w.odd("`)`") }
+        if w.is_mark("(") { depth += 1 } else if w.is_mark(")") { depth -= 1 }
+        end = w.to
+        w.next()?
+    }
+    std.text.from_utf8_lossy(w.src[from..end])
+}
+
+/// Every column of a primary key is never NULL.
+priv fn settle(mut t: Table) fails { Halt } {
+    let own: Vec<u64> = []
+    for k in t.keys { for n in k.cols { let c = t.col(n)?; if k.primary { own.push(c) } } }
+    for c in own {
+        if t.rows().any({ r => t.cols[c].nulls[r] }) { fail .Stop { why: "a NULL in a primary key" } }
+        t.cols[c].nullable = false
+        if t.cols[c].fallback is .Some(v) && v is .Null { t.cols[c].fallback = .None }
+    }
+}
+
+/// The rest of a CREATE TABLE, from its opening bracket on.
+pub fn made(mut w: Words, name: str) -> Table fails { Halt } {
+    let t = Table { name: name.clone() }
+    let owns: Vec<bool> = []
+    w.need_mark("(")?
+    while true {
+        if w.take("PRIMARY")? { w.need("KEY")?; if w.take("USING")? { w.need("BTREE")? }; let p = parts(mut w)?; t.keys.push(Key { name: "PRIMARY", cols: p.0, primary: true, unique: true, whole: p.1 }) }
+        else if w.take("UNIQUE")? { t.keys.push(index(mut w, true, true)?) }
+        else if w.take("FULLTEXT")? { t.keys.push(index(mut w, false, false)?) }
+        else if w.is("KEY") || w.is("INDEX") { t.keys.push(index(mut w, false, true)?) }
+        else if w.is("CONSTRAINT") || w.is("CHECK") { t.checks.push(check(mut w)?) }
+        else if w.is("FOREIGN") { fail w.odd("no tie to another table") }
+        else { let c = column(mut w, mut t.keys, .None)?; owns.push(c.1); t.cols.push(c.0) }
+        if !w.take_mark(",")? { break }
+    }
+    w.need_mark(")")?
+    options(mut t, mut w)?
+    for i in 0..t.cols.len() { if !owns[i] { t.cols[i].fold = t.fold } }
+    settle(mut t)?
+    t
+}
+
+/// Where a column goes: `FIRST`, `AFTER another`, or else `stay`.
+priv fn spot(t: Table, mut w: Words, stay: u64) -> u64 fails { Halt } {
+    if w.take("FIRST")? { return 0 }
+    if w.take("AFTER")? { return t.col(w.name()?)? + 1 }
+    stay
+}
+
+/// A column in the place of another, with the values that this had.
+priv fn change(mut t: Table, mut w: Words, old: str) fails { Halt } {
+    let i = t.col(old)?
+    let inner: Vec<Key> = []
+    let r = column(mut w, mut inner, .Some(t.fold))?
+    if !inner.is_empty() { fail .Stop { why: "a key that comes with a changed column" } }
+    let new = r.0
+    let was = t.cols.remove(i) ?? fail stop("no such column")
+    if was.sort != new.sort || !was.choices.is_empty() || !new.choices.is_empty() { fail .Stop { why: "${was.name} becomes something else altogether" } }
+    for row in 0..t.n {
+        // One that is gone may hold what no longer fits.
+        let v = if t.gone[row] { Val.Null } else { new.fit(was.at(row))? }
+        new.put(row, v)
+    }
+    if t.find(new.name).is_some() { fail .Stop { why: "there is a column ${new.name} already" } }
+    for k in mut t.keys { for n in mut k.cols { if same_name(n, old) { n = new.name.clone() } } }
+    let at = if w.is("AFTER") || w.is("FIRST") { spot(t, mut w, i)? } else { i }
+    let _ = try t.cols.insert(at, new)
+}
+
+pub fn alter(mut t: Table, mut w: Words) fails { Halt } {
+    while true {
+        if w.take("ADD")? {
+            if w.take("PRIMARY")? { w.need("KEY")?; let p = parts(mut w)?; if t.keys.any({ k => k.primary }) { fail .Stop { why: "a second primary key" } }; t.keys.push(Key { name: "PRIMARY", cols: p.0, primary: true, unique: true, whole: p.1 }) }
+            else if w.take("UNIQUE")? { t.keys.push(index(mut w, true, true)?) }
+            else if w.take("FULLTEXT")? { t.keys.push(index(mut w, false, false)?) }
+            else if w.is("KEY") || w.is("INDEX") { t.keys.push(index(mut w, false, true)?) }
+            else if w.is("CONSTRAINT") || w.is("CHECK") { t.checks.push(check(mut w)?); fail .Stop { why: "a CHECK that is added" } }
+            else {
+                let _ = w.take("COLUMN")?
+                if w.is_mark("(") || w.is("FOREIGN") { fail w.odd("a column") }
+                let c = column(mut w, mut t.keys, .Some(t.fold))?.0
+                if t.find(c.name).is_some() { fail .Stop { why: "there is a column ${c.name} already" } }
+                if c.counts { fail .Stop { why: "a column that counts, for rows that are there" } }
+                // What the rows that are there get: the default, or else an empty text, 0.
+                let v = c.fallback.clone() ?? (match c.sort { .Int => Val.Int(0), .Float => Val.Real(0.0), .Text => Val.Text(""), .Time => fail .Stop { why: "a time for the rows that are there" } })
+                for r in 0..t.n { c.put(r, v.clone()) }
+                let at = spot(t, mut w, t.cols.len())?
+                let _ = try t.cols.insert(at, c)
+            }
+        } else if w.take("DROP")? {
+            if w.take("PRIMARY")? { w.need("KEY")?; if !t.keys.any({ k => k.primary }) { fail .Stop { why: "there is no primary key" } }; t.keys.retain({ k => !k.primary }) }
+            else if w.take("INDEX")? || w.take("KEY")? {
+                let name = w.name()?
+                if !t.keys.any({ k => same_name(k.name, name) }) { fail .Stop { why: "there is no index $name" } }
+                t.keys.retain({ k => !same_name(k.name, name) })
+            } else {
+                let _ = w.take("COLUMN")?
+                if w.is("CONSTRAINT") || w.is("CHECK") || w.is("FOREIGN") { fail w.odd("a column") }
+                let name = w.name()?
+                let i = t.col(name)?
+                // An index loses the column as well, and goes when it has no other.
+                if t.keys.any({ k => k.unique && k.cols.len() > 1 && k.cols.any({ n => same_name(n, name) }) }) { fail .Stop { why: "a column of a unique index is dropped" } }
+                for k in mut t.keys { k.cols.retain({ n => !same_name(n, name) }) }
+                t.keys.retain({ k => !k.cols.is_empty() })
+                let _ = try t.cols.remove(i)
+            }
+        } else if w.take("CHANGE")? {
+            let _ = w.take("COLUMN")?
+            let old = w.name()?
+            change(mut t, mut w, old)?
+        } else if w.take("MODIFY")? {
+            let _ = w.take("COLUMN")?
+            change(mut t, mut w, w.text())?
+        } else if w.take("DISABLE")? || w.take("ENABLE")? { w.need("KEYS")? }
+        else if w.is("COMMENT") || w.is("ENGINE") || w.is("AUTO_INCREMENT") { return options(mut t, mut w)? }
+        else { fail w.odd("a change that is known here") }
+        if !w.take_mark(",")? { break }
+    }
+    settle(mut t)?
+    // A CHECK that asks about a column that is gone would fail with the next row, so rather now.
+    let bare = World {}
+    for k in t.checks { let c = Words.new(k); c.next()?; let _ = ask(mut c, bare, t)? }
+    t.clash(0)?
+}
