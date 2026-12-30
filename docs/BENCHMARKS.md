@@ -1,6 +1,6 @@
 # Benchmarks
 
-Leyline against AzerothCore, measured in December 2026. With 120 active players, Leyline used 8 to 13 times less CPU. It used 3 times less memory than AzerothCore with ships off, and 7 times less than with ships on.
+Leyline against AzerothCore, measured in December 2026. With 120 active players, Leyline used 7 to 13 times less CPU, depending on the test and the settings. It used 3 times less memory than AzerothCore with ships off, and 7 times less than with ships on.
 
 In every table, 100% CPU is one full core.
 
