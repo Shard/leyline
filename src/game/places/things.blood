@@ -41,6 +41,7 @@ pub fn flipped(state: u32) -> u32 { if state == 1 { 0 } else { 1 } }
 pub fn World.thing_flags(w: World, t: content.Thing, k: content.ThingKind) -> u32 {
     let guid = thing_guid(t)
     let f = k.flags | if w.used.get_view(guid) is .Some(u) && u.open { IN_USE } else { 0 }
+    if k.kind == content.WALL && w.walls.lookup(guid) is .Some(a) { f |= a.shown(k).2 }
     if w.marks.lookup(guid) is .Some(m) { f & ~m.off | m.on } else { f }
 }
 priv const IN_USE: u32 = 0x1
@@ -85,12 +86,28 @@ pub fn Updates.create_thing(mut u: Updates, t: content.Thing, k: content.ThingKi
     u.create_still(guid, TYPE_THING, if t.moves { STANDS | 0x2 } else { STANDS }, m, f)
 }
 
+/// The create block of a thing as it is now: a wall that was shot at looks it.
+priv fn World.create_thing(w: World, mut u: Updates, t: content.Thing, k: content.ThingKind, shine: u32, by: u64) {
+    u.create_thing(t, k, w.thing_state(t), w.thing_flags(t, k), shine, w.now_ms, by)
+    w.dress_thing(mut u, t, k)
+}
+/// The rest of it, for what isn't as it was built, or is somebody's.
+pub fn World.dress_thing(w: World, mut u: Updates, t: content.Thing, k: content.ThingKind) {
+    let guid = thing_guid(t)
+    if !w.walls.contains(guid) { return }
+    // One of another kind is only somebody's.
+    if k.kind != content.WALL { if w.walls.lookup(guid) is .Some(a) && a.faction != 0 { u.values(guid, [(G_FACTION, a.faction)]) }; return }
+    let a = w.standing_wall(guid, k).shown(k)
+    u.values(guid, [(G_DISPLAYID, a.0), (G_FACTION, a.1), (G_BYTES_1, thing_bytes(t, k, w.thing_state(t)) & 0xFF_FFFF | a.3 << 24)])
+}
+
 /// The things in view of a place, for `World.look`: adds what is new to `u`.
 pub fn World.look_at_things(w: World, i: u64, data: content.Content, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates) {
     let cx = (content.cell_index(x - SIGHT), content.cell_index(x + SIGHT))
     let cy = (content.cell_index(y - SIGHT), content.cell_index(y + SIGHT))
     let who: Option<Seeker> = .None
     let rigor = w.rigor_of(map)
+    let phase = w.players[i].phase
     // Where one stands comes first, so that whoever takes the first of its kind gets a near one.
     let here = (content.cell_index(x), content.cell_index(y))
     let cells: Vec<(u32, u32)> = [here]
@@ -99,7 +116,7 @@ pub fn World.look_at_things(w: World, i: u64, data: content.Content, map: u32, x
         let .Some(list) = data.things.cells.get_view(content.cell_of(ground.land(map), at.0, at.1)) else { continue }
         for n in list {
             let t = housed(data.things.all[n.to_u64()], map)
-            if t.modes.to_u32() >> rigor & 1 == 0 { continue }
+            if t.modes.to_u32() >> rigor & 1 == 0 || t.phase & phase == 0 { continue }
             if !near(x, y, t.place.x, t.place.y, SIGHT) { continue }
             if !w.is_chosen(map, content.member_key(content.POOL_THING, n.to_u64()), data) { continue }
             let guid = thing_guid(t)
@@ -112,16 +129,20 @@ pub fn World.look_at_things(w: World, i: u64, data: content.Content, map: u32, x
                     if who.is_none() { who = .Some(w.seeker(i, data)) }
                     if who is .Some(s) { shine_ = shine(k, w.players[i].c.quests, s, data) }
                 }
-                u.create_thing(t, k, w.thing_state(t), w.thing_flags(t, k), shine_, w.now_ms, 0)
+                w.create_thing(mut u, t, k, shine_, 0)
             }
         }
     }
     for p in w.placed {
         let t = p.thing
         let guid = thing_guid(t)
-        if t.place.map != map || !near(x, y, t.place.x, t.place.y, SIGHT) { continue }
+        if t.place.map != map || t.phase & phase == 0 || !near(x, y, t.place.x, t.place.y, SIGHT) || !w.is_out(t) { continue }
         let _ = now.insert(guid)
-        if !seen.contains(guid) && data.things.kinds.get_view(t.kind) is .Some(k) { u.create_thing(t, k, if p.ready { 0 } else { w.thing_state(t) }, w.thing_flags(t, k), 0, w.now_ms, p.by) }
+        if !seen.contains(guid) && data.things.kinds.get_view(t.kind) is .Some(k) {
+            // A chest that comes back may hold what a quest wants, as any does.
+            let glow = if t.respawn_s > 0 && thing_matters(k, data) && !w.mine_is_shut(i, t.kind) { shine(k, w.players[i].c.quests, w.seeker(i, data), data) } else { 0 }
+            if p.ready { u.create_thing(t, k, 0, w.thing_flags(t, k), 0, w.now_ms, p.by) } else { w.create_thing(mut u, t, k, glow, p.by) }
+        }
     }
 }
 
@@ -173,7 +194,7 @@ pub fn World.open_chest(mut w: World, i: u64, guid: u64, kind: u8, data: content
     let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
     if k.kind != CHEST || k.data[1] == 0 || !w.players[i].is_alive() { return }
     let me = w.players[i].guid
-    if w.used.get_view(guid) is .Some(u) && (u.gone || u.by != me && !u.sharers.contains(me)) { return }
+    if w.mine_is_shut(i, t.kind) || w.used.get_view(guid) is .Some(u) && (u.gone || u.by != me && !u.sharers.contains(me)) { return }
     if !w.used.contains(guid) {
         let s = w.seeker(i, data)
         let l = w.players[i].c.quests.clone()
@@ -226,6 +247,7 @@ priv fn by_hand(lock: u32, data: content.Content) -> bool {
 pub fn World.do_thing(mut w: World, i: u64, t: content.Thing, k: content.ThingKind, data: content.Content) {
     let guid = thing_guid(t)
     let me = w.players[i].guid
+    if w.battle.on && w.grasp_thing(i, t, data) { return }
     if k.kind != CHEST { w.hear_thing(t, GREETED, me, 0, 0, data) }
     match k.kind {
         // Those with a lock are opened by a spell.
@@ -253,6 +275,8 @@ pub fn World.do_thing(mut w: World, i: u64, t: content.Thing, k: content.ThingKi
         DOOR | BUTTON => { w.spring(t, k, .One(i), data); w.work_thing(t, k, me, data) }
         FOCUS => w.spring(t, k, .One(i), data)
         BARBER_CHAIR => w.sit_for_cut(i, t, k)
+        // Whoever gets at a bomb in time puts it out.
+        6 if is_bomb(k) => w.lift_one(guid)
         CHAIR => {
             w.teleport(i, t.place)
             let bytes = w.players[i].fields[U_BYTES_1]
@@ -295,7 +319,12 @@ priv fn World.flip_mark(mut w: World, guid: u64) { if w.marks.lookup(guid) is .S
 pub fn World.show_thing(mut w: World, t: content.Thing, k: content.ThingKind) {
     let guid = thing_guid(t)
     let u = Updates.new()
-    u.values(guid, [(G_FLAGS, w.thing_flags(t, k)), (G_BYTES_1, thing_bytes(t, k, w.thing_state(t)))])
+    let v: Vec<(u64, u32)> = [(G_FLAGS, w.thing_flags(t, k)), (G_BYTES_1, thing_bytes(t, k, w.thing_state(t)))]
+    if k.kind != content.WALL { if w.walls.lookup(guid) is .Some(a) && a.faction != 0 { v.push((G_FACTION, a.faction)) } } else {
+        let a = w.standing_wall(guid, k).shown(k)
+        v = [(G_DISPLAYID, a.0), (G_FLAGS, w.thing_flags(t, k)), (G_FACTION, a.1), (G_BYTES_1, thing_bytes(t, k, w.thing_state(t)) & 0xFF_FFFF | a.3 << 24)]
+    }
+    u.values(guid, v)
     w.around(guid, u.packet(), false)
 }
 
@@ -352,10 +381,10 @@ priv const TYPE_CORPSE: u8 = 7
 priv const LIES: u16 = 0x150
 
 /// The body a player's spirit left, for `World.look`. Those of players not in the world aren't shown.
-pub fn World.look_at_corpses(w: World, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates, data: content.Content) {
+pub fn World.look_at_corpses(w: World, me: u64, phase: u32, map: u32, x: f32, y: f32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates, data: content.Content) {
     for q in w.players {
         let c = q.c.corpse
-        if c.len() != 5 || c[0] != map || !near(x, y, std.f32.from_bits(c[1]), std.f32.from_bits(c[2]), SIGHT) { continue }
+        if c.len() != 5 || q.phase & phase == 0 && q.guid != me || c[0] != map || !near(x, y, std.f32.from_bits(c[1]), std.f32.from_bits(c[2]), SIGHT) { continue }
         let guid = CORPSE_ID | q.guid
         let _ = now.insert(guid)
         if seen.contains(guid) { continue }
@@ -385,7 +414,7 @@ pub fn World.focus_near(w: World, i: u64, focus: u32, data: content.Content) -> 
         let .Some(list) = data.things.cells.get_view(content.cell_of(ground.land(w.players[i].c.map), a, b)) else { continue }
         for n in list {
             let .Some(k) = data.things.kinds.get_view(data.things.all[n.to_u64()].kind) else { continue }
-            if k.kind == FOCUS && w.thing_there(n.to_u64(), w.players[i].c.map, data) is .Some(t) && k.data[0] == focus && near(m.x, m.y, t.place.x, t.place.y, std.num.max(k.data[1], 10).to_f32()) { return true }
+            if k.kind == FOCUS && w.thing_there(n.to_u64(), w.players[i].c.map, data) is .Some(t) && t.phase & w.players[i].phase != 0 && k.data[0] == focus && near(m.x, m.y, t.place.x, t.place.y, std.num.max(k.data[1], 10).to_f32()) { return true }
         }
     } }
     for p in w.placed {

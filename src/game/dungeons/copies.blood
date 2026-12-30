@@ -65,15 +65,43 @@ pub fn World.rigor_of(w: World, map: u32) -> u32 {
     0
 }
 
+/// What a kind is at a map's rigor: the next easier one there is.
+priv fn World.harder_kind(w: World, kind: u32, map: u32, data: content.Content) -> u32 {
+    let m = w.rigor_of(map)
+    if m == 0 { return kind }
+    let .Some(k) = data.kinds.get_view(kind) else { return kind }
+    let raid = data.halls.get_view(ground.land(map)) is .Some(h) && h.raid
+    while m > 0 {
+        let x = k.harder[std.num.min(m, 3).to_u64() - 1]
+        if x != 0 && data.kinds.contains(x) { return x }
+        // A raid's heroic settings fall back on the ordinary one for as many.
+        m = if raid && m >= 2 { m - 2 } else { m - 1 }
+    }
+    kind
+}
+/// Makes a creature for a map as its kind is at that map's rigor. Scripts and clients know it by the ordinary one.
+pub fn World.made_for(mut w: World, map: u32, s: content.Spawn, i: u32, data: content.Content) -> Option<Creature> {
+    let kind = w.harder_kind(s.kind, map, data)
+    let .Some(c) = Creature.of(content.Spawn { kind: kind, ..s }, i, data, mut w.rng, w.now_ms) else { return .None }
+    if kind != s.kind {
+        c.known = s.kind
+        if data.kinds.get_view(s.kind) is .Some(own) && (own.ai == "NullCreatureAI" || own.ai == "PassiveAI") { c.mind.react = PASSIVE }
+        c.guid = CREATURE_ID | s.kind.to_u64() << 24 | c.guid & 0xFF_FFFF
+        if s.equipment != 255 { c.weapons = data.equipment.lookup(s.kind << 8 | std.num.max(s.equipment.to_u32(), 1)) ?? [0u32; 3] }
+    }
+    .Some(c)
+}
 /// A spawn's creature as it is on a map, or none when it isn't there at that map's rigor.
 pub fn World.spawned(mut w: World, n: u32, map: u32, rigor: u32, data: content.Content) -> Option<Creature> {
     let s = data.spawns[n.to_u64()]
     if s.modes.to_u32() >> rigor & 1 == 0 { return .None }
-    if map <= 0xFFFF { return Creature.new(n, data, mut w.rng, w.now_ms) }
-    let kind = s.kind
-    if rigor > 0 && data.kinds.get_view(s.kind) is .Some(k) { for m in [rigor, if rigor > 1 { rigor - 2 } else { 0 }] { if m > 0 && kind == s.kind && k.harder[m.to_u64() - 1] != 0 { kind = k.harder[m.to_u64() - 1] } } }
-    let .Some(c) = Creature.new_as(n, kind, data, mut w.rng, w.now_ms) else { return .None }
-    // Clients know it by its ordinary kind.
+    if map <= 0xFFFF {
+        let c = Creature.new(n, data, mut w.rng, w.now_ms) ?? return .None
+        // Those of a battle are whoever's it is now.
+        if w.battle.on && w.grasp_side(n, data) is .Some(f) { c.faction = f }
+        return .Some(c)
+    }
+    let .Some(c) = w.made_for(map, s, n, data) else { return .None }
     c.guid = CREATURE_ID | s.kind.to_u64() << 24 | copied_id(map, s.nth).to_u64()
     c.home.map = map
     c.cell = content.cell(map, c.x, c.y)
@@ -125,10 +153,13 @@ pub fn World.unbind(mut w: World, guid: u64) {
     for c in mut w.copies { if c.map != map { c.bound.retain { x => x != guid } } }
 }
 
-/// Where a place in a dungeon is for one player: in the copy they are in, the one they have, or a new one.
-pub fn World.way_in(mut w: World, i: u64, to: content.Place, data: content.Content) -> Option<content.Place> {
+/// Some people give up their copies of a dungeon, to go into a new one.
+pub fn World.forget_copies(mut w: World, who: Vec<u64>, base: u32) { for c in mut w.copies { if ground.land(c.map) == base { c.bound.retain { x => !who.contains(x) } } } }
+
+/// Where a place in a dungeon is for one player: in the copy they are in, unless it has to be another, the one they have, or a new one.
+pub fn World.way_in(mut w: World, i: u64, to: content.Place, data: content.Content, other: bool = false) -> Option<content.Place> {
     let base = ground.land(to.map)
-    if ground.land(w.players[i].c.map) == base { return .Some(content.Place { map: w.players[i].c.map, ..to }) }
+    if ground.land(w.players[i].c.map) == base && !other { return .Some(content.Place { map: w.players[i].c.map, ..to }) }
     let .Some(h) = data.halls.get_view(base) else { return .Some(to) }
     let .Some(r) = h.rigor(rigor_for(w.players[i].c, h)) else { return .Some(to) }
     let me = w.players[i].guid
@@ -320,6 +351,7 @@ pub fn World.tend_copies(mut w: World, data: content.Content) {
 pub fn World.raze(mut w: World, n: u64) {
     let map = w.copies[n].map
     w.raze_things(map)
+    w.scuttle(map)
     let .Ok(c) = try w.copies.remove(n) else { return }
     let slot = (c.map >> 16).to_u64()
     let cells = [x for x in w.grid.keys_view() if x >> 48 == slot]

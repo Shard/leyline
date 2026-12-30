@@ -90,6 +90,7 @@ pub fn Play.run(mut p: Play, c: content.Content, ms: u64) needs { nav.Ways, nav.
 pub fn Play.say(mut p: Play, c: content.Content, text: str) { hands.say(mut p.w, c, SID, text); p.listen(c) }
 
 pub fn Play.go(mut p: Play, c: content.Content, to: content.Place) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if game.is_deck(to.map, c) { p.board(c, to); return }
     let land = ground.land(to.map)
     if land == ground.land(p.map()) && ground.apart(p.at(), engine.Vec3 { x: to.x, y: to.y, z: to.z }) < 1.0 { return }
     // All ground in reach is there before anyone moves on it, so that a sweep of one quest sees what a whole sweep sees.
@@ -101,11 +102,36 @@ pub fn Play.go(mut p: Play, c: content.Content, to: content.Place) needs { nav.W
 
 pub fn spot(map: u32, at: engine.Vec3) -> content.Place { content.Place { map: map, x: at.x, y: at.y, z: at.z, o: 0.0 } }
 
+/// Climbs aboard the ship whose deck is a map of its own, at a point of it, wherever it is now.
+priv fn Play.board(mut p: Play, c: content.Content, to: content.Place) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for b in c.boats {
+        let .Some(k) = c.things.kinds.get_view(b.entry) else { continue }
+        if k.data[6] != to.map { continue }
+        for _n in 0..2 {
+            let at = game.berth_told(b, p.w.now_ms)
+            let spot = game.off_deck(engine.Vec3 { x: to.x, y: to.y, z: to.z }, at)
+            p.go(c, content.Place { map: at.map, x: spot.x, y: spot.y, z: spot.z, o: to.o })
+            p.hold_on(c, game.SHIP_ID | b.id.to_u64(), [to.x, to.y, to.z, to.o])
+        }
+        return
+    }
+}
+/// Stands somewhere on a deck, and sails along.
+priv fn Play.hold_on(mut p: Play, c: content.Content, ship: u64, off: [f32; 4]) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let me = p.me()
+    p.w.players[me].move_.on = ship
+    p.w.players[me].move_.off = off
+    p.w.sail(me, c)
+    p.run(c, 1000)
+}
+
 /// Goes to stand where a creature is.
 pub fn Play.beside(mut p: Play, c: content.Content, k: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let at = p.w.creatures[k].at()
     p.friend = p.w.creatures[k].guid
-    if ground.apart(at, p.at()) > 2.5 { p.go(c, spot(p.map(), at)) }
+    if ground.apart(at, p.at()) > 2.5 {
+        if p.w.deck_of(k) is .Some(d) { let off = game.on_deck(at, d); let ship = p.w.creatures[k].on; p.hold_on(c, ship, [off.x, off.y, off.z, 0.0]) } else { p.go(c, spot(p.map(), at)) }
+    }
     if !p.w.players[p.me()].seen.contains(p.w.creatures[k].guid) { p.run(c, 500) }
     p.send(c, 0x13D, hands.guid_body(p.w.creatures[k].guid))
 }
@@ -119,12 +145,41 @@ pub fn Play.near_one(p: Play, kind: u32, reach: f32) -> Option<u64> {
     for u in p.w.nearby(p.map(), at, reach) {
         let game.Who.Beast(k) = u else { continue }
         let v = p.w.creatures[k]
-        if v.kind != kind && v.entry() != kind || v.hidden || v.health == 0 || !p.w.lives(u) { continue }
+        if v.kind != kind && v.entry() != kind || v.hidden || !p.w.same_phase(.One(p.me()), u) || v.health == 0 || !p.w.lives(u) { continue }
         // One of them may be set apart for a scene, and struck by nobody.
         let d = ground.apart(v.at(), at) + if p.spent.contains(v.guid) { reach } else { 0.0 } + if v.flags & UNTOUCHED != 0 { reach * 2.0 } else { 0.0 }
         if !found || d < best.1 || d == best.1 && v.guid < p.w.creatures[best.0].guid { best = (k, d); found = true }
     }
     if found { .Some(best.0) } else { .None }
+}
+
+/// Quests that aren't written down as coming before this one may be what opens the phase of a place, or what ends the
+/// one that everybody finds there at first: does one that does.
+pub fn Play.come_to(mut p: Play, c: content.Content, phase: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let me = p.me()
+    if p.w.players[me].phase & phase != 0 { return }
+    // One that belongs to no place, a dream or the like, a player ends by hand.
+    for x in [x.spell for x in p.w.players[me].magic.auras.list if x.parts.any({ e => e.kind == game.AURA_PHASE }) && !c.lands.of_spell.contains(x.spell)] {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(x)
+        p.send(c, 0x136, b.into_vec())
+        p.run(c, 500)
+        if p.w.players[me].phase & phase != 0 { return }
+    }
+    let at = p.w.whereabouts(.One(me), c)
+    for ending in [true, false] {
+        for t in c.lands.ties {
+            let quest = if ending { t.until } else { t.quest }
+            if !t.comes || quest == 0 || quest == p.q || t.area != at.area && t.area != at.zone { continue }
+            let to = if c.spells.get(t.spell) is .Some(sp) { let m = 0u32; for e in sp.effects { if e.aura == game.AURA_PHASE { m |= e.misc.to_u32() } }; m } else { 0 }
+            if ending && (to == 0 || !p.w.players[me].magic.auras.has_spell(t.spell)) || !ending && to & phase == 0 { continue }
+            let l = p.w.players[me].c.quests.clone()
+            let turned = if ending { t.until_in & 64 == 0 } else { t.quest_in & 64 != 0 }
+            if turned { if !l.done.contains(quest) { p.w.players[me].c.quests.done.push(quest); p.w.players[me].c.quests.done.sort(); p.w.quest_turned(me, quest, c) } } else if !l.taken.any({ x => x.id == quest }) { p.say(c, ".quest $quest") }
+            p.run(c, 1000)
+            if p.w.players[me].phase & phase != 0 { p.mark("phase:quest $quest"); return }
+        }
+    }
 }
 
 /// Goes to a creature of a kind: one that is near, or else where they stand.
@@ -137,6 +192,7 @@ pub fn Play.find(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> Option
         let s = c.spawns[n.to_u64()]
         p.go(c, s.place)
         p.run(c, 500)
+        p.come_to(c, s.phase)
         if p.near_one(kind, 90.0) is .Some(k) { p.beside(c, k); return .Some(k) }
         // One that died or left on its way is back at once.
         for k in 0..p.w.creatures.len() { if p.w.creatures[k].spawn == n && p.w.creatures[k].home.map == p.map() { p.w.respawn(k, c); p.run(c, 500); break } }
@@ -198,6 +254,7 @@ pub fn Play.find_thing(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> 
         let t = c.things.all[n.to_u64()]
         p.go(c, t.place)
         p.run(c, 500)
+        p.come_to(c, t.phase)
         if p.thing_here(c, kind, true) is .Some(g) { return .Some(g) }
     }
     p.thing_here(c, kind, false)

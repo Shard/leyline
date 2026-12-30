@@ -126,7 +126,7 @@ pub fn World.here(mut w: World, i: u64, data: content.Content) -> Stand {
 // ---- What a place allows
 
 /// `SpellArea::IsFitToRequirements`, for a player.
-pub fn Player.suits(p: Player, t: content.Tie, zone: u32, area: u32, data: content.Content) -> bool {
+pub fn Player.suits(p: Player, t: content.Tie, zone: u32, area: u32, b: Battle, data: content.Content) -> bool {
     if t.gender != 2 && t.gender != p.c.gender { return false }
     if t.races != 0 && (p.c.race == 0 || t.races >> (p.c.race - 1) & 1 == 0) { return false }
     if t.area != 0 && t.area != zone && t.area != area { return false }
@@ -140,6 +140,15 @@ pub fn Player.suits(p: Player, t: content.Tie, zone: u32, area: u32, data: conte
             let forbidden = if data.places.areas.lookup(p.stand.area) is .Some(x) { x.flags & NO_FLYING != 0 } else { false }
             forbidden && (a.has(content.AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED) || a.has(content.AURA_FLY)) && !(p.move_.z < 637.0 && a.has(content.AURA_TRANSFORM))
         }
+        // What the battle for Wintergrasp allows: nobody flies over it, its holders are paid in peace, and a
+        // workshop shows its people to its own side.
+        58730 => b.on && b.war && zone == GRASP_ZONE && (a.has(content.AURA_MOD_INCREASE_MOUNTED_FLIGHT_SPEED) || a.has(content.AURA_FLY))
+        57940 | 58045 => b.on && !b.war && b.holder == war_side(p, data)
+        56617 => b.on && b.owner_at(area) == 0
+        56618 => b.on && b.owner_at(area) == 1
+        // The refinery and the quarry of the Isle of Conquest.
+        68719 => p.lent & 1 != 0
+        68720 => p.lent & 2 != 0
         _ => outside_help(t.spell)
     }
 }
@@ -147,7 +156,7 @@ pub fn Player.suits(p: Player, t: content.Tie, zone: u32, area: u32, data: conte
 priv fn suits_anyone(t: content.Tie, zone: u32, area: u32) -> bool {
     t.gender == 2 && t.races == 0 && (t.area == 0 || t.area == zone || t.area == area) && t.quest == 0 && t.until == 0 && t.aura == 0 && t.spell != 58600 && t.spell != 74411 && outside_help(t.spell)
 }
-/// Spells whose rule asks a battlefield or a raid's script that isn't here.
+/// Spells whose rule asks a battle, which only players are asked for, or a script that isn't here.
 priv fn outside_help(spell: u32) -> bool {
     match spell { 58730 | 57940 | 58045 | 68719 | 68720 | 56618 | 56617 | 73816 | 73818 | 73819 | 73820 | 73821 | 73822 | 73762 | 73824 | 73825 | 73826 | 73827 | 73828 => false, _ => true }
 }
@@ -172,7 +181,7 @@ pub fn World.misplaced(w: World, u: Who, sp: content.Spell, map: u32, zone: u32,
     if data.lands.of_spell.get_view(sp.id) is .Some(list) {
         for n in list {
             let t = data.lands.ties[n.to_u64()]
-            if if u is .One(i) { w.players[i].suits(t, zone, area, data) } else { suits_anyone(t, zone, area) } { return .None }
+            if if u is .One(i) { w.players[i].suits(t, zone, area, w.battle, data) } else { suits_anyone(t, zone, area) } { return .None }
         }
         return .Some(content.FAIL_INCORRECT_AREA)
     }
@@ -236,10 +245,14 @@ pub fn World.tread(mut w: World, i: u64, data: content.Content) {
     w.players[i].c.zone = s.zone
     if s.zone == w.players[i].trod_zone && s.area == w.players[i].trod_area { return }
     let far = s.zone != w.players[i].trod_zone
+    if far && w.in_grasp(i) { w.leaves_grasp(i, data) }
     w.players[i].trod_zone = s.zone
     w.players[i].trod_area = s.area
     w.weigh_place(i, s, far, data)
+    if far && w.in_grasp(i) { w.enters_grasp(i, data) }
 }
+/// What a place allows changed around someone.
+pub fn World.reweigh_place(mut w: World, i: u64, data: content.Content) { let s = w.players[i].stand; if s.known { w.weigh_place(i, s, true, data) } }
 
 /// Whoever carries what is for indoors or outdoors only is looked at with every step.
 pub fn World.watch_door(mut w: World, i: u64, data: content.Content) {
@@ -308,7 +321,7 @@ priv fn World.shed_misplaced(mut w: World, u: Who, s: Stand, data: content.Conte
 /// Casts what comes by itself where they are, by the ties of one area.
 priv fn World.bring_tied(mut w: World, i: u64, by: u32, zone: u32, area: u32, data: content.Content) {
     let .Some(list) = data.lands.of_area.get_view(by) else { return }
-    for n in list { let t = data.lands.ties[n.to_u64()]; if t.comes && w.players[i].suits(t, zone, area, data) { w.bestow(i, t.spell, data) } }
+    for n in list { let t = data.lands.ties[n.to_u64()]; if t.comes && w.players[i].suits(t, zone, area, w.battle, data) { w.bestow(i, t.spell, data) } }
 }
 priv fn World.bestow(mut w: World, i: u64, spell: u32, data: content.Content) {
     if w.players[i].magic.auras.has_spell(spell) { return }
@@ -333,7 +346,7 @@ pub fn World.aura_went(mut w: World, v: Who, spell: u32, data: content.Content) 
     let s = if v is .One(i) { w.here(i, data) } else { w.whereabouts(v, data) }
     for n in list {
         let t = data.lands.ties[n.to_u64()]
-        let ok = if v is .One(i) { w.players[i].suits(t, s.zone, s.area, data) } else { false }
+        let ok = if v is .One(i) { w.players[i].suits(t, s.zone, s.area, w.battle, data) } else { false }
         if !ok { if w.bears(v, t.spell, 0) { w.strip_auras(v, t.spell, data) } } else if t.comes && v is .One(i) { w.bestow(i, t.spell, data) }
     }
 }
@@ -358,11 +371,11 @@ pub fn World.quest_turned(mut w: World, i: u64, quest: u32, data: content.Conten
     if begins.is_none() && ends.is_none() { return }
     let s = w.here(i, data)
     if !s.known { return }
-    if begins is .Some(list) { for n in list { let t = data.lands.ties[n.to_u64()]; if t.comes && w.players[i].suits(t, s.zone, s.area, data) { w.bestow(i, t.spell, data) } } }
+    if begins is .Some(list) { for n in list { let t = data.lands.ties[n.to_u64()]; if t.comes && w.players[i].suits(t, s.zone, s.area, w.battle, data) { w.bestow(i, t.spell, data) } } }
     if ends is .Some(list) {
         // A spell goes when none of its ties that end with this quest holds it.
         let holds: Vec<u32> = []
-        for n in list { let t = data.lands.ties[n.to_u64()]; if w.players[i].suits(t, s.zone, s.area, data) { holds.push(t.spell) } }
+        for n in list { let t = data.lands.ties[n.to_u64()]; if w.players[i].suits(t, s.zone, s.area, w.battle, data) { holds.push(t.spell) } }
         for n in list { let t = data.lands.ties[n.to_u64()].spell; if !holds.contains(t) && w.bears(.One(i), t, 0) { w.strip_auras(.One(i), t, data) } }
     }
     if s.zone != 0 { w.weigh_place(i, s, true, data) }

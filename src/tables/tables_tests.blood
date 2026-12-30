@@ -1,0 +1,175 @@
+/// All of the SQL here is made up. What comes out is what MySQL 8.4 gave for the same.
+namespace tables
+
+priv const UPDATES: str = "CREATE TABLE `updates` (`name` varchar(200) COLLATE utf8mb4_unicode_ci NOT NULL, `state` enum('RELEASED','ARCHIVED') NOT NULL DEFAULT 'RELEASED', PRIMARY KEY (`name`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO `updates` VALUES ('1_old.sql','ARCHIVED');"
+priv const END: str = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
+
+/// The table `t` after its base and one update, and `o` where there is one.
+priv fn run(base: str, update: str, other: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/s/base/db_world")?
+    std.sys.Fs.make_dir_all("/s/updates/db_world")?
+    std.sys.Fs.make_dir_all("/o")?
+    std.sys.write_text("/s/base/db_world/updates.sql", UPDATES)?
+    std.sys.write_text("/s/base/db_world/t.sql", base)?
+    if other != "" { std.sys.write_text("/s/base/db_world/o.sql", other)? }
+    std.sys.write_text("/s/updates/db_world/1_old.sql", "this was applied already and isn't read;")?
+    std.sys.write_text("/s/updates/db_world/2_new.sql", update)?
+    let _ = export("/s", "/o", ["t"])?
+    std.sys.Fs.read_text("/o/t.tsv") ?? "not text"
+}
+/// Why it stops, with the line.
+priv fn refusal(base: str, update: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { let _ = run(base, update, "")?; "it doesn't stop" } catch { Fault { file, line, statement, why } => "$file:$line $why", _ => ? }
+}
+
+test "a dump and what changes it come out as MySQL prints them" {
+    provide { std.sys.MemFs } {
+        let base = "-- a remark; with 'a quote
+/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+DROP TABLE IF EXISTS `t`;
+CREATE TABLE `t` (
+  `id` int unsigned NOT NULL DEFAULT '0' COMMENT 'it''s; one\\'s',
+  `name` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `size` float NOT NULL DEFAULT '1.14286',
+  `flags` int unsigned NOT NULL DEFAULT '0',
+  `side` tinyint NOT NULL DEFAULT '-1',
+  PRIMARY KEY (`id`),
+  KEY `n` (`name`(5))
+$END
+LOCK TABLES `t` WRITE;
+/*!40000 ALTER TABLE `t` DISABLE KEYS */;
+INSERT INTO `t` VALUES
+(7,'Seven\\n\\t\\\\',0.1,1,-3),
+(2,NULL,1234567.5,6,4),
+(3,'O\\'Neil; \"x\"',-4.37114e-08,0,0),
+(9,'',-0,4294967295,1);
+UNLOCK TABLES;
+/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+"
+        let update = "# another remark
+SET @ID := 20, @MORE := 3;
+SET @ID := @ID + 0, @MORE := @ID * 2;
+INSERT INTO `t` (`name`, `id`, `size`) VALUES ('Zwölf', @ID+1, 16777217), ('dash -- in it', @MORE, '2.50');
+UPDATE `t` SET `flags` = (`flags` & ~2) | 0x10, `side` = `side` + 1 WHERE `id` BETWEEN 2 AND 3 AND NOT (`side` = 9);
+DELETE FROM `t` WHERE `name` = 'O''NEIL; \"X\" ' OR `name` IN ('nobody', 'none');
+UPDATE t SET name = \"x\", flags = flags WHERE (id IN (9, 1000)) AND name IS NOT NULL;
+DELETE FROM `elsewhere` WHERE `anything` LIKE '%;%' LIMIT 5;
+"
+        let want = "id\tname\tsize\tflags\tside\n2\tNULL\t1234570\t20\t5\n7\tSeven\\n\\t\\\\\t0.1\t1\t-3\n9\tx\t0\t4294967295\t1\n21\tZwölf\t16777200\t0\t-1\n40\tdash -- in it\t2.5\t0\t-1\n"
+        assert run(base, update, "")? == want
+    }
+}
+
+test "a table without rows is an empty file" {
+    provide { std.sys.MemFs } { assert run("CREATE TABLE `t` (`a` int NOT NULL, PRIMARY KEY (`a`)$END INSERT INTO `t` VALUES (1);", "DELETE FROM `t`", "")? == "" }
+}
+
+test "an empty text and zero are not NULL, and nothing equals NULL" {
+    provide { std.sys.MemFs } {
+        let base = "CREATE TABLE `t` (`a` int NOT NULL, `b` int DEFAULT NULL, PRIMARY KEY (`a`)$END INSERT INTO `t` VALUES (1,NULL),(2,0),(3,5);"
+        assert run(base, "UPDATE `t` SET `b` = 9 WHERE `b` = NULL OR `b` != 5", "")? == "a\tb\n1\tNULL\n2\t9\n3\t5\n"
+        assert run(base, "DELETE FROM `t` WHERE `b` NOT IN (5, NULL)", "")? == "a\tb\n1\tNULL\n2\t0\n3\t5\n"
+        assert run(base, "DELETE FROM `t` WHERE `a` = @never_set", "")? == "a\tb\n1\tNULL\n2\t0\n3\t5\n"
+        assert run(base, "UPDATE `t` SET `b` = `a` + 1, `a` = `b` * 10 WHERE `b` IS NOT NULL AND `a` > 2", "")? == "a\tb\n1\tNULL\n2\t0\n40\t4\n"
+    }
+}
+
+test "columns come, go and change with an ALTER" {
+    provide { std.sys.MemFs } {
+        let base = "CREATE TABLE `t` (`a` int NOT NULL, `b` smallint NOT NULL DEFAULT 0, `c` smallint NOT NULL DEFAULT 0, PRIMARY KEY (`a`), KEY `i` (`b`)) ENGINE = InnoDB CHARACTER SET = 'utf8mb4' COLLATE 'utf8mb4_unicode_ci' ROW_FORMAT = DYNAMIC; INSERT INTO `t` VALUES (2,20,1),(1,10,1);"
+        let update = "INSERT INTO `t` VALUES (9,99,9); DELETE FROM `t` WHERE `c` = 9; ALTER TABLE `t` MODIFY `a` bigint NOT NULL;
+ALTER TABLE `t` DROP INDEX `i`;
+ALTER TABLE `t` CHANGE COLUMN `b` `bee` int unsigned NOT NULL DEFAULT 0 COMMENT 'x', DROP COLUMN `c`;
+ALTER TABLE `t` ADD COLUMN `d` float NOT NULL DEFAULT '1.5' AFTER `a`, ADD `e` varchar(5) DEFAULT NULL FIRST, ADD INDEX `i` (`bee`);
+UPDATE `t` SET `bee` = 70000 WHERE `A` = 1;"
+        assert run(base, update, "")? == "e\ta\td\tbee\nNULL\t1\t1.5\t70000\nNULL\t2\t1.5\t20\n"
+    }
+}
+
+test "a column that counts gives the next number for NULL and for zero" {
+    provide { std.sys.MemFs } {
+        let base = "SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO'; CREATE TABLE `t` (`a` int unsigned NOT NULL AUTO_INCREMENT, `b` text, PRIMARY KEY (`a`)) ENGINE=InnoDB AUTO_INCREMENT=8 DEFAULT CHARSET=utf8mb4; INSERT INTO `t` VALUES (0,'zero'),(3,'three');"
+        assert run(base, "INSERT INTO `t` (`b`) VALUES ('x'); INSERT INTO `t` VALUES (NULL,'y'),(20,'z'),(0,'w')", "")? == "a\tb\n0\tzero\n3\tthree\n8\tx\n9\ty\n20\tz\n21\tw\n"
+    }
+}
+
+test "rows come in the order of the index that MySQL reads" {
+    provide { std.sys.MemFs } {
+        let rows = "$END INSERT INTO `t` VALUES (1,9),(2,7),(3,8),(4,7);"
+        // The index has both columns, since each one has the primary key as well.
+        assert run("CREATE TABLE `t` (`a` int NOT NULL, `b` int NOT NULL, PRIMARY KEY (`a`), KEY `i` (`b`)$rows", "", "")? == "a\tb\n2\t7\n4\t7\n3\t8\n1\t9\n"
+        assert run("CREATE TABLE `t` (`a` int NOT NULL, `b` int NOT NULL, PRIMARY KEY (`b`,`a`), KEY `i` (`a`,`b`)$rows", "", "")? == "a\tb\n2\t7\n4\t7\n3\t8\n1\t9\n"
+        // Without a key, as they came in.
+        assert run("CREATE TABLE `t` (`a` int NOT NULL, `b` int NOT NULL, KEY `i` (`b`)$rows", "DELETE FROM `t` WHERE `a` = 2; INSERT INTO `t` VALUES (0,0)", "")? == "a\tb\n1\t9\n3\t8\n4\t7\n0\t0\n"
+        // A unique one without NULLs does as well, and texts are laid out without regard to capitals.
+        let words = "CREATE TABLE `t` (`a` int NOT NULL, `b` char(9) COLLATE utf8mb4_unicode_ci NOT NULL, UNIQUE KEY `i` (`a`,`b`)$END INSERT INTO `t` VALUES (1,'b'),(1,'C'),(1,'a_z'),(1,'A-z  '),(1,'a1'),(0,'z');"
+        assert run(words, "", "")? == "a\tb\n0\tz\n1\ta_z\n1\tA-z\n1\ta1\n1\tb\n1\tC\n"
+    }
+}
+
+test "a statement may ask another table, even one that nobody asked for" {
+    provide { std.sys.MemFs } {
+        let base = "CREATE TABLE `t` (`e` int NOT NULL, `g` int NOT NULL, PRIMARY KEY (`e`,`g`)$END INSERT INTO `t` VALUES (8,1),(8,2),(8,3),(9,3);"
+        let other = "CREATE TABLE `o` (`g` int NOT NULL, `id` int NOT NULL, PRIMARY KEY (`g`)$END INSERT INTO `o` VALUES (2,100),(3,100),(5,200);"
+        let update = "UPDATE `o` SET `id` = 100 WHERE `g` = 5;
+DELETE FROM `t` WHERE (`e` = 8) AND (`g` IN (SELECT `g` FROM `o` WHERE `id` IN (100)));
+INSERT INTO `t` (SELECT 7, `g` FROM `o` WHERE `id` IN (100));
+DELETE FROM `t` WHERE `g` NOT IN (SELECT `g` FROM `o`);"
+        assert run(base, update, other)? == "e\tg\n7\t2\n7\t3\n7\t5\n9\t3\n"
+    }
+}
+
+test "floats are written with six digits, the last one rounded to even" {
+    for x in [(0.1f64, "0.1"), (1234565.0, "1234560"), (100001.5, "100002"), (999999.5, "1000000"), (9999995.0, "10000000"), (8388608.5, "8388610"), (123456789012345.0, "123457000000000"),
+        (1e14, "100000000000000"), (1e15, "1e15"), (1234567890123456.0, "1.23457e15"), (0.001, "0.001"), (1.5e-15, "0.0000000000000015"), (1.5e-16, "1.5e-16"), (-4.37114e-08, "-0.0000000437114"),
+        (3.4e38, "3.4e38"), (1.2e-44, "1.26117e-44"), (-0.0, "-0"), (-2.5, "-2.5"), (16777217.0, "16777200")] {
+        let b = std.bytes.Bytes.new()
+        push_float(mut b, x.0.to_f32())
+        assert b.to_str()? == x.1
+    }
+}
+
+test "what isn't known here, or what MySQL would refuse, stops with its place" {
+    provide { std.sys.MemFs } {
+        let base = "CREATE TABLE `t` (`a` tinyint unsigned NOT NULL, `b` varchar(3) COLLATE utf8mb4_unicode_ci DEFAULT '', `c` int NOT NULL DEFAULT 0, PRIMARY KEY (`a`), CONSTRAINT `k` CHECK ((`c` >= 0))$END INSERT INTO `t` VALUES (1,'é',1),(2,'b',2);"
+        for x in [
+            ("\nUPDATE `t` SET `a` = 256 WHERE `a` = 1", "2 256 is out of range for a"),
+            ("UPDATE `t` SET `b` = 'long' WHERE `a` = 1", "1 a text that is too long for b"),
+            ("UPDATE `t` SET `b` = NULL, `a` = NULL", "1 a can't be NULL"),
+            ("UPDATE `t` SET `a` = 7", "1 t would have two rows with the same a"),
+            ("INSERT INTO `t` VALUES (3,'',0),\n(2,'',0)", "2 t would have two rows with the same a"),
+            ("INSERT INTO `t` (`b`) VALUES ('')", "1 t needs a value for a"),
+            ("INSERT INTO `t` VALUES (3,'')", "1 expected `,`, not `)`"),
+            ("UPDATE `t` SET `c` = -1 WHERE `a` = 2", "1 a row that the table's CHECK ((`c` >= 0)) doesn't allow"),
+            ("UPDATE `t` SET `d` = 1", "1 t has no column d"),
+            ("UPDATE `t` SET `c` = ABS(`c`)", "1 the function ABS isn't known here"),
+            ("UPDATE `t` SET `c` = 1 WHERE `b` LIKE 'b'", "1 expected the end of the statement, not `LIKE`"),
+            ("UPDATE `t` SET `c` = 1 WHERE `b` = 'e'", "1 how MySQL compares \"é\" with \"e\" isn't known here"),
+            ("UPDATE `t` SET `c` = 1 ORDER BY `a` LIMIT 1", "1 expected the end of the statement, not `ORDER`"),
+            ("UPDATE `t` JOIN `u` SET `c` = 1", "1 expected SET, not `JOIN`"),
+            ("DELETE `t` FROM `t`", "1 expected FROM, not `t`"),
+            ("DELETE FROM `u` USING `u`, `t`", "1 expected WHERE, not `USING`"),
+            ("REPLACE INTO `t` VALUES (1,'',1)", "1 expected a statement that is known here, not `REPLACE`"),
+            ("INSERT IGNORE INTO `t` VALUES (1,'',1)", "1 INSERT IGNORE isn't known here"),
+            ("INSERT INTO `t` VALUES (1,'',1) ON DUPLICATE KEY UPDATE `c` = 1", "1 t would have two rows with the same a"),
+            ("INSERT INTO `t` VALUES (3,'',1) ON DUPLICATE KEY UPDATE `c` = 1", "1 expected the end of the statement, not `ON`"),
+            ("ALTER TABLE `t` ENGINE=MyISAM", "1 expected InnoDB, not `MyISAM`"),
+            ("SET SQL_MODE = 'ANSI_QUOTES'", "1 the SQL_MODE ANSI_QUOTES isn't known here"),
+            ("DELETE FROM `t` WHERE `a` IN (SELECT `a` FROM `nowhere`)", "1 there is no table nowhere"),
+            ("SELECT 1", "1 expected a statement that is known here, not `SELECT`"),
+            ("UPDATE `t` SET `b` = 'it", "1 a text that doesn't end"),
+            ("/* a remark", "1 a remark that doesn't end")
+        ] { assert refusal(base, x.0)? == "updates/db_world/2_new.sql:${x.1}" }
+        assert refusal("CREATE TABLE `t` (`a` geometry NOT NULL$END", "")? == "base/db_world/t.sql:1 the type GEOMETRY isn't known here"
+    }
+}
+
+/// `utf8mb4_unicode_ci` puts them so, with capitals beside small letters.
+test "texts compare in MySQL's order" {
+    let row = " `^_-,;:!?.'\"()[]{}@*/\\&#%+<=>|~$$0123456789abcdefghijklmnopqrstuvwxyz"
+    for i in 1..row.len() { assert by_fold(row[i - 1..i], row[i..i + 1])? == std.Ordering.Less }
+    assert by_fold("Abc  ", "aBC")? == std.Ordering.Equal
+    assert by_fold("é", "é")? == std.Ordering.Equal
+    assert by_fold("ab", "abc")? == std.Ordering.Less
+}

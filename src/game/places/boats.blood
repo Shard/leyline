@@ -34,12 +34,14 @@ pub fn mover_place(t: content.Thing, f: content.Ferry, now_ms: u64) -> content.P
 /// What carries a player, as it is now.
 priv fn World.carrier(w: World, map: u32, guid: u64, data: content.Content) -> Option<content.Place> {
     if guid >> 48 == SHIP_ID >> 48 {
+        for s in w.airships { if s.guid == guid { return if s.at.map == map { .Some(s.at) } else { .None } } }
         let id = (guid & 0xFFFF_FFFF).to_u32()
         for b in data.boats { if b.id == id { for t in [w.now_ms, w.now_ms + LEAD_MS] { let p = b.berth(t).place; if p.map == map { return .Some(p) } }; return .None } }
         return .None
     }
     if guid >> 48 == CREATURE_ID >> 48 { if w.by_guid.lookup(guid) is .Some(k) { let c = w.creatures[k]; if c.home.map == map && w.carriage(guid).is_some() { return .Some(content.Place { map: map, x: c.x, y: c.y, z: c.z, o: c.o }) } }; return .None }
     if guid >> 48 != FERRY_ID >> 48 { return .None }
+    if w.prop_of(guid) is .Some(x) { return w.ship_place(x.0, x.1, data) }
     let .Some(list) = data.things.movers.get_view(ground.land(map)) else { return .None }
     for n in list { let t = housed(data.things.all[n.to_u64()], map); if thing_guid(t) == guid { return if data.ferries.get_view(t.kind) is .Some(f) { .Some(mover_place(t, f, w.now_ms)) } else { .None } } }
     .None
@@ -75,9 +77,11 @@ pub fn World.step_off(mut w: World, i: u64) {
     w.players[i].move_.flags &= ~ON_TRANSPORT
 }
 
-priv fn Updates.create_ship(mut u: Updates, b: content.Boat, k: content.ThingKind, now_ms: u64) {
+priv fn Updates.create_ship(mut u: Updates, b: content.Boat, k: content.ThingKind, now_ms: u64) { u.create_vessel(b.id, b, k, now_ms, b.berth(now_ms + LEAD_MS).place, k.data[8] == 0) }
+/// One that is so far on its way. `lies` is whether it is at rest, or one that never is.
+pub fn Updates.create_vessel(mut u: Updates, id: u32, b: content.Boat, k: content.ThingKind, now_ms: u64, p: content.Place, lies: bool) {
     let f: Vec<u32> = Vec.filled(G_END, 0)
-    let guid = SHIP_ID | b.id.to_u64()
+    let guid = SHIP_ID | id.to_u64()
     f[O_GUID] = (guid & 0xFFFF_FFFF).to_u32(); f[O_GUID + 1] = (guid >> 32).to_u32()
     f[O_TYPE] = 0x21; f[O_ENTRY] = b.entry; f[O_SCALE_X] = k.size.to_bits()
     f[G_DISPLAYID] = k.display; f[G_FLAGS] = k.flags; f[G_FACTION] = k.faction
@@ -86,11 +90,10 @@ priv fn Updates.create_ship(mut u: Updates, b: content.Boat, k: content.ThingKin
     f[G_DYNAMIC] = (t * 65535 / b.period_ms).to_u32() << 16
     f[G_LEVEL] = b.period_ms.to_u32()
     // Ready, or active for one that can be stopped.
-    f[G_BYTES_1] = (if k.data[8] == 0 { 1u32 } else { 0 }) | k.kind << 8 | 0xFF00_0000
-    let p = b.berth(now_ms + LEAD_MS).place
+    f[G_BYTES_1] = (if lies { 1u32 } else { 0 }) | k.kind << 8 | 0xFF00_0000
     let m = std.bytes.Bytes.new()
     for v in [p.x, p.y, p.z, p.o] { m.push_u32_le(v.to_bits()) }
-    m.push_u32_le(b.id)
+    m.push_u32_le(id)
     m.push_u32_le((now_ms & 0xFFFF_FFFF).to_u32())
     m.push_u64_le(0)
     u.create_still(guid, 5, SAILS, m, f)
@@ -101,11 +104,13 @@ pub fn World.show_boats(mut w: World, i: u64, data: content.Content) {
     let map = w.players[i].c.map
     let u = Updates.new()
     for b in data.boats { if b.berth(w.now_ms + LEAD_MS).place.map == map && data.things.kinds.get_view(b.entry) is .Some(k) { u.create_ship(b, k, w.now_ms) } }
+    w.show_airships(mut u, map, data)
     if !u.is_empty() { let sid = w.players[i].sid; w.send(sid, u.packet()) }
 }
 
 /// Follows the ships: whoever is aboard one that jumps goes with it.
 pub fn World.tend_boats(mut w: World, data: content.Content) {
+    w.tend_airships(data)
     w.sail_crews(data)
     if data.boats.is_empty() || w.now_ms < w.boats_ms { return }
     w.boats_ms = w.now_ms + BOATS_MS

@@ -20,7 +20,11 @@ pub struct ThingKind {
     pub money: (u32, u32)
     /// It follows a script of its own.
     pub smart: bool = false
+    /// How one that can be shot to pieces looks damaged, destroyed and built up again; zero is as ever.
+    pub ruins: [u32; 3] = [0u32; 3]
 }
+/// Things that can be shot to pieces.
+pub const WALL: u32 = 33
 
 @derive(Copy, keep.Keep)
 pub struct Thing {
@@ -40,6 +44,7 @@ pub struct Thing {
     pub nth: u16 = 0
     /// Not there until something brings it.
     pub late: bool = false
+    pub phase: u32 = 1
 }
 
 pub struct Things {
@@ -53,6 +58,8 @@ pub struct Things {
     pub on: Map<u32, Vec<u32>> = []
     /// Traps that wait for someone to come near, by cell.
     pub traps: Map<u64, Vec<u32>> = []
+    /// How far each look reaches along its own axes: the least x, y and z, then the most.
+    pub boxes: Map<u32, [f32; 6]> = []
 }
 
 /// A rotation as the client takes it: 22 bits of x, then 21 of y and of z.
@@ -68,18 +75,29 @@ pub fn packed_turn(x: f32, y: f32, z: f32, w: f32) -> u64 {
 /// Whether it is a trap that goes off by itself: it has a spell, and a reach.
 pub fn ThingKind.waits_for_someone(k: ThingKind) -> bool { k.kind == 6 && k.data[2] > 0 && k.data[3] != 0 }
 
-pub fn load_things(content: str) -> Things needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
-    let d = Dir { content: content.clone(), dbc: "" }
+pub fn load_things(content: str, dbc: str) -> Things needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let d = Dir { content: content.clone(), dbc: dbc.clone() }
     let kinds: Map<u32, ThingKind> = Map.new()
+    let boxes: Map<u32, [f32; 6]> = Map.new()
+    let looks = d.table("GameObjectDisplayInfo")?
+    for i in 0..looks.rows { let b = [0.0f32; 6]; for n in 0..6u64 { b[n] = looks.f32(i, 12 + n) }; boxes.insert(looks.u32(i, 0), b) }
+    let fallen: Map<u32, [u32; 3]> = Map.new()
+    let models = d.table("DestructibleModelData")?
+    for i in 0..models.rows { fallen.insert(models.u32(i, 0), [models.u32(i, 3), models.u32(i, 7), models.u32(i, 11)]) }
     let r = d.rows("gameobject_template")?
     let c = (r.col("entry")?, r.col("type")?, r.col("displayId")?, r.col("name")?, r.col("IconName")?, r.col("castBarCaption")?, r.col("unk1")?, r.col("size")?, r.col("Data0")?)
     let ai = r.col("AIName")?
     while r.next() {
         let v: [u32; 24] = [0u32; 24]
         for i in 0..24u64 { v[i] = (r.i64(c.8 + i) & 0xFFFF_FFFF).to_u32() }
+        let ruins = [0u32; 3]
+        if r.u32(c.1) == WALL {
+            ruins = [v[4], v[10], 0]
+            if fallen.lookup(v[18]) is .Some(m) { for i in 0..3u64 { if m[i] != 0 { ruins[i] = m[i] } } }
+        }
         kinds.insert(r.u32(c.0), ThingKind {
             entry: r.u32(c.0), kind: r.u32(c.1), display: r.u32(c.2), name: r.text(c.3), icon: r.text(c.4), caption: r.text(c.5), note: r.text(c.6), size: r.f32(c.7)
-            data: v, faction: 0, flags: 0, money: (0, 0), smart: r.raw(ai) == "SmartGameObjectAI"
+            data: v, faction: 0, flags: 0, money: (0, 0), smart: r.raw(ai) == "SmartGameObjectAI", ruins: ruins
         })
     }
     let a = d.rows("gameobject_template_addon")?
@@ -104,7 +122,7 @@ pub fn load_things(content: str) -> Things needs { std.sys.Fs } fails { std.sys.
     let on: Map<u32, Vec<u32>> = Map.new()
     let traps: Map<u64, Vec<u32>> = Map.new()
     while g.next() {
-        if g.u32(gc[14]) & 15 == 0 || g.u32(gc[15]) & 1 == 0 || !kinds.contains(g.u32(gc[1])) { continue }
+        if g.u32(gc[14]) & 15 == 0 || g.u32(gc[15]) == 0 || !kinds.contains(g.u32(gc[1])) { continue }
         let p = Place { map: g.u32(gc[2]), x: g.f32(gc[3]), y: g.f32(gc[4]), z: g.f32(gc[5]), o: g.f32(gc[6]) }
         let q = (g.f32(gc[7]), g.f32(gc[8]), g.f32(gc[9]), g.f32(gc[10]))
         let nth: u16 = if on.get_view(p.map) is .Some(v) { (v.len() & 0xFFFF).to_u16() } else { 0 }
@@ -118,8 +136,8 @@ pub fn load_things(content: str) -> Things needs { std.sys.Fs } fails { std.sys.
         if kinds.get_view(g.u32(gc[1])) is .Some(k) && k.waits_for_someone() { traps.push_entry(cell(p.map, p.x, p.y), all.len().to_u32()) }
         all.push(Thing {
             id: g.u32(gc[0]), kind: g.u32(gc[1]), place: p, turn: packed_turn(q.0, q.1, q.2, q.3), respawn_s: std.num.max(g.i64(gc[11]), 0).to_u32()
-            progress: (g.u32(gc[12]) & 255).to_u8(), state: (g.u32(gc[13]) & 3).to_u8(), moves: moves, roll: roll, modes: (g.u32(gc[14]) & 15).to_u8(), nth: nth, late: g.i64(gc[11]) < 0
+            progress: (g.u32(gc[12]) & 255).to_u8(), state: (g.u32(gc[13]) & 3).to_u8(), moves: moves, roll: roll, modes: (g.u32(gc[14]) & 15).to_u8(), nth: nth, late: g.i64(gc[11]) < 0, phase: g.u32(gc[15])
         })
     }
-    Things { kinds: move kinds, all: move all, movers: move movers, cells: move cells, on: move on, traps: move traps, drops: drops(d, "gameobject_loot_template")? }
+    Things { kinds: move kinds, all: move all, movers: move movers, cells: move cells, on: move on, traps: move traps, boxes: move boxes, drops: drops(d, "gameobject_loot_template")? }
 }

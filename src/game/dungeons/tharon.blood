@@ -1,0 +1,236 @@
+/// Drak'Tharon Keep.
+///
+/// Ported from AzerothCore's `instance_drak_tharon_keep.cpp` and the `boss_*.cpp` beside it (GPL-2.0-or-later).
+namespace game
+
+pub fn tharon_plan() -> Plan {
+    let p = plan_of("instance_drak_tharon_keep", 5, no_act)
+    p.gates = [Gate { kind: k, boss: NOVOS_CRYSTALS, way: .Room } for k in [189299u32, 189300, 189301, 189302]]
+    p
+}
+pub fn tharon(n: u32) -> Role {
+    match n {
+        0 => boss("boss_trollgore", 0, trollgore)
+        1 => boss("boss_novos", 1, novos)
+        2 => boss("boss_dred", 3, dred)
+        3 => boss("boss_tharon_ja", 4, tharon_ja)
+        _ => no_role()
+    }
+}
+pub fn tharon_spells(n: u32) -> SpellRole {
+    match n {
+        0 => spell_role("spell_trollgore_consume", trollgore_consumes)
+        1 => spell_role("spell_trollgore_corpse_explode_aura", corpse_explodes)
+        2 => spell_role("spell_trollgore_invader_taunt", invader_taunts)
+        3 => spell_role("spell_novos_despawn_crystal_handler", crystals_beam)
+        4 => spell_role("spell_novos_crystal_handler_death_aura", crystal_goes_out)
+        5 => spell_role("spell_novos_summon_minions", novos_minions)
+        6 => spell_role("spell_dred_grievious_bite_aura", bite_heals)
+        7 => spell_role("spell_dred_raptor_call", raptor_called)
+        8 => spell_role("spell_tharon_ja_curse_of_life_aura", curse_of_life)
+        9 => spell_role("spell_tharon_ja_dummy_aura", in_the_flesh)
+        10 => spell_role("spell_tharon_ja_clear_gift_of_tharon_ja", gift_taken)
+        11 => spell_role("spell_dtk_raise_dead_aura", dead_rise)
+        12 => spell_role("spell_dtk_summon_random_drakkari", some_drakkari)
+        _ => no_spell()
+    }
+}
+/// The crystals around Novos count as an encounter of their own.
+priv const NOVOS_CRYSTALS: u32 = 2
+
+// ---- Trollgore
+
+priv fn trollgore(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => { w.free_all(k, data); w.later(k, 9, 30_000) }
+        .Fight(_) => {
+            let _ = w.talk(k, 0, data)
+            w.casts(k, 49637, .Foe, (6000, 10_000), (25_000, 35_000)); w.casts(k, 49639, .Foe, (3000, 5000), (10_000, 15_000))
+            w.every(k, 1, (15_000, 15_000), (15_000, 15_000)); w.every(k, 2, (35_000, 35_000), (15_000, 19_000)); w.every(k, 3, (1000, 1000), (1000, 1000))
+        }
+        .Time(9) => { w.later(k, 9, 30_000); for x in [49456u32, 49457, 49458] { let _ = w.cast_now(k, x, .Me, data) } }
+        .Time(1) => { let _ = w.talk(k, 2, data); let _ = w.cast_at(k, 49380, .Me, data) }
+        .Time(2) => { let _ = w.talk(k, 3, data); let _ = w.cast_at(k, 49555, .Me, data) }
+        // He doesn't leave his room.
+        .Time(3) => { let y = w.creatures[k].y; if y < -700.0 || y > -628.0 { w.creatures[k].mind.evades = true } }
+        .Killed(who) => w.over_dead(k, who, 1, true, data)
+        .Died(_) => { w.keep_feat(w.creatures[k].home.map, [7579], std.num.max(w.stacks_on(.Beast(k), 49381), w.stacks_on(.Beast(k), 59805)) < 10); let _ = w.talk(k, 4, data); w.free_all(k, data) }
+        _ => ()
+    }
+}
+priv fn trollgore_consumes(mut w: World, _spell: u32, on: Spelled, data: content.Content) { if on is .Lands(.Some(u), v, 1, _) { let to = w.guid_of(u); let _ = w.cast_freely(v, 49381, to, data) } }
+priv fn corpse_explodes(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
+    match on {
+        .Beats(by, .Beast(k), 0) => { let n = w.num(k, 900) + 1; w.set_num(k, 900, n); if n == 2 && w.who(by) is .Some(u) { let to = w.creatures[k].guid; let _ = w.cast_freely(u, 49618, to, data) } }
+        .Leaves(_, .Beast(k)) => w.goes_away(k, 1)
+        _ => ()
+    }
+}
+priv fn invader_taunts(mut w: World, _spell: u32, on: Spelled, data: content.Content) { if on is .Lands(.Some(u), v, 0, much) { if much > 0 { let to = w.guid_of(u); let _ = w.cast_freely(v, much.to_u32(), to, data) } } }
+
+// ---- Novos the Summoner
+
+priv const HANDLER_PLACES: [[f32; 4]; 2] = [[-341.31, -724.40, 28.57, 0.0], [-408.87, -730.21, 28.58, 0.0]]
+priv const NOVOS_STAIRS: [f32; 4] = [-378.40, -813.13, 59.74, 0.0]
+priv const FETID_CORPSE: u32 = 27598
+priv const CRYSTAL_HANDLER: u32 = 26627
+priv const ON_STAIRS: u32 = 26712
+priv const NOVOS_FEAT: [u32; 1] = [7361]
+/// He stands behind a field of the arcane while the dead come down the stairs, until all four crystals are out.
+priv fn novos(mut w: World, k: u64, on: On, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let behind = w.creatures[k].flags & 0x200_0000 != 0
+    match on {
+        .Reset => {
+            w.free_all(k, data)
+            // The crystals light up again.
+            for s in [UNDER_WAY, NOT_BEGUN] { w.set_encounter(map, NOVOS_CRYSTALS, s, data) }
+            w.creatures[k].mind.rooted = true
+            w.set_num(k, 0, 0)
+            w.flag(k, 0x200_0002, false, data)
+            w.keep_feat(map, NOVOS_FEAT, true)
+        }
+        .Fight(_) => {
+            let _ = w.talk(k, 0, data)
+            w.shed(k, data)
+            w.flag(k, 0x200_0002, true, data)
+            for x in [49198u32, 47346] { let _ = w.cast_now(k, x, .Me, data) }
+            let _ = w.cast_now(k, 51403, .Nobody, data)
+            let _ = w.calls(k, ON_STAIRS, NOVOS_STAIRS, TILL_DISMISSED, 0, data)
+            w.always(k, 1, 3000, (3000, 3000)); w.always(k, 2, 9000, (10_000, 10_000)); w.always(k, 3, 30_000, (30_000, 30_000))
+            for n in 0..4u32 { w.later(k, 10 + n, 16_000 * (n + 1)) }
+            w.later(k, 4, 70_000)
+        }
+        .Time(1) => { let _ = w.calls_near_stairs(k, FETID_CORPSE, data) }
+        .Time(2) => { let _ = w.calls_near_stairs(k, 27600, data) }
+        .Time(3) => { let _ = w.calls_near_stairs(k, 27597, data) }
+        // Handlers of the crystals come from the right and the left by turns.
+        .Time(10) | .Time(11) | .Time(12) | .Time(13) => {
+            let _ = w.talk(k, 3, data); let _ = w.talk(k, 5, data)
+            let n = w.num(k, 0)
+            w.set_num(k, 0, 1 - n)
+            let _ = w.calls(k, CRYSTAL_HANDLER, HANDLER_PLACES[n.to_u64()], TILL_DISMISSED, 0, data)
+        }
+        .Time(4) => if w.bears(.Beast(k), 52106, 0) { w.later(k, 4, 2000) } else {
+            w.cancel_all(k)
+            w.flag(k, 0x200_0002, false, data)
+            w.break_cast(.Beast(k), 40, data)
+            w.strip_auras(.Beast(k), 47346, data)
+            w.casts(k, 49037, .Foe, (1, 1), (2100, 2100))
+            w.casts(k, 49034, .Any(0.0), (5000, 10_000), (12_000, 25_000)); w.casts(k, 50089, .Any(0.0), (5000, 10_000), (8000, 16_000))
+            if w.is_hard(k) { w.casts(k, 59910, .Me, (10_000, 10_000), (37_000, 55_000)) }
+        }
+        .Summoned(g) => if w.by_guid.lookup(g) is .Some(n) {
+            let kind = w.creatures[n].entry()
+            if kind == ON_STAIRS { w.pacify(n, true, data) } else if !behind || kind == CRYSTAL_HANDLER { w.all_in(n, data) } else {
+                w.creatures[n].mind.react = DEFENSIVE
+                if kind == FETID_CORPSE { w.stand_down(n, data); w.goes(n, 1, -373.56, -770.86, 28.59); w.keep_id(k, 100, g); w.later(k, 5, 1000) }
+            }
+        }
+        // Those who got down the stairs go for everyone.
+        .Time(5) => {
+            let more = false
+            for g in w.creatures[k].mind.summons.clone() {
+                let .Some(n) = w.by_guid.lookup(g) else { continue }
+                if w.creatures[n].entry() != FETID_CORPSE || !w.lives(.Beast(n)) || w.creatures[n].mode == .Fight { continue }
+                if flat(w.creatures[n].x, w.creatures[n].y, -373.56, -770.86) < 2.0 { w.keep_feat(map, NOVOS_FEAT, false); w.creatures[n].mind.react = AGGRESSIVE; w.all_in(n, data) } else { more = true }
+            }
+            if more { w.cancel(k, 5); w.later(k, 5, 1000) }
+        }
+        .SummonDied(g) => if w.by_guid.lookup(g) is .Some(n) { if w.creatures[n].entry() == FETID_CORPSE { w.goes_away(n, 10_000) } }
+        .Killed(who) => w.over_dead(k, who, 1, true, data)
+        .Died(_) => { let _ = w.talk(k, 2, data); w.free_all(k, data); w.set_encounter(map, NOVOS_CRYSTALS, OVER, data) }
+        _ => ()
+    }
+}
+priv fn World.calls_near_stairs(mut w: World, k: u64, kind: u32, data: content.Content) -> Option<u64> { let d = w.draw(0, 200).to_f32() / 100.0 - 1.0; w.calls(k, kind, [NOVOS_STAIRS[0] + d, NOVOS_STAIRS[1] + d, NOVOS_STAIRS[2], 1.57], TILL_DISMISSED, 0, data) }
+priv fn crystals_beam(mut w: World, _spell: u32, on: Spelled, data: content.Content) { if on is .Lands(.Some(u), v, _, _) { let to = w.guid_of(u); let _ = w.cast_freely(v, 52106, to, data) } }
+/// A handler died: its crystal goes out, and the beam from there.
+priv fn crystal_goes_out(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
+    if on is .Puts(_, .Beast(k)) {
+        w.break_cast(.Beast(k), 40, data)
+        let at = w.creatures[k].at()
+        let map = w.creatures[k].home.map
+        let me = w.creatures[k].guid
+        for n in w.mates(map, 26631, data) { w.take_aura(.Beast(n), 52106, me, data) }
+        for kind in [189299u32, 189300, 189301, 189302] { for t in w.fittings(map, kind, data) { if ground.apart(at, engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }) <= 5.0 { w.set_state(t, 1, data) } } }
+    }
+}
+priv fn novos_minions(mut w: World, _spell: u32, on: Spelled, data: content.Content) { if on is .Lands(.Some(.Beast(k)), _, _, _) { for _n in 0..4 { let _ = w.cast_now(k, 59933, .Nobody, data) } } }
+
+// ---- King Dred
+
+priv fn dred(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => w.set_num(k, 0, 0)
+        .Fight(_) => {
+            w.set_num(k, 0, 0)
+            w.casts(k, 48849, .Nobody, (10_000, 20_000), (17_000, 17_000)); w.every(k, 1, (13_000, 18_000), (18_000, 35_000))
+            w.below(k, [67, 34])
+            if w.is_hard(k) { w.casts(k, 59416, .Me, (16_000, 16_000), (30_000, 30_000)) }
+        }
+        .Below(_) => { let _ = w.cast_at(k, 22686, .Nobody, data) }
+        // His claws come down three times, and three wounds follow.
+        .Time(1) => {
+            let _ = w.talk(k, 0, data)
+            for _n in 0..3 { let to = w.creatures[k].target; if w.who(to) is .Some(v) && w.lives(v) { w.blow(k, v, data) } }
+            w.after(k, 2, 1500, 1500); w.after(k, 3, 3000, 3000); w.after(k, 4, 4500, 4500)
+        }
+        .Time(2) => { let _ = w.cast_at(k, 48878, .Foe, data) }
+        .Time(3) => { let _ = w.cast_at(k, 48873, .Foe, data) }
+        .Time(4) => { let _ = w.cast_at(k, 48920, .Foe, data) }
+        // One of his raptors died.
+        .Set(27483, _) => w.set_num(k, 0, w.num(k, 0) + 1)
+        .Died(_) => w.keep_feat(w.creatures[k].home.map, [7318], w.num(k, 0) >= 6)
+        _ => ()
+    }
+}
+priv fn bite_heals(mut w: World, _spell: u32, on: Spelled, _data: content.Content) { if on is .Gnaws(_, v) { let h = w.health_of(v); if h.0 >= h.1 { w.hindered = true } } }
+priv fn raptor_called(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
+    if on is .Lands(.Some(.Beast(k)), _, _, _) {
+        let all: Vec<u64> = []
+        for kind in [26628u32, 26641] { for n in w.mates_near(k, kind, 100.0, data) { if w.lives(.Beast(n)) && w.creatures[n].mode == .Rest { all.push(n) } } }
+        if all.is_empty() { return }
+        let to = w.creatures[k].target
+        w.sets_on(all[w.rng.next() % all.len()], to, 1.0, data)
+    }
+}
+
+// ---- The Prophet Tharon'ja
+
+priv fn tharon_ja(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => { w.looks_like(k, 0); let _ = w.cast_now(k, 53242, .Me, data) }
+        .Fight(_) => { let _ = w.talk(k, 0, data); w.casts(k, 49527, .Any(30.0), (13_000, 24_000), (11_000, 28_000)); w.casts(k, 49528, .Nobody, (6000, 29_000), (6000, 29_000)); w.below(k, [55]) }
+        // He takes the flesh of everyone, and they stand there in his bones.
+        .Below(_) => { let _ = w.talk(k, 2, data); w.forget_threat(k); let _ = w.cast_at(k, 49356, .Nobody, data); w.cancel_all(k); w.after(k, 1, 3000, 3000) }
+        .Time(1) => { let _ = w.cast_now(k, 49551, .Me, data); w.casts(k, 49544, .Any(35.0), (11_000, 11_000), (0, 0)); w.casts(k, 49537, .Foe, (3000, 3000), (8000, 8000)); w.casts(k, 49548, .Any(35.0), (6000, 6000), (10_000, 10_000)) }
+        .Told(1) => if w.creatures[k].mode == .Fight { let _ = w.talk(k, 3, data); w.cancel_all(k); w.after(k, 2, 3000, 3000) }
+        .Time(2) => { w.looks_like(k, 0); for x in [52582u32, 53242] { let _ = w.cast_now(k, x, .Me, data) }; w.cancel_all(k); w.casts(k, 49527, .Any(30.0), (1000, 1000), (11_000, 28_000)); w.casts(k, 49528, .Nobody, (8000, 10_000), (6000, 29_000)) }
+        .Killed(who) => w.over_dead(k, who, 1, true, data)
+        .Died(_) => { let _ = w.talk(k, 4, data); for x in [61863u32, 53242] { let _ = w.cast_now(k, x, .Me, data) }; w.looks_like(k, 0) }
+        _ => ()
+    }
+}
+priv fn curse_of_life(mut w: World, _spell: u32, on: Spelled, _data: content.Content) { if on is .Gnaws(_, v) { let h = w.health_of(v); if h.0.to_u64() * 2 < h.1.to_u64() { w.hindered = true } } }
+priv fn in_the_flesh(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
+    match on {
+        .Puts(_, .Beast(k)) => { for x in [52582u32, 52509] { let _ = w.cast_now(k, x, .Me, data) }; let own = w.creatures[k].display; w.looks_like(k, own + 1) }
+        .Leaves(_, .Beast(k)) => if w.lives(.Beast(k)) && w.creatures[k].mode == .Fight { w.forget_threat(k); let _ = w.cast_at(k, 53463, .Nobody, data); let me = w.creatures[k].guid; w.tell_one(me, 1, data) }
+        _ => ()
+    }
+}
+priv fn gift_taken(mut w: World, _spell: u32, on: Spelled, data: content.Content) { if on is .Lands(_, v, _, _) { w.strip_auras(v, 52509, data) } }
+
+// ---- The dead
+
+/// A corpse gets up as one of the Scourge.
+priv fn dead_rise(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
+    if on is .Leaves(_, .Beast(k)) {
+        let c = w.creatures[k]
+        let at = content.Place { map: c.home.map, x: c.x, y: c.y, z: c.z, o: c.o }
+        w.goes_away(k, 1)
+        let _ = w.summon(26635, at, 0, TILL_DISMISSED, 0, data)
+    }
+}
+priv fn some_drakkari(mut w: World, _spell: u32, on: Spelled, data: content.Content) { if on is .Lands(.Some(.Beast(k)), _, _, _) { let _ = w.cast_now(k, if w.draw(0, 1) == 1 { 49958 } else { 49959 }, .Me, data) } }

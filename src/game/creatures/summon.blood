@@ -8,6 +8,8 @@
 namespace game
 
 /// How long a summoned creature stays; the numbers are AzerothCore's `TempSummonType`.
+/// The effect that puts a thing up.
+priv const PUTS_THING: u32 = 50
 pub const TIMED_OR_DEAD: u32 = 1
 pub const TIMED_OR_CORPSE: u32 = 2
 pub const TIMED: u32 = 3
@@ -72,12 +74,15 @@ pub fn World.bring_in(mut w: World, guid: u64, place: content.Place, by: u64, st
     let root = if w.soul(by) is .Some(m) && w.creatures[m].stay.root != 0 { w.creatures[m].stay.root } else { by }
     if root != 0 && (w.called.lookup(root) ?? 0) >= MOST_CALLED { return .None }
     let s = content.Spawn { id: (guid & 0xFF_FFFF).to_u32(), kind: (guid >> 24 & 0xFF_FFFF).to_u32(), place: place, ..content.Spawn.none() }
-    let .Some(c) = Creature.of(s, 0, data, mut w.rng, w.now_ms) else { return .None }
+    // Pets are the same everywhere.
+    let made = if sort == PET { Creature.of(s, 0, data, mut w.rng, w.now_ms) } else { w.made_for(place.map, s, 0, data) }
+    let .Some(c) = made else { return .None }
     c.stay = Stay { kind: std.num.max(stay, 1), ms: ms, until_ms: w.now_ms + ms, by: by, bound: false, root: root }
     if root != 0 { w.called.insert(root, (w.called.lookup(root) ?? 0) + 1) }
     // It needs no time to find its feet, as one that respawned does.
     c.born_ms = 0
     c.keep.sort = sort
+    if by != 0 { c.phase = w.phase_by(by) }
     let k = w.creatures.len()
     let cell = c.cell
     if w.vacant.len() > 0 { k = w.vacant[w.vacant.len() - 1].to_u64(); w.vacant.truncate(w.vacant.len() - 1); w.creatures[k] = c } else { w.creatures.push(c) }
@@ -136,6 +141,26 @@ pub fn World.call_up(mut w: World, k: u64, v: Who, sp: content.Spell, kind: u32,
     }
 }
 
+/// The things that a creature's spell puts into the world: at the place it was aimed at, at whom it was cast on, or
+/// beside the creature. Those that last for good stay as long as the place does.
+/// After Spell::EffectTransmitted.
+pub fn World.puts_up(mut w: World, k: u64, sp: content.Spell, spot: Option<engine.Vec3>, aim: Option<engine.Vec3>, data: content.Content) {
+    for e in sp.effects {
+        if e.kind != PUTS_THING || e.misc <= 0 { continue }
+        let c = w.creatures[k]
+        let me = c.guid
+        let way = if content.target_kind(e.target_a).object == PLACE || e.target_b == 0 { e.target_a } else { e.target_b }
+        let turn: Option<f32> = match way { 32 | 44 => .Some(0.7853982), 47 => .Some(0.0), 48 => .Some(3.1415927), 49 => .Some(-1.5707964), 50 => .Some(1.5707964), 41 => .Some(-0.7853982), 42 => .Some(-2.3561945), 43 => .Some(2.3561945), _ => .None }
+        let at = if way == 18 { c.at() } else { spot ?? (if way == 63 || content.target_kind(way).from == 2 { aim ?? c.at() } else { c.at() }) }
+        if turn is .Some(t) {
+            let far = std.num.max(e.radius.max, 1.5)
+            at = engine.Vec3 { x: c.x + std.f32.cos(c.o + t) * far, y: c.y + std.f32.sin(c.o + t) * far, z: c.z }
+            if w.ground.floor(c.home.map, at) is .Some(z) { at.z = z }
+        }
+        let _ = w.set_up(e.misc.to_u32(), content.Place { map: c.home.map, x: at.x, y: at.y, z: at.z, o: c.o }, .None, me, std.num.max(sp.duration_ms[0], 0).to_u64(), data)
+    }
+}
+
 /// Whom a creature's spell calls is on its side; a guardian is of its level as well, whatever its kind says.
 /// So is a player's guardian that has a script to follow.
 /// After Map::SummonCreature, Minion::InitStats and Guardian::InitStatsForLevel.
@@ -190,14 +215,14 @@ pub fn World.dismiss(mut w: World, k: u64, back_s: u32, data: content.Content) {
         w.creatures[k].back_ms = w.now_ms + std.num.max(if back_s != 0 { back_s } else { s.respawn_s }, 1).to_u64() * 1000
         return
     }
-    let entry = w.creatures[k].kind
+    let entry = w.creatures[k].entry()
     if w.soul(w.creatures[k].stay.by) is .Some(m) { w.creatures[m].mind.summons.retain { g => g != guid }; w.hear(m, SUMMON_LEFT, guid, entry, 0, 0, data) }
 }
 
 /// Dismisses those that are bound to a creature: of one kind, or all when that is zero.
 pub fn World.free_bound(mut w: World, k: u64, kind: u32, data: content.Content) {
     if w.creatures[k].mind.summons.is_empty() { return }
-    for g in w.creatures[k].mind.summons.clone() { if w.by_guid.lookup(g) is .Some(n) { let c = w.creatures[n]; if c.stay.bound && (kind == 0 || c.kind == kind) { w.dismiss(n, 0, data) } } }
+    for g in w.creatures[k].mind.summons.clone() { if w.by_guid.lookup(g) is .Some(n) { let c = w.creatures[n]; if c.stay.bound && (kind == 0 || c.entry() == kind) { w.dismiss(n, 0, data) } } }
 }
 
 /// Dismisses all that were a creature's own.

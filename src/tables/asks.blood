@@ -1,0 +1,360 @@
+/// What stands in a WHERE, behind a SET and between the brackets of VALUES: numbers, texts, variables, columns, and
+/// what is reckoned with them. MySQL's three answers are kept: true, false, and NULL when one of the sides is NULL.
+namespace tables
+
+@derive(Copy, Eq) pub enum Op { Or, And, Not, Eq, Ne, Lt, Le, Gt, Ge, BitOr, BitAnd, Left, Right, Add, Sub, Mul, Neg, Flip }
+
+/// `One` and `Two` are an operation on one and on two. `Among` is IN, with whole numbers apart, since those lists are long.
+pub enum Ask { Known(Val), Of(u64), One { op: Op, a: Ask }, Two { op: Op, a: Ask, b: Ask }, Among { a: Ask, list: Vec<Ask>, ints: Set<i64>, not: bool }, Nil { a: Ask, not: bool } }
+
+/// The tables, and what the file that is being read has set.
+pub struct World {
+    pub tables: Vec<Table> = []
+    /// Only these are read. Statements for others are counted and passed over.
+    pub wanted: Vec<str> = [], pub passed: u64 = 0
+    pub vars: Map<str, Val> = Map.new()
+    /// Whether 0 is kept as it is in a column that counts, as dumps ask for.
+    pub zero_stays: bool = false
+}
+
+pub fn World.has(w: World, name: str) -> Option<u64> { for i in 0..w.tables.len() { if w.tables[i].name == name { return .Some(i) } }; .None }
+
+priv fn wide(v: Val) -> bool { v is .Uint(_) | .Hex(_) }
+
+/// A whole number's bits.
+priv fn bits(v: Val) -> u64 fails { Halt } {
+    match v { .Int(i) => i.to_u64(), .Uint(u) | .Hex(u) => u, _ => fail stop("reckoning with the bits of something that isn't a whole number") }
+}
+
+priv fn as_real(v: Val) -> f64 fails { Halt } {
+    match v { .Int(i) => i.to_f64(), .Uint(u) | .Hex(u) => u.to_f64(), .Real(x) => x, .Dec(s) => number_of(s)?, .Text(s) => number_of(s)?, .Null => fail stop("a number that is NULL") }
+}
+
+/// How two values compare; none when one is NULL. `fold` says whether texts may be compared without regard to capitals.
+priv fn compare(a: Val, b: Val, fold: Fold) -> Option<std.Ordering> fails { Halt } {
+    if a is .Hex(_) && b is .Hex(_) { fail stop("comparing two hexadecimal numbers") }
+    if a is .Hex(u) { return compare(.Uint(u), b, fold)? }
+    if b is .Hex(u) { return compare(a, .Uint(u), fold)? }
+    match (a, b) {
+        (.Null, _) => return .None
+        (_, .Null) => return .None
+        (.Int(x), .Int(y)) => return .Some(x.cmp(y))
+        (.Uint(x), .Uint(y)) => return .Some(x.cmp(y))
+        (.Int(x), .Uint(y)) => return .Some(if x < 0 { std.Ordering.Less } else { x.to_u64().cmp(y) })
+        (.Uint(x), .Int(y)) => return .Some(if y < 0 { std.Ordering.Greater } else { x.cmp(y.to_u64()) })
+        (.Text(x), .Text(y)) => {
+            if fold == .None { fail stop("comparing two texts of which neither is a column that is known here") }
+            return .Some(by_fold(x, y)?)
+        }
+        _ => {}
+    }
+    let real = a is .Real(_) || b is .Real(_)
+    if !real && !(short(a) && short(b)) { fail stop("comparing numbers with that many digits") }
+    let x = as_real(a)?
+    let y = as_real(b)?
+    .Some(if x < y { std.Ordering.Less } else if x == y { std.Ordering.Equal } else { std.Ordering.Greater })
+}
+
+/// Whether a number is the same as a double, so that two of them compare as decimals do.
+priv fn short(v: Val) -> bool { match v { .Int(i) => i > -9_000_000_000_000_000 && i < 9_000_000_000_000_000, .Uint(u) => u < 9_000_000_000_000_000, .Dec(s) => s.len() <= 15, _ => true } }
+
+priv fn flag(b: bool) -> Val { Val.Int(if b { 1 } else { 0 }) }
+
+priv fn truth(v: Val) -> Option<bool> fails { Halt } {
+    match v { .Null => .None, .Int(i) => .Some(i != 0), .Uint(u) => .Some(u != 0), _ => fail stop("something that is neither true nor false") }
+}
+
+/// Sums as MySQL does them: with a sign unless one side has none, and never beyond 64 bits.
+priv fn sum(op: Op, a: Val, b: Val) -> Val fails { Halt } {
+    if a is .Dec(_) | .Real(_) | .Text(_) || b is .Dec(_) | .Real(_) | .Text(_) { fail stop("reckoning with something that isn't a whole number") }
+    if wide(a) || wide(b) {
+        if a is .Int(i) && i < 0 || b is .Int(j) && j < 0 { fail stop("reckoning with a number below zero and one without a sign") }
+        let x = bits(a)?
+        let y = bits(b)?
+        let r: Option<u64> = (match op { .Add => try x.checked_add(y), .Sub => try x.checked_sub(y), _ => try x.checked_mul(y) }).ok()
+        return .Uint(r ?? fail stop("a sum that is out of range"))
+    }
+    let x = bits(a)?.to_i64()
+    let y = bits(b)?.to_i64()
+    let r: Option<i64> = (match op { .Add => try x.checked_add(y), .Sub => try x.checked_sub(y), _ => try x.checked_mul(y) }).ok()
+    .Int(r ?? fail stop("a sum that is out of range"))
+}
+
+priv fn less(v: Val) -> Val fails { Halt } {
+    match v {
+        .Null => .Null
+        .Int(i) => .Int(i.checked_neg() ?? fail stop("a number that is out of range"))
+        .Uint(u) => { if u > 0x7FFF_FFFF_FFFF_FFFF { fail stop("a number that is out of range") }; .Int(-(u.to_i64())) }
+        .Real(x) => .Real(-x)
+        // There is no zero below zero with these.
+        .Dec(s) => if s.starts_with("-") { Val.Dec(s[1..s.len()].clone()) } else if number_of(s)? == 0.0 { Val.Dec(s.clone()) } else { Val.Dec("-$s") }
+        .Text(_) | .Hex(_) => fail stop("a minus before a text or a hexadecimal number")
+    }
+}
+
+/// The value of an operation on two that are known.
+priv fn reckon(op: Op, a: Val, b: Val, fold: Fold) -> Val fails { Halt } {
+    match op {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let .Some(o) = compare(a, b, fold)? else { return .Null }
+            if a is .Text(_) && b is .Text(_) && op != .Eq && op != .Ne { fail stop("which of two texts comes first") }
+            flag(match op { .Eq => o == .Equal, .Ne => o != .Equal, .Lt => o == .Less, .Le => o != .Greater, .Gt => o == .Greater, _ => o != .Less })
+        }
+        _ => {
+            if a is .Null || b is .Null { return .Null }
+            match op {
+                .BitOr => .Uint(bits(a)? | bits(b)?)
+                .BitAnd => .Uint(bits(a)? & bits(b)?)
+                .Left | .Right => {
+                    let by = bits(b)?
+                    if by > 63 { return .Uint(0) }
+                    .Uint(if op == .Left { bits(a)? << by } else { bits(a)? >> by })
+                }
+                _ => sum(op, a, b)?
+            }
+        }
+    }
+}
+
+/// How the texts of a column compare; no other text has a way of its own.
+priv fn fold_of(t: Table, a: Ask) -> Fold { if a is .Of(c) { if t.cols[c].choices.is_empty() { return t.cols[c].fold } }; .None }
+
+pub fn Ask.value(a: Ask, t: Table, row: u64) -> Val fails { Halt } {
+    match a {
+        .Known(v) => v.clone()
+        .Of(c) => t.cols[c].at(row)
+        .One { op, a } => {
+            let v = a.value(t, row)?
+            match op {
+                .Not => match truth(v)? { .Some(b) => flag(!b), .None => .Null }
+                .Flip => if v is .Null { Val.Null } else { Val.Uint(bits(v)? ^ std.u64.MAX) }
+                _ => less(v)?
+            }
+        }
+        .Two { op, a, b } => {
+            if op == .And || op == .Or {
+                let end = op == .Or
+                let x = truth(a.value(t, row)?)?
+                if x == .Some(end) { return flag(end) }
+                let y = truth(b.value(t, row)?)?
+                if y == .Some(end) { return flag(end) }
+                return if x.is_none() || y.is_none() { Val.Null } else { flag(!end) }
+            }
+            let fold = match fold_of(t, a) { .None => fold_of(t, b), f => f }
+            reckon(op, a.value(t, row)?, b.value(t, row)?, fold)?
+        }
+        .Among { a, list, ints, not } => {
+            let v = a.value(t, row)?
+            if v is .Null { return .Null }
+            let found = match v { .Int(i) => ints.contains(i), .Uint(u) => u <= 0x7FFF_FFFF_FFFF_FFFF && ints.contains(u.to_i64()), _ => false }
+            if found { return flag(!not) }
+            if !(v is .Int(_) | .Uint(_)) { for i in ints.items_view() { if compare(v, .Int(i), .None)? == .Some(std.Ordering.Equal) { return flag(!not) } } }
+            let nil = false
+            for x in list {
+                match compare(v, x.value(t, row)?, fold_of(t, a))? { .Some(o) => { if o == .Equal { return flag(!not) } }, .None => { nil = true } }
+            }
+            if nil { Val.Null } else { flag(not) }
+        }
+        .Nil { a, not } => flag((a.value(t, row)? is .Null) != not)
+    }
+}
+
+/// Reads one, reckoning at once with what is known. `t` has the columns that may be asked about; without
+/// rows, as `Table.new` makes it, there are none.
+pub fn ask(mut w: Words, world: World, t: Table) -> Ask fails { Halt } {
+    let a = both(mut w, world, t)?
+    while w.is("OR") || w.is_mark("||") { w.next()?; a = two(.Or, move a, both(mut w, world, t)?, t)? }
+    if w.is("XOR") { fail w.odd("no XOR") }
+    a
+}
+
+priv fn both(mut w: Words, world: World, t: Table) -> Ask fails { Halt } {
+    let a = denied(mut w, world, t)?
+    while w.is("AND") || w.is_mark("&&") { w.next()?; a = two(.And, move a, denied(mut w, world, t)?, t)? }
+    a
+}
+
+priv fn denied(mut w: Words, world: World, t: Table) -> Ask fails { Halt } {
+    if w.take("NOT")? { return one(.Not, denied(mut w, world, t)?, t)? }
+    compared(mut w, world, t)?
+}
+
+priv fn one(op: Op, move a: Ask, t: Table) -> Ask fails { Halt } {
+    let known = a is .Known(_)
+    let r = Ask.One { op: op, a: move a }
+    if known { Ask.Known(r.value(t, 0)?) } else { r }
+}
+priv fn two(op: Op, move a: Ask, move b: Ask, t: Table) -> Ask fails { Halt } {
+    // Two texts are left as they are, or it would be said that neither is a column before it is needed.
+    let known = a is .Known(_) && b is .Known(_)
+    let r = Ask.Two { op: op, a: move a, b: move b }
+    if known { Ask.Known(r.value(t, 0)?) } else { r }
+}
+
+priv fn compared(mut w: Words, world: World, t: Table) -> Ask fails { Halt } {
+    let a = reckoned(mut w, world, t, 0)?
+    while true {
+        let op = if w.is_mark("=") { Op.Eq } else if w.is_mark("!=") || w.is_mark("<>") { Op.Ne } else if w.is_mark("<") { Op.Lt } else if w.is_mark("<=") { Op.Le } else if w.is_mark(">") { Op.Gt } else if w.is_mark(">=") { Op.Ge } else { Op.Or }
+        if op != .Or { w.next()?; a = two(op, move a, reckoned(mut w, world, t, 0)?, t)?; continue }
+        if w.take("IS")? {
+            let not = w.take("NOT")?
+            w.need("NULL")?
+            let known = a is .Known(_)
+            let r = Ask.Nil { a: move a, not: not }
+            a = if known { Ask.Known(r.value(t, 0)?) } else { r }
+            continue
+        }
+        let not = w.take("NOT")?
+        if w.take("BETWEEN")? {
+            let low = reckoned(mut w, world, t, 0)?
+            w.need("AND")?
+            let high = reckoned(mut w, world, t, 0)?
+            let from = two(.Ge, a.clone(), move low, t)?
+            let r = two(.And, move from, two(.Le, move a, move high, t)?, t)?
+            a = if not { one(.Not, move r, t)? } else { r }
+        } else if w.take("IN")? {
+            w.need_mark("(")?
+            let ints: Set<i64> = Set.new()
+            let list: Vec<Ask> = []
+            if w.is("SELECT") {
+                for r in move chosen(mut w, world)? { if r.len() != 1 { fail stop("IN with more than one column") }; for v in move r { list.push(.Known(move v)) } }
+            } else {
+                while true { list.push(ask(mut w, world, t)?); if !w.take_mark(",")? { break } }
+            }
+            w.need_mark(")")?
+            let rest: Vec<Ask> = []
+            for x in move list {
+                if x is .Known(v) {
+                    if v is .Int(i) { ints.insert(i); continue }
+                    if v is .Uint(u) && u <= 0x7FFF_FFFF_FFFF_FFFF { ints.insert(u.to_i64()); continue }
+                }
+                rest.push(move x)
+            }
+            a = Ask.Among { a: move a, list: move rest, ints: move ints, not: not }
+        } else if not { fail w.odd("BETWEEN or IN") }
+        else { return a }
+    }
+    a
+}
+
+/// From loose to tight: `|`, `&`, shifts, sums, products.
+priv fn reckoned(mut w: Words, world: World, t: Table, tight: u64) -> Ask fails { Halt } {
+    if tight == 5 { return single(mut w, world, t)? }
+    let a = reckoned(mut w, world, t, tight + 1)?
+    while true {
+        let op = match tight {
+            0 => if w.is_mark("|") { Op.BitOr } else { Op.Or }
+            1 => if w.is_mark("&") { Op.BitAnd } else { Op.Or }
+            2 => if w.is_mark("<<") { Op.Left } else if w.is_mark(">>") { Op.Right } else { Op.Or }
+            3 => if w.is_mark("+") { Op.Add } else if w.is_mark("-") { Op.Sub } else { Op.Or }
+            _ => if w.is_mark("*") { Op.Mul } else { Op.Or }
+        }
+        if op == .Or { return a }
+        w.next()?
+        a = two(op, move a, reckoned(mut w, world, t, tight + 1)?, t)?
+    }
+    a
+}
+
+/// A number as written.
+priv fn written(w: Words) -> Val fails { Halt } {
+    let s = w.text()
+    if s.starts_with("0x") { return .Hex(std.num.parse_u64_radix(s[2..s.len()], 16) ?? fail .Stop { why: "$s isn't a number that is known here" }) }
+    if s.contains("e") || s.contains("E") { return .Real(number_of(s)?) }
+    if s.contains(".") {
+        // As MySQL would write it out again, for the few that go into a text.
+        while s.starts_with("0") && s.len() > 1 && s.byte(1) != '.' { s = s[1..s.len()].clone() }
+        if s.starts_with(".") { s = "0$s" }
+        if s.ends_with(".") { s = s[0..s.len() - 1].clone() }
+        return .Dec(s)
+    }
+    let u = std.num.parse_u64(s) ?? fail .Stop { why: "$s is too large" }
+    if u > 0x7FFF_FFFF_FFFF_FFFF { Val.Uint(u) } else { Val.Int(u.to_i64()) }
+}
+
+priv fn single(mut w: Words, world: World, t: Table) -> Ask fails { Halt } {
+    if w.take_mark("-")? { return one(.Neg, single(mut w, world, t)?, t)? }
+    if w.take_mark("+")? { return single(mut w, world, t)? }
+    if w.take_mark("~")? { return one(.Flip, single(mut w, world, t)?, t)? }
+    if w.take_mark("(")? {
+        let a = ask(mut w, world, t)?
+        w.need_mark(")")?
+        return a
+    }
+    match w.kind {
+        .Number => { let v = written(w)?; w.next()?; .Known(v) }
+        .Text => { let v = w.plain()?; w.next()?; .Known(.Text(v)) }
+        .Var => {
+            let v = w.text()
+            if v.starts_with("@@") { fail w.odd("a value") }
+            w.next()?
+            // One that was never set is NULL.
+            .Known(world.vars.lookup(v.lower()) ?? Val.Null)
+        }
+        .Name | .Word => {
+            if w.take("NULL")? { return .Known(.Null) }
+            if w.take("TRUE")? { return .Known(.Int(1)) }
+            if w.take("FALSE")? { return .Known(.Int(0)) }
+            for x in ["CASE", "BINARY", "DEFAULT", "INTERVAL", "EXISTS", "SELECT"] { if w.is(x) { fail w.odd("a value") } }
+            let name = w.name()?
+            if w.is_mark("(") { fail .Stop { why: "the function $name isn't known here" } }
+            if w.take_mark(".")? {
+                if name != t.name { fail .Stop { why: "$name isn't the table that this is about" } }
+                name = w.name()?
+            }
+            .Of(t.col(name)?)
+        }
+        _ => fail w.odd("a value")
+    }
+}
+
+/// The rows for which this is so.
+pub fn Table.meeting(t: Table, a: Ask, move rows: Vec<u64>) -> Vec<u64> fails { Halt } {
+    // One half after the other, so that the second is only asked of what the first has left.
+    if a is .Two { op, a: x, b: y } && op == .And { return t.meeting(y, t.meeting(x, move rows)?)? }
+    let left: Vec<u64> = []
+    // Nearly every statement begins with a number that a column must be.
+    if a is .Two { op, a: x, b: y } && op == .Eq && x is .Of(c) && y is .Known(v) && v is .Int(i) && t.cols[c].sort == .Int && i >= 0 {
+        let col = t.cols[c]
+        for r in rows { if col.ints[r] == i && !col.nulls[r] { left.push(r) } }
+        return left
+    }
+    for r in rows { if truth(a.value(t, r)?)? == .Some(true) { left.push(r) } }
+    left
+}
+
+/// `WHERE ...`, or every row when there is none.
+pub fn World.where_(world: World, mut w: Words, t: Table) -> Vec<u64> fails { Halt } {
+    if !w.take("WHERE")? { return t.rows() }
+    let a = ask(mut w, world, t)?
+    if !w.over() && !w.is_mark(")") { fail w.odd("the end of the statement") }
+    t.meeting(a, t.rows())?
+}
+
+/// `SELECT ... FROM table [WHERE ...]`: its rows, in the order of the table.
+pub fn chosen(mut w: Words, world: World) -> Vec<Vec<Val>> fails { Halt } {
+    w.need("SELECT")?
+    // The table's name comes after what is asked of it.
+    let ahead = w
+    let depth = 0u64
+    while !(depth == 0 && ahead.is("FROM")) {
+        if ahead.over() || depth == 0 && ahead.is_mark(")") { fail .Stop { why: "a SELECT without a table" } }
+        if ahead.is_mark("(") { depth += 1 } else if ahead.is_mark(")") { depth -= 1 }
+        ahead.next()?
+    }
+    ahead.next()?
+    let name = ahead.name()?
+    let at = world.has(name)
+    if at is .None { if world.wanted.contains(name) { fail .Stop { why: "there is no table $name" } }; fail .Needs { table: name } }
+    let t = world.tables[at ?? 0]
+    let asks: Vec<Ask> = []
+    while true { asks.push(ask(mut w, world, t)?); if !w.take_mark(",")? { break } }
+    w.need("FROM")?
+    let _ = w.name()?
+    let rows = world.where_(mut w, t)?
+    let met: Set<u64> = Set.new()
+    for r in rows { met.insert(r) }
+    let out: Vec<Vec<Val>> = []
+    for r in t.in_place()? { if met.contains(r) { let v: Vec<Val> = []; for a in asks { v.push(a.value(t, r)?) }; out.push(v) } }
+    out
+}

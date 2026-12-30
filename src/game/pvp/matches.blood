@@ -45,7 +45,7 @@ priv const GUIDE_REACH: f32 = 20.0
 priv const CREDIT_REACH: f32 = 74.0
 
 priv const ARENA_READY: u32 = 32727
-priv const FIELD_READY: u32 = 44521
+pub const FIELD_READY: u32 = 44521
 priv const WAITS_TO_RISE: u32 = 2584
 priv const RISE_SHINE: u32 = 24171
 priv const RISEN: u32 = 6962
@@ -89,6 +89,9 @@ pub struct Prop {
     pub open: bool = false
     /// When it comes back, or zero.
     pub back_ms: u64 = 0
+    /// Flags it has on top of its kind's, and those it has lost.
+    pub off: u32 = 0
+    pub less: u32 = 0
 }
 
 /// Whoever stands by the dead of a side at one graveyard.
@@ -122,6 +125,8 @@ pub struct Match {
     pub winner: u64 = 2
     pub props: Vec<Prop> = []
     pub guides: Vec<Guide> = []
+    /// What else belongs to the field, by its number there.
+    pub crew: Vec<(u64, u32)> = []
     pub wave_ms: u64 = 0
     /// Each side's raid, by its id.
     pub raids: [u64; 2] = [0, 0]
@@ -225,7 +230,11 @@ pub fn World.states_packet(w: World, i: u64, data: content.Content) -> wire.Pack
         p.u32(zone); p.u32(0)
         p.u16(w.war.matches[n].states.len().to_u16())
         for s in w.war.matches[n].states { p.u32(s.0); p.u32(s.1) }
-    } else { p.u32(zone); p.u32(0); p.u16(0) }
+    } else {
+        let list = if w.battle.on { w.grasp_news() } else { [] }
+        p.u32(zone); p.u32(0); p.u16(list.len().to_u16())
+        for s in list { p.u32(s.0); p.u32(s.1) }
+    }
     p
 }
 
@@ -244,7 +253,7 @@ pub fn World.put_prop(mut w: World, n: u64, kind: u32, at: (f32, f32, f32, f32),
     k
 }
 
-priv fn World.stare(mut w: World, n: u64) { for x in w.war.matches[n].mates.clone() { if w.player(x.guid) is .Some(k) { w.players[k].look_at_ms = 0 } } }
+pub fn World.stare(mut w: World, n: u64) { for x in w.war.matches[n].mates.clone() { if w.player(x.guid) is .Some(k) { w.players[k].look_at_ms = 0 } } }
 /// Shows a prop or takes it away, for good or until `back_ms` when that isn't zero.
 pub fn World.show_prop(mut w: World, n: u64, k: u64, on: bool, back_ms: u64) {
     w.war.matches[n].props[k].back_ms = back_ms
@@ -252,6 +261,16 @@ pub fn World.show_prop(mut w: World, n: u64, k: u64, on: bool, back_ms: u64) {
     w.war.matches[n].props[k].shown = on
     w.stare(n)
 }
+/// Lets a prop be chosen, or not.
+pub fn World.ease_prop(mut w: World, n: u64, k: u64, free: bool, data: content.Content) {
+    let off: u32 = if free { 0 } else { NOT_CHOSEN }
+    if w.war.matches[n].props[k].off == off && w.war.matches[n].props[k].less == NOT_CHOSEN - off { return }
+    w.war.matches[n].props[k].off = off
+    w.war.matches[n].props[k].less = NOT_CHOSEN - off
+    let t = w.war.matches[n].props[k].thing
+    if w.war.matches[n].props[k].shown && data.things.kinds.get_view(t.kind) is .Some(o) { let u = Updates.new(); u.values(thing_guid(t), [(G_FLAGS, o.flags & ~NOT_CHOSEN | off)]); w.around(thing_guid(t), u.packet(), false) }
+}
+priv const NOT_CHOSEN: u32 = 0x10
 /// Opens or closes a gate, or sets a lift going.
 pub fn World.open_prop(mut w: World, n: u64, k: u64, open: bool, data: content.Content) {
     if w.war.matches[n].props[k].open == open { return }
@@ -263,11 +282,12 @@ pub fn World.open_prop(mut w: World, n: u64, k: u64, open: bool, data: content.C
 /// A field's things, for `World.look`: they are seen from all over it.
 pub fn World.look_at_props(w: World, data: content.Content, map: u32, seen: Set<u64>, mut now: Set<u64>, mut u: Updates) {
     let .Some(n) = w.match_on(map) else { return }
-    for x in w.war.matches[n].props {
+    for i in 0..w.war.matches[n].props.len() {
+        let x = w.war.matches[n].props[i]
         if !x.shown { continue }
         let guid = thing_guid(x.thing)
         let _ = now.insert(guid)
-        if !seen.contains(guid) && data.things.kinds.get_view(x.thing.kind) is .Some(k) { u.create_thing(x.thing, k, if x.open { flipped(x.thing.state.to_u32()) } else { x.thing.state.to_u32() }, k.flags | if x.open { 1 } else { 0 }, 0, w.now_ms, 0) }
+        if !seen.contains(guid) && data.things.kinds.get_view(x.thing.kind) is .Some(k) { u.create_thing(x.thing, k, if x.open { flipped(x.thing.state.to_u32()) } else { x.thing.state.to_u32() }, k.flags & ~x.less | x.off | if x.open && !x.thing.moves { 1 } else { 0 }, 0, if x.thing.moves { w.ship_way(n, i) ?? 0 } else { w.now_ms }, 0); w.dress_thing(mut u, x.thing, k); if x.open && w.ship_way(n, i) is .Some(ms) { u.values(guid, [(G_DYNAMIC, way_told(ms))]) } }
     }
 }
 
@@ -284,11 +304,14 @@ pub fn World.touch(mut w: World, i: u64, guid: u64, data: content.Content) -> bo
     let at = w.war.matches[x.0].props[x.1].thing.place
     let m = w.players[i].move_
     let me = w.players[i].guid
-    if w.war.matches[x.0].phase != .On || w.war.matches[x.0].at(me).is_none() || !w.players[i].is_alive() || at.map != w.players[i].c.map || !near(m.x, m.y, at.x, at.y, 10.0) { return true }
+    if w.war.matches[x.0].kind != STRAND && w.war.matches[x.0].phase != .On || w.war.matches[x.0].at(me).is_none() || !w.players[i].is_alive() || at.map != w.players[i].c.map || !near(m.x, m.y, at.x, at.y, 10.0) { return true }
     match w.war.matches[x.0].kind {
         WARSONG => w.take_flag(x.0, i, x.1, data)
         ARATHI => w.take_base(x.0, i, x.1, data)
         STORM => w.take_storm(x.0, i, x.1, data)
+        STRAND => w.touch_strand(x.0, i, x.1, data)
+        ISLE => w.touch_isle(x.0, i, x.1, data)
+        VALLEY => w.touch_valley(x.0, i, x.1, data)
         _ => ()
     }
     true
@@ -344,7 +367,7 @@ pub fn World.cast_free(mut w: World, i: u64, spell: u32, data: content.Content) 
 pub fn World.open_match(mut w: World, f: content.Field, asked: u32, size: u32, rated: bool, bracket: content.Bracket, data: content.Content) -> Option<u64> {
     let .Some(map) = w.free_number(f.map) else { return .None }
     // While it is somebody's the copy stays, and nobody has this number.
-    w.copies.push(Copy { map: map, rigor: 0, bound: [0], gone_ms: 0 })
+    w.copies.push(Copy { map: map, rigor: if f.id == STRAND || f.id == ISLE || f.id == VALLEY { bracket.id } else { 0 }, bound: [0], gone_ms: 0 })
     let number = 1u32
     while size == 0 && w.war.matches.any({ m => m.asked == asked && m.bracket.id == bracket.id && m.number == number }) { number += 1 }
     let least = if size > 0 { size } else { f.least }
@@ -356,13 +379,16 @@ pub fn World.open_match(mut w: World, f: content.Field, asked: u32, size: u32, r
         WARSONG => w.set_up_warsong(n, data)
         ARATHI => w.set_up_arathi(n, data)
         STORM => w.set_up_storm(n, data)
+        STRAND => w.set_up_strand(n, data)
+        ISLE => w.set_up_isle(n, data)
+        VALLEY => w.set_up_valley(n, data)
         _ => if size > 0 { w.set_up_arena(n, data) }
     }
     .Some(n)
 }
 
 /// Brings back one who may have fallen this very moment, so that nothing more comes of it.
-priv fn World.stand_up(mut w: World, i: u64) { w.players[i].fell = false; if !w.players[i].is_alive() { w.revive(i, 1.0) } }
+pub fn World.stand_up(mut w: World, i: u64) { w.players[i].fell = false; if !w.players[i].is_alive() { w.revive(i, 1.0) } }
 
 /// Lets a player into a match they were asked to.
 pub fn World.enter_match(mut w: World, i: u64, n: u64, side: u64, slot: u8, data: content.Content) {
@@ -379,7 +405,7 @@ pub fn World.enter_match(mut w: World, i: u64, n: u64, side: u64, slot: u8, data
     w.shed_kind(.One(i), content.AURA_MOUNTED, data)
     w.join_side(n, side, i)
     let .Some(f) = data.battles.fields.get_view(w.war.matches[n].kind) else { return }
-    let to = content.Place { map: w.war.matches[n].map, ..f.starts[side] }
+    let to = if f.id == STRAND { w.strand_way(i, n, side, data) } else { content.Place { map: w.war.matches[n].map, ..f.starts[side] } }
     w.players[i].broke(ON_MAP, ground.land(to.map))
     w.move_to(i, to, data)
 }
@@ -453,7 +479,8 @@ pub fn World.barred_spell(w: World, i: u64, sp: content.Spell) -> bool { w.in_ar
 /// The calls before the start: how long before it each is made, and what is said.
 priv fn calls_of(m: Match) -> Vec<(u64, u32)> {
     if m.size > 0 { return [(60_000, 15740), (30_000, 15741), (15_000, 15739), (0, 15742)] }
-    match m.kind { WARSONG => [(120_000, 18193), (60_000, 10015), (30_000, 10016), (0, 10014)], _ => [(120_000, 18193), (60_000, 18194), (30_000, 18195), (0, 18196)] }
+    if m.is_second() { return [(60_000, 29448), (30_000, 29449), (0, 0), (0, 0)] }
+    match m.kind { STRAND => [(120_000, 18193), (60_000, 18194), (30_000, 18195), (0, 0)], WARSONG => [(120_000, 18193), (60_000, 10015), (30_000, 10016), (0, 10014)], VALLEY => [(120_000, 18193), (60_000, 10638), (30_000, 10639), (0, 10640)], _ => [(120_000, 18193), (60_000, 18194), (30_000, 18195), (0, 18196)] }
 }
 
 priv fn World.make_ready(mut w: World, n: u64, data: content.Content) {
@@ -461,13 +488,15 @@ priv fn World.make_ready(mut w: World, n: u64, data: content.Content) {
     if w.war.matches[n].first_ms == 0 {
         if !w.war.matches[n].mates.any({ x => x.here }) { return }
         w.war.matches[n].first_ms = w.now_ms
-        let ms = if w.war.ready_ms > 0 { w.war.ready_ms } else { calls[0].0 }
+        // Ships take their time, whatever the settings say.
+        let ms = if w.war.matches[n].kind == STRAND { STRAND_READY_MS } else if w.war.ready_ms > 0 { w.war.ready_ms } else { calls[0].0 }
         w.war.matches[n].starts_ms = w.now_ms + ms
         // Of the calls that come too late only the last is made.
         while w.war.matches[n].told + 1 < 4 && calls[w.war.matches[n].told.to_u64() + 1].0 >= ms { w.war.matches[n].told += 1 }
     }
     let told = w.war.matches[n].told.to_u64()
     if told < 4 && w.now_ms + calls[told].0 >= w.war.matches[n].starts_ms { w.war.matches[n].told += 1; w.call_out(n, TO_ALL, calls[told].1, 0, data) }
+    if w.war.matches[n].kind == STRAND { w.ready_strand(n, data) }
     if w.now_ms >= w.war.matches[n].starts_ms { w.begin_battle(n, data); return }
     if w.now_ms < w.war.matches[n].regen_ms { return }
     w.war.matches[n].regen_ms = w.now_ms + 5000
@@ -499,17 +528,21 @@ priv fn World.begin_battle(mut w: World, n: u64, data: content.Content) {
         let gone = w.players[i].magic.auras.take { x => x.positive && x.max_ms > 0 && x.ends_ms <= soon }
         w.lost_auras(u, gone, data)
     }
-    w.sound_out(n, HORN_START)
+    let again = w.war.matches[n].is_second()
+    if !again { w.sound_out(n, HORN_START) }
     match w.war.matches[n].kind {
         WARSONG => w.begin_warsong(n, data)
         ARATHI => w.begin_arathi(n, data)
         STORM => w.begin_storm(n, data)
+        STRAND => w.begin_strand(n, data)
+        ISLE => w.begin_isle(n, data)
+        VALLEY => w.begin_valley(n, data)
         _ => if arena { w.begin_arena(n, data) }
     }
     // Some want a match won soon after it began.
-    let clock: u32 = match w.war.matches[n].kind { WARSONG => 8563, ARATHI => 9158, STORM => 13180, _ => 0 }
+    let clock: u32 = match w.war.matches[n].kind { WARSONG => 8563, ARATHI => 9158, STORM => 13180, VALLEY => 9166, _ => 0 }
     if clock != 0 { for x in w.war.matches[n].mates.clone() { if w.player(x.guid) is .Some(i) { w.players[i].start_clock(content.CLOCK_EVENT, clock) } } }
-    w.report("field_begun", 0, [.Num(w.war.matches[n].kind.to_f64())])
+    if !again { w.report("field_begun", 0, [.Num(w.war.matches[n].kind.to_f64())]) }
     w.mind_sides(n, data)
 }
 
@@ -517,7 +550,7 @@ priv fn World.begin_battle(mut w: World, n: u64, data: content.Content) {
 
 pub fn World.credit_deed(mut w: World, n: u64, guid: u64, which: u64, much: u32) {
     if w.war.matches[n].at(guid) is .Some(k) { w.war.matches[n].mates[k].deeds[which] += much }
-    let goal: u32 = match (w.war.matches[n].kind, which) { (WARSONG, 0) => 42, (WARSONG, 1) => 44, (ARATHI, 0) => 122, (ARATHI, 1) => 123, (STORM, 0) => 183, _ => 0 }
+    let goal: u32 = match (w.war.matches[n].kind, which) { (WARSONG, 0) => 42, (WARSONG, 1) => 44, (ARATHI, 0) => 122, (ARATHI, 1) => 123, (STORM, 0) => 183, (ISLE, 0) => 245, (ISLE, 1) => 246, (VALLEY, 0) => 63, (VALLEY, 1) => 65, (VALLEY, 2) => 61, (VALLEY, 3) => 64, _ => 0 }
     if goal != 0 && w.player(guid) is .Some(i) { w.players[i].did(content.GOAL_ON_FIELD, goal, 0, 0) }
 }
 
@@ -578,6 +611,8 @@ pub fn World.fall_in_match(mut w: World, i: u64, data: content.Content) {
     w.war.matches[n].mates[k].deaths += 1
     if w.war.matches[n].at(by) is .Some(b) && w.war.matches[n].mates[b].side != side {
         w.war.matches[n].mates[b].kills += 1
+        if w.war.matches[n].kind == ISLE { w.isle_loses(n, side) }
+        if w.war.matches[n].kind == VALLEY { w.valley_loses(n, side, data) }
         w.war.matches[n].mates[b].honorable += 1
         let at = w.players[i].at()
         for x in 0..w.war.matches[n].mates.len() {
@@ -618,6 +653,9 @@ pub fn World.match_grave(w: World, i: u64, data: content.Content) -> Option<cont
     let m = w.players[i].move_
     let here = content.Place { map: w.players[i].c.map, x: m.x, y: m.y, z: m.z, o: m.o }
     if w.war.matches[n].size > 0 { return .Some(here) }
+    if w.war.matches[n].kind == STRAND { return w.strand_grave(n, side, w.players[i].at(), data) }
+    if w.war.matches[n].kind == ISLE { return w.isle_grave(n, side, w.players[i].at(), data) }
+    if w.war.matches[n].kind == VALLEY { return w.valley_grave(n, side, w.players[i].at(), data) }
     let best: Option<content.Place> = .None
     let least: f32 = 1.0e9
     for g in w.war.matches[n].guides { let d = flat(g.place.x, g.place.y, m.x, m.y); if g.side == side && d < least { least = d; best = .Some(g.place) } }
@@ -696,6 +734,7 @@ pub fn World.end_match(mut w: World, n: u64, winner: u64, data: content.Content)
         w.sound_out(n, if winner == GOLD { 8455 } else { 8454 })
     }
     if w.war.matches[n].rated { w.settle_rated(n, winner, data) }
+    w.valley_spoils(n, winner, data)
     // First everyone's prizes, for the board shows them all.
     for x in w.war.matches[n].mates.clone() { if x.here && w.player(x.guid) is .Some(i) { w.prize_of_match(i, n, x.side == winner, data) } }
     let board = w.scores(n)
@@ -794,6 +833,8 @@ pub fn World.quit_match(mut w: World, i: u64, data: content.Content) {
     for s in [ARENA_READY, FIELD_READY, WAITS_TO_RISE] { w.strip_auras(u, s, data) }
     if arena { for s in BACKS { w.strip_auras(u, s, data) }; let gone = w.players[i].magic.auras.take { a => !a.positive && sheds_in_arena(a, data) }; w.lost_auras(u, gone, data) }
     w.shed_kind(u, content.AURA_MOUNTED, data)
+    w.end_loans(i, data)
+    w.leave_valley(i, data)
     w.players[i].set(U_BYTES_2, w.players[i].fields[U_BYTES_2] & ~(FFA_FLAG | if w.players[i].flag_ms > w.now_ms { 0u32 } else { 0x100 }))
     w.players[i].set(P_BYTES_3, w.players[i].fields[P_BYTES_3] & 0xFF_FFFF)
     w.players[i].fought_ms = 0
@@ -859,7 +900,7 @@ pub fn World.scores(w: World, n: u64) -> wire.Packet {
         p.u64(x.guid); p.u32(x.kills)
         if m.size > 0 { p.u8((1 - x.side).to_u8()) } else { p.u32(x.honorable); p.u32(x.deaths); p.u32(x.honor) }
         p.u32(x.damage); p.u32(x.healing)
-        let many = match m.kind { WARSONG | ARATHI | 9 | 30 => 2u64, 1 => 5, STORM => 1, _ => 0 }
+        let many = match m.kind { WARSONG | ARATHI | STRAND | ISLE => 2u64, VALLEY => 5, STORM => 1, _ => 0 }
         p.u32(many.to_u32())
         for d in 0..many { p.u32(x.deeds[d]) }
     }
@@ -872,7 +913,14 @@ pub fn World.handle_matches(mut w: World, i: u64, op: u16, mut r: wire.Reader, d
     if !ours { return false }
     let me = w.players[i].guid
     let sid = w.players[i].sid
-    let .Some(n) = w.match_of(me) else { return true }
+    let .Some(n) = w.match_of(me) else {
+        // The dead of Wintergrasp wait as those of a match do.
+        if (op == CMSG_AREA_SPIRIT_HEALER_QUERY || op == CMSG_AREA_SPIRIT_HEALER_QUEUE) && w.in_grasp(i) {
+            let guide = r.u64()?
+            if op == CMSG_AREA_SPIRIT_HEALER_QUEUE { w.waits_by_guide(i, guide, data) } else { w.tell_grasp_wave(i, guide) }
+        }
+        return true
+    }
     match op {
         CMSG_LEAVE_BATTLEFIELD => {
             // Not out of a fight, but one that is over holds nobody.
@@ -931,6 +979,8 @@ pub fn World.tend_war(mut w: World, data: content.Content) {
 priv fn World.close_match(mut w: World, n: u64, data: content.Content) {
     if w.war.matches[n].rated && w.war.matches[n].phase != .Over { w.settle_rated(n, NEITHER, data) }
     let .Ok(m) = try w.war.matches.remove(n) else { return }
+    for x in m.props { let _ = w.walls.remove(thing_guid(x.thing)) }
+    w.scuttle(m.map)
     if w.copies.find_index({ c => c.map == m.map }) is .Some(k) { w.raze(k) }
 }
 
@@ -939,6 +989,9 @@ priv fn World.play_event(mut w: World, n: u64, what: u32, data: content.Content)
         WARSONG => w.warsong_event(n, what, data)
         ARATHI => w.arathi_event(n, what, data)
         STORM => w.storm_event(n, what, data)
+        STRAND => w.strand_event(n, what, data)
+        ISLE => w.isle_event(n, what, data)
+        VALLEY => w.valley_event(n, what, data)
         _ => if w.war.matches[n].size > 0 { w.arena_event(n, what, data) }
     }
 }
@@ -948,6 +1001,7 @@ priv fn World.play_on(mut w: World, n: u64, data: content.Content) {
         WARSONG => w.play_warsong(n, data)
         ARATHI => w.play_arathi(n, data)
         STORM => w.play_storm(n, data)
+        STRAND => w.play_strand(n, data)
         _ => if w.war.matches[n].size > 0 { w.play_arena(n, data) }
     }
 }
@@ -963,6 +1017,8 @@ pub fn World.walk_on_field(mut w: World, i: u64, id: u32, data: content.Content)
         WARSONG => w.warsong_place(n, i, id, data)
         ARATHI => w.arathi_place(n, i, id, data)
         STORM => w.storm_place(n, i, id, data)
+        ISLE => w.isle_place(n, i, id, data)
+        VALLEY => w.valley_place(n, i, id, data)
         _ => if w.war.matches[n].size > 0 { w.arena_place(n, i, id, data) }
     }
     true
@@ -992,12 +1048,17 @@ priv fn World.join_side(mut w: World, n: u64, side: u64, i: u64) {
 }
 priv fn World.leave_side(mut w: World, n: u64, guid: u64) {
     let map = w.war.matches[n].map
+    let id = w.leave_field(map, guid)
+    if id != 0 { for s in 0..2u64 { if w.war.matches[n].raids[s] == id { w.war.matches[n].raids[s] = 0 } } }
+}
+/// Takes someone out of the raid of a field, and tells of the one that is no more.
+pub fn World.leave_field(mut w: World, map: u32, guid: u64) -> u64 {
+    let over = 0u64
     if w.groups.find_index({ g => g.field == map && g.has(guid) }) is .Some(k) {
         w.groups[k].members.retain { m => m.guid != guid }
         if w.groups[k].members.is_empty() {
-            let id = w.groups[k].id
+            over = w.groups[k].id
             let _ = try w.groups.remove(k)
-            for s in 0..2u64 { if w.war.matches[n].raids[s] == id { w.war.matches[n].raids[s] = 0 } }
         } else {
             if w.groups[k].leader == guid { w.groups[k].leader = w.groups[k].members[0].guid }
             w.tell_group(k)
@@ -1005,4 +1066,5 @@ priv fn World.leave_side(mut w: World, n: u64, guid: u64) {
     }
     // Back to the group they came with, or to none.
     if w.group_of(guid) is .Some(g) { w.tell_group(g) } else { w.tell_alone(guid, 0) }
+    over
 }

@@ -12,6 +12,9 @@ priv const ON_THING: u32 = 0x800
 priv const DEED_SENDS: u32 = 61
 priv const DEED_WORKS: u32 = 86
 priv const DEED_OPENS: u32 = 33
+/// How far from its middle a thing may still be touched, and a wall.
+priv const THING_REACH: f32 = 20.0
+priv const WALL_REACH: f32 = 70.0
 
 /// Whether `v` meets a list of conditions, every one of some group; `by` is who casts.
 pub fn World.suits(w: World, v: Option<Who>, by: Who, needs: Vec<content.Need>, data: content.Content) -> bool {
@@ -78,7 +81,7 @@ pub fn World.nearest_for(w: World, u: Who, sp: content.Spell, data: content.Cont
                 let d = ground.apart(w.place_of(v).1, here.1)
                 if d < far || best is .None { best = .Some(v); far = d }
             }
-            if k.object == 3 { out[n] = best } else if best is .Some(v) { spot = .Some(w.place_of(v).1) } else { for x in w.things_for(u, sp, n, t, 0, data) { spot = .Some(engine.Vec3 { x: x.place.x, y: x.place.y, z: x.place.z }); break } }
+            if k.object == 3 { out[n] = best } else if best is .Some(v) { spot = .Some(w.place_of(v).1) } else { for x in w.things_for(u, sp, n, t, 0, here.1, data) { spot = .Some(engine.Vec3 { x: x.place.x, y: x.place.y, z: x.place.z }); break } }
         }
     }
     (out, spot)
@@ -87,7 +90,7 @@ priv fn seeks_nearest(sp: content.Spell) -> bool { sp.effects.any({ e => e.kind 
 priv fn seeks_things(sp: content.Spell) -> bool { sp.effects.any({ e => e.kind != 0 && ([e.target_a, e.target_b]).any({ t => let k = content.target_kind(t); k.object == 5 || k.object == 6 }) }) }
 
 /// The things that one target of an effect means, the nearest first.
-priv fn World.things_for(w: World, u: Who, sp: content.Spell, n: u64, target: u32, aimed: u64, data: content.Content) -> Vec<content.Thing> {
+priv fn World.things_for(w: World, u: Who, sp: content.Spell, n: u64, target: u32, aimed: u64, aim: engine.Vec3, data: content.Content) -> Vec<content.Thing> {
     let k = content.target_kind(target)
     if k.from == 2 && k.choice == 1 { return if w.thing_of(aimed, data) is .Some(t) { [t] } else { [] } }
     let here = w.place_of(u)
@@ -102,10 +105,39 @@ priv fn World.things_for(w: World, u: Who, sp: content.Spell, n: u64, target: u3
     }
     if !k.is_area() { return [] }
     let r = radius(sp, sp.effects[n], w.level_of(u), Auras.new())
-    [t for t in w.things_near(here.0, here.1, r, 0, data) if w.suits_thing(t, u, seek, data)]
+    let from = if k.from == 5 { w.middle(u, sp, n, aim, data) } else { here.1 }
+    let walls = sp.effects[n].kind >= 87 && sp.effects[n].kind <= 89
+    // What a thing takes up counts, and walls are long.
+    let some: Vec<content.Thing> = []
+    for t in w.things_near(here.0, from, r + if walls { WALL_REACH } else { THING_REACH }, 0, data) {
+        let .Some(o) = data.things.kinds.get_view(t.kind) else { continue }
+        if walls && o.kind != content.WALL || !within_box(t, o, from, r, data) || !w.suits_thing(t, u, seek, data) { continue }
+        if k.choice == 4 && !w.before(u, t, data) { continue }
+        some.push(t)
+    }
+    some
+}
+/// Where an effect around a place has its middle: before the caster for those that say so, else where it was aimed.
+priv fn World.middle(w: World, u: Who, sp: content.Spell, n: u64, aim: engine.Vec3, data: content.Content) -> engine.Vec3 {
+    let e = sp.effects[n]
+    let first = content.target_kind(e.target_a)
+    let here = w.place_of(u).1
+    if first.object != 2 || first.from != 1 { return aim }
+    if first.way == 0 { return here }
+    let far = radius(sp, e, w.level_of(u), Auras.new())
+    let o = w.actor(u, data).facing + [0.0f32, 0.0, 3.14159265, -1.57079633, 1.57079633, -0.78539816, -2.35619449, 2.35619449, 0.78539816, 0.0][std.num.min(first.way, 9).to_u64()]
+    engine.Vec3 { x: here.x + std.f32.cos(o) * far, y: here.y + std.f32.sin(o) * far, z: here.z }
+}
+/// Whether a thing's middle is before someone, within a sixth of a turn.
+priv fn World.before(w: World, u: Who, t: content.Thing, data: content.Content) -> bool {
+    let me = w.actor(u, data)
+    let dx = t.place.x - me.at.x
+    let dy = t.place.y - me.at.y
+    dx * std.f32.cos(me.facing) + dy * std.f32.sin(me.facing) >= std.f32.sqrt(dx * dx + dy * dy) * std.f32.cos(FRONT)
 }
 /// Conditions that a thing can meet: which it is, and what is told of its caster.
 priv fn World.suits_thing(w: World, t: content.Thing, by: Who, seek: Option<view content.Seek>, data: content.Content) -> bool {
+    if t.phase & w.phase_of(by) == 0 { return false }
     let .Some(s) = seek else { return true }
     let map = w.place_of(by).0
     w.any_group(s.needs, { x =>
@@ -123,7 +155,7 @@ pub fn World.hearth_near(w: World, map: u32, at: engine.Vec3, focus: u32, data: 
 }
 
 /// What a spell does to things: events begun over them, doors worked, and what their scripts make of it.
-pub fn World.reach_things(mut w: World, u: Who, sp: content.Spell, c: Cast, data: content.Content) {
+pub fn World.reach_things(mut w: World, u: Who, sp: content.Spell, c: Cast, aim: engine.Vec3, data: content.Content) {
     if !seeks_things(sp) { return }
     // What a script has a dummy effect do, it does once, whatever the things are.
     if data.plots.spell_parts.contains(sp.id) { for n in 0..3u64 { let e = sp.effects[n]; if e.kind == content.EFFECT_DUMMY && content.target_kind(e.target_a).object == 5 { let _ = w.spell_plays(sp.id, .Lands(.Some(u), u, n, e.least()), data) } } }
@@ -135,7 +167,7 @@ pub fn World.reach_things(mut w: World, u: Who, sp: content.Spell, c: Cast, data
         for target in [e.target_a, e.target_b] {
             let k = content.target_kind(target)
             if k.object != 5 && k.object != 6 { continue }
-            for t in w.things_for(u, sp, n, target, if c.targets.mask & ON_THING != 0 { c.targets.thing } else { 0 }, data) {
+            for t in w.things_for(u, sp, n, target, if c.targets.mask & ON_THING != 0 { c.targets.thing } else { 0 }, aim, data) {
                 let bit = 1u32 << n.to_u32()
                 let id = thing_guid(t)
                 if hit.find_index({ x => thing_guid(x.0) == id }) is .Some(i) { hit[i].1 |= bit } else { hit.push((t, bit)) }
@@ -162,6 +194,14 @@ priv fn World.thing_deed(mut w: World, u: Who, t: content.Thing, sp: content.Spe
             15 => w.take_thing(t, 0, data)
             _ => ()
         }
+        87 | 88 => {
+            if e.kind == 87 && !w.batters(u, t, k, data) { return }
+            let me = w.actor(u, data)
+            let ca = w.minds_of(u)
+            let v = effect_value(data.spells, sp, n, me, ca, mut w.rng)
+            w.batter(t, k, u, if e.kind == 87 { v } else { -v }, sp.id, data)
+        }
+        89 => if e.misc >= 0 { w.ruin(t, k, (std.num.min(e.misc, 9)).to_u8(), true, .Some(u), data) }
         _ => ()
     }
 }

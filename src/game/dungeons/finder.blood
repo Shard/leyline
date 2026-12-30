@@ -1,0 +1,947 @@
+/// The dungeon finder: who looks for a dungeon and in what part, putting five of them together,
+/// asking them, taking them there and back, what a random one pays, and voting someone out.
+///
+/// Ported from AzerothCore's `LFGMgr.cpp`, `LFGQueue.cpp`, `LFGScripts.cpp`, `LFGHandler.cpp` and
+/// `Group.cpp` (GPL-2.0-or-later). Not ported: the raid browser, how far a dungeon already is when
+/// more are looked for, passing over dungeons done a moment ago, and keeping any of it when the
+/// server stops: a party it made is an ordinary one afterwards. Of who fits whom AzerothCore keeps lists
+/// that grow as people come; here the first who waits is tried with those after them.
+namespace game
+
+priv const CMSG_LFG_JOIN: u16 = 0x35C
+priv const CMSG_LFG_LEAVE: u16 = 0x35D
+priv const SMSG_LFG_PROPOSAL_UPDATE: u16 = 0x361
+priv const CMSG_LFG_PROPOSAL_RESULT: u16 = 0x362
+priv const SMSG_LFG_ROLE_CHECK_UPDATE: u16 = 0x363
+priv const SMSG_LFG_JOIN_RESULT: u16 = 0x364
+priv const SMSG_LFG_QUEUE_STATUS: u16 = 0x365
+priv const CMSG_SET_LFG_COMMENT: u16 = 0x366
+priv const SMSG_LFG_UPDATE_PLAYER: u16 = 0x367
+priv const SMSG_LFG_UPDATE_PARTY: u16 = 0x368
+priv const CMSG_LFG_SET_ROLES: u16 = 0x36A
+priv const CMSG_LFG_SET_BOOT_VOTE: u16 = 0x36C
+priv const SMSG_LFG_BOOT_PROPOSAL_UPDATE: u16 = 0x36D
+priv const CMSG_LFD_PLAYER_LOCKS: u16 = 0x36E
+priv const SMSG_LFD_PLAYER_INFO: u16 = 0x36F
+priv const CMSG_LFG_TELEPORT: u16 = 0x370
+priv const CMSG_LFD_PARTY_LOCKS: u16 = 0x371
+priv const SMSG_LFG_PARTY_INFO: u16 = 0x372
+priv const SMSG_LFG_PLAYER_REWARD: u16 = 0x1FF
+priv const SMSG_LFG_TELEPORT_DENIED: u16 = 0x200
+priv const SMSG_LFG_OFFER_CONTINUE: u16 = 0x293
+priv const SMSG_LFG_ROLE_CHOSEN: u16 = 0x2BB
+
+/// Parts one can play, as bits; the first is for those who would lead.
+pub const PART_LEADS: u8 = 1
+pub const PART_TANK: u8 = 2
+pub const PART_HEALER: u8 = 4
+pub const PART_DAMAGE: u8 = 8
+
+/// How a player's search stands, as clients know it.
+priv const SEEK_NONE: u8 = 0
+priv const SEEK_ROLES: u8 = 1
+priv const SEEK_WAITS: u8 = 2
+priv const SEEK_ASKED: u8 = 3
+priv const SEEK_VOTES: u8 = 4
+priv const SEEK_INSIDE: u8 = 5
+priv const SEEK_DONE: u8 = 6
+
+/// What news of a search is about.
+priv const NEWS_LEFT_GROUP: u8 = 1
+priv const NEWS_JOINED: u8 = 5
+priv const NEWS_NO_ROLES: u8 = 6
+priv const NEWS_REMOVED: u8 = 7
+priv const NEWS_UNANSWERED: u8 = 8
+priv const NEWS_DECLINED: u8 = 9
+priv const NEWS_FOUND: u8 = 10
+priv const NEWS_WAITS: u8 = 12
+priv const NEWS_ASKED: u8 = 13
+priv const NEWS_STATUS: u8 = 14
+
+/// Why someone can't look.
+priv const SEARCH_ROLES: u32 = 1
+priv const SEARCH_BUSY: u32 = 4
+priv const SEARCH_NOT_FIT: u32 = 5
+priv const SEARCH_PARTY_NOT_FIT: u32 = 6
+priv const SEARCH_MIXED: u32 = 7
+priv const SEARCH_AWAY: u32 = 9
+priv const SEARCH_NO_SUCH: u32 = 11
+priv const SEARCH_DESERTER: u32 = 12
+priv const SEARCH_PARTY_DESERTER: u32 = 13
+priv const SEARCH_TOO_SOON: u32 = 14
+priv const SEARCH_PARTY_TOO_SOON: u32 = 15
+priv const SEARCH_TOO_MANY: u32 = 16
+priv const SEARCH_ON_FIELD: u32 = 17
+
+/// How asking a party for its parts went.
+priv const ROLES_FIT: u32 = 1
+priv const ROLES_ASKED: u32 = 2
+priv const ROLES_MISSING: u32 = 3
+priv const ROLES_WRONG: u32 = 4
+priv const ROLES_ABORTED: u32 = 5
+priv const ROLES_NONE: u32 = 6
+
+/// Why a dungeon is locked for someone.
+priv const LOCKED_LOW: u32 = 2
+priv const LOCKED_SAVED: u32 = 6
+priv const LOCKED_HIGH: u32 = 3
+priv const LOCKED_GEAR: u32 = 4
+priv const LOCKED_QUEST: u32 = 1022
+priv const LOCKED_ITEM: u32 = 1025
+priv const LOCKED_SEASON: u32 = 1031
+
+priv const ROLES_MS: u64 = 45_000
+priv const OFFER_MS: u64 = 40_000
+priv const VOTE_MS: u64 = 120_000
+priv const SEARCH_NEWS_MS: u64 = 8_000
+/// A search ends by itself after this long.
+priv const SEARCH_MS: u64 = 7_200_000
+/// Votes it takes to put someone out, and how many may be.
+priv const VOTES_NEEDED: u64 = 3
+priv const KICKS: u32 = 2
+/// How many tries at putting five together one round may take.
+priv const TRIES: u64 = 4000
+/// Luck of the Draw, for those who play with strangers; and what keeps one from the next random dungeon.
+priv const LUCK_OF_DRAW: u32 = 72221
+priv const DELVE_COOLDOWN: u32 = 71328
+priv const DELVE_DESERTER: u32 = 71041
+/// One who doesn't come waits this long.
+priv const NO_SHOW_MS: u64 = 150_000
+
+/// Someone who looks, or a party that does.
+@derive(keep.Keep)
+pub struct Seeking {
+    pub id: u32
+    /// The party's id, or zero for one alone.
+    pub group: u64
+    pub side: u32
+    /// What they chose, and the dungeons that comes down to.
+    pub chosen: Vec<u32>
+    pub open: Vec<u32>
+    pub who: Vec<(u64, u8)>
+    pub joined_ms: u64
+    pub note: str = ""
+    /// They are in a dungeon already and want others.
+    pub inside: bool = false
+    pub offer: u32 = 0
+}
+/// A party is asked who plays what.
+@derive(keep.Keep)
+pub struct RoleCall { pub seek: Seeking, pub leader: u64, pub until_ms: u64 }
+@derive(Copy, keep.Keep)
+pub struct Invitee { pub guid: u64, pub part: u8, pub group: u64, pub answer: u8 }
+/// Five who fit are asked to come.
+@derive(keep.Keep)
+pub struct Quintet { pub id: u32, pub dungeon: u32, pub who: Vec<Invitee>, pub leader: u64, pub inside: u64, pub until_ms: u64 }
+/// Whether to put someone out.
+@derive(keep.Keep)
+pub struct Ballot { pub victim: u64, pub why: str, pub until_ms: u64, pub votes: Vec<(u64, u8)> }
+/// A party that the finder took to a dungeon.
+@derive(keep.Keep)
+pub struct Delving {
+    pub group: u64
+    pub dungeon: u32
+    pub done: bool = false
+    /// It has strangers in it.
+    pub luck: bool = false
+    /// It came as a party and is still its leader's.
+    pub own: bool = false
+    pub kicks: u32 = KICKS
+    /// Each with what they had chosen and what they play.
+    pub who: Vec<(u64, u32, u8)>
+    pub ballot: Option<Ballot> = .None
+    /// How many strangers each met by it.
+    pub met: Vec<(u64, u32)> = []
+}
+@derive(keep.Keep)
+pub struct Lookout {
+    /// How many make a party, on a small server; zero for five.
+    pub least: u32 = 0
+    pub next: u32 = 0
+    pub stale: bool = false
+    pub tick_ms: u64 = 0
+    pub news_ms: u64 = 0
+    pub seeks: Vec<Seeking> = []
+    pub calls: Vec<RoleCall> = []
+    pub offers: Vec<Quintet> = []
+    pub runs: Vec<Delving> = []
+    /// Where each came from.
+    pub homes: Map<u64, content.Place> = []
+    /// Those who left a party since: who, which, and whether they were put out.
+    pub parted: Vec<(u64, u64, bool)> = []
+    /// How long people waited, by dungeon and part: the mean in seconds, and of how many.
+    pub waits: Map<u64, (u32, u32)> = []
+}
+
+// ---- Who fits whom
+
+/// Gives each of a few people one of the parts they would play, so that no part is given too often.
+pub fn give_parts(asked: Vec<u8>) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if fill_parts(asked, (1, 1, 3), mut out) { .Some(out) } else { .None }
+}
+priv fn fill_parts(asked: Vec<u8>, room: (u32, u32, u32), mut out: Vec<u8>) -> bool {
+    let n = out.len()
+    if n >= asked.len() { return true }
+    for part in [PART_TANK, PART_HEALER, PART_DAMAGE] {
+        if asked[n] & part == 0 { continue }
+        let left = room
+        if part == PART_TANK { if room.0 == 0 { continue }; left.0 -= 1 } else if part == PART_HEALER { if room.1 == 0 { continue }; left.1 -= 1 } else { if room.2 == 0 { continue }; left.2 -= 1 }
+        out.push(part | asked[n] & PART_LEADS)
+        if fill_parts(asked, left, mut out) { return true }
+        let _ = try out.pop()
+    }
+    false
+}
+
+/// Whether two who look may be in one party.
+priv fn World.gets_along(w: World, a: Seeking, b: Seeking) -> bool {
+    if a.side != b.side || a.inside && b.inside || !a.open.any({ d => b.open.contains(d) }) { return false }
+    for x in a.who { for y in b.who {
+        if x.0 == y.0 { return false }
+        if w.player(x.0) is .Some(i) && w.players[i].c.shuns(y.0) || w.player(y.0) is .Some(k) && w.players[k].c.shuns(x.0) { return false }
+    } }
+    true
+}
+priv fn World.heads_of(w: World, list: Vec<u64>) -> u64 { let n: u64 = 0; for k in list { n += w.finder.seeks[k].who.len() }; n }
+priv fn World.parts_of(w: World, list: Vec<u64>) -> Option<Vec<u8>> {
+    let asked: Vec<u8> = []
+    for k in list { for x in w.finder.seeks[k].who { asked.push(x.1) } }
+    give_parts(asked)
+}
+/// The dungeons that all of them would do.
+priv fn World.common(w: World, list: Vec<u64>) -> Vec<u32> {
+    let v = w.finder.seeks[list[0]].open.clone()
+    for k in list { v.retain { d => w.finder.seeks[k].open.contains(d) } }
+    v
+}
+
+/// Adds those who wait after `from` until there are five; false when that can't be.
+priv fn World.fill_five(w: World, mut list: Vec<u64>, from: u64, mut tries: u64) -> bool {
+    let many = w.heads_of(list)
+    if many == PARTY_SIZE { return true }
+    for k in from..w.finder.seeks.len() {
+        if tries == 0 { return false }
+        tries -= 1
+        let q = w.finder.seeks[k]
+        if q.offer != 0 || many + q.who.len() > PARTY_SIZE || !list.all({ o => w.gets_along(w.finder.seeks[o], q) }) { continue }
+        list.push(k)
+        if w.common(list).len() > 0 && w.parts_of(list).is_some() && w.fill_five(mut list, k + 1, mut tries) { return true }
+        let _ = try list.pop()
+    }
+    false
+}
+/// As many as come together, taken as they are.
+priv fn World.fill_some(w: World, first: u64, least: u64) -> Vec<u64> {
+    let list: Vec<u64> = [first]
+    for k in 0..w.finder.seeks.len() {
+        if k == first || w.heads_of(list) >= std.num.min(least, PARTY_SIZE) || k > first + 100 { continue }
+        let q = w.finder.seeks[k]
+        if q.offer != 0 || w.heads_of(list) + q.who.len() > PARTY_SIZE || !list.all({ o => w.gets_along(w.finder.seeks[o], q) }) { continue }
+        list.push(k)
+        if w.common(list).is_empty() || w.parts_of(list).is_none() { let _ = try list.pop() }
+    }
+    list
+}
+
+priv fn World.match_seekers(mut w: World, data: content.Content) {
+    let tries = TRIES
+    let n: u64 = 0
+    while n < w.finder.seeks.len() {
+        if w.finder.seeks[n].offer != 0 { n += 1; continue }
+        let list: Vec<u64> = [n]
+        let ok = w.fill_five(mut list, n + 1, mut tries)
+        if !ok && w.finder.least > 0 { list = w.fill_some(n, std.num.max(w.finder.least, 2).to_u64()); ok = w.heads_of(list) >= std.num.max(w.finder.least, 2).to_u64() }
+        if ok { w.offer_to(list, data) }
+        n += 1
+    }
+}
+
+// ---- What each may do
+
+/// How good what someone wears is, on the whole.
+priv fn World.gear_of(w: World, i: u64, data: content.Content) -> u32 {
+    let sum = 0.0f32
+    for h in w.players[i].c.items {
+        if h.slot >= 16 || h.slot == 3 { continue }
+        if data.items.lookup(h.entry) is .Some(it) { sum += if it.quality == 7 { w.players[i].c.level.to_f32() * 2.33 } else { it.item_level.to_f32() } }
+    }
+    (sum / 15.0).to_u32()
+}
+priv fn World.is_on_now(w: World, d: content.Delve) -> bool {
+    let event: u32 = match d.id { 285 => 12, 286 => 1, 287 => 24, 288 => 8, _ => 0 }
+    event != 0 && w.is_season(event)
+}
+/// Why a dungeon is locked for a player, or zero.
+priv fn World.lock_on(w: World, i: u64, d: content.Delve, gear: u32, data: content.Content) -> u32 {
+    let c = w.players[i].c
+    if d.rigor > 0 && d.kind != content.DELVE_RAID && w.lock_of(w.players[i].guid, d.map, d.rigor).is_some() { return LOCKED_SAVED }
+    if d.low > c.level { return LOCKED_LOW }
+    if d.high < c.level { return LOCKED_HIGH }
+    if d.seasonal && !w.is_on_now(d) { return LOCKED_SEASON }
+    if c.class == 6 && !c.quests.was_done(13188) && !c.quests.was_done(13189) { return LOCKED_QUEST }
+    let .Some(h) = data.halls.get_view(d.map) else { return 0 }
+    for r in h.rigors {
+        if r.mode != d.rigor { continue }
+        let leads = if w.group_of(w.players[i].guid) is .Some(n) { w.groups[n].leader == w.players[i].guid } else { true }
+        for n in r.needs {
+            if n.leader && !leads || n.team != 0 && n.team != team_of(w.players[i], data) { continue }
+            if n.is_item && !c.items.any({ x => x.entry == n.id }) { return LOCKED_ITEM }
+            if !n.is_item && !c.quests.was_done(n.id) { return LOCKED_QUEST }
+        }
+        if r.gear > gear { return LOCKED_GEAR }
+    }
+    0
+}
+/// Every dungeon that is locked for a player, with why.
+pub fn World.locks_of(w: World, i: u64, data: content.Content) -> Vec<(u32, u32)> {
+    let gear = w.gear_of(i, data)
+    let v: Vec<(u32, u32)> = []
+    for id in data.finder.order { if data.finder.delves.get_view(id) is .Some(d) { let why = w.lock_on(i, d, gear, data); if why != 0 { v.push((id, why)) } } }
+    v
+}
+priv fn put_locks(mut p: wire.Packet, locks: Vec<(u32, u32)>, data: content.Content) {
+    p.u32(locks.len().to_u32())
+    for x in locks { p.u32(if data.finder.delves.get_view(x.0) is .Some(d) { d.entry() } else { x.0 }); p.u32(x.1) }
+}
+
+// ---- What clients are told
+
+priv fn World.tell_seeker(mut w: World, guid: u64, move p: wire.Packet) { if w.player(guid) is .Some(i) { let sid = w.players[i].sid; w.send(sid, p) } }
+
+/// News of a search, to one alone or one of a party.
+priv fn World.tell_search(mut w: World, guid: u64, party: bool, what: u8, state: u8, chosen: Vec<u32>, note: str) {
+    let p = wire.Packet.new(if party { SMSG_LFG_UPDATE_PARTY } else { SMSG_LFG_UPDATE_PLAYER })
+    p.u8(what); p.u8(if chosen.is_empty() { 0 } else { 1 })
+    if !chosen.is_empty() {
+        let waits = what == NEWS_WAITS || what == NEWS_JOINED && !party || what == NEWS_STATUS && state == SEEK_WAITS
+        if party { p.u8(if what == NEWS_WAITS || what == NEWS_ASKED || what == NEWS_STATUS && state > SEEK_ROLES { 1 } else { 0 }) }
+        p.u8(if waits { 1 } else { 0 }); p.u8(0); p.u8(0)
+        if party { p.u8(0); p.u8(0); p.u8(0) }
+        p.u8(chosen.len().to_u8())
+        for d in chosen { p.u32(d) }
+        p.text(note)
+    }
+    w.tell_seeker(guid, move p)
+}
+/// The same news to everyone who looks together.
+priv fn World.tell_all(mut w: World, q: Seeking, what: u8, with: bool) { for x in q.who { w.tell_search(x.0, q.group != 0, what, SEEK_NONE, if with { q.chosen } else { [] }, q.note) } }
+
+priv fn World.tell_result(mut w: World, i: u64, why: u32, more: u32, locks: Vec<(u64, Vec<(u32, u32)>)>, data: content.Content) {
+    let p = wire.Packet.new(SMSG_LFG_JOIN_RESULT)
+    p.u32(why); p.u32(more)
+    if !locks.is_empty() { p.u8(locks.len().to_u8()); for x in locks { p.u64(x.0); put_locks(mut p, x.1, data) } }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+priv fn World.tell_offer(mut w: World, n: u64, state: u8, data: content.Content) {
+    let o = w.finder.offers[n].clone()
+    let order: Vec<Invitee> = []
+    for part in [PART_TANK, PART_HEALER, PART_DAMAGE] { for x in o.who { if x.part & part != 0 { order.push(x) } } }
+    for me in o.who {
+        let still = o.inside != 0 && me.group == o.inside
+        // Those who chose at random are told so until they are there.
+        let shown = o.dungeon
+        if !still && w.finder.seeks.find_index({ q => q.who.any({ x => x.0 == me.guid }) }) is .Some(k) { let c = w.finder.seeks[k].chosen; if !c.contains(shown) && c.len() > 0 { shown = c[0] } }
+        let p = wire.Packet.new(SMSG_LFG_PROPOSAL_UPDATE)
+        p.u32(if data.finder.delves.get_view(shown) is .Some(d) { d.entry() } else { shown }); p.u8(state); p.u32(o.id); p.u32(0); p.u8(if still { 1 } else { 0 }); p.u8(order.len().to_u8())
+        for x in order {
+            p.u32(x.part.to_u32()); p.u8(if x.guid == me.guid { 1 } else { 0 })
+            p.u8(if x.group != 0 && x.group == o.inside { 1 } else { 0 }); p.u8(if x.group != 0 && x.group == me.group { 1 } else { 0 })
+            p.u8(if x.answer != 0 { 1 } else { 0 }); p.u8(if x.answer == 2 { 1 } else { 0 })
+        }
+        w.tell_seeker(me.guid, move p)
+    }
+}
+
+priv fn World.tell_roles(mut w: World, c: RoleCall, state: u32, data: content.Content) {
+    let p = wire.Packet.new(SMSG_LFG_ROLE_CHECK_UPDATE)
+    p.u32(state); p.u8(if state == ROLES_ASKED { 1 } else { 0 }); p.u8(c.seek.chosen.len().to_u8())
+    for d in c.seek.chosen { p.u32(if data.finder.delves.get_view(d) is .Some(x) { x.entry() } else { d }) }
+    p.u8(c.seek.who.len().to_u8())
+    // The leader comes first.
+    for first in [true, false] { for x in c.seek.who {
+        if (x.0 == c.leader) != first { continue }
+        p.u64(x.0); p.u8(if x.1 > 0 { 1 } else { 0 }); p.u32(x.1.to_u32()); p.u8(if w.player(x.0) is .Some(i) { w.players[i].c.level.to_u8() } else { 0 })
+    } }
+    for x in c.seek.who { w.tell_seeker(x.0, p.clone()) }
+}
+
+priv fn World.tell_ballot(mut w: World, n: u64, on: bool) {
+    let .Some(b) = w.finder.runs[n].ballot else { return }
+    let b = b.clone()
+    let yes = b.votes.count { v => v.1 == 2 }
+    let all = b.votes.count { v => v.1 != 0 }
+    for v in b.votes {
+        if !on && v.0 == b.victim { continue }
+        let p = wire.Packet.new(SMSG_LFG_BOOT_PROPOSAL_UPDATE)
+        p.u8(if on { 1 } else { 0 }); p.u8(if v.1 != 0 { 1 } else { 0 }); p.u8(if v.1 == 2 { 1 } else { 0 }); p.u64(b.victim)
+        p.u32(all.to_u32()); p.u32(yes.to_u32()); p.u32(((std.num.max(b.until_ms, w.now_ms) - w.now_ms) / 1000).to_u32()); p.u32(VOTES_NEEDED.to_u32()); p.text(b.why)
+        w.tell_seeker(v.0, move p)
+    }
+}
+
+/// What the finder's window shows: random dungeons with what they pay, and what is locked.
+priv fn World.show_finder(mut w: World, i: u64, data: content.Content) {
+    let level = w.players[i].c.level
+    let p = wire.Packet.new(SMSG_LFD_PLAYER_INFO)
+    let some: Vec<(u32, u32)> = []
+    for id in data.finder.order { if data.finder.delves.get_view(id) is .Some(d) { if (d.kind == content.DELVE_RANDOM || d.seasonal && w.is_on_now(d)) && d.low <= level && level <= d.high { some.push((id, d.entry())) } } }
+    p.u8(some.len().to_u8())
+    for x in some {
+        p.u32(x.1)
+        let pay: Option<(u32, bool)> = if data.finder.prize(x.0, level) is .Some(z) { if w.may_earn(i, z.first, data) { .Some((z.first, false)) } else { .Some((z.again, true)) } } else { .None }
+        let known = false
+        if pay is .Some(z) && data.quests.all.get_view(z.0) is .Some(q) { known = true; p.u8(if z.1 { 1 } else { 0 }); put_prize(mut p, q, level, data) }
+        if !known { p.u8(0); for _t in 0..4 { p.u32(0) }; p.u8(0) }
+    }
+    put_locks(mut p, w.locks_of(i, data), data)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+/// What a quest pays, for the finder's window.
+priv fn put_prize(mut p: wire.Packet, q: content.Quest, level: u32, data: content.Content) {
+    let money = quest_money(q, level, data.quests)
+    p.u32(if money > 0 { money.to_u32() } else { 0 }); p.u32(if level < TOP_LEVEL { quest_xp(q, level, data.quests) } else { 0 }); p.u32(0); p.u32(0)
+    let gifts = [g for g in q.gifts if g.0 != 0]
+    p.u8(gifts.len().to_u8())
+    for g in gifts { p.u32(g.0); p.u32(if data.items.lookup(g.0) is .Some(it) { it.display } else { 0 }); p.u32(g.1) }
+}
+/// Whether a quest that pays for a dungeon can be earned again now.
+pub fn World.may_earn(w: World, i: u64, quest: u32, data: content.Content) -> bool {
+    let .Some(q) = data.quests.all.get_view(quest) else { return false }
+    let l = w.players[i].c.quests
+    too_soon(q, l).is_none() && (q.is_repeatable() || q.is_daily() || !l.was_done(quest))
+}
+
+// ---- Looking
+
+priv fn World.delve_run(w: World, group: u64) -> Option<u64> { if group == 0 { .None } else { w.finder.runs.find_index { r => r.group == group } } }
+/// The dungeon the finder took a player's party to.
+pub fn World.run_of(w: World, guid: u64) -> Option<u64> { if w.finder.runs.is_empty() { return .None }; if w.group_of(guid) is .Some(n) { w.delve_run(w.groups[n].id) } else { .None } }
+/// Whether someone uses the finder, so that they can't wait for a field as well.
+pub fn World.is_seeking(w: World, guid: u64) -> bool { w.finder.seeks.any({ q => q.who.any({ x => x.0 == guid }) }) || w.finder.calls.any({ c => c.seek.who.any({ x => x.0 == guid }) }) || w.run_of(guid).is_some() }
+
+/// A player, or the party they lead, begins to look.
+pub fn World.search_for(mut w: World, i: u64, parts: u8, slots: Vec<u32>, note: str, data: content.Content) {
+    let me = w.players[i].guid
+    let group: u64 = 0
+    let who: Vec<u64> = [me]
+    let size: u64 = 1
+    let run: Option<u64> = .None
+    if w.match_of(me).is_none() && w.group_of(me) is .Some(n) {
+        group = w.groups[n].id
+        run = w.delve_run(group)
+        size = w.groups[n].members.len()
+        // In a dungeon that wants more people anyone may ask for them.
+        if w.groups[n].leader != me && (run.is_none() || size == PARTY_SIZE) { return }
+        who = [m.guid for m in w.groups[n].members]
+    }
+    let chosen: Vec<u32> = []
+    for s in slots { let id = s & 0xFF_FFFF; if data.finder.delves.contains(id) && !chosen.contains(id) && chosen.len() < 100 { chosen.push(id) } }
+    if chosen.is_empty() { return }
+    chosen.sort()
+    let inside = false
+    if run is .Some(r) { if !w.finder.runs[r].done { inside = true; chosen = [w.finder.runs[r].dungeon] } }
+    // Again while still at it: from the start.
+    if w.finder.calls.find_index({ c => c.seek.who.any({ x => x.0 == me }) }) is .Some(n) { w.end_roles(n, ROLES_ABORTED, data) }
+    let why: u32 = 0
+    if w.finder.seeks.find_index({ q => q.who.any({ x => x.0 == me }) }) is .Some(n) { if w.finder.seeks[n].offer != 0 { why = SEARCH_BUSY } else { let _ = try w.finder.seeks.remove(n) } }
+    let random = false
+    let raids: u64 = 0
+    for id in chosen { if data.finder.delves.get_view(id) is .Some(d) { if d.kind == content.DELVE_RANDOM { random = true } else if d.kind == content.DELVE_RAID { raids += 1 } } }
+    if why == 0 && random && chosen.len() > 1 { why = SEARCH_NO_SUCH }
+    if why == 0 && raids > 0 { why = if raids < chosen.len() { SEARCH_MIXED } else { SEARCH_NO_SUCH } }
+    if why == 0 && size > PARTY_SIZE { why = SEARCH_TOO_MANY }
+    for g in who {
+        if why != 0 { break }
+        let .Some(k) = w.player(g) else { why = SEARCH_AWAY; break }
+        let a = w.auras_of(.One(k))
+        if w.match_of(g).is_some() || !w.queues_of(g).is_empty() { why = SEARCH_ON_FIELD }
+        else if a.has_spell(DELVE_DESERTER) { why = if g == me { SEARCH_DESERTER } else { SEARCH_PARTY_DESERTER } }
+        else if random && !inside && a.has_spell(DELVE_COOLDOWN) { why = if g == me { SEARCH_TOO_SOON } else { SEARCH_PARTY_TOO_SOON } }
+    }
+    let open = chosen.clone()
+    let locks: Vec<(u64, Vec<(u32, u32)>)> = []
+    if why == 0 && !inside {
+        if random {
+            let from = if data.finder.delves.get_view(chosen[0]) is .Some(d) { d.group } else { 0 }
+            open = []
+            for id in data.finder.order { if data.finder.delves.get_view(id) is .Some(d) { if d.group == from && d.kind != content.DELVE_RANDOM && d.kind != content.DELVE_RAID && !d.seasonal { open.push(id) } } }
+        }
+        for g in who {
+            let .Some(k) = w.player(g) else { continue }
+            let mine = [x for x in w.locks_of(k, data) if open.contains(x.0)]
+            open.retain { d => !mine.any({ x => x.0 == d }) }
+            if mine.len() > 0 { locks.push((g, mine)) }
+        }
+        if open.is_empty() { why = if group != 0 { SEARCH_PARTY_NOT_FIT } else { SEARCH_NOT_FIT } } else { locks.clear() }
+    }
+    if inside && size == PARTY_SIZE { why = SEARCH_PARTY_NOT_FIT }
+    if why != 0 { w.tell_result(i, why, 0, locks, data); return }
+    w.finder.next += 1
+    let q = Seeking { id: w.finder.next, group: group, side: team_of(w.players[i], data), chosen: chosen, open: open, who: [(g, 0u8) for g in who], joined_ms: w.now_ms, note: note.clone(), inside: inside }
+    if group == 0 {
+        if parts & ~PART_LEADS == 0 { return }
+        q.who = [(me, parts)]
+        w.tell_result(i, 0, 0, [], data)
+        w.tell_all(q, NEWS_JOINED, true)
+        w.finder.seeks.push(q)
+        w.finder.stale = true
+        return
+    }
+    w.tell_all(q, NEWS_JOINED, true)
+    w.finder.calls.push(RoleCall { seek: q, leader: me, until_ms: w.now_ms + ROLES_MS })
+    w.choose_part(me, parts, data)
+}
+
+/// One of a party says what they will play.
+pub fn World.choose_part(mut w: World, guid: u64, parts: u8, data: content.Content) {
+    let .Some(n) = w.finder.calls.find_index { c => c.seek.who.any({ x => x.0 == guid }) } else { return }
+    let ok = parts & ~PART_LEADS != 0
+    if ok { for x in mut w.finder.calls[n].seek.who { if x.0 == guid { x.1 = parts } } }
+    let p = wire.Packet.new(SMSG_LFG_ROLE_CHOSEN)
+    p.u64(guid); p.u8(if parts > 0 { 1 } else { 0 }); p.u32(parts.to_u32())
+    for x in w.finder.calls[n].seek.who.clone() { w.tell_seeker(x.0, p.clone()) }
+    if !ok { w.end_roles(n, ROLES_NONE, data); return }
+    let c = w.finder.calls[n].clone()
+    if c.seek.who.any({ x => x.1 == 0 }) { w.tell_roles(c, ROLES_ASKED, data); return }
+    w.end_roles(n, if give_parts([x.1 for x in c.seek.who]).is_some() { ROLES_FIT } else { ROLES_WRONG }, data)
+}
+/// Everyone has said, or it came to nothing.
+priv fn World.end_roles(mut w: World, n: u64, state: u32, data: content.Content) {
+    let .Ok(c) = try w.finder.calls.remove(n) else { return }
+    w.tell_roles(c, state, data)
+    if state == ROLES_FIT {
+        w.tell_all(c.seek, NEWS_WAITS, true)
+        w.finder.seeks.push(c.seek)
+        w.finder.stale = true
+        return
+    }
+    if w.player(c.leader) is .Some(i) { w.tell_result(i, SEARCH_ROLES, state, [], data) }
+    w.tell_all(c.seek, NEWS_NO_ROLES, false)
+}
+
+/// Someone stops looking, and with them whoever looked along.
+pub fn World.stop_search(mut w: World, guid: u64, data: content.Content) {
+    if w.finder.calls.find_index({ c => c.seek.who.any({ x => x.0 == guid }) }) is .Some(n) { w.end_roles(n, ROLES_ABORTED, data) }
+    let .Some(n) = w.finder.seeks.find_index { q => q.who.any({ x => x.0 == guid }) } else { return }
+    if w.finder.seeks[n].offer != 0 {
+        let o = w.finder.seeks[n].offer
+        if w.finder.offers.find_index({ x => x.id == o }) is .Some(k) { for x in mut w.finder.offers[k].who { if x.guid == guid { x.answer = 1 } }; w.drop_offer(k, NEWS_DECLINED, data) }
+        return
+    }
+    let .Ok(q) = try w.finder.seeks.remove(n) else { return }
+    w.tell_all(q, NEWS_REMOVED, false)
+}
+
+// ---- Asking those who fit
+
+priv fn World.offer_to(mut w: World, list: Vec<u64>, _data: content.Content) {
+    let open = w.common(list)
+    let .Some(parts) = w.parts_of(list) else { return }
+    if open.is_empty() { return }
+    w.finder.next += 1
+    let o = Quintet { id: w.finder.next, dungeon: open[w.rng.next() % open.len()], who: [], leader: 0, inside: 0, until_ms: w.now_ms + OFFER_MS }
+    let at: u64 = 0
+    let wants = false
+    for k in list {
+        let q = w.finder.seeks[k].clone()
+        w.finder.seeks[k].offer = o.id
+        if q.inside { o.inside = q.group }
+        for x in q.who {
+            let part = parts[at]
+            at += 1
+            // Those who would lead come before those who wouldn't.
+            let leads = part & PART_LEADS != 0
+            if leads && !wants || leads == wants && (o.leader == 0 || w.rng.next() % 2 == 0) { o.leader = x.0 }
+            wants = wants || leads
+            o.who.push(Invitee { guid: x.0, part: part, group: q.group, answer: if q.inside { 2 } else { 0 } })
+        }
+    }
+    w.finder.offers.push(o)
+    let n = w.finder.offers.len() - 1
+    for k in list { let q = w.finder.seeks[k].clone(); w.tell_all(q, NEWS_ASKED, true) }
+    w.tell_offer(n, 0, _data)
+}
+
+/// Someone answers whether they come.
+pub fn World.answer_offer(mut w: World, guid: u64, id: u32, yes: bool, data: content.Content) {
+    let .Some(n) = w.finder.offers.find_index { o => o.id == id && o.who.any({ x => x.guid == guid }) } else { return }
+    for x in mut w.finder.offers[n].who { if x.guid == guid { x.answer = if yes { 2 } else { 1 } } }
+    if !yes { w.drop_offer(n, NEWS_DECLINED, data); return }
+    if w.finder.offers[n].who.any({ x => x.answer != 2 }) { w.tell_offer(n, 0, data); return }
+    w.tell_offer(n, 2, data)
+    let .Ok(o) = try w.finder.offers.remove(n) else { return }
+    let seeks = [q.clone() for q in w.finder.seeks if q.offer == o.id]
+    w.finder.seeks.retain { q => q.offer != o.id }
+    for q in seeks {
+        w.tell_all(q, NEWS_FOUND, false)
+        for x in q.who { w.tell_search(x.0, false, NEWS_REMOVED, SEEK_NONE, [], ""); w.tell_search(x.0, true, NEWS_REMOVED, SEEK_NONE, [], "") }
+        let waited = std.num.min((w.now_ms - q.joined_ms) / 1000, 100_000).to_u32()
+        for x in o.who { if q.who.any({ y => y.0 == x.guid }) { for part in [0u8, x.part & ~PART_LEADS] { let key = q.chosen[0].to_u64() << 8 | part.to_u64(); let was = w.finder.waits.lookup(key) ?? (0, 0); let many = std.num.min(was.1, 50); w.finder.waits.insert(key, ((was.0 * many + waited) / (many + 1), many + 1)) } } }
+    }
+    w.set_out(o, seeks, data)
+}
+
+/// Not everyone comes: those who said no or nothing are out of it, and the others wait on.
+priv fn World.drop_offer(mut w: World, n: u64, what: u8, data: content.Content) {
+    if what == NEWS_UNANSWERED { for x in mut w.finder.offers[n].who { if x.answer == 0 { x.answer = 1 } } }
+    w.tell_offer(n, 1, data)
+    let .Ok(o) = try w.finder.offers.remove(n) else { return }
+    for x in o.who {
+        if x.answer != 1 || w.player(x.guid).is_none() { continue }
+        let .Some(i) = w.player(x.guid) else { continue }
+        w.give_aura(.One(i), DELVE_COOLDOWN, .One(i), data)
+        w.shorten(i, DELVE_COOLDOWN, NO_SHOW_MS)
+    }
+    let gone = [x.guid for x in o.who if x.answer == 1]
+    let k: u64 = 0
+    while k < w.finder.seeks.len() {
+        if w.finder.seeks[k].offer != o.id { k += 1; continue }
+        w.finder.seeks[k].offer = 0
+        let q = w.finder.seeks[k].clone()
+        if !q.who.any({ x => gone.contains(x.0) }) { w.tell_all(q, NEWS_WAITS, true); k += 1; continue }
+        for x in q.who { w.tell_search(x.0, q.group != 0, if gone.contains(x.0) { what } else { NEWS_REMOVED }, SEEK_NONE, [], "") }
+        let _ = try w.finder.seeks.remove(k)
+    }
+    w.finder.stale = true
+}
+/// An aura that lasts less than its kind does.
+priv fn World.shorten(mut w: World, i: u64, spell: u32, ms: u64) {
+    for a in mut w.players[i].magic.auras.list { if a.spell == spell { a.max_ms = ms.to_i32(); a.ends_ms = w.now_ms + ms } }
+    let p = aura_update_all(w.players[i].guid, w.players[i].magic.auras, w.now_ms)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- Setting out
+
+/// Makes one party of those who come and takes them there.
+priv fn World.set_out(mut w: World, o: Quintet, seeks: Vec<Seeking>, data: content.Content) {
+    let .Some(d) = data.finder.delves.get_cloned(o.dungeon) else { return }
+    let come = [x for x in o.who if w.player(x.guid).is_some()]
+    if come.len() < 2 { return }
+    let whole = seeks.len() == 1 && seeks[0].group != 0
+    let fresh = o.inside == 0
+    let group = if !fresh { o.inside } else if whole { seeks[0].group } else { 0 }
+    let met: Vec<(u64, u32)> = []
+    for x in come { let mates = if w.group_of(x.guid) is .Some(n) { w.groups[n].members.len() } else { 1 }; met.push((x.guid, (PARTY_SIZE - std.num.min(mates, PARTY_SIZE)).to_u32())) }
+    // Whatever they did before is over.
+    if fresh && group != 0 { w.finder.runs.retain { r => r.group != group } }
+    for x in come {
+        w.stop_waiting(x.guid)
+        if w.group_of(x.guid) is .Some(n) { if w.groups[n].id != group { w.part(x.guid, false) } }
+    }
+    w.finder.parted.retain { p => !come.any({ x => x.guid == p.0 }) }
+    // Neither an invitation that somebody hasn't answered yet, nor a party of their own that nobody has joined.
+    w.groups.retain { g => g.id == group || g.field != 0 || g.members.len() > 1 || !come.any({ x => x.guid == g.leader }) }
+    for g in mut w.groups { if g.id != group { g.invited.retain { v => !come.any({ x => x.guid == v }) } } }
+    w.tidy_groups()
+    if group == 0 {
+        w.next_group += 1
+        group = 0x1F50_0000_0000_0000 | w.next_group
+        w.groups.push(Group { id: group, leader: come[0].guid, members: [], invited: [], method: 4, threshold: 2, turn: 0, sent: 0 })
+        if come.any({ x => x.guid == o.leader }) { let n = w.groups.len() - 1; w.groups[n].leader = o.leader }
+    }
+    let .Some(n) = w.groups.find_index { g => g.id == group } else { return }
+    for x in come { if !w.groups[n].has(x.guid) && w.player(x.guid) is .Some(i) { w.groups[n].members.push(Member { guid: x.guid, name: w.players[i].c.name.clone() }) } }
+    let run = Delving { group: group, dungeon: o.dungeon, luck: !whole || !fresh, own: whole && fresh, who: [] }
+    if !fresh && w.delve_run(group) is .Some(r) { run = w.finder.runs[r].clone(); run.luck = true; w.finder.runs.retain { r => r.group != group } }
+    let random = false
+    for x in come {
+        if run.who.any({ y => y.0 == x.guid }) { continue }
+        let took = o.dungeon
+        for q in seeks { if q.who.any({ y => y.0 == x.guid }) && !q.inside { took = q.chosen[0] } }
+        if data.finder.delves.get_view(took) is .Some(t) { if t.kind == content.DELVE_RANDOM || t.seasonal { random = true } }
+        run.who.push((x.guid, took, x.part))
+    }
+    run.met.retain { y => !met.any({ x => x.0 == y.0 }) }
+    for x in met { run.met.push(x) }
+    w.finder.runs.push(run)
+    // Each goes in as hard as it is, and into the same copy.
+    if fresh && (random || !whole) { w.forget_copies([x.guid for x in come], d.map) }
+    for x in come { if w.player(x.guid) is .Some(i) { if w.players[i].c.rigor != d.rigor { w.players[i].c.rigor = d.rigor; w.show_rigor(i, false) } } }
+    w.tell_group(n)
+    let first = w.groups[n].leader
+    let order = [x for x in come if x.guid == first]
+    for x in come { if x.guid != first { order.push(x) } }
+    for x in order {
+        if !fresh && x.group == o.inside { continue }
+        let .Some(i) = w.player(x.guid) else { continue }
+        if random && !w.auras_of(.One(i)).has_spell(DELVE_COOLDOWN) { w.give_aura(.One(i), DELVE_COOLDOWN, .One(i), data) }
+        w.delve_in(i, fresh, data)
+        w.report("dungeon_found", x.guid, [.Num(o.dungeon.to_f64())])
+    }
+    for x in come { if w.player(x.guid) is .Some(i) { w.tell_stats(i, true) } }
+}
+
+/// Into the party's dungeon.
+priv fn World.delve_in(mut w: World, i: u64, fresh: bool, data: content.Content) {
+    let me = w.players[i].guid
+    let .Some(r) = w.run_of(me) else { w.deny_way(i, 6); return }
+    let .Some(d) = data.finder.delves.get_cloned(w.finder.runs[r].dungeon) else { w.deny_way(i, 6); return }
+    let why = w.cant_go(i)
+    if why != 0 { w.deny_way(i, why); return }
+    let .Some(to) = data.way_to(d) else { w.deny_way(i, 6); return }
+    // To someone who is in already, when more were looked for.
+    if !fresh { for x in w.finder.runs[r].who { if x.0 != me && w.player(x.0) is .Some(k) && ground.land(w.players[k].c.map) == d.map { let m = w.players[k].move_; to = content.Place { map: d.map, x: m.x, y: m.y, z: m.z, o: m.o }; break } } }
+    let map = w.players[i].c.map
+    if !data.halls.contains(ground.land(map)) { let m = w.players[i].move_; w.finder.homes.insert(me, content.Place { map: map, x: m.x, y: m.y, z: m.z, o: m.o }) }
+    let .Some(to) = w.way_in(i, to, data, fresh) else { return }
+    if to.map == map { w.teleport(i, to) } else { w.end_ride(i); w.cross(i, to, .None) }
+}
+/// Back to where they came from.
+priv fn World.delve_out(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    let to = if w.finder.homes.lookup(me) is .Some(p) { Option.Some(p) } else { w.grave_outside(i, data) }
+    let _ = w.finder.homes.remove(me)
+    w.players[i].evict_ms = 0
+    w.strip_auras(.One(i), LUCK_OF_DRAW, data)
+    if to is .Some(p) { w.move_to(i, p, data) }
+}
+/// Why someone can't be taken anywhere now, or zero.
+priv fn World.cant_go(w: World, i: u64) -> u32 {
+    let p = w.players[i]
+    if !p.is_alive() || p.c.ghost { return 1 }
+    if p.move_.flags & FALLING != 0 { return 2 }
+    if w.ridden_by(p.guid).is_some() || p.ride.is_some() { return 3 }
+    if p.fields[U_FLAGS] & IN_COMBAT != 0 { return 8 }
+    if p.away || w.match_of(p.guid).is_some() { return 6 }
+    0
+}
+priv fn World.deny_way(mut w: World, i: u64, why: u32) { let p = wire.Packet.new(SMSG_LFG_TELEPORT_DENIED); p.u32(why); let sid = w.players[i].sid; w.send(sid, p) }
+
+/// A player's client has loaded a map: strangers who went there together have luck.
+pub fn World.arrive_delve(mut w: World, i: u64, data: content.Content) {
+    if w.finder.runs.is_empty() { return }
+    let u: Who = .One(i)
+    let map = ground.land(w.players[i].c.map)
+    let lucky = if w.run_of(w.players[i].guid) is .Some(r) { w.finder.runs[r].luck && (if data.finder.delves.get_view(w.finder.runs[r].dungeon) is .Some(d) { d.map == map } else { false }) } else { false }
+    if lucky { w.give_aura(u, LUCK_OF_DRAW, u, data) } else { w.strip_auras(u, LUCK_OF_DRAW, data) }
+}
+
+// ---- The end of a dungeon
+
+/// Something died in a dungeon, or a spell was cast there: by some of those it is done.
+pub fn World.ends_delve(mut w: World, map: u32, by_spell: bool, what: u32, data: content.Content) {
+    if w.finder.runs.is_empty() || map <= 0xFFFF { return }
+    let by: u32 = if by_spell { 1 } else { 0 }
+    let of = [x.2 for x in data.finder.lasts if x.0 == by && x.1 == what]
+    if of.is_empty() { return }
+    for r in 0..w.finder.runs.len() {
+        let run = w.finder.runs[r]
+        if run.done || !of.contains(run.dungeon) || !run.who.any({ x => w.players.any({ p => p.guid == x.0 && p.c.map == map }) }) { continue }
+        w.finder.runs[r].done = true
+        w.finder.runs[r].ballot = .None
+        let group = w.finder.runs[r].group
+        let dungeon = w.finder.runs[r].dungeon
+        let who = w.finder.runs[r].who.clone()
+        let met = w.finder.runs[r].met.clone()
+        for x in who { if w.player(x.0) is .Some(i) { if w.players[i].c.map == map { let many = 0u32; for y in met { if y.0 == x.0 { many = y.1 } }; w.pay_delve(i, x.1, dungeon, many, data) } } }
+        if w.groups.find_index({ g => g.id == group }) is .Some(n) { w.tell_group(n) }
+        return
+    }
+}
+/// What a random dungeon pays one of those who did it.
+priv fn World.pay_delve(mut w: World, i: u64, took: u32, dungeon: u32, strangers: u32, data: content.Content) {
+    let me = w.players[i].guid
+    w.report("dungeon_done", me, [.Num(dungeon.to_f64())])
+    let .Some(d) = data.finder.delves.get_view(took) else { return }
+    if d.kind != content.DELVE_RANDOM && !d.seasonal { return }
+    w.strip_auras(.One(i), DELVE_COOLDOWN, data)
+    if d.rigor == 1 && strangers > 0 { w.players[i].did(content.GOAL_STRANGERS, strangers, 0, 0) }
+    let level = w.players[i].c.level
+    let .Some(z) = data.finder.prize(took, level) else { return }
+    let again = !w.may_earn(i, z.first, data)
+    let .Some(q) = data.quests.all.get_view(if again { z.again } else { z.first }) else { return }
+    let r = quest_reward(q, 0, w.players[i].c.quests, w.seeker(i, data), data.quests)
+    let p = wire.Packet.new(SMSG_LFG_PLAYER_REWARD)
+    p.u32(d.entry()); p.u32(if data.finder.delves.get_view(dungeon) is .Some(x) { x.entry() } else { dungeon }); p.u8(if again { 1 } else { 0 }); p.u32(1)
+    put_prize(mut p, q, level, data)
+    w.players[i].c.quests.finish(q)
+    w.unsaved = true
+    for g in q.gifts {
+        if g.0 == 0 || w.give_item(i, g.0, g.1, .Bought, data) { continue }
+        // What doesn't fit comes by mail.
+        let l = Letter.from(FROM_CREATURE, 34337, "Recovered Item")
+        w.next_item += 1
+        l.items = [Held { id: w.next_item, entry: g.0, count: g.1, slot: 0 }]
+        w.post((me & 0xFFFF_FFFF).to_u32(), move l, 0)
+    }
+    if r.money > 0 { w.give_money(i, r.money.to_u32()) }
+    w.players[i].show_quests()
+    w.give_xp(i, (r.xp.to_f32() * w.quest_rate).to_u32(), 0, data)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- Putting someone out, and leaving
+
+/// Asks a party that the finder made whether someone should go. False when it is its leader's to say.
+pub fn World.ask_out(mut w: World, i: u64, victim: u64, why: str) -> bool {
+    let me = w.players[i].guid
+    let .Some(r) = w.run_of(me) else { return false }
+    if w.finder.runs[r].own { return false }
+    let .Some(n) = w.group_of(me) else { return false }
+    let .Some(m) = w.groups[n].members.find_index { x => x.guid == victim } else { w.party_result(i, 1, "", 2); return true }
+    let name = w.groups[n].members[m].name.clone()
+    if victim == me { return true }
+    let run = w.finder.runs[r]
+    let who = [x.guid for x in w.groups[n].members]
+    let no: u32 = if why.is_empty() { 27 } else if run.kicks == 0 { 20 } else if run.ballot.is_some() { 22 } else if who.len() <= VOTES_NEEDED { 23 } else if run.done { 28 } else if who.any({ g => if w.player(g) is .Some(k) { w.players[k].fields[U_FLAGS] & IN_COMBAT != 0 } else { false } }) { 26 } else { 0 }
+    if no != 0 { w.party_result(i, 1, name, no); return true }
+    let votes: Vec<(u64, u8)> = []
+    for g in who { votes.push((g, if g == victim { 1u8 } else if g == me { 2 } else { 0 })) }
+    w.finder.runs[r].ballot = .Some(Ballot { victim: victim, why: why.clone(), until_ms: w.now_ms + VOTE_MS, votes: votes })
+    w.tell_ballot(r, true)
+    true
+}
+pub fn World.vote_out(mut w: World, guid: u64, yes: bool) {
+    let .Some(r) = w.run_of(guid) else { return }
+    let .Some(b) = w.finder.runs[r].ballot else { return }
+    let b = b.clone()
+    if !b.votes.any({ v => v.0 == guid && v.1 == 0 }) { return }
+    for v in mut b.votes { if v.0 == guid { v.1 = if yes { 2 } else { 1 } } }
+    let ayes = b.votes.count { v => v.1 == 2 }
+    let noes = b.votes.count { v => v.1 == 1 }
+    let victim = b.victim
+    w.finder.runs[r].ballot = .Some(b)
+    // AzerothCore says nothing while it is open, and neither does this.
+    if ayes < VOTES_NEEDED && noes < VOTES_NEEDED { return }
+    w.tell_ballot(r, false)
+    w.finder.runs[r].ballot = .None
+    if ayes < VOTES_NEEDED { return }
+    w.finder.runs[r].kicks -= 1
+    w.part(victim, true)
+}
+
+/// Someone went out of a party: what they looked for together is off. The rest waits for the next step.
+pub fn World.left_party(mut w: World, guid: u64, group: u64, thrown: bool) { if !w.finder.runs.is_empty() || !w.finder.seeks.is_empty() || !w.finder.calls.is_empty() { w.finder.parted.push((guid, group, thrown)) } }
+/// Someone came into a party: neither they nor it look any more.
+pub fn World.joined_party(mut w: World, guid: u64, group: u64) { if !w.finder.seeks.is_empty() || !w.finder.calls.is_empty() { w.finder.parted.push((guid, group, false)); if w.groups.find_index({ g => g.id == group }) is .Some(n) { for m in w.groups[n].members.clone() { w.finder.parted.push((m.guid, group, false)) } } } }
+
+priv fn World.mind_parted(mut w: World, x: (u64, u64, bool), data: content.Content) {
+    w.stop_search(x.0, data)
+    let group = x.1
+    let all = [q.who[0].0 for q in w.finder.seeks if q.group == group]
+    for c in w.finder.calls { if c.seek.group == group { all.push(c.seek.who[0].0) } }
+    for g in all { w.stop_search(g, data) }
+    let .Some(r) = w.delve_run(group) else { return }
+    // Joined, or came back since.
+    if w.groups.any({ g => g.id == group && g.has(x.0) }) { return }
+    let run = w.finder.runs[r].clone()
+    if !run.who.any({ y => y.0 == x.0 }) { return }
+    w.finder.runs[r].who.retain { y => y.0 != x.0 }
+    w.finder.runs[r].ballot = .None
+    if !run.done && w.groups.find_index({ g => g.id == group }) is .Some(n) {
+        let p = wire.Packet.new(SMSG_LFG_OFFER_CONTINUE)
+        p.u32(if data.finder.delves.get_view(run.dungeon) is .Some(d) { d.entry() } else { run.dungeon })
+        let g = w.groups[n].leader
+        w.tell_seeker(g, move p)
+    }
+    let .Some(i) = w.player(x.0) else { return }
+    if !x.2 && !run.done && run.who.len() > VOTES_NEEDED && w.auras_of(.One(i)).has_spell(DELVE_COOLDOWN) { w.give_aura(.One(i), DELVE_DESERTER, .One(i), data) }
+    w.tell_search(x.0, true, NEWS_LEFT_GROUP, SEEK_NONE, [], "")
+    let there = if data.finder.delves.get_view(run.dungeon) is .Some(d) { d.map == ground.land(w.players[i].c.map) } else { false }
+    if there && !w.players[i].away { if w.players[i].c.ghost || !w.players[i].is_alive() { w.revive(i, 0.5) }; w.delve_out(i, data) }
+}
+
+// ---- As time goes
+
+priv fn World.tell_waits(mut w: World) {
+    for n in 0..w.finder.seeks.len() {
+        let q = w.finder.seeks[n].clone()
+        if q.offer != 0 { continue }
+        // Who is still wanted, by the best that can be had of those here now.
+        let left = [1u8, 1, 3]
+        if w.parts_of(w.fill_some(n, PARTY_SIZE)) is .Some(parts) { for x in parts { let k: u64 = if x & PART_TANK != 0 { 0 } else if x & PART_HEALER != 0 { 1 } else { 2 }; if left[k] > 0 { left[k] -= 1 } } }
+        let mean = [w.finder.waits.lookup(q.chosen[0].to_u64() << 8 | part) ?? (0u32, 0u32) for part in [0u64, 2, 4, 8]]
+        let asked: u8 = 0
+        for x in q.who { asked |= x.1 & ~PART_LEADS }
+        let mine = mean[if asked == PART_TANK { 1u64 } else if asked == PART_HEALER { 2 } else if asked == PART_DAMAGE { 3 } else { 0 }]
+        let p = wire.Packet.new(SMSG_LFG_QUEUE_STATUS)
+        p.u32(q.open[0])
+        for t in [mean[0], mine, mean[1], mean[2], mean[3]] { p.u32(if t.1 == 0 { 0xFFFF_FFFF } else { t.0 }) }
+        p.u8(left[0]); p.u8(left[1]); p.u8(left[2]); p.u32(((w.now_ms - q.joined_ms) / 1000 & 0xFFFF_FFFF).to_u32())
+        for x in q.who { w.tell_seeker(x.0, p.clone()) }
+    }
+}
+
+pub fn World.tend_finder(mut w: World, data: content.Content) {
+    if w.now_ms < w.finder.tick_ms { return }
+    w.finder.tick_ms = w.now_ms + 1000
+    if w.finder.seeks.is_empty() && w.finder.calls.is_empty() && w.finder.runs.is_empty() && w.finder.parted.is_empty() { return }
+    let parted = w.finder.parted.clone()
+    w.finder.parted.clear()
+    for x in parted { w.mind_parted(x, data) }
+    let now = w.now_ms
+    while w.finder.calls.find_index({ c => c.until_ms <= now }) is .Some(n) { w.end_roles(n, ROLES_MISSING, data) }
+    while w.finder.offers.find_index({ o => o.until_ms <= now }) is .Some(n) { w.drop_offer(n, NEWS_UNANSWERED, data) }
+    for r in 0..w.finder.runs.len() { if w.finder.runs[r].ballot is .Some(b) && b.until_ms <= now { w.tell_ballot(r, false); w.finder.runs[r].ballot = .None } }
+    // A party that is no more is in no dungeon.
+    if !w.finder.runs.is_empty() { let there = [g.id for g in w.groups]; w.finder.runs.retain { r => there.contains(r.group) } }
+    while w.finder.seeks.find_index({ q => q.offer == 0 && now >= q.joined_ms + SEARCH_MS }) is .Some(n) { let g = w.finder.seeks[n].who[0].0; w.stop_search(g, data) }
+    if w.finder.stale { w.finder.stale = false; w.match_seekers(data) }
+    if now >= w.finder.news_ms { w.finder.news_ms = now + SEARCH_NEWS_MS; w.tell_waits() }
+}
+
+/// How a player's search stands, for a client that asks.
+priv fn World.tell_status(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    let state = SEEK_NONE
+    let chosen: Vec<u32> = []
+    let note = ""
+    if w.finder.seeks.find_index({ q => q.who.any({ x => x.0 == me }) }) is .Some(n) { let q = w.finder.seeks[n]; state = if q.offer != 0 { SEEK_ASKED } else { SEEK_WAITS }; chosen = q.chosen.clone(); note = q.note.clone() }
+    else if w.finder.calls.find_index({ c => c.seek.who.any({ x => x.0 == me }) }) is .Some(n) { state = SEEK_ROLES; chosen = w.finder.calls[n].seek.chosen.clone() }
+    else if w.run_of(me) is .Some(r) { let run = w.finder.runs[r]; state = if run.ballot.is_some() { SEEK_VOTES } else if run.done { SEEK_DONE } else { SEEK_INSIDE }; for x in run.who { if x.0 == me { chosen = [x.1] } } }
+    let party = w.group_of(me).is_some()
+    w.tell_search(me, party, NEWS_STATUS, state, chosen, note)
+    w.tell_search(me, !party, NEWS_STATUS, state, [], "")
+}
+
+/// Messages about the dungeon finder. False when it is about something else.
+pub fn World.handle_finder(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let me = w.players[i].guid
+    match op {
+        CMSG_LFG_JOIN => {
+            let parts = (r.u32()? & 15).to_u8()
+            let _ = r.u8()?
+            let _ = r.u8()?
+            let slots: Vec<u32> = []
+            for _n in 0..r.u8()? { slots.push(r.u32()?) }
+            for _n in 0..4 { let _ = r.u8()? }
+            w.search_for(i, parts, slots, r.text()?, data)
+        }
+        CMSG_LFG_LEAVE => if w.group_of(me) is .Some(n) && w.groups[n].leader != me { () } else { w.stop_search(me, data) }
+        CMSG_LFG_PROPOSAL_RESULT => { let id = r.u32()?; w.answer_offer(me, id, r.u8()? != 0, data) }
+        CMSG_LFG_SET_ROLES => w.choose_part(me, r.u8()? & 15, data)
+        CMSG_SET_LFG_COMMENT => { let note = r.text()?.clone(); if w.finder.seeks.find_index({ q => q.who.any({ x => x.0 == me }) }) is .Some(n) { w.finder.seeks[n].note = note } }
+        CMSG_LFG_SET_BOOT_VOTE => w.vote_out(me, r.u8()? != 0)
+        CMSG_LFG_TELEPORT => {
+            let out = r.u8()? != 0
+            let .Some(n) = w.run_of(me) else { w.deny_way(i, 6); return true }
+            if !out { w.delve_in(i, false, data); return true }
+            let why = w.cant_go(i)
+            if why != 0 { w.deny_way(i, why); return true }
+            if data.finder.delves.get_view(w.finder.runs[n].dungeon) is .Some(d) { if d.map == ground.land(w.players[i].c.map) { w.delve_out(i, data) } }
+        }
+        CMSG_LFD_PLAYER_LOCKS => w.show_finder(i, data)
+        CMSG_LFD_PARTY_LOCKS => {
+            let p = wire.Packet.new(SMSG_LFG_PARTY_INFO)
+            let all = [k for k in w.party(i) if k != i]
+            if all.is_empty() { return true }
+            p.u8(all.len().to_u8())
+            for k in all { p.u64(w.players[k].guid); put_locks(mut p, w.locks_of(k, data), data) }
+            let sid = w.players[i].sid
+            w.send(sid, p)
+        }
+        CMSG_LFG_GET_STATUS => w.tell_status(i)
+        _ => return false
+    }
+    true
+}
+
+/// What someone plays in a dungeon the finder took them to.
+pub fn part_in(run: Option<Delving>, guid: u64) -> u8 { if run is .Some(r) { for x in r.who { if x.0 == guid { return x.2 } } }; 0 }

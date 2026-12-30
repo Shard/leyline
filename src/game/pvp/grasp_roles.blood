@@ -1,0 +1,280 @@
+/// The people, engines and spells of the battle for Wintergrasp.
+///
+/// Ported from AzerothCore's `zone_wintergrasp.cpp` (GPL-2.0-or-later); the battle itself is in `grasp.blood`.
+namespace game
+
+priv const CATAPULT: u32 = 27881
+priv const DEMOLISHER: u32 = 28094
+priv const SIEGE_ENGINES: [u32; 2] = [28312, 32627]
+priv const TOWER_GUN_RIDE: u32 = 244
+priv const CONTROL_ARMS: u32 = 27852
+/// What builds each: the spell that makes someone build it, by their side.
+priv const BUILDS_CATAPULT: u32 = 56664
+priv const BUILDS_DEMOLISHER: u32 = 56659
+priv const BUILDS_SIEGE: [u32; 2] = [56662, 61409]
+priv const ARMS_MOVE: u32 = 49899
+priv const ENGINE_MENU: u32 = 9923
+priv const QUEUE_MENU: u32 = 10662
+priv const GUIDE_CHANNELS: u32 = 22011
+priv const GRASP_GUIDES: [u32; 2] = [31842, 31841]
+priv const ENGINE_MOVED: u32 = 49759
+priv const LAKE_WATER: u32 = 36444
+priv const LAKE: u32 = 81
+priv const GRENADE: u32 = 49761
+priv const GRENADE_FLIES: u32 = 49769
+priv const TO_FORTRESS: u32 = 59096
+/// Blasts that do less the further off one is.
+priv const WANING: [u32; 4] = [57610, 51422, 50999, 57607]
+priv const NO_MORE_ENGINES: u32 = 42
+priv const BY_ITS_OWN_REASON: u8 = 172
+
+pub fn grasp_roles(n: u32) -> Role {
+    match n {
+        0 => role("npc_wg_demolisher_engineer", grasp_engineer)
+        1 => role("npc_wg_spirit_guide", grasp_guide)
+        2 => role("npc_wg_queue", grasp_queue)
+        _ => no_role()
+    }
+}
+pub fn grasp_spells(n: u32) -> SpellRole {
+    match n {
+        0 => spell_role("spell_wintergrasp_force_building", has_them_build)
+        1 => spell_role("spell_wintergrasp_portal", leads_to_grasp)
+        _ => no_spell()
+    }
+}
+
+// ---- People
+
+/// Has people build engines, as good ones as their rank allows.
+priv fn grasp_engineer(mut w: World, k: u64, on: On, data: content.Content) {
+    let me = w.creatures[k].guid
+    match on {
+        .Greeted(who) => {
+            let .Some(i) = w.player(who) else { return }
+            let u: Who = .One(i)
+            let lines: Vec<u32> = if w.bears(u, CORPORAL, 0) { [0] } else if w.bears(u, LIEUTENANT, 0) { [0, 1, 2] } else { [] }
+            w.offers_lines(who, me, w.own_text(i, k, data), ENGINE_MENU, lines, data)
+        }
+        .Picked(who, _, line) => {
+            let .Some(i) = w.player(who) else { return }
+            w.shuts_window(who)
+            let u: Who = .One(i)
+            if line > 2 || !w.bears(u, LIEUTENANT, 0) && !(line == 0 && w.bears(u, CORPORAL, 0)) { return }
+            let spell = match line { 0 => BUILDS_CATAPULT, 1 => BUILDS_DEMOLISHER, _ => BUILDS_SIEGE[war_side(w.players[i], data)] }
+            let side: u64 = if w.creatures[k].entry() == 30400 { 1 } else { 0 }
+            if w.battle.most_engines(side) > w.battle.engines_of(side) {
+                let _ = w.cast_on(k, spell, who, true, data)
+                let _ = w.cast_now(k, ARMS_MOVE, .Me, data)
+                return
+            }
+            let p = wire.Packet.new(SMSG_CAST_FAILED)
+            p.u8(0); p.u32(spell); p.u8(BY_ITS_OWN_REASON); p.u32(NO_MORE_ENGINES)
+            let sid = w.players[i].sid
+            w.send(sid, p)
+        }
+        _ => ()
+    }
+}
+/// The words someone's own menu opens with.
+priv fn World.own_text(w: World, i: u64, k: u64, data: content.Content) -> u32 {
+    let g = Giver { guid: w.creatures[k].guid, entry: w.creatures[k].entry(), flags: 0 }
+    menu_text(own_menu(g, data.npcs), w.players[i].c.quests, w.seeker(i, data), data.quests, data.npcs)
+}
+
+/// Lets the dead up, and shows the living to any graveyard of their side's.
+priv fn grasp_guide(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => w.always(k, 1, 1000, (30_000, 30_000))
+        .Time(1) => { let _ = w.cast_now(k, GUIDE_CHANNELS, .Me, data) }
+        .Greeted(who) => if w.player(who) is .Some(i) { w.shows_graves(i, k, data) }
+        .Picked(who, _, line) => if w.player(who) is .Some(i) { w.goes_to_grave(i, line, data) }
+        _ => ()
+    }
+}
+priv fn World.shows_graves(mut w: World, i: u64, k: u64, data: content.Content) {
+    if !w.battle.on { return }
+    let side = war_side(w.players[i], data)
+    let lines: Vec<(u32, str)> = [(n.to_u32(), "Guide me to the ${GRAVE_NAMES[n]} Graveyard.") for n in 0..7u64 if w.battle.grave_owner(n) == side]
+    w.offers_words(i, w.creatures[k].guid, w.own_text(i, k, data), lines, data)
+}
+priv fn World.goes_to_grave(mut w: World, i: u64, line: u32, data: content.Content) {
+    let who = w.players[i].guid
+    w.shuts_window(who)
+    let n = line.to_u64()
+    if !w.battle.on || n > 6 || w.players[i].away { return }
+    if w.battle.grave_owner(n) != war_side(w.players[i], data) { return }
+    let g = GRASP_GRAVES[n]
+    w.teleport(i, content.Place { map: content.WINTERGRASP_MAP, x: g.1, y: g.2, z: g.3, o: 0.0 })
+}
+/// A ghost speaks to one of them: it waits to be let up, and may be shown elsewhere. False when it is someone else.
+pub fn World.ghost_asks_guide(mut w: World, i: u64, guid: u64, data: content.Content) -> bool {
+    if !w.battle.on || w.players[i].is_alive() || !w.players[i].seen.contains(guid) { return false }
+    let .Some(k) = w.by_guid.lookup(guid) else { return false }
+    if !GRASP_GUIDES.any({ x => x == w.creatures[k].entry() }) || ground.apart(w.creatures[k].at(), w.players[i].at()) > GUIDE_REACH { return false }
+    w.waits_by_guide(i, guid, data)
+    w.shows_graves(i, k, data)
+    true
+}
+pub fn World.ghost_picks(mut w: World, i: u64, guid: u64, line: u32, data: content.Content) -> bool {
+    if !w.battle.on || w.players[i].is_alive() || w.players[i].talking != guid { return false }
+    let .Some(k) = w.by_guid.lookup(guid) else { return false }
+    if !GRASP_GUIDES.any({ x => x == w.creatures[k].entry() }) { return false }
+    w.goes_to_grave(i, line, data)
+    true
+}
+pub fn World.waits_by_guide(mut w: World, i: u64, guide: u64, data: content.Content) {
+    w.tell_grasp_wave(i, guide)
+    if w.players[i].c.ghost && !w.bears(.One(i), WAITS_TO_RISE, 0) { w.give_aura(.One(i), WAITS_TO_RISE, .One(i), data) }
+}
+
+/// Those in the cities who let people wait for a battle, or into one.
+priv fn grasp_queue(mut w: World, k: u64, on: On, data: content.Content) {
+    let me = w.creatures[k].guid
+    let kind = w.creatures[k].entry()
+    match on {
+        .Reset => { let _ = w.cast_now(k, 12544, .Me, data); if kind == 32169 || kind == 32170 { w.always(k, 1, 0, (5000, 5000)) } }
+        .Time(1) => {
+            let left = w.grasp_left_s()
+            let now = kind == 32169 && w.battle.war || kind == 32170 && w.battle.on && !w.battle.war && left < 300 && left > 240
+            if now && w.num(k, 0) <= w.now_ms.to_i64() { let _ = w.talk(k, 0, data); w.set_num(k, 0, w.now_ms.to_i64() + if kind == 32169 { 240_000 } else { 300_000 }) }
+        }
+        .Greeted(who) => {
+            let .Some(i) = w.player(who) else { return }
+            if !w.battle.on { return }
+            let horde = w.battle.holder == 1
+            let left = w.grasp_left_s()
+            if w.battle.war { w.offers_lines(who, me, if horde { 14777 } else { 14781 }, QUEUE_MENU, [0], data); return }
+            w.tell_state(i, 4354, (w.clock_s() + left).to_u32())
+            if left < GATHERS_MS / 1000 { w.offers_lines(who, me, if horde { 14790 } else { 14791 }, QUEUE_MENU, [0], data) } else { w.offers_lines(who, me, if horde { 14775 } else { 14782 }, QUEUE_MENU, [], data) }
+        }
+        .Picked(who, _, _) => {
+            let .Some(i) = w.player(who) else { return }
+            w.shuts_window(who)
+            if w.battle.war { w.calls_in(i, data) } else if w.battle.on && w.grasp_left_s() < GATHERS_MS / 1000 { w.ask_to_wait(i) }
+        }
+        _ => ()
+    }
+}
+priv fn World.grasp_left_s(w: World) -> u64 { (std.num.max(w.battle.until_ms, w.now_ms) - w.now_ms) / 1000 }
+
+/// Quests that only the attackers have, each with the defenders' one of the same kind if that comes by turns, and
+/// those only the defenders have. The Alliance's come first.
+priv const ATTACK_QUESTS: [[(u32, u32); 6]; 2] = [
+    [(13196, 13154), (13198, 13153), (13195, 13156), (13197, 236), (13179, 0), (13222, 0)]
+    [(13199, 13193), (13202, 13192), (13200, 13191), (13201, 13194), (13180, 0), (13223, 0)]
+]
+priv const DEFENSE_QUESTS: [[u32; 7]; 2] = [[13154, 13153, 13177, 13538, 13186, 13156, 236], [13193, 13192, 13178, 13191, 13194, 13539, 13185]]
+/// The quests nobody offers now, for who holds the keep.
+pub fn World.grasp_bars(w: World, s: Seeker, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for side in 0..2u64 {
+        let holds = w.battle.holder == side
+        for q in ATTACK_QUESTS[side] {
+            let twin = if data.quests.all.get_view(q.1) is .Some(t) { has_turn(t, s, data.quests) } else { true }
+            if holds || !twin { v.push(q.0) }
+        }
+        if !holds { for q in DEFENSE_QUESTS[side] { v.push(q) } }
+    }
+    v
+}
+
+// ---- Engines
+
+/// Someone's spell builds an engine by the nearest arms of a workshop, and puts them in it. False when it builds nothing.
+pub fn World.builds_engine(mut w: World, i: u64, kind: u32, sp: content.Spell, data: content.Content) -> bool {
+    match sp.id { 56661 | 61408 | 56663 | 56575 => (), _ => return false }
+    let me = w.players[i].guid
+    let map = w.players[i].c.map
+    let at = w.players[i].at()
+    let best: Option<u64> = .None
+    let least = 100.0f32
+    for k in 0..w.creatures.len() { let c = w.creatures[k]; if c.entry() == CONTROL_ARMS && c.home.map == map && c.mode != .Gone { let d = ground.apart(at, c.at()); if d < least { least = d; best = .Some(k) } } }
+    let .Some(arms) = best else { return true }
+    let c = w.creatures[arms]
+    let .Some(k) = w.summon(kind, content.Place { map: map, x: c.x, y: c.y, z: c.z, o: c.o }, me, TILL_DISMISSED, 0, data) else { return true }
+    w.creatures[k].faction = w.players[i].fields[U_FACTIONTEMPLATE]
+    let guid = w.creatures[k].guid
+    if !w.adds_engine(k, i, data) { return true }
+    w.click(i, k, .None, data)
+    if w.seat_of(me).is_none() && w.lives(.Beast(k)) && w.creatures[k].guid == guid { let _ = w.take_seat(me, k, .None, data) }
+    true
+}
+priv fn may_drive(w: World, u: Who, kind: u32) -> bool { w.bears(u, LIEUTENANT, 0) || kind == CATAPULT && w.bears(u, CORPORAL, 0) }
+
+/// Once a second: whoever drives an engine without the rank for it gets out, those by a portal go through, and the lake eats at the rest.
+pub fn World.mind_engines(mut w: World, data: content.Content) {
+    for e in w.battle.engines.clone() {
+        let .Some(k) = w.by_guid.lookup(e.guid) else { w.grasp_fell(e.guid); continue }
+        if w.creatures[k].mode == .Gone || w.creatures[k].mode == .Dead { w.grasp_fell(e.guid); continue }
+        let u: Who = .Beast(k)
+        let kind = w.creatures[k].entry()
+        let .Some(n) = w.carriage(e.guid) else { continue }
+        for s in 0..8u64 {
+            let .Some(q) = w.rides[n].chairs[s] else { continue }
+            let g = w.rides[n].riders[s]
+            if g != 0 && q.controls() && w.who(g) is .Some(r) && !may_drive(w, r, kind) { w.unseat(g, true); break }
+        }
+        let wet = w.whereabouts(u, data)
+        if wet.known && wet.wet && wet.liquid == LAKE { if !w.bears(u, LAKE_WATER, 0) { w.give_aura(u, LAKE_WATER, u, data) } } else if w.bears(u, LAKE_WATER, 0) { w.strip_auras(u, LAKE_WATER, data) }
+        let first = if w.carriage(e.guid) is .Some(m) { w.rides[m].riders[0] } else { 0 }
+        if first == 0 || w.bears(u, ENGINE_MOVED, 0) { continue }
+        let .Some(i) = w.player(first) else { continue }
+        if war_side(w.players[i], data) != w.battle.holder { continue }
+        for p in 0..data.grasp.portals.len() {
+            let t = data.things.all[data.grasp.portals[p]]
+            if t.kind != 192951 || ground.apart(w.creatures[k].at(), engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }) > 3.0 + w.creatures[k].reach { continue }
+            w.give_aura(u, ENGINE_MOVED, u, data)
+            let o = w.creatures[k].o
+            w.set_down(k, engine.Vec3 { x: t.place.x - 60.0, y: t.place.y, z: t.place.z + 1.0 }, o)
+            w.carry(k)
+            break
+        }
+    }
+}
+/// Whether someone rides an engine or a gun of the battle's.
+pub fn World.rides_engine(w: World, i: u64) -> bool {
+    let .Some(k) = w.ridden_by(w.players[i].guid) else { return false }
+    let kind = w.creatures[k].entry()
+    kind == CATAPULT || kind == DEMOLISHER || kind == SIEGE_ENGINES[0] || kind == SIEGE_ENGINES[1] || kind == content.TOWER_GUN
+}
+pub fn World.rides_gun(w: World, i: u64) -> bool { if w.ridden_by(w.players[i].guid) is .Some(k) { w.creatures[k].ride == TOWER_GUN_RIDE } else { false } }
+
+/// A thing of the battle that isn't for everyone: the relic, and the ways through the walls. True when nothing more comes of it.
+pub fn World.grasp_thing(mut w: World, i: u64, t: content.Thing, data: content.Content) -> bool {
+    if w.takes_relic(i, t, data) { return true }
+    let id = t.id
+    data.grasp.portals.any({ n => data.things.all[n].id == id }) && war_side(w.players[i], data) != w.battle.holder
+}
+
+// ---- Spells
+
+/// Has whoever it lands on cast the spell its number says.
+priv fn has_them_build(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
+    let .Lands(_, v, 0, value) = on else { return }
+    if value > 0 { let to = w.guid_of(v); let _ = w.cast_freely(v, value.to_u32(), to, data) }
+}
+/// The way from Dalaran: only for grown defenders.
+priv fn leads_to_grasp(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
+    let .Lands(_, .One(i), 0, _) = on else { return }
+    if w.battle.on && w.players[i].c.level >= GRASP_LEVEL && war_side(w.players[i], data) == w.battle.holder { let to = w.players[i].guid; let _ = w.cast_freely(.One(i), TO_FORTRESS, to, data) }
+}
+/// A grenade that was aimed at the ground goes there.
+pub fn World.throws_grenade(mut w: World, u: Who, spell: u32, spot: Option<engine.Vec3>, data: content.Content) {
+    if spell != GRENADE { return }
+    let .Some(at) = spot else { return }
+    let c = Cast.of(GRENADE_FLIES, 0, Targets.none())
+    c.targets.mask |= AT_GROUND
+    c.targets.ground.at = at
+    c.triggered = true
+    let _ = w.begin_cast(u, move c, data)
+}
+/// What is left of a blast's harm at someone, by how far from its middle they are.
+pub fn World.wanes(w: World, sp: content.Spell, spot: Option<engine.Vec3>, v: Who, harm: u32) -> u32 {
+    let .Some(at) = spot else { return harm }
+    if !WANING.any({ x => x == sp.id }) { return harm }
+    let most = std.num.max(sp.effects[0].radius.max, 0.1)
+    let body = match v { .One(_) => 0.389f32, .Beast(k) => w.creatures[k].reach }
+    let far = std.num.min(std.num.max(ground.apart(w.place_of(v).1, at) - body, 0.0), most)
+    harm - std.num.min(std.f32.floor(harm.to_f32() * (far / most)).to_u32(), harm)
+}

@@ -1,0 +1,107 @@
+/// Ships that wait at a stop until a script lets them go, as the gunships over the Isle of Conquest do. Each belongs to
+/// one map, and is there with its whole crew for as long as that is.
+///
+/// Ported from AzerothCore's `Transport.cpp` (`MotionTransport::Update`, `EnableMovement`) (GPL-2.0-or-later).
+/// Not ported: the portals aboard that lead down again.
+namespace game
+
+@derive(keep.Keep)
+pub struct Airship {
+    pub guid: u64
+    /// Which of `Content.gunships` it is, by its entry, and whose.
+    pub kind: u32
+    pub side: u64
+    pub at: content.Place
+    /// How far along its way it is, and when that was so.
+    pub way_ms: u64 = 0
+    pub then_ms: u64
+    /// Whether it may leave its next stop, and whether it lies at one.
+    pub goes: bool = false
+    pub lies: bool = false
+    /// Its crew, and where on the deck each belongs.
+    pub hands: Vec<(u64, content.Place)> = []
+}
+
+/// Low ids of these ships, above those of the tables.
+priv const FIRST_AIRSHIP: u32 = 0x100_0000
+
+priv fn boat_of(kind: u32, data: content.Content) -> Option<view content.Boat> {
+    if data.gunships.find_index({ b => b.entry == kind }) is .Some(n) { .Some(data.gunships[n]) } else { .None }
+}
+pub fn World.airship(w: World, map: u32, side: u64) -> Option<u64> { w.airships.find_index { s => s.at.map == map && s.side == side } }
+
+/// Brings a side's ship to a map, at the beginning of its way.
+pub fn World.launch(mut w: World, map: u32, side: u64, kind: u32, data: content.Content) {
+    let .Some(b) = boat_of(kind, data) else { return }
+    let at = content.Place { map: map, ..b.berth(0).place }
+    let guid = SHIP_ID | (FIRST_AIRSHIP + (map >> 16 << 1) + side.to_u32()).to_u64()
+    w.airships.push(Airship { guid: guid, kind: kind, side: side, at: at, then_ms: w.now_ms })
+    let n = w.airships.len() - 1
+    for i in hands_of(b, data) { let s = data.spawns[i.to_u64()]; let _ = w.hires(n, s.kind, s.place, data) }
+}
+/// One more of a crew, by its place on the deck.
+pub fn World.hires(mut w: World, n: u64, kind: u32, deck: content.Place, data: content.Content) -> Option<u64> {
+    let ship = w.airships[n].at
+    let on = w.airships[n].guid
+    let p = off_deck(engine.Vec3 { x: deck.x, y: deck.y, z: deck.z }, ship)
+    let .Some(k) = w.summon(kind, content.Place { map: ship.map, x: p.x, y: p.y, z: p.z, o: ship.o + deck.o }, 0, UNTIL_DEAD, 0, data) else { return .None }
+    w.creatures[k].on = on
+    w.creatures[k].seat = 255
+    w.creatures[k].off = [deck.x, deck.y, deck.z, deck.o]
+    let guid = w.creatures[k].guid
+    w.airships[n].hands.push((guid, deck))
+    .Some(guid)
+}
+/// The ships of a map are no more. Their crews go with the map.
+pub fn World.scuttle(mut w: World, map: u32) { w.airships.retain { s => s.at.map != map } }
+
+/// Those of a map, for someone who has just come there.
+pub fn World.show_airships(w: World, mut u: Updates, map: u32, data: content.Content) {
+    for s in w.airships {
+        if s.at.map != map { continue }
+        if boat_of(s.kind, data) is .Some(b) && data.things.kinds.get_view(s.kind) is .Some(k) { u.create_vessel((s.guid & 0xFFFF_FFFF).to_u32(), b, k, s.way_ms, s.at, s.lies) }
+    }
+}
+/// Tells everyone there that it has stopped, or set out.
+priv fn World.show_way(mut w: World, n: u64, period_ms: u64, data: content.Content) {
+    let s = w.airships[n].clone()
+    let .Some(k) = data.things.kinds.get_view(s.kind) else { return }
+    let u = Updates.new()
+    u.values(s.guid, [(G_BYTES_1, (if s.lies { 1u32 } else { 0 }) | k.kind << 8 | 0xFF00_0000), (G_DYNAMIC, (s.way_ms % period_ms * 65535 / period_ms).to_u32() << 16)])
+    let p = u.packet()
+    for sid in [x.sid for x in w.players if x.c.map == s.at.map && !x.away] { w.send(sid, p.clone()) }
+}
+
+/// Moves them on, and all aboard with them. One that may not go sails on to its next stop, and stays there.
+pub fn World.tend_airships(mut w: World, data: content.Content) {
+    for n in 0..w.airships.len() {
+        let .Some(b) = boat_of(w.airships[n].kind, data) else { continue }
+        let gone = w.now_ms - w.airships[n].then_ms
+        w.airships[n].then_ms = w.now_ms
+        let s = w.airships[n].clone()
+        if s.lies && !s.goes { continue }
+        let way = s.way_ms + gone
+        let moored = b.moored(way)
+        let lies = s.lies
+        if moored is .Some(since) { if !s.goes { way = way - way % b.period_ms + since; lies = true } } else { lies = false }
+        w.airships[n].way_ms = way
+        w.airships[n].lies = lies
+        if lies != s.lies { w.show_way(n, b.period_ms, data) }
+        let at = content.Place { map: s.at.map, ..b.berth(way).place }
+        if at.x == s.at.x && at.y == s.at.y && at.z == s.at.z { continue }
+        w.airships[n].at = at
+        for h in s.hands { if w.by_guid.lookup(h.0) is .Some(k) { if w.creatures[k].on == s.guid { w.ride_along(k, s.at, at, h.1) } } }
+        for i in 0..w.players.len() { if w.players[i].move_.on == s.guid && !w.players[i].away { w.sail(i, data) } }
+    }
+}
+/// Puts someone on a deck, wherever the ship is.
+pub fn World.lands_aboard(mut w: World, i: u64, n: u64, x: f32, y: f32, z: f32) {
+    let ship = w.airships[n].at
+    let guid = w.airships[n].guid
+    let p = off_deck(engine.Vec3 { x: x, y: y, z: z }, ship)
+    w.teleport(i, content.Place { map: ship.map, x: p.x, y: p.y, z: p.z, o: w.players[i].move_.o })
+    // Their client says so itself once it has landed.
+    w.players[i].move_.on = guid
+    w.players[i].move_.off = [x, y, z, w.players[i].move_.o - ship.o]
+    w.players[i].move_.flags |= ON_TRANSPORT
+}

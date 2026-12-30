@@ -219,6 +219,16 @@ This is version 1 of the API.
 - `flag_returned(player)`
 - `flag_captured(player, [score])`
 - `base_taken(player, base)`
+- `relic_taken(player)`: The attackers reached the relic in Strand of the Ancients.
+- `grasp_began(nobody, side)`: The battle begins; `side` holds the keep.
+- `grasp_joined(player)`
+- `grasp_workshop(nobody, workshop, side)`: A side took a workshop.
+- `grasp_engine(player, entry)`: They had a siege engine built.
+- `grasp_over(nobody, side, taken)`: `side` holds the keep now; `taken` is 1 when it changed hands.
+- `grasp_won(player)`: Once for each who fought on the winning side.
+- `grasp_lost(player)`
+- `dungeon_found(player, dungeon)`: Their group is made. `dungeon` is its number in the client's list.
+- `dungeon_done(player, dungeon)`: The last boss of the dungeon the finder took them to fell.
 
 ### Questions
 

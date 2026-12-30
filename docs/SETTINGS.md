@@ -8,7 +8,7 @@ Put these in `.env` in the top folder, one `NAME=value` per line. Put values wit
 |---|---|---|
 | `LEYLINE_DATA` | set by `./setup` | AzerothCore's extracted game data |
 | `LEYLINE_AC` | set by `./setup` | AzerothCore's source code, used to build the world tables |
-| `LEYLINE_MYSQLD` | looked for | The `mysqld` of a MySQL 8.4, used to build the world tables. Only on a Mac |
+| `LEYLINE_NATIVE` | off | `1` builds with your own clang instead of in a Docker container. A Mac always does |
 | `LEYLINE_STATE` | `state` | Where accounts and characters are saved |
 | `LEYLINE_MODS` | `mods.d` | Where mods are loaded from |
 | `LEYLINE_SAVE` | `sqlite` | `none` saves nothing, so every start is a fresh world |
@@ -36,12 +36,14 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
 | `LEYLINE_SIGNATURES` | `9` | Signatures needed to found a guild |
 
-## Battlegrounds and arenas
+## Battlegrounds, arenas and dungeons
 
 | Setting | Default | What it does |
 |---|---|---|
 | `LEYLINE_FIELD_MIN` | the game's own | Players needed on each side to start. Use `1` on a small server |
 | `LEYLINE_FIELD_READY` | the game's own | Seconds before the gates open |
+| `LEYLINE_FINDER_MIN` | `5` | Players the dungeon finder needs for a group. Use `2` on a small server |
+| `LEYLINE_WINTERGRASP` | on | `0` turns off the battle for Wintergrasp |
 | `LEYLINE_ARENAS` | all | Only use these arena maps, by number, such as `4,8` |
 
 ## Agent API
