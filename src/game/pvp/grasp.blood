@@ -1,0 +1,821 @@
+/// The battle for Wintergrasp: half an hour in which one side holds a keep and the other shoots its way
+/// in, then two and a half hours of peace.
+///
+/// Ported from AzerothCore's `Battlefield.cpp`, `BattlefieldHandler.cpp` and `BattlefieldWG.cpp`
+/// (GPL-2.0-or-later); its scripts are in `grasp_roles.blood`. Not ported: how much further one sees there
+/// than elsewhere, and the skinning of the fallen.
+///
+/// Who stands where goes by events of `content.HELD_BY` and `content.AT_WAR`, so nothing of it is in
+/// the world while nobody is near, and a battle that nobody comes to costs nothing.
+namespace game
+
+priv const SMSG_GRASP_ASKS_IN: u16 = 0x4DE
+priv const CMSG_GRASP_COMES_IN: u16 = 0x4DF
+priv const SMSG_GRASP_ENTERED: u16 = 0x4E0
+priv const SMSG_GRASP_ASKS_TO_WAIT: u16 = 0x4E1
+priv const CMSG_GRASP_WAITS: u16 = 0x4E2
+priv const SMSG_GRASP_WAITING: u16 = 0x4E4
+priv const SMSG_GRASP_EJECTED: u16 = 0x4E6
+priv const CMSG_GRASP_LEAVES: u16 = 0x4E7
+priv const SMSG_GRASP_SOUND: u16 = 0x2D2
+
+pub const GRASP_ZONE: u32 = 4197
+priv const GRASP_NUMBER: u32 = 1
+pub const GRASP_LEVEL: u32 = 75
+priv const GRASP_MOST: u64 = 120
+pub const BATTLE_MS: u64 = 1_800_000
+pub const PEACE_MS: u64 = 9_000_000
+/// How long before a battle people are asked to wait for it.
+pub const GATHERS_MS: u64 = 900_000
+priv const ANSWER_S: u64 = 20
+priv const KICKED_AFTER_MS: u64 = 10_000
+priv const BACK_IN_MS: u64 = 120_000
+priv const RAISED_EVERY_MS: u64 = 30_000
+priv const FEWER_TOWERS_MS: u64 = 600_000
+priv const EJECTED_CLOSED: u8 = 1
+priv const EJECTED_LEFT: u8 = 8
+
+pub const RECRUIT: u32 = 37795
+pub const CORPORAL: u32 = 33280
+pub const LIEUTENANT: u32 = 55629
+priv const TENACITY: u32 = 58549
+priv const ENGINE_TENACITY: u32 = 59911
+pub const TOWER_CONTROL: u32 = 62064
+priv const GRASP_ESSENCE: u32 = 58045
+priv const NO_FLY_GRASP: u32 = 58730
+/// The phases of whoever has the keep, and of whoever has the workshop one is at.
+pub const KEEP_PHASE: [u32; 2] = [55774, 55773]
+priv const SHOP_PHASE: [u32; 2] = [56617, 56618]
+priv const SIDE_FLAG: [u32; 2] = [14268, 14267]
+priv const WAR_AURAS: [u32; 8] = [RECRUIT, CORPORAL, LIEUTENANT, TOWER_CONTROL, 58729, TENACITY, GRASP_ESSENCE, NO_FLY_GRASP]
+priv const GRASP_WON: u32 = 56902
+priv const GRASP_LOST: u32 = 58494
+priv const TOWER_HURT: u32 = 59135
+priv const TOWER_FELL: u32 = 59136
+priv const BUILDING_HURT: u32 = 59201
+priv const BUILDING_WHOLE: u32 = 59203
+priv const LEANING_TOWER: u32 = 60676
+
+/// Things' factions by side, and creatures'.
+priv const GRASP_SIDES: [u32; 2] = [1, 2]
+priv const GRASP_PEOPLE: [u32; 2] = [1732, 1735]
+
+/// Signs on the map. `AzerothCore` calls them world states.
+priv const ENGINES_NOW: [u32; 2] = [3680, 3490]
+priv const ENGINES_MOST: [u32; 2] = [3681, 3491]
+/// Kept and taken, by the Alliance and the Horde.
+priv const GRASP_KEPT: [u32; 2] = [4025, 4024]
+priv const GRASP_TAKEN: [u32; 2] = [4023, 4022]
+/// The workshops: four that change hands and two of the keep's.
+priv const SHOPS: [(u32, u32, u32); 6] = [(3701, 19, 20), (3700, 11, 12), (3703, 15, 16), (3702, 23, 24), (3699, 0, 20), (3698, 0, 20)]
+/// The areas of the four, and which graveyard each has by its number.
+priv const SHOP_AREAS: [u32; 4] = [4539, 4538, 4611, 4612]
+priv const CHILLED_QUAGMIRE: u32 = 4589
+/// Where the dead go: the four workshops', the keep's, and each side's own that never changes hands.
+pub const GRASP_GRAVES: [(u32, f32, f32, f32); 7] = [
+    (1329, 5104.35, 2302.23, 368.485), (1330, 5101.04, 3461.45, 368.485), (1333, 4317.97, 2407.42, 392.619), (1334, 4335.81, 3234.56, 390.251)
+    (1285, 5537.46, 2904.91, 517.664), (1331, 5031.51, 3710.43, 372.364), (1332, 5140.35, 2182.01, 390.751)
+]
+pub const GRAVE_NAMES: [str; 7] = ["Sunken Ring", "Broken Temple", "Eastspark", "Westspark", "Fortress", "Horde Landing", "Alliance Landing"]
+
+/// How far someone counts at a workshop's banner, how far the bar goes either way, and what part of it is nobody's.
+priv const BANNER_REACH: f32 = 80.0
+priv const BANNER_FULL: f32 = 80.0
+priv const BANNER_GREY: f32 = 64.0
+priv const BANNER_SIGNS: [u32; 3] = [3501, 3502, 3508]
+
+priv const FLIES: u32 = 0x200_0000
+pub const NO_SIDE: u64 = 2
+priv const SEEN_FROM: [u32; 1] = [15214]
+
+/// Someone in the battle.
+@derive(Copy, keep.Keep)
+pub struct Fighter { pub guid: u64, pub side: u64 }
+/// Someone who has until then to do something.
+@derive(Copy, keep.Keep)
+pub struct Pending { pub guid: u64, pub side: u64, pub until_ms: u64 }
+/// A workshop: whose it is, or `NO_SIDE`'s, and how far it is won over, from the Horde's to the Alliance's.
+@derive(Copy, keep.Keep)
+pub struct Shop { pub side: u64 = NO_SIDE, pub won: f32 = 0.0 }
+
+@derive(keep.Keep)
+pub struct Battle {
+    /// Whether there is one in this world at all, and whether its people are placed yet.
+    pub on: bool = false
+    pub ready: bool = false
+    pub holder: u64 = 0
+    pub war: bool = false
+    /// When the battle ends, or the next begins.
+    pub until_ms: u64 = 0
+    /// Whether people were asked to wait for the next one.
+    pub gathers: bool = false
+    pub tick_ms: u64 = 0
+    pub calls_ms: u64 = 0
+    pub idle_ms: u64 = 0
+    pub wave_ms: u64 = 0
+    pub stacks_ms: u64 = 0
+    pub shops: [Shop; 6] = [Shop {}, Shop {}, Shop {}, Shop {}, Shop {}, Shop {}]
+    /// How the keep's parts are, in the order of `content.RAMPARTS`, as `walls.blood` counts it.
+    pub walls: [u8; 32] = [0u8; 32]
+    /// How many of the towers in the south are whole, damaged and down.
+    pub towers: [u32; 3] = [3, 0, 0]
+    pub vault: bool = false
+    /// The last battle ended with the relic taken.
+    pub stormed: bool = false
+    pub waiting: Vec<Fighter> = []
+    pub asked: Vec<Pending> = []
+    pub leaving: Vec<Pending> = []
+    pub fighters: Vec<Fighter> = []
+    /// Whoever lost their connection and may be back.
+    pub missing: Vec<Pending> = []
+    pub engines: Vec<Fighter> = []
+    pub tenacity: i32 = 0
+    /// Whoever came since tenacity was last weighed; zero when someone left.
+    pub fresh: Vec<u64> = []
+    /// Who sees the bar of which workshop.
+    pub at_banner: Vec<(u64, u64)> = []
+    /// How often each side kept it and took it.
+    pub kept: [u32; 2] = [0, 0]
+    pub taken: [u32; 2] = [0, 0]
+}
+
+pub fn Battle.attacker(b: Battle) -> u64 { 1 - b.holder }
+pub fn Battle.fights(b: Battle, guid: u64) -> bool { b.fighters.any { f => f.guid == guid } }
+pub fn Battle.count_of(b: Battle, side: u64) -> u64 { b.fighters.count { f => f.side == side } }
+priv fn Battle.has_room(b: Battle, side: u64) -> bool { b.count_of(side) + b.asked.count({ a => a.side == side }) < GRASP_MOST }
+pub fn Battle.most_engines(b: Battle, side: u64) -> u32 { let n = 0u32; for s in b.shops { if s.side == side { n += 4 } }; n }
+pub fn Battle.engines_of(b: Battle, side: u64) -> u32 { b.engines.count({ e => e.side == side }).to_u32() }
+/// Whose the workshop of an area is.
+pub fn Battle.owner_at(b: Battle, area: u32) -> u64 {
+    let a = if area == CHILLED_QUAGMIRE { SHOP_AREAS[1] } else { area }
+    for n in 0..4u64 { if SHOP_AREAS[n] == a { return b.shops[n].side } }
+    NO_SIDE
+}
+/// Whose a graveyard is. In peace the four go with the keep as the workshops do.
+pub fn Battle.grave_owner(b: Battle, n: u64) -> u64 { match n { 4 => b.holder, 5 => 1, 6 => 0, _ => b.shops[n].side } }
+/// How an owner and a state are shown on the map.
+priv fn sign_of(side: u64, how: u32) -> u32 { match side { 0 => 7 + how, 1 => 4 + how, _ => 1 + how } }
+priv fn wall_owner(b: Battle, n: u64) -> u64 { if content.RAMPARTS[n].sort == .Tower { b.attacker() } else { b.holder } }
+priv fn wall_sign(b: Battle, n: u64) -> u32 { sign_of(wall_owner(b, n), match b.walls[n] { DAMAGED => 1, DESTROYED => 2, _ => 0 }) }
+
+pub fn war_side(p: Player, data: content.Content) -> u64 { if team_of(p, data) == 1 { 1 } else { 0 } }
+/// Whether a player is in the zone of the battle, and their client shows it.
+pub fn World.in_grasp(w: World, i: u64) -> bool { w.battle.on && w.players[i].trod_zone == GRASP_ZONE && !w.players[i].away }
+priv fn World.graspers(w: World) -> Vec<u64> { [i for i in 0..w.players.len() if w.in_grasp(i)] }
+
+// ---- Words to everyone
+
+priv fn World.tell_grasp(mut w: World, id: u32, value: u32) { for i in w.graspers() { w.tell_state(i, id, value) } }
+/// Calls something out over the lake; `who` is the one it is about, or zero.
+priv fn World.warn_grasp(mut w: World, group: u32, who: u64, data: content.Content) {
+    let .Some(all) = data.scripts.texts.get_view(SEEN_FROM[0] << 8 | group) else { return }
+    if all.is_empty() { return }
+    let .Some(k) = data.kinds.get_view(SEEN_FROM[0]) else { return }
+    let name = if w.player(who) is .Some(i) { w.players[i].c.name.clone() } else { "" }
+    let p = monster_chat(all[0].kind, all[0].language, CREATURE_ID | SEEN_FROM[0].to_u64() << 24 | 1, k.name, if name.is_empty() { 0 } else { who }, name, filled(all[0].male, name, false))
+    for i in w.graspers() { let sid = w.players[i].sid; w.send(sid, p.clone()) }
+}
+priv fn World.sound_grasp(mut w: World, sound: u32) {
+    let p = wire.Packet.new(SMSG_GRASP_SOUND)
+    p.u32(sound)
+    for f in w.battle.fighters { if w.player(f.guid) is .Some(i) { let sid = w.players[i].sid; w.out.push(Out { sid: sid, to: [], packet: p.clone() }) } }
+}
+priv fn World.eject_words(mut w: World, i: u64, why: u8) {
+    let p = wire.Packet.new(SMSG_GRASP_EJECTED)
+    p.u32(GRASP_NUMBER); p.u8(why); p.u8(2); p.u8(0)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+/// What everyone in the world is told of it: who has it, and when that may change.
+pub fn World.grasp_news(w: World) -> Vec<(u32, u32)> {
+    let b = w.battle
+    let left = (std.num.max(b.until_ms, w.now_ms) - w.now_ms) / 1000
+    let at = (w.clock_s() + left).to_u32()
+    [(3803, b.attacker().to_u32()), (3802, b.holder.to_u32()), (3801, if b.war { 0 } else { 1 }), (3710, if b.war { 1 } else { 0 }), (3804, if b.holder == 0 { 2 } else { 1 })
+        (4375, if b.war || left < GATHERS_MS / 1000 { 1 } else { 0 }), (3781, at), (4354, at)]
+}
+/// And everything a client by the lake shows.
+pub fn World.grasp_signs(w: World) -> Vec<(u32, u32)> {
+    let b = w.battle
+    let v = w.grasp_news()
+    for s in 0..2u64 { v.push((ENGINES_NOW[s], b.engines_of(s))); v.push((ENGINES_MOST[s], b.most_engines(s))); v.push((GRASP_KEPT[s], b.kept[s])); v.push((GRASP_TAKEN[s], b.taken[s])) }
+    for n in 0..32u64 { v.push((content.RAMPARTS[n].sign, wall_sign(b, n))) }
+    for n in 0..6u64 { v.push((SHOPS[n].0, sign_of(b.shops[n].side, 0))) }
+    v
+}
+/// To someone who came to another map or logged in.
+pub fn World.tell_battle(mut w: World, i: u64) { if w.battle.on { for s in w.grasp_news() { w.tell_state(i, s.0, s.1) } } }
+priv fn World.tell_all_battle(mut w: World) { for i in 0..w.players.len() { if !w.players[i].away { w.tell_battle(i) } } }
+priv fn World.show_grasp(mut w: World, i: u64) {
+    let list = w.grasp_signs()
+    let p = wire.Packet.new(SMSG_INIT_WORLD_STATES)
+    p.u32(content.WINTERGRASP_MAP); p.u32(GRASP_ZONE); p.u32(w.players[i].stand.area); p.u16(list.len().to_u16())
+    for s in list { p.u32(s.0); p.u32(s.1) }
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+
+// ---- Asking people in
+
+pub fn World.ask_to_wait(mut w: World, i: u64) {
+    let me = w.players[i].guid
+    if w.battle.waiting.any({ x => x.guid == me }) { return }
+    let p = wire.Packet.new(SMSG_GRASP_ASKS_TO_WAIT)
+    p.u32(GRASP_NUMBER); p.u8(1)
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.sends_off(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    let side = war_side(w.players[i], data)
+    if !w.battle.leaving.any({ x => x.guid == me }) { let at = w.now_ms + KICKED_AFTER_MS; w.battle.leaving.push(Pending { guid: me, side: side, until_ms: at }) }
+}
+pub fn World.calls_in(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    let side = war_side(w.players[i], data)
+    if w.players[i].ride.is_some() { return }
+    if w.match_of(me).is_some() { w.battle.waiting.retain { x => x.guid != me }; return }
+    if w.players[i].c.level < GRASP_LEVEL { w.sends_off(i, data); return }
+    if w.battle.fights(me) || w.battle.asked.any({ x => x.guid == me }) { return }
+    w.battle.leaving.retain { x => x.guid != me }
+    let at = w.now_ms + ANSWER_S * 1000
+    w.battle.asked.push(Pending { guid: me, side: side, until_ms: at })
+    let p = wire.Packet.new(SMSG_GRASP_ASKS_IN)
+    p.u32(GRASP_NUMBER); p.u32(GRASP_ZONE); p.u32((w.clock_s() + ANSWER_S).to_u32())
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+/// Everyone at the lake is asked, as long as there is room.
+priv fn World.ask_everyone(mut w: World, data: content.Content) {
+    for i in w.graspers() {
+        let me = w.players[i].guid
+        if w.battle.fights(me) || w.battle.asked.any({ x => x.guid == me }) { continue }
+        if w.battle.has_room(war_side(w.players[i], data)) { w.calls_in(i, data) } else { w.sends_off(i, data) }
+    }
+}
+/// Puts someone who doesn't fight out of the zone.
+priv fn World.kick_from_grasp(mut w: World, guid: u64, data: content.Content) {
+    let .Some(i) = w.player(guid) else { return }
+    if w.players[i].trod_zone == GRASP_ZONE && !w.battle.fights(guid) { w.move_to(i, content.Place { map: content.WINTERGRASP_MAP, x: 5728.117, y: 2714.346, z: 697.733, o: 0.0 }, data) }
+}
+
+/// Someone joins the battle.
+priv fn World.joins_battle(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    let side = war_side(w.players[i], data)
+    if w.battle.fights(me) || w.match_of(me).is_some() || w.groups.any({ g => g.field != 0 && g.has(me) }) { return }
+    w.join_host(i, side)
+    let p = wire.Packet.new(SMSG_GRASP_ENTERED)
+    p.u32(GRASP_NUMBER); p.u8(1); p.u8(1); p.u8(if w.players[i].fields[P_FLAGS] & AWAY != 0 { 1 } else { 0 })
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    w.battle.fighters.push(Fighter { guid: me, side: side })
+    w.battle.asked.retain { x => x.guid != me }
+    w.battle.leaving.retain { x => x.guid != me }
+    w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] & ~AWAY)
+    w.end_war_auras(i, data)
+    w.cast_free(i, RECRUIT, data)
+    w.battle.fresh.push(me)
+    let at: (f32, f32, f32, f32) = if side == w.battle.holder { (5345.0, 2842.0, 410.0, 3.14) } else if side == 1 { (5025.857, 3674.629, 362.7371, 4.135169) } else { (5101.284, 2186.564, 365.549, 3.812) }
+    w.move_to(i, content.Place { map: content.WINTERGRASP_MAP, x: at.0, y: at.1, z: at.2, o: at.3 }, data)
+    let down = w.battle.towers[2]
+    let .Some(i) = w.player(me) else { return }
+    w.stack_up(.One(i), TOWER_CONTROL, if side == w.battle.holder { down } else { 3 - std.num.min(down, 3) }, data)
+    w.show_grasp(i)
+    w.report("grasp_joined", me, [])
+}
+priv fn World.end_war_auras(mut w: World, i: u64, data: content.Content) { for s in WAR_AURAS { if w.bears(.One(i), s, 0) { w.strip_auras(.One(i), s, data) } } }
+/// Gives someone just so much of an aura that piles up.
+pub fn World.stack_up(mut w: World, u: Who, spell: u32, n: u32, data: content.Content) {
+    let have = 0u32
+    for x in w.auras_of(u).list { if x.spell == spell { have = x.stacks.to_u32() } }
+    if have > n { w.strip_auras(u, spell, data); have = 0 }
+    for _x in have..n { w.give_aura(u, spell, u, data) }
+}
+
+// ---- Coming and going
+
+/// Someone came to the lake.
+pub fn World.enters_grasp(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    let side = war_side(w.players[i], data)
+    w.battle.waiting.retain { x => x.guid != me }
+    w.battle.asked.retain { x => x.guid != me }
+    w.battle.leaving.retain { x => x.guid != me }
+    let now = w.now_ms
+    let was = w.battle.missing.any { x => x.guid == me && x.until_ms > now }
+    w.battle.missing.retain { x => x.guid != me }
+    if !w.battle.war { w.end_war_auras(i, data) }
+    w.give_aura(.One(i), KEEP_PHASE[w.battle.holder], .One(i), data)
+    w.show_grasp(i)
+    if was && w.battle.war && w.battle.has_room(side) { w.joins_battle(i, data); return }
+    if w.players[i].ride.is_some() { return }
+    if w.battle.war {
+        if w.battle.has_room(side) { w.calls_in(i, data) } else { w.sends_off(i, data); w.ask_to_wait(i) }
+        let m = w.players[i].move_
+        // Nobody of the attackers waits by the relic.
+        if side != w.battle.holder && m.x > 5400.0 && m.x < 5490.0 && m.y > 2803.0 && m.y < 2878.0 { w.kick_from_grasp(me, data) }
+    } else if w.battle.until_ms <= w.now_ms + GATHERS_MS { w.ask_to_wait(i) }
+}
+/// Someone left the lake.
+pub fn World.leaves_grasp(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    if w.battle.fights(me) {
+        w.battle.fighters.retain { x => x.guid != me }
+        w.eject_words(i, EJECTED_LEFT)
+        // An engine goes with whoever takes it away.
+        if w.ridden_by(me) is .Some(k) { let g = w.creatures[k].guid; w.unseat(me, true); if w.battle.engines.any({ e => e.guid == g }) { w.grasp_fell(g); w.dismiss(k, 0, data) } }
+        let _ = w.leave_field(GRASP_ZONE, me)
+        w.battle.fresh.retain { x => x != me }
+        w.battle.fresh.push(0)
+        w.end_war_auras(i, data)
+    } else if !w.battle.war { w.end_war_auras(i, data) }
+    if w.battle.at_banner.any({ x => x.0 == me }) { w.battle.at_banner.retain { x => x.0 != me }; w.tell_state(i, BANNER_SIGNS[0], 0) }
+    w.battle.asked.retain { x => x.guid != me }
+    w.battle.leaving.retain { x => x.guid != me }
+    for s in [WAITS_TO_RISE, KEEP_PHASE[0], KEEP_PHASE[1], SHOP_PHASE[0], SHOP_PHASE[1]] { if w.bears(.One(i), s, 0) { w.strip_auras(.One(i), s, data) } }
+}
+
+/// Messages about it. False when it is about something else.
+pub fn World.handle_battle(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    match op { CMSG_GRASP_WAITS | CMSG_GRASP_COMES_IN | CMSG_GRASP_LEAVES => (), _ => return false }
+    let which = r.u32()?
+    let me = w.players[i].guid
+    if !w.battle.on || which != GRASP_NUMBER { return true }
+    if op == CMSG_GRASP_LEAVES { w.battle.waiting.retain { x => x.guid != me }; w.eject_words(i, EJECTED_CLOSED); return true }
+    let yes = r.u8()? != 0
+    if op == CMSG_GRASP_WAITS {
+        if !yes { return true }
+        let side = war_side(w.players[i], data)
+        if !w.battle.waiting.any({ x => x.guid == me }) { w.battle.waiting.push(Fighter { guid: me, side: side }) }
+        let p = wire.Packet.new(SMSG_GRASP_WAITING)
+        p.u32(GRASP_NUMBER); p.u32(GRASP_ZONE); p.u8(1); p.u8(1); p.u8(1)
+        let sid = w.players[i].sid
+        w.send(sid, p)
+        return true
+    }
+    if !yes { w.kick_from_grasp(me, data); return true }
+    let now = w.now_ms
+    if w.battle.war && !w.players[i].away && w.battle.asked.any({ x => x.guid == me && x.until_ms > now }) { w.joins_battle(i, data) }
+    true
+}
+
+// ---- A side's raids
+
+/// A side fights in raids of forty; whatever group its people had waits for them.
+priv fn World.join_host(mut w: World, i: u64, side: u64) {
+    let me = w.players[i].guid
+    let member = Member { guid: me, name: w.players[i].c.name.clone() }
+    let mates = w.battle.fighters.clone()
+    if w.groups.find_index({ g => g.field == GRASP_ZONE && g.members.len() < RAID_SIZE && mates.any({ f => f.side == side && f.guid == g.members[0].guid }) }) is .Some(k) {
+        member.sub = w.groups[k].free_party()
+        w.groups[k].members.push(member)
+        w.tell_group(k)
+        return
+    }
+    w.next_group += 1
+    w.groups.push(Group { id: 0x1F50_0000_0000_0000 | w.next_group, leader: me, members: [member], invited: [], method: 0, threshold: 2, turn: 0, raid: true, field: GRASP_ZONE, sent: 0 })
+    let k = w.groups.len() - 1
+    w.tell_group(k)
+}
+
+// ---- The battle
+
+/// The creatures and things that are there while something is so.
+priv fn World.sets_scene(mut w: World, event: u32, on: bool, data: content.Content) {
+    if on == w.seasons.contains(event) { return }
+    if on { let _ = w.seasons.insert(event) } else { let _ = w.seasons.remove(event) }
+    w.season_turned(event, data)
+}
+priv fn World.holds_grasp(mut w: World, side: u64, data: content.Content) {
+    w.battle.holder = side
+    w.sets_scene(content.HELD_BY[1 - side], false, data)
+    w.sets_scene(content.HELD_BY[side], true, data)
+    for n in data.grasp.portals { w.claim_thing(n, GRASP_SIDES[side], data) }
+}
+/// Says whose a thing of the battle is.
+priv fn World.claim_thing(mut w: World, n: u64, faction: u32, data: content.Content) {
+    let t = data.things.all[n]
+    let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
+    let guid = thing_guid(t)
+    let a = w.standing_wall(guid, k)
+    a.faction = faction
+    w.walls.insert(guid, a)
+    w.show_thing(t, k)
+}
+/// Builds everything up again, and says whose it is now.
+priv fn World.rebuilds_grasp(mut w: World, data: content.Content) {
+    for n in 0..data.grasp.walls.len() {
+        let t = data.things.all[data.grasp.walls[n]]
+        w.battle.walls[n] = INTACT
+        if data.things.kinds.get_view(t.kind) is .Some(k) { w.ruin(t, k, INTACT, true, .None, data) }
+        w.claim_thing(data.grasp.walls[n], GRASP_SIDES[wall_owner(w.battle, n)], data)
+        let v = (content.RAMPARTS[n].sign, wall_sign(w.battle, n))
+        w.tell_grasp(v.0, v.1)
+    }
+}
+priv fn World.shares_shops(mut w: World) {
+    for n in 0..6u64 {
+        let side = if n == 2 || n == 3 { w.battle.attacker() } else { w.battle.holder }
+        w.battle.shops[n] = Shop { side: side, won: if side == 0 { BANNER_FULL } else { 0.0 - BANNER_FULL } }
+        w.tell_grasp(SHOPS[n].0, sign_of(side, 0))
+    }
+}
+/// Whose side a creature of the battle takes when it comes into the world.
+pub fn World.grasp_side(w: World, spawn: u32, data: content.Content) -> Option<u32> {
+    let .Some(a) = data.grasp.sides.lookup(spawn) else { return .None }
+    .Some(match a { .Of(side) => GRASP_PEOPLE[side], .Defends => GRASP_SIDES[w.battle.holder], .Attacks => GRASP_SIDES[w.battle.attacker()] })
+}
+
+/// Places the battle in a new world, with whoever chance says in the keep.
+priv fn World.opens_grasp(mut w: World, data: content.Content) {
+    w.battle.ready = true
+    if data.grasp.walls.is_empty() { w.battle.on = false; return }
+    w.sets_scene(content.HAS_GRASP, true, data)
+    if w.battle.until_ms == 0 { w.battle.holder = w.rng.next() % 2; w.battle.until_ms = w.now_ms + PEACE_MS }
+    let side = w.battle.holder
+    w.holds_grasp(side, data)
+    w.rebuilds_grasp(data)
+    w.shares_shops()
+}
+
+pub fn World.begin_grasp(mut w: World, data: content.Content) {
+    if w.battle.war { return }
+    let now = w.now_ms
+    w.battle.war = true
+    w.battle.until_ms = now + BATTLE_MS
+    w.battle.fighters = []; w.battle.missing = []; w.battle.engines = []; w.battle.fresh = []
+    w.battle.calls_ms = now + 1000; w.battle.idle_ms = now + 1000; w.battle.stacks_ms = now + 20_000
+    w.battle.tenacity = 0
+    w.battle.towers = [3, 0, 0]
+    w.battle.vault = false
+    w.ask_everyone(data)
+    for x in std.mem.take(mut w.battle.waiting) { if w.player(x.guid) is .Some(i) && !w.players[i].away && w.battle.has_room(x.side) { w.calls_in(i, data) } }
+    w.sets_scene(content.AT_WAR, true, data)
+    if data.grasp.relic is .Some(n) {
+        let t = data.things.all[n]
+        let guid = thing_guid(t)
+        let _ = w.used.remove(guid)
+        w.marks.insert(guid, Mark { on: NOT_SELECTABLE })
+        w.claim_thing(n, GRASP_SIDES[w.battle.attacker()], data)
+    }
+    w.rebuilds_grasp(data)
+    w.shares_shops()
+    for i in w.graspers() { w.show_grasp(i) }
+    w.warn_grasp(28, 0, data)
+    w.tell_all_battle()
+    w.report("grasp_began", 0, [.Num(w.battle.holder.to_f64())])
+}
+
+/// The battle is over: the attackers have the relic, or time ran out for them.
+pub fn World.end_grasp(mut w: World, taken: bool, data: content.Content) {
+    if !w.battle.war { return }
+    w.battle.war = false
+    w.battle.gathers = false
+    let was = w.battle.holder
+    let side = if taken { 1 - was } else { was }
+    w.sound_grasp(if side == 0 { 8455 } else { 8454 })
+    w.battle.stormed = taken
+    let towers = w.battle.towers
+    for e in std.mem.take(mut w.battle.engines) { if w.by_guid.lookup(e.guid) is .Some(k) { w.empty_seats(k); w.dismiss(k, 0, data) } }
+    w.sets_scene(content.AT_WAR, false, data)
+    w.holds_grasp(side, data)
+    w.rebuilds_grasp(data)
+    w.shares_shops()
+    if data.grasp.relic is .Some(n) { let _ = w.marks.remove(thing_guid(data.things.all[n])) }
+    // Each side is paid for what it brought down, or for what it kept standing, more for what is quite down or quite whole.
+    let hurt = towers[1]
+    let down = towers[2]
+    let whole = towers[0]
+    for f in std.mem.take(mut w.battle.fighters) {
+        let .Some(i) = w.player(f.guid) else { continue }
+        let won = f.side == side
+        if won { w.happened(i, if side == 1 { 13183 } else { 13181 }, data) }
+        w.end_war_auras(i, data)
+        if won { w.cast_free(i, GRASP_ESSENCE, data) }
+        w.cast_free(i, if won { GRASP_WON } else { GRASP_LOST }, data)
+        // Whoever attacked is paid for what was left of their towers, whoever defended for what they did to them.
+        let attacked = f.side != was
+        for _x in 0..hurt { w.cast_free(i, if attacked { BUILDING_HURT } else { TOWER_HURT }, data) }
+        for _x in 0..if attacked { whole } else { down } { w.cast_free(i, if attacked { BUILDING_WHOLE } else { TOWER_FELL }, data) }
+        let _ = w.leave_field(GRASP_ZONE, f.guid)
+        w.report(if won { "grasp_won" } else { "grasp_lost" }, f.guid, [])
+    }
+    w.battle.asked = []; w.battle.leaving = []; w.battle.missing = []
+    if taken {
+        w.battle.taken[side] += 1
+        for i in w.graspers() { w.strip_auras(.One(i), KEEP_PHASE[was], data); w.give_aura(.One(i), KEEP_PHASE[side], .One(i), data) }
+    } else { w.battle.kept[side] += 1 }
+    for x in std.mem.take(mut w.battle.at_banner) { if w.player(x.0) is .Some(i) { w.tell_state(i, BANNER_SIGNS[0], 0) } }
+    w.battle.until_ms = w.now_ms + PEACE_MS
+    w.warn_grasp((if taken { 30 } else { 29 }) + side.to_u32() * 2, 0, data)
+    for i in w.graspers() { w.show_grasp(i); w.reweigh_place(i, data) }
+    w.tell_all_battle()
+    w.unsaved = true
+    w.report("grasp_over", 0, [.Num(side.to_f64()), .Num(if taken { 1.0 } else { 0.0 })])
+}
+
+// ---- Walls and towers
+
+/// A part of the keep, or a tower in the south, was damaged or brought down.
+pub fn World.grasp_ruined(mut w: World, t: content.Thing, stage: u8, data: content.Content) {
+    if !w.battle.war { return }
+    let id = t.id
+    let .Some(n) = data.grasp.walls.find_index { x => data.things.all[x].id == id } else { return }
+    if stage != DAMAGED && stage != DESTROYED || w.battle.walls[n] == stage { return }
+    let r = content.RAMPARTS[n]
+    let was = w.battle.walls[n]
+    w.battle.walls[n] = stage
+    let sign = wall_sign(w.battle, n)
+    w.tell_grasp(r.sign, sign)
+    let say = if stage == DAMAGED { r.hurt } else { r.fell }
+    if say != 0 { w.warn_grasp(say, 0, data) }
+    if stage == DAMAGED {
+        if data.grasp.tops.get_cloned(r.kind) is .Some(list) { for key in list { w.withdraw(content.WINTERGRASP_MAP, key, data) } }
+        if r.sort == .Tower { w.battle.towers[1] += 1; w.battle.towers[0] -= 1 }
+        return
+    }
+    let at = engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }
+    let all = w.battle.fighters.clone()
+    if r.sort == .Tower {
+        // One that was whole a moment ago was never counted as damaged.
+        if was == DAMAGED { w.battle.towers[1] -= 1 } else { w.battle.towers[0] -= 1 }
+        w.battle.towers[2] += 1
+        let down = w.battle.towers[2]
+        for f in all {
+            let .Some(i) = w.player(f.guid) else { continue }
+            if f.side != w.battle.holder { w.stack_up(.One(i), TOWER_CONTROL, 3 - down, data); continue }
+            if flat(at.x, at.y, w.players[i].move_.x, w.players[i].move_.y) < 200.0 { w.credit_named(i, 35074, data) }
+            w.stack_up(.One(i), TOWER_CONTROL, down, data)
+            w.players[i].did(content.GOAL_SPELL_ON_ME, LEANING_TOWER, 1, 0)
+        }
+        // Without their towers the attackers have ten minutes less.
+        if down == 3 { w.battle.until_ms -= std.num.min(w.battle.until_ms - std.num.min(w.now_ms, w.battle.until_ms), FEWER_TOWERS_MS); for i in w.graspers() { w.show_grasp(i) } }
+        return
+    }
+    if r.sort == .Vault {
+        w.battle.vault = true
+        if data.grasp.relic is .Some(x) { let relic = data.things.all[x]; w.marks.insert(thing_guid(relic), Mark { off: NOT_SELECTABLE }); if data.things.kinds.get_view(relic.kind) is .Some(k) { w.show_thing(relic, k) } }
+        return
+    }
+    for f in all { if f.side != w.battle.holder && w.player(f.guid) is .Some(i) && flat(at.x, at.y, w.players[i].move_.x, w.players[i].move_.y) < 100.0 { w.credit_named(i, 31284, data) } }
+}
+/// Someone has their hands on the relic. False when it isn't that.
+pub fn World.takes_relic(mut w: World, i: u64, t: content.Thing, data: content.Content) -> bool {
+    if t.kind != content.RELIC || !w.battle.on { return false }
+    if w.battle.war && w.battle.vault && war_side(w.players[i], data) != w.battle.holder { w.end_grasp(true, data) }
+    true
+}
+/// As if they had killed one of a kind that no one sees.
+priv fn World.credit_named(mut w: World, i: u64, kind: u32, data: content.Content) { if data.kinds.get_view(kind) is .Some(k) { w.credit_kill(i, 0, k, data) } }
+
+// ---- Workshops
+
+priv fn World.gives_shop(mut w: World, n: u64, side: u64, data: content.Content) {
+    let was = w.battle.shops[n].side
+    w.battle.shops[n].side = side
+    w.tell_grasp(SHOPS[n].0, sign_of(side, 0))
+    // Whose it was is who hears that they are attacked there.
+    if side == NO_SIDE { w.warn_grasp(SHOPS[n].1 + if was == 0 { 2 } else { 0 }, 0, data) } else { w.warn_grasp(SHOPS[n].2 + if side == 1 { 2 } else { 0 }, 0, data) }
+    w.tells_engines()
+    for i in w.graspers() {
+        if w.players[i].stand.area == SHOP_AREAS[n] || n == 1 && w.players[i].stand.area == CHILLED_QUAGMIRE { w.reweigh_place(i, data) }
+        // Ghosts who waited there go where they are let up again.
+        if side == NO_SIDE || war_side(w.players[i], data) == side || !w.bears(.One(i), WAITS_TO_RISE, 0) { continue }
+        let g = GRASP_GRAVES[n]
+        if flat(g.1, g.2, w.players[i].move_.x, w.players[i].move_.y) <= 50.0 && w.grasp_grave(i, data) is .Some(to) { w.teleport(i, to) }
+    }
+    if side != NO_SIDE { w.report("grasp_workshop", 0, [.Num(n.to_f64()), .Num(side.to_f64())]) }
+}
+/// Whether someone counts at a banner: seen by all, on the ground, and in the war.
+priv fn World.counts_at_banner(w: World, i: u64) -> bool {
+    let p = w.players[i]
+    p.is_alive() && w.is_flagged(i) && p.move_.flags & FLIES == 0 && p.ride.is_none() && !p.magic.auras.has(content.AURA_MOD_STEALTH) && !p.magic.auras.has(content.AURA_MOD_INVISIBILITY)
+}
+
+/// Once a second: who stands at which banner, and what that does to it.
+priv fn World.mind_banners(mut w: World, data: content.Content) {
+    let there = [[0i32; 2]; 4]
+    let near_: Vec<(u64, u64)> = []
+    for i in w.graspers() {
+        if !w.counts_at_banner(i) { continue }
+        for n in 0..data.grasp.banners.len() {
+            let p = data.things.all[data.grasp.banners[n]].place
+            if n > 3 || ground.apart(w.players[i].at(), engine.Vec3 { x: p.x, y: p.y, z: p.z }) > BANNER_REACH { continue }
+            there[n][war_side(w.players[i], data)] += 1
+            near_.push((w.players[i].guid, n))
+        }
+    }
+    let was = std.mem.replace(mut w.battle.at_banner, near_.clone())
+    for x in was { if !near_.contains(x) && w.player(x.0) is .Some(i) { w.tell_state(i, BANNER_SIGNS[0], 0) } }
+    for n in 0..4u64 {
+        let old = w.battle.shops[n].won
+        let now = std.num.clamp(old + (there[n][0] - there[n][1]).to_f32(), 0.0 - BANNER_FULL, BANNER_FULL)
+        w.battle.shops[n].won = now
+        let bar = std.f32.ceil((now + BANNER_FULL) / (2.0 * BANNER_FULL) * 100.0).to_u32()
+        for x in near_ {
+            if x.1 != n || now == old && was.contains(x) { continue }
+            if w.player(x.0) is .Some(i) { w.tell_state(i, BANNER_SIGNS[0], 1); w.tell_state(i, BANNER_SIGNS[1], bar); w.tell_state(i, BANNER_SIGNS[2], 80) }
+        }
+        if now == old { continue }
+        let side = if now > BANNER_GREY { 0 } else if now < 0.0 - BANNER_GREY { 1 } else { NO_SIDE }
+        if side != w.battle.shops[n].side { w.gives_shop(n, side, data) }
+    }
+}
+
+// ---- Engines of war
+
+priv fn World.tells_engines(mut w: World) {
+    for s in 0..2u64 { let v = (w.battle.engines_of(s), w.battle.most_engines(s)); w.tell_grasp(ENGINES_NOW[s], v.0); w.tell_grasp(ENGINES_MOST[s], v.1) }
+}
+/// One was built. False when its side has as many as it may, and it goes again.
+pub fn World.adds_engine(mut w: World, k: u64, i: u64, data: content.Content) -> bool {
+    if !w.battle.war { return true }
+    let side = war_side(w.players[i], data)
+    if w.battle.engines_of(side) >= w.battle.most_engines(side) { w.dismiss(k, 0, data); return false }
+    let guid = w.creatures[k].guid
+    w.battle.engines.push(Fighter { guid: guid, side: side })
+    w.give_aura(.Beast(k), SIDE_FLAG[side], .Beast(k), data)
+    w.tells_engines()
+    w.report("grasp_engine", w.players[i].guid, [.Num(w.creatures[k].kind.to_f64())])
+    true
+}
+
+// ---- Rank and blood
+
+/// Player `i` brought something down: the ranks of those near go up, and quests count it.
+pub fn World.grasp_kill(mut w: World, i: u64, v: Who, data: content.Content) {
+    if !w.battle.war || !w.in_grasp(i) || v == Who.One(i) { return }
+    let me = w.players[i].guid
+    if !w.battle.fights(me) { return }
+    let side = war_side(w.players[i], data)
+    let at = w.players[i].move_
+    let near_ = [f.guid for f in w.battle.fighters if f.side == side && w.player(f.guid) is .Some(k) && flat(at.x, at.y, w.players[k].move_.x, w.players[k].move_.y) < 40.0]
+    let counts = match v {
+        .One(k) => {
+            if war_side(w.players[k], data) == side { return }
+            if w.bears(v, LIEUTENANT, 0) { for g in near_ { if w.player(g) is .Some(n) { w.credit_named(n, if side == 1 { 31086 } else { 39019 }, data) } } }
+            true
+        }
+        .Beast(k) => w.creatures[k].kind == content.TOWER_GUN || data.grasp.sides.contains(w.creatures[k].spawn)
+    }
+    if counts { for g in near_ { if w.player(g) is .Some(n) { w.promotes(n, data) } }; return }
+    if v is .Beast(k) && w.creatures[k].ride != 0 { for g in near_ { if w.player(g) is .Some(n) { w.credit_named(n, 31093, data) } } }
+}
+priv fn World.promotes(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    for r in [(RECRUIT, CORPORAL, 37u32), (CORPORAL, LIEUTENANT, 38)] {
+        let have = 0u32
+        for x in w.players[i].magic.auras.list { if x.spell == r.0 { have = x.stacks.to_u32() } }
+        if have == 0 { continue }
+        if have < 5 { w.cast_free(i, r.0, data); return }
+        w.strip_auras(.One(i), r.0, data)
+        w.cast_free(i, r.1, data)
+        w.warn_grasp(r.2, me, data)
+        return
+    }
+}
+/// An engine or a gun is no more.
+pub fn World.grasp_fell(mut w: World, guid: u64) {
+    if !w.battle.war || !w.battle.engines.any({ e => e.guid == guid }) { return }
+    w.battle.engines.retain { e => e.guid != guid }
+    w.tells_engines()
+}
+
+/// The smaller side is made up for being fewer.
+priv fn World.weigh_sides(mut w: World, data: content.Content) {
+    let n = (w.battle.count_of(0).to_f32(), w.battle.count_of(1).to_f32())
+    // Above zero it is for the Alliance, below for the Horde.
+    let now: i32 = if n.0 == 0.0 || n.1 == 0.0 || n.0 == n.1 { 0 } else if n.0 < n.1 { ((n.1 / n.0 - 1.0) * 4.0).to_i32() } else { ((1.0 - n.0 / n.1) * 4.0).to_i32() }
+    let was = w.battle.tenacity
+    let fresh = std.mem.take(mut w.battle.fresh)
+    w.battle.tenacity = now
+    let side: u64 = if now >= 0 { 0 } else { 1 }
+    let much = std.num.min(now.abs(), 20).to_u32()
+    let honor = if much < 5 { 0u32 } else if much < 10 { 58555 } else if much < 15 { 58556 } else { 58557 }
+    if was != 0 && (now == 0 || (was > 0) != (now > 0)) {
+        let old: u64 = if was > 0 { 0 } else { 1 }
+        for f in w.battle.fighters.clone() { if f.side == old && w.player(f.guid) is .Some(i) { w.strip_auras(.One(i), TENACITY, data) } }
+        for e in w.battle.engines.clone() { if e.side == old && w.by_guid.lookup(e.guid) is .Some(k) { w.strip_auras(.Beast(k), ENGINE_TENACITY, data) } }
+    }
+    if now == 0 { return }
+    for f in w.battle.fighters.clone() {
+        if f.side != side || now == was && !fresh.contains(f.guid) { continue }
+        let .Some(i) = w.player(f.guid) else { continue }
+        w.stack_up(.One(i), TENACITY, much, data)
+        if honor != 0 { w.cast_free(i, honor, data) }
+    }
+    if now == was { return }
+    for e in w.battle.engines.clone() {
+        let .Some(k) = w.by_guid.lookup(e.guid) else { continue }
+        if e.side == side { w.stack_up(.Beast(k), ENGINE_TENACITY, much, data); if honor != 0 { w.give_aura(.Beast(k), honor, .Beast(k), data) } }
+    }
+}
+
+// ---- The dead
+
+/// The nearest graveyard of one's side, for whoever fell at the lake.
+pub fn World.grasp_grave(w: World, i: u64, data: content.Content) -> Option<content.Place> {
+    if !w.battle.on || w.players[i].c.zone != GRASP_ZONE || w.players[i].c.map != content.WINTERGRASP_MAP { return .None }
+    let m = w.players[i].move_
+    let side = war_side(w.players[i], data)
+    let best: Option<content.Place> = .None
+    let least = 1.0e9f32
+    for n in 0..7u64 {
+        let g = GRASP_GRAVES[n]
+        let d = flat(g.1, g.2, m.x, m.y)
+        if w.battle.grave_owner(n) == side && d < least { least = d; best = .Some(content.Place { map: content.WINTERGRASP_MAP, x: g.1, y: g.2, z: g.3, o: m.o }) }
+    }
+    best
+}
+/// Tells a ghost how long it is until all who wait are let up.
+pub fn World.tell_grasp_wave(mut w: World, i: u64, guide: u64) {
+    let p = wire.Packet.new(SMSG_AREA_SPIRIT_HEALER_TIME)
+    p.u64(guide); p.u32(std.num.min(std.num.max(w.battle.wave_ms, w.now_ms) - w.now_ms, RAISED_EVERY_MS).to_u32())
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+priv fn World.raise_grasp_dead(mut w: World, data: content.Content) {
+    for i in w.graspers() {
+        if !w.players[i].c.ghost || !w.bears(.One(i), WAITS_TO_RISE, 0) { continue }
+        w.cast_free(i, RISE_SHINE, data)
+        w.revive(i, 1.0)
+        w.cast_free(i, RISEN, data)
+        w.cast_free(i, RISEN_MANA, data)
+        w.strip_auras(.One(i), WAITS_TO_RISE, data)
+    }
+}
+
+// ---- Every step
+
+pub fn World.tend_grasp(mut w: World, data: content.Content) {
+    if !w.battle.on || w.now_ms < w.battle.tick_ms { return }
+    w.battle.tick_ms = w.now_ms + 1000
+    if !w.battle.ready { w.opens_grasp(data); return }
+    let now = w.now_ms
+    if now >= w.battle.until_ms { if w.battle.war { w.end_grasp(false, data) } else { w.begin_grasp(data) }; return }
+    if !w.battle.war && !w.battle.gathers && w.battle.until_ms <= now + GATHERS_MS {
+        w.battle.gathers = true
+        for i in w.graspers() { w.ask_to_wait(i) }
+        w.warn_grasp(27, 0, data)
+        w.tell_all_battle()
+    }
+    if now >= w.battle.wave_ms { w.battle.wave_ms = now + RAISED_EVERY_MS; w.raise_grasp_dead(data) }
+    if !w.battle.war { return }
+    if now >= w.battle.idle_ms {
+        w.battle.idle_ms = now + 20_000
+        for f in w.battle.fighters.clone() {
+            if w.player(f.guid) is .Some(i) && w.in_grasp(i) && w.players[i].fields[P_FLAGS] & AWAY != 0 { w.move_to(i, content.Place { map: content.WINTERGRASP_MAP, x: 5728.117, y: 2714.346, z: 697.733, o: 0.0 }, data) }
+        }
+    }
+    if now >= w.battle.calls_ms {
+        w.battle.calls_ms = now + 5000
+        for x in w.battle.asked.clone() {
+            if x.until_ms > now { continue }
+            w.battle.asked.retain { y => y.guid != x.guid }
+            if w.player(x.guid) is .Some(i) { w.eject_words(i, EJECTED_LEFT) }
+            w.kick_from_grasp(x.guid, data)
+        }
+        w.ask_everyone(data)
+        for x in w.battle.leaving.clone() { if x.until_ms <= now { w.battle.leaving.retain { y => y.guid != x.guid }; w.kick_from_grasp(x.guid, data) } }
+    }
+    if now >= w.battle.stacks_ms { w.battle.stacks_ms = now + 10_000; if !w.battle.fresh.is_empty() { w.weigh_sides(data) } }
+    w.mind_banners(data)
+    w.mind_engines(data)
+}
+
+/// Someone leaves the world: their place is kept for a while.
+pub fn World.parts_from_battle(mut w: World, i: u64) {
+    if !w.battle.on { return }
+    let me = w.players[i].guid
+    w.battle.waiting.retain { x => x.guid != me }
+    w.battle.asked.retain { x => x.guid != me }
+    w.battle.leaving.retain { x => x.guid != me }
+    w.battle.at_banner.retain { x => x.0 != me }
+    for f in w.battle.fighters.clone() {
+        if f.guid != me { continue }
+        let until = w.now_ms + BACK_IN_MS
+        w.battle.missing.push(Pending { guid: me, side: f.side, until_ms: until })
+        w.battle.fresh.retain { x => x != me }
+        w.battle.fresh.push(0)
+        let _ = w.leave_field(GRASP_ZONE, me)
+    }
+    w.battle.fighters.retain { x => x.guid != me }
+}
+
+/// What is kept of it for the next time the server runs. One that was broken off begins again soon after.
+@derive(std.Json)
+pub struct Truce { pub holder: u64, pub at_s: u64, pub war: bool, pub kept: Vec<u32>, pub taken: Vec<u32> }
+priv const AGAIN_AFTER_MS: u64 = 600_000
+
+pub fn World.keep_battle(w: World) -> Truce {
+    let b = w.battle
+    Truce { holder: b.holder, at_s: w.clock_s() + (std.num.max(b.until_ms, w.now_ms) - w.now_ms) / 1000, war: b.war, kept: [b.kept[0], b.kept[1]], taken: [b.taken[0], b.taken[1]] }
+}
+pub fn World.restore_battle(mut w: World, t: Truce) {
+    let left = if t.war { AGAIN_AFTER_MS } else { std.num.min((std.num.max(t.at_s, w.clock_s()) - w.clock_s()) * 1000, PEACE_MS) }
+    w.battle.holder = t.holder & 1
+    w.battle.until_ms = w.now_ms + std.num.max(left, 1000)
+    for n in 0..2u64 { if n < t.kept.len() { w.battle.kept[n] = t.kept[n] }; if n < t.taken.len() { w.battle.taken[n] = t.taken[n] } }
+}

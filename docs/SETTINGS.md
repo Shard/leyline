@@ -42,6 +42,7 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 |---|---|---|
 | `LEYLINE_FIELD_MIN` | the game's own | Players needed on each side to start. Use `1` on a small server |
 | `LEYLINE_FIELD_READY` | the game's own | Seconds before the gates open |
+| `LEYLINE_WINTERGRASP` | on | `0` turns off the battle for Wintergrasp |
 | `LEYLINE_ARENAS` | all | Only use these arena maps, by number, such as `4,8` |
 
 ## Agent API
