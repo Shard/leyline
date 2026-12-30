@@ -204,7 +204,8 @@ async function spells() {
   const killed = await fight;
   check("a kill", killed.ok, killed.status);
   const water = c.state.spells().filter((s: any) => s.name === "Conjure Water").at(-1).spellId;
-  const cut = heard(c, "SMSG_SPELL_FAILURE");
+  // Only this one: the last Fireball fails as well when the kobold died under it.
+  const cut = heard(c, "SMSG_SPELL_FAILURE", (d) => d.spellId === water);
   await Bun.sleep(1600);
   await c.castSpell(water);
   await Bun.sleep(400); await c.cancelCast(water);
