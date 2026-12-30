@@ -1,0 +1,118 @@
+/// Mounts that seat others: motorcycles, the two-seated rocket and mammoths with their vendors. A player on one is a
+/// vehicle to those who get on; see `vehicles.blood` for the seats themselves.
+///
+/// Ported from AzerothCore's `Vehicle.cpp`, `VehicleHandler.cpp`, `Unit.cpp` and `npcs_special.cpp` (GPL-2.0-or-later).
+/// Not ported: vendors that turn friendly to both sides where the sides mix.
+namespace game
+
+priv const SMSG_PLAYER_VEHICLE_DATA: u16 = 0x4A7
+priv const CMSG_PLAYER_VEHICLE_ENTER: u16 = 0x4A8
+priv const CMSG_CONTROLLER_EJECT_PASSENGER: u16 = 0x4A9
+priv const SMSG_RIDE_COMES: u16 = 0x49D
+/// The mark of a player whom others may get on with.
+priv const SEATS_OTHERS: u32 = 0x200_0000
+priv const GET_ON_REACH: f32 = 5.5
+/// How long the vendors of a mammoth stay when it is gone.
+priv const VENDORS_STAY_MS: u64 = 10_200
+
+/// A player got on a mount of this kind, or off any when it is zero.
+pub fn World.saddles(mut w: World, i: u64, kind: u32, data: content.Content) {
+    let ride = if kind != 0 { data.rides.of_kind.lookup(kind) ?? 0 } else { 0 }
+    if w.players[i].carries == ride { return }
+    if w.players[i].carries != 0 { w.empties_saddle(i, data) }
+    let me = w.players[i].guid
+    w.players[i].carries = ride
+    let p = wire.Packet.new(SMSG_PLAYER_VEHICLE_DATA)
+    p.packed(me); p.u32(ride)
+    w.around(me, p, true)
+    if ride == 0 { return }
+    let sid = w.players[i].sid
+    w.send(sid, wire.Packet.new(SMSG_RIDE_COMES))
+    w.shows_free_seat(i, data)
+    let at = content.Place { map: w.players[i].c.map, x: w.players[i].move_.x, y: w.players[i].move_.y, z: w.players[i].move_.z, o: w.players[i].move_.o }
+    for x in data.rides.riders.get_cloned(kind) ?? [] {
+        if x.seat > 7 { continue }
+        let .Some(m) = w.summon(x.kind, at, me, TILL_DISMISSED, 0, data) else { continue }
+        let g = w.creatures[m].guid
+        if !w.take_seat_on(g, .One(i), .Some(x.seat.to_u64()), data) { w.dismiss(m, 0, data) }
+    }
+}
+/// Everyone gets off. Vendors say goodbye and stay for a moment.
+pub fn World.empties_saddle(mut w: World, i: u64, data: content.Content) {
+    let me = w.players[i].guid
+    let .Some(n) = w.carriage(me) else { return }
+    let all = w.rides[n].riders
+    for g in all {
+        if g == 0 { continue }
+        w.unseat(g, true)
+        if w.by_guid.lookup(g) is .Some(k) {
+            if w.players[i].away || w.creatures[k].home.map != w.players[i].c.map { w.dismiss(k, 0, data); continue }
+            w.turns_at(k, me)
+            let r = w.creatures[k].roles & ~(NPC_GOSSIP | 0xF80)
+            w.creatures[k].roles = r
+            w.show(k, [(U_NPC_FLAGS, r)])
+            let _ = w.utter(k, 0, me, data)
+            w.goes_away(k, VENDORS_STAY_MS)
+        }
+    }
+}
+/// Whether there is room for one more, which their client shows by a sign over them.
+pub fn World.shows_free_seat(mut w: World, i: u64, data: content.Content) {
+    let ride = w.players[i].carries
+    let n = w.carriage(w.players[i].guid)
+    let free = false
+    for s in 0..8u64 {
+        let taken = if n is .Some(x) { w.rides[x].riders[s] != 0 } else { false }
+        if data.rides.seat(ride, s) is .Some(q) { if q.is_open() && !taken { free = true } }
+    }
+    let f = w.players[i].fields[U_NPC_FLAGS]
+    w.players[i].set(U_NPC_FLAGS, if ride != 0 && free { f | SEATS_OTHERS } else { f & ~SEATS_OTHERS })
+}
+/// Whoever sits on a player's mount goes where it goes.
+pub fn World.carries_along(mut w: World, i: u64) {
+    if w.players[i].carries == 0 || w.rides.is_empty() { return }
+    let .Some(n) = w.carriage(w.players[i].guid) else { return }
+    let m = w.players[i].move_
+    w.carry_in(n, content.Place { map: 0, x: m.x, y: m.y, z: m.z, o: m.o })
+}
+/// Has everyone get off whose host is gone, dead or elsewhere.
+pub fn World.tend_shared_mounts(mut w: World, data: content.Content) {
+    if w.rides.is_empty() { return }
+    let hosts = [c.guid for c in w.rides if c.guid <= 0xFFFF_FFFF]
+    for h in hosts {
+        let .Some(n) = w.carriage(h) else { continue }
+        let all = w.rides[n].riders
+        let i = w.player(h)
+        for g in all {
+            if g == 0 { continue }
+            let .Some(u) = w.who(g) else { w.unseat(g, false); continue }
+            let stays = if i is .Some(k) { w.players[k].carries != 0 && !w.players[k].away && w.players[k].is_alive() && w.lives(u) && w.place_of(u).0 == w.players[k].c.map } else { false }
+            if stays { continue }
+            w.unseat(g, i.is_some())
+            if u is .Beast(b) { w.dismiss(b, 0, data) }
+        }
+        if i is .Some(k) { w.shows_free_seat(k, data) }
+    }
+}
+
+/// Getting on with another, and putting someone off. False when it is about something else.
+pub fn World.handle_shared_mounts(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    let me = w.players[i].guid
+    match op {
+        CMSG_PLAYER_VEHICLE_ENTER => {
+            let guid = r.u64()?
+            let .Some(k) = w.player(guid) else { return true }
+            if k == i || w.players[k].carries == 0 || !w.players[i].is_alive() || w.players[i].away || w.players[k].away || w.in_arena(i) { return true }
+            if w.group_of(me).is_none() || w.group_of(me) != w.group_of(guid) || w.players[k].c.map != w.players[i].c.map || ground.apart(w.players[i].at(), w.players[k].at()) > GET_ON_REACH { return true }
+            let _ = w.take_seat_on(me, .One(k), .None, data)
+        }
+        CMSG_CONTROLLER_EJECT_PASSENGER => {
+            let guid = r.u64()?
+            let .Some(x) = w.seat_of(guid) else { return true }
+            if w.rides[x.0].guid != me { return true }
+            if w.rides[x.0].chairs[x.1] is .Some(s) && s.ejects() { w.step_down(guid, data); w.shows_free_seat(i, data) }
+        }
+        _ => return false
+    }
+    true
+}

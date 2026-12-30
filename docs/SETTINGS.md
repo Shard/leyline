@@ -30,11 +30,19 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 |---|---|---|
 | `LEYLINE_NAME` | `Leyline` | Realm name |
 | `LEYLINE_MOTD` | `Welcome to Leyline.` | Message shown at login |
+| `LEYLINE_NOTICES` | none | A text file of notices, one a line, that are read out in everyone's chat in turn. Lines that begin with `#` are left out |
+| `LEYLINE_NOTICE_MINUTES` | `10` | Minutes between two notices |
 | `LEYLINE_PVP` | off | `1` makes it a PvP realm |
 | `LEYLINE_COMMANDS` | off | `1` lets **everyone** use admin commands, but for those on accounts, bans and the server itself. Type `.help` in chat for the list |
 | `LEYLINE_OWNERS` | nobody | Accounts that see mod errors in chat, separated by commas |
 | `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
 | `LEYLINE_SIGNATURES` | `9` | Signatures needed to found a guild |
+| `LEYLINE_BOTH_SIDES` | off | `1` lets Alliance and Horde group up, trade, whisper, find each other with `/who` and share a guild |
+| `LEYLINE_START_LEVEL` | `1` | Level of new characters. Death knights never start below 55 |
+| `LEYLINE_START_MONEY` | `0` | Copper that new characters start with |
+| `LEYLINE_CHARACTERS` | `10` | Characters an account may have, at most 10 |
+| `LEYLINE_KNIGHT_FROM` | `0` | Level that one of an account's characters needs before it can make a death knight, and then only one. `0` asks for nothing; AzerothCore asks for `55` |
+| `LEYLINE_MAIL_DELAY` | `3600` | Seconds that letters with items or an auction's money take |
 
 ### Rates
 
@@ -73,6 +81,7 @@ Give someone a level with `tools/play rights NAME 3`, which counts from their ne
 | `LEYLINE_FIELD_READY` | the game's own | Seconds before the gates open |
 | `LEYLINE_FINDER_MIN` | `5` | Players the dungeon finder needs for a group. Use `2` on a small server |
 | `LEYLINE_WINTERGRASP` | on | `0` turns off the battle for Wintergrasp |
+| `LEYLINE_ARENA_DAYS` | `7` | Days between handing out arena points to teams that played ten games. `0` leaves it to `.flusharenapoints` |
 | `LEYLINE_OUTDOOR_PVP` | on | `0` turns off fighting over towers and the like in the open world |
 | `LEYLINE_ARENAS` | all | Only use these arena maps, by number, such as `4,8` |
 

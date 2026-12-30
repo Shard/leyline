@@ -1,0 +1,92 @@
+/// Where a shot really goes: the client works out its arc, and tells what it is aimed at now while it is prepared, and
+/// what it struck on the way once it flies.
+///
+/// Ported from AzerothCore's `HandleUpdateMissileTrajectory` (`MiscHandler.cpp`) and `HandleUpdateProjectilePosition`
+/// (`SpellHandler.cpp`), GPL-2.0-or-later. Unlike there it is heard only from whoever casts it or drives what does, and
+/// a shot goes no further than its spell reaches. Whom a blast without a spell of its own strikes is settled as it is
+/// thrown, so that stays.
+namespace game
+
+priv const CMSG_UPDATE_MISSILE_TRAJECTORY: u16 = 0x462
+priv const CMSG_UPDATE_PROJECTILE_POSITION: u16 = 0x4BE
+priv const SMSG_SET_PROJECTILE_POSITION: u16 = 0x4BF
+/// What a client may be off by.
+priv const ARC_SLACK: f32 = 5.0
+
+/// Messages about shots. False when it is about something else.
+pub fn World.handle_arcs(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op == CMSG_UPDATE_MISSILE_TRAJECTORY {
+        let guid = r.u64()?
+        let spell = r.u32()?
+        let elevation = r.f32()?
+        let _ = r.f32()?
+        let from = arc_point(mut r)?
+        let to = arc_point(mut r)?
+        let moved = r.u8()? != 0
+        w.aims_anew(i, guid, spell, elevation, from, to, data)
+        // It may bring along a last step of theirs.
+        if !moved { return true }
+        let step = r.u32()?
+        if step > 0xFFFF { return true }
+        let o = step.to_u16()
+        if is_movement(o) && w.players[i].ride.is_none() { w.moved(i, o, mut r, data)?; w.moves(i, data); w.watch_door(i, data) }
+        return true
+    }
+    if op == CMSG_UPDATE_PROJECTILE_POSITION {
+        let guid = r.u64()?
+        let spell = r.u32()?
+        let count = r.u8()?
+        let to = arc_point(mut r)?
+        w.strikes_short(i, guid, spell, count, to, data)
+        return true
+    }
+    false
+}
+/// A place that no map has makes the message worth nothing.
+priv fn arc_point(mut r: wire.Reader) -> engine.Vec3 fails { wire.Short } {
+    let v = engine.Vec3 { x: r.f32()?, y: r.f32()?, z: r.f32()? }
+    if !Movement.at(content.Place { map: 0, x: v.x, y: v.y, z: v.z, o: 0.0 }).is_sane() { fail wire.Short {} }
+    v
+}
+/// Whose shot it is: one's own, or that of what one drives.
+priv fn World.shooter(w: World, i: u64, guid: u64) -> Option<Who> {
+    if guid == w.players[i].guid { return .Some(.One(i)) }
+    if w.driven_by(w.players[i].guid) is .Some(k) && w.creatures[k].guid == guid { .Some(.Beast(k)) } else { .None }
+}
+priv fn World.carries_to(w: World, u: Who, sp: content.Spell, to: engine.Vec3) -> bool {
+    ground.apart(w.place_of(u).1, to) <= std.num.max(sp.range.most[0], sp.range.most[1]) + ARC_SLACK
+}
+
+priv fn World.aims_anew(mut w: World, i: u64, guid: u64, spell: u32, elevation: f32, from: engine.Vec3, to: engine.Vec3, data: content.Content) {
+    let .Some(u) = w.shooter(i, guid) else { return }
+    let .Some(sp) = data.spells.get(spell) else { return }
+    if !w.carries_to(u, sp, to) || ground.apart(w.place_of(u).1, from) > ARC_SLACK * 4.0 || !(std.f32.abs(elevation) <= 3.2) { return }
+    let was = match u { .One(n) => std.mem.replace(mut w.players[n].magic.cast, .None), .Beast(k) => std.mem.replace(mut w.creatures[k].magic.cast, .None) }
+    let .Some(c) = was else { return }
+    let both = AT_SOURCE | AT_GROUND
+    if c.spell == spell && !c.channel && c.targets.mask & both == both { c.targets.source.at = from; c.targets.ground.at = to; c.targets.elevation = elevation }
+    match u { .One(n) => w.players[n].magic.cast = .Some(move c), .Beast(k) => w.creatures[k].magic.cast = .Some(move c) }
+}
+
+priv fn World.strikes_short(mut w: World, i: u64, guid: u64, spell: u32, count: u8, to: engine.Vec3, data: content.Content) {
+    let .Some(u) = w.shooter(i, guid) else { return }
+    let .Some(sp) = data.spells.get(spell) else { return }
+    if sp.speed <= 0.0 || !w.carries_to(u, sp, to) { return }
+    let here = w.place_of(u).1
+    let any = false
+    for f in mut w.flights {
+        if f.caster != guid || f.spell != spell { continue }
+        let .Some(old) = f.spot else { continue }
+        any = true
+        if f.target != guid { continue }
+        // It left when it left, and is there sooner or later for it.
+        let left = f.lands_ms - std.num.min(arc_ms(here, old, sp.speed), f.lands_ms)
+        f.lands_ms = std.num.max(left + arc_ms(here, to, sp.speed), w.now_ms)
+        f.spot = .Some(to)
+    }
+    if !any { return }
+    let p = wire.Packet.new(SMSG_SET_PROJECTILE_POSITION)
+    p.u64(guid); p.u8(count); p.f32(to.x); p.f32(to.y); p.f32(to.z)
+    w.around(guid, p, true)
+}
+priv fn arc_ms(from: engine.Vec3, to: engine.Vec3, speed: f32) -> u64 { (std.num.max(ground.apart(from, to), 5.0) / speed * 1000.0).to_u64() }

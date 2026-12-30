@@ -1,0 +1,99 @@
+/// The weather over each zone: rain, snow and sandstorms, by the odds of the season.
+///
+/// Ported from AzerothCore's `Weather.cpp` and `cs_misc.cpp` (GPL-2.0-or-later). A zone's sky moves only while somebody
+/// is under it. Its odds come from the hour and the zone and not from the world's own dice, so that it changes nothing
+/// else.
+namespace game
+
+priv const SMSG_WEATHER: u16 = 0x2F4
+priv const SKY_MS: u64 = 600_000
+pub const SKY_FINE: u32 = 0
+pub const SKY_RAIN: u32 = 1
+pub const SKY_SNOW: u32 = 2
+pub const SKY_STORM: u32 = 3
+priv const THUNDERS: u32 = 86
+priv const BLACK_RAIN: u32 = 90
+priv const SKY_THIRD: f32 = 0.33333334
+
+@derive(Copy, keep.Keep)
+pub struct Sky { pub kind: u32 = 0, pub grade: f32 = 0.0, pub next_ms: u64 = 0 }
+/// How the client calls it.
+pub fn Sky.sort(s: Sky) -> u32 {
+    if s.kind == THUNDERS || s.kind == BLACK_RAIN { return s.kind }
+    if s.grade < 0.27 || s.kind == SKY_FINE || s.kind > SKY_STORM { return 0 }
+    let n: u64 = if s.grade < 0.4 { 0 } else if s.grade < 0.7 { 1 } else { 2 }
+    let of: [u32; 3] = match s.kind { SKY_RAIN => [3u32, 4, 5], SKY_SNOW => [6u32, 7, 8], _ => [22u32, 41, 42] }
+    of[n]
+}
+priv fn Sky.packet(s: Sky) -> wire.Packet { let p = wire.Packet.new(SMSG_WEATHER); p.u32(s.sort()); p.f32(if s.sort() == 0 { 0.0 } else { s.grade }); p.u8(0); p }
+
+/// What comes after it, by the season's odds of rain, snow and storm in percent.
+pub fn Sky.turns(s: Sky, odds: [u32; 3], mut r: engine.Rng) -> Sky {
+    let u = r.next() % 100
+    if u < 30 { return s }
+    let n = s
+    if u < 60 && n.grade < SKY_THIRD { n.kind = SKY_FINE; n.grade = 0.0 }
+    if n.kind != SKY_FINE {
+        if u < 60 { n.grade -= SKY_THIRD; return n.kept() }
+        if u < 90 { n.grade += SKY_THIRD; return n.kept() }
+        if n.grade < SKY_THIRD { n.grade = 0.9999; return n }
+        if n.grade > 0.6666667 && r.next() % 100 < 50 { n.grade -= 0.6666667; return n.kept() }
+    }
+    let d = (1 + r.next() % 100).to_u32()
+    n.kind = if d <= odds[0] { SKY_RAIN } else if d <= odds[0] + odds[1] { SKY_SNOW } else if d <= odds[0] + odds[1] + odds[2] { SKY_STORM } else { SKY_FINE }
+    let part = (r.next() % 1000).to_f32() / 1000.0 * 0.3333
+    n.grade = if n.kind == SKY_FINE { 0.0 } else if u < 90 { part } else if r.next() % 100 < 50 { part + 0.3334 } else { part + 0.6667 }
+    n
+}
+priv fn Sky.kept(s: Sky) -> Sky { let n = s; n.grade = std.num.clamp(n.grade, 0.0001, 0.9999); n }
+
+/// The season's number, from spring on, at a moment.
+pub fn season_at(clock_s: u64) -> u64 { let day = (clock_s / 86_400).to_i64(); let d = day - content.day_of(content.date_of(day).0, 1, 1); ((d - 78 + 365) / 91 % 4).to_u64() }
+
+/// Sky above a zone, made when somebody comes.
+priv fn World.sky_over(mut w: World, zone: u32, data: content.Content) -> Sky {
+    if w.skies.lookup(zone) is .Some(s) { return s }
+    let s = Sky { next_ms: w.now_ms + SKY_MS }
+    if data.seasons.skies.get_view(zone) is .Some(o) { let r = engine.Rng.new(w.clock_s() * 131 + zone.to_u64()); s = Sky { next_ms: s.next_ms, ..s.turns(o[season_at(w.clock_s())], mut r) } }
+    w.skies.insert(zone, s)
+    s
+}
+/// Tells a player who came to a zone what is above them.
+pub fn World.shows_sky(mut w: World, i: u64, data: content.Content) { let z = w.players[i].c.zone; let s = w.sky_over(z, data); let sid = w.players[i].sid; w.send(sid, s.packet()) }
+/// Makes a zone's weather what someone wants, until it turns by itself.
+pub fn World.sets_sky(mut w: World, zone: u32, kind: u32, grade: f32) {
+    let s = Sky { kind: kind, grade: if kind == SKY_FINE { 0.0 } else { std.num.clamp(grade, 0.0001, 0.9999) }, next_ms: w.now_ms + SKY_MS }
+    w.skies.insert(zone, s)
+    w.tells_sky(zone, s)
+}
+priv fn World.tells_sky(mut w: World, zone: u32, s: Sky) {
+    let to = [p.sid for p in w.players if p.c.zone == zone]
+    for t in to { w.send(t, s.packet()) }
+}
+/// Lets the weather turn where somebody is.
+pub fn World.turns_skies(mut w: World, data: content.Content) {
+    if w.skies.is_empty() || w.now_ms < w.skies_ms { return }
+    w.skies_ms = w.now_ms + 1000
+    let due: Vec<u32> = []
+    for z in w.skies.keys_view() { if w.skies.lookup(z) is .Some(s) && w.now_ms >= s.next_ms { due.push(z) } }
+    due.sort()
+    for z in due {
+        // Nobody sees it: it is made anew for whoever comes next.
+        if !w.players.any({ p => p.c.zone == z }) { let _ = w.skies.remove(z); continue }
+        let old = w.skies.lookup(z) ?? Sky {}
+        let new = old
+        if data.seasons.skies.get_view(z) is .Some(o) { let r = engine.Rng.new(w.clock_s() * 131 + z.to_u64()); new = old.turns(o[season_at(w.clock_s())], mut r) } else { new = Sky {} }
+        new.next_ms = w.now_ms + SKY_MS
+        w.skies.insert(z, new)
+        if new.sort() != old.sort() || new.grade != old.grade { w.tells_sky(z, new) }
+    }
+}
+/// `.wchange KIND GRADE`
+pub fn sky_orders() -> Vec<Command> { [order_of(3, "wchange", "KIND GRADE: the weather of the zone you are in: 0 fine, 1 rain, 2 snow, 3 sandstorm, 86 thunder, 90 black rain, and how much of it, from 0 to 1.", changes_sky)] }
+priv fn changes_sky(mut w: World, t: Typed, _data: content.Content) {
+    let kind = t.num(0)
+    let grade = t.real(1)
+    if !t.has(1) || !(kind is 0 | 1 | 2 | 3 | THUNDERS | BLACK_RAIN) || !(grade >= 0.0 && grade <= 1.0) { w.tell(t.sid, "Say which weather, and how much of it, from 0 to 1."); return }
+    let zone = w.players[t.i].c.zone
+    w.sets_sky(zone, kind, grade)
+}
