@@ -6,7 +6,7 @@
 //
 // Any server that speaks wrath-mcp's module protocol will do: Leyline, or AzerothCore with its module. The
 // players are driven from here over that protocol, so both servers get the same requests at the same pace; what
-// is measured is the server's own process: SERVER_PID, or every process of the containers in SERVER_CONTAINERS.
+// is measured is the server's own process: SERVER_PID, or on Linux every process of the containers in SERVER_CONTAINERS.
 // The loads: `idle`, nobody; `stand`, everyone in one place; `walk`, everyone walking about; `hunt`, everyone
 // killing what is nearest; `raid`, level 80s round the training dummy in Stormwind that is as tough as a raid's
 // boss, half warriors and half rogues, whose blows never run dry.
@@ -25,6 +25,11 @@ function spent(): { cpu: number; mb: number } {
   const pids = process.env.SERVER_PID ? [process.env.SERVER_PID] : pidsOf(process.env.SERVER_CONTAINERS ?? "");
   let cpu = 0, mb = 0;
   for (const p of pids) {
+    if (process.platform === "darwin") { // no /proc: minutes:seconds and kilobytes
+      const [time = "0", kb = "0"] = Bun.spawnSync(["ps", "-o", "time=", "-o", "rss=", "-p", p]).stdout.toString().trim().split(/\s+/);
+      cpu += time.split(":").reduce((s, x) => s * 60 + Number(x), 0); mb += Number(kb) / 1024;
+      continue;
+    }
     if (!existsSync(`/proc/${p}/stat`)) continue;
     const f = readFileSync(`/proc/${p}/stat`, "utf8").split(") ")[1]!.split(" ");
     cpu += (Number(f[11]) + Number(f[12])) / 100;
@@ -111,6 +116,8 @@ async function raiders(many: number) {
 
 if (process.argv[2] === "raiders") { await raiders(Number(process.argv[3] ?? 40)); process.exit(0); }
 if (process.argv[2] !== "load") { console.error("versus.ts load idle|stand|walk|hunt|raid PLAYERS SECONDS, or raiders PLAYERS"); process.exit(2); }
+// Docker on a Mac runs in a virtual machine: a process's number in there is nobody's out here, or somebody else's.
+if (process.platform === "darwin" && process.env.SERVER_CONTAINERS && !process.env.SERVER_PID) { console.error("versus.ts: SERVER_CONTAINERS only works on Linux; on a Mac, run the server without Docker and name its SERVER_PID"); process.exit(2); }
 for (let n = 0; n < N; n += 5) await Promise.all(Array.from({ length: Math.min(5, N - n) }, (_, k) => enter(n + k)));
 await nap(5000);
 const doing = players.map((c, n) => (load === "walk" ? walk(c, n) : load === "hunt" ? hunt(c) : load === "raid" ? raid(c, n) : Promise.resolve()));

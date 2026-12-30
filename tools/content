@@ -2,27 +2,61 @@
 # Exports the AzerothCore world tables Leyline reads, as tab-separated files with a header line,
 # from the SQL in LEYLINE_AC. Uses a throwaway MySQL with no network; touches no running server.
 # The output is game data: it lives in out/content (ignored by git) and never leaves the machine.
+#
+#   tools/content            on Linux with MySQL from a container, on a Mac with a mysqld that is installed
+#   tools/content mysqld     only says which one that is on a Mac, or what is missing
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 [[ -f .env ]] && { set -a; . ./.env; set +a; }
+# LEYLINE_MYSQLD, or else the one in PATH, or one where Homebrew and MySQL's own installer put it.
+find_mysqld() {
+  local m; for m in "${LEYLINE_MYSQLD:-$(command -v mysqld)}" /opt/homebrew/opt/mysql@8.4/bin/mysqld /usr/local/mysql/bin/mysqld; do
+    [[ -x $m && $("$m" --no-defaults --version 2>/dev/null) == *"Ver 8.4."* ]] && { echo "$m"; return; }
+    [[ -z ${LEYLINE_MYSQLD:-} ]] || { echo "LEYLINE_MYSQLD is $m, and that isn't a MySQL 8.4 that runs here" >&2; return 1; }
+  done
+  echo "MySQL 8.4 isn't installed. It is only used to read AzerothCore's tables, and needn't be running. Either
+  brew install mysql@8.4
+or unpack the macOS archive from https://dev.mysql.com/downloads/mysql/8.4.html anywhere, and put this in .env:
+  LEYLINE_MYSQLD=/path/to/it/bin/mysqld" >&2; return 1
+}
+if [[ ${1:-} == mysqld ]]; then find_mysqld; exit; fi
 out=$PWD/out/content; mkdir -p "$out"
-name=leyline-content-$$
-docker run -d --rm --name "$name" --network none --tmpfs /var/lib/mysql:rw,size=6g -e MYSQL_ALLOW_EMPTY_PASSWORD=1 \
-  -v "$LEYLINE_AC/data/sql:/sql:ro" mysql:8.4 --skip-log-bin --innodb-flush-log-at-trx-commit=0 --innodb-buffer-pool-size=2G \
-  --innodb-doublewrite=0 --max-allowed-packet=256M >/dev/null
-trap 'docker stop -t 1 "$name" >/dev/null 2>&1 || true' EXIT
-my() { docker exec -i "$name" mysql -uroot --default-character-set=utf8mb4 "$@"; }
-# The image starts a temporary server first; the real one listens on port 3306.
-for _ in $(seq 120); do docker exec "$name" mysql -uroot -h127.0.0.1 -P3306 -e 'select 1' >/dev/null 2>&1 && break; sleep 0.5; done
-my -e 'create database world character set utf8mb4'
-docker exec "$name" bash -c 'cd /sql/base/db_world && (echo "set foreign_key_checks=0; set unique_checks=0; set autocommit=0;"; cat *.sql; echo "commit;") | mysql -uroot --default-character-set=utf8mb4 world'
+options=(--skip-log-bin --innodb-flush-log-at-trx-commit=0 --innodb-buffer-pool-size=2G --innodb-doublewrite=0 --max-allowed-packet=256M)
+if [[ $(uname) == Darwin ]]; then
+  mysqld=$(find_mysqld)
+  # All it has is in this folder, its socket too, so it has nothing to do with another that may be running.
+  dir= pid=
+  trap '{ kill -9 $pid && wait $pid; } 2>/dev/null || true; [[ -z $dir ]] || rm -rf "$dir"' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  dir=$(mktemp -d)
+  # In the background, or a signal would wait for it, or leave it running.
+  "$mysqld" --no-defaults --initialize-insecure --datadir="$dir/data" 2> "$dir/log" & pid=$!
+  wait $pid || { cat "$dir/log" >&2; exit 1; }
+  # UTC as in the container, or the dates of events would be other ones.
+  "$mysqld" --no-defaults --datadir="$dir/data" --socket="$dir/s" --skip-networking --mysqlx=OFF --default-time-zone=+00:00 "${options[@]}" 2>> "$dir/log" & pid=$!
+  # Told all of it, or MYSQL_HOST or a login file (~/.mylogin.cnf) would send it to another server.
+  my() { MYSQL_PWD='' "${mysqld%d}" --no-defaults --no-login-paths -uroot --host=localhost --protocol=SOCKET --socket="$dir/s" --default-character-set=utf8mb4 "$@"; }
+  for _ in $(seq 120); do my -e 'select 1' >/dev/null 2>&1 && break; kill -0 $pid || { cat "$dir/log" >&2; exit 1; }; sleep 0.5; done
+  my -e 'create database world character set utf8mb4'
+  (echo "set foreign_key_checks=0; set unique_checks=0; set autocommit=0;"; cat "$LEYLINE_AC"/data/sql/base/db_world/*.sql; echo "commit;") | my world
+else
+  name=leyline-content-$$
+  docker run -d --rm --name "$name" --network none --tmpfs /var/lib/mysql:rw,size=6g -e MYSQL_ALLOW_EMPTY_PASSWORD=1 \
+    -v "$LEYLINE_AC/data/sql:/sql:ro" mysql:8.4 "${options[@]}" >/dev/null
+  trap 'docker stop -t 1 "$name" >/dev/null 2>&1 || true' EXIT
+  my() { docker exec -i "$name" mysql -uroot --default-character-set=utf8mb4 "$@"; }
+  # The image starts a temporary server first; the real one listens on port 3306.
+  for _ in $(seq 120); do docker exec "$name" mysql -uroot -h127.0.0.1 -P3306 -e 'select 1' >/dev/null 2>&1 && break; sleep 0.5; done
+  my -e 'create database world character set utf8mb4'
+  docker exec "$name" bash -c 'cd /sql/base/db_world && (echo "set foreign_key_checks=0; set unique_checks=0; set autocommit=0;"; cat *.sql; echo "commit;") | mysql -uroot --default-character-set=utf8mb4 world'
+fi
 # The base files already hold the updates listed in `updates`; the rest go on top, in name order.
 my --batch -N world -e 'select name from updates' | sort > "$out/applied.txt"
 for f in $(cd "$LEYLINE_AC/data/sql/updates/db_world" && ls *.sql | sort | comm -23 - "$out/applied.txt"); do
   my world < "$LEYLINE_AC/data/sql/updates/db_world/$f" >/dev/null || { echo "update $f failed"; exit 1; }
   echo "$f"
 done > "$out/updates.txt"
-echo "$(wc -l < "$out/updates.txt") updates on top of $(wc -l < "$out/applied.txt") in the base"
+echo $(wc -l < "$out/updates.txt") updates on top of $(wc -l < "$out/applied.txt") in the base
 for t in creature creature_addon creature_template creature_template_resistance creature_immunities creature_template_addon creature_template_model creature_model_info creature_equip_template \
   creature_classlevelstats waypoint_data pool_creature pool_pool game_event game_event_pool game_event_creature_quest game_event_gameobject_quest game_event_npc_vendor game_event_npcflag game_event_seasonal_questrelation holiday_dates pool_template game_event_creature playercreateinfo playercreateinfo_action playercreateinfo_item \
   playercreateinfo_skills playercreateinfo_spell_custom playercreateinfo_cast_spell player_class_stats player_race_stats player_xp_for_level \
@@ -47,4 +81,4 @@ for t in creature creature_addon creature_template creature_template_resistance 
 done
 wc -l "$out"/*.tsv | sort -rn | head -60
 # AzerothCore corrects some of the client's spells in its code, so that comes from there.
-tools/dev tools/oracle fixes; echo "$(wc -l < "$out/spell_fixes.tsv") corrections to spells"
+tools/dev tools/oracle fixes; echo $(wc -l < "$out/spell_fixes.tsv") corrections to spells

@@ -14,6 +14,7 @@
 # A change to code takes some five seconds. One to a `const` takes three times that, since the compiler
 # then looks at everything again; so keep a number you mean to play with in a function of its own.
 set -euo pipefail
+mac=; [[ $(uname) != Darwin ]] || mac=1
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 mode=watch; case "${1:-}" in once|test) mode=$1; shift;; esac
 mods=$(realpath "${1:-$root/mods.d}")
@@ -22,8 +23,9 @@ copy="$root/out/live/$(basename "$root")-live"; mkdir -p "$copy/out"
 binary=${2:-$root/out/leyline}; pidfile=${3:-${LEYLINE_STATE:-$root/state}/server.pid}
 # The server's process, if it runs: the number in the file may be somebody else's by now.
 running() {
-  local pid; pid=$(cat "$pidfile" 2>/dev/null) && [[ "$(readlink "/proc/$pid/exe")" == "$(realpath "$binary")"* ]] && echo "$pid"
+  local pid; pid=$(cat "$pidfile" 2>/dev/null) && [[ "$(program "$pid")" == "$(realpath "$binary")"* ]] && echo "$pid"
 }
+program() { if [[ $mac ]]; then lsof -a -p "$1" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1; else readlink "/proc/$1/exe"; fi; }
 
 bring() {
   rsync -a --delete --exclude /out --exclude .git --exclude /mods.d --exclude /src/game/plugins --exclude /src/game/plugged.blood "$root/" "$copy/"
@@ -48,19 +50,24 @@ bring() {
 }
 
 name=leyline-live-$$
-trap 'docker kill "$name" >/dev/null 2>&1 || true' EXIT
+# Stops the build that runs: by its container's name, or on a Mac by the group its processes are in.
+job=
+halt() { if [[ $mac ]]; then [[ -z $job ]] || kill -- "-$job"; else docker kill "$name"; fi >/dev/null 2>&1 || true; }
+trap halt EXIT
 trap 'exit 130' INT TERM
 
+# An older bash knows only whole seconds, and an older Mac has no `timeout`: there it may take as long as it likes.
+command -v timeout >/dev/null || timeout() { shift; "$@"; }
 # One build, tried and put in place.
 build() {
-  local began=$EPOCHREALTIME out=out/leyline said
+  local began=${EPOCHREALTIME:-$SECONDS} out=out/leyline said
   if ! said=$(LEYLINE_DEV_NAME=$name "$copy/tools/dev" blood build server.main -o "$out" 2>&1); then
     # Stopped because something newer was saved.
     [[ $mode != watch || "$(stamp)" == "$was" ]] || return 1
     head -40 <<<"$said"; echo "live: it doesn't compile; the running server stays as it is"; return 1
   fi
   LEYLINE_CONTENT="${LEYLINE_CONTENT:-$root/out/content}" timeout 60 "$copy/$out" check >/dev/null || { echo "live: it compiles but doesn't run; the running server stays as it is"; return 1; }
-  local pid; took() { awk -v a="$EPOCHREALTIME" -v b="$began" 'BEGIN{printf "%.1f", a-b}'; }
+  local pid; took() { if [[ ${EPOCHREALTIME:-} ]]; then awk -v a="$EPOCHREALTIME" -v b="$began" 'BEGIN{printf "%.1f", a-b}'; else echo $((SECONDS - began)); fi; }
   if pid=$(running); then
     # Put in place whole: the running program keeps its own file open.
     cp "$copy/$out" "$binary.new"; mv "$binary.new" "$binary"
@@ -69,7 +76,7 @@ build() {
   else echo "live: it builds and runs, after $(took) s; no server runs here to put it into ($pidfile)"; fi
 }
 
-stamp() { find "$mods" -name '*.blood' -printf '%p %T@ %s\n' 2>/dev/null | sort | cksum; }
+stamp() { if [[ $mac ]]; then find "$mods" -name '*.blood' -exec /usr/bin/stat -f '%N %Fm %z' {} +; else find "$mods" -name '*.blood' -printf '%p %T@ %s\n'; fi 2>/dev/null | sort | cksum; }
 case $mode in
   test)
     bad=0 any=
@@ -88,13 +95,14 @@ case $mode in
       now=$(stamp)
       if [[ "$now" != "$was" ]]; then
         was=$now; bring
-        build & job=$!
+        [[ -z $mac ]] || set -m   # a group of its own
+        build & job=$!; set +m
         # Something newer was saved: what is being built is no longer wanted.
         while kill -0 $job 2>/dev/null; do
-          [[ "$(stamp)" == "$was" ]] || { docker kill "$name" >/dev/null 2>&1 || true; break; }
+          [[ "$(stamp)" == "$was" ]] || { halt; break; }
           sleep 0.3
         done
-        wait $job || true
+        wait $job || true; job=
       fi
       sleep 0.3
     done ;;

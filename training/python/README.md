@@ -90,7 +90,7 @@ python3 -m leyline_gym.bench keep   # save the current result
 python3 -m leyline_gym.bench        # compare with it
 ```
 
-It plays fixed seeds with the scripted player. First look at the checksum: if it changed, the game played out differently and the speeds can't be compared. Then compare the instruction counts, which hardly depend on what else your machine is doing (they need `perf`). Episodes per second are only reliable on a quiet machine.
+It plays fixed seeds with the scripted player. First look at the checksum: if it changed, the game played out differently and the speeds can't be compared. Then compare the instruction counts, which hardly depend on what else your machine is doing (they need `perf`, so Linux). Episodes per second are only reliable on a quiet machine.
 
 ## Add a task
 

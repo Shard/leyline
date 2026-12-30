@@ -17,7 +17,7 @@ For people and AI agents. How to build and where things are: [docs/CONTRIBUTING.
 
 ## Blood 0.0.25
 
-Blood is pre-alpha and its version is pinned in `workspace.blood`, `tools/Dockerfile` and `tools/dev`. Change all three together. If you suspect a compiler bug, reduce it to a small program and note it here.
+Blood is pre-alpha and its version is pinned in `workspace.blood`, `tools/Dockerfile` and `tools/dev`. Change all three together. `tools/dev` has it twice: for the container, and with a checksum for the Mac. If you suspect a compiler bug, reduce it to a small program and note it here.
 
 - If a call can fail in more than one way, write the type: `let x: Option<T> = try f()`. A bare `.None` or `.Some(x)` also needs one.
 - `let p = w.players[i]` borrows `w`. Copy the values you need before you change the world, or read it again afterwards. In `is .Some(c)`, `c` is a copy: change it and write it back.

@@ -14,7 +14,11 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
 #include <malloc.h>
+#endif
 #include <map>
 using G3D::Vector3;
 // As in TileAssembler.cpp, which needs too much to compile here.
@@ -119,11 +123,16 @@ static void answer(std::vector<Section> const& all, bool each) {
     }
 }
 
+#ifdef __APPLE__
+static size_t held() { return mstats().bytes_used; }
+#else
+static size_t held() { return mallinfo2().uordblks + mallinfo2().hblkhd; }
+#endif
 static void time(std::vector<Section> const& all) {
-    size_t before = mallinfo2().uordblks + mallinfo2().hblkhd; Worlds w; uint64 n = 0; auto now = [] { return std::chrono::steady_clock::now(); };
+    size_t before = held(); Worlds w; uint64 n = 0; auto now = [] { return std::chrono::steady_clock::now(); };
     auto t0 = now(); for (auto& s : all) { w.load(s); n += s.q.size(); }
     double load = std::chrono::duration<double, std::milli>(now() - t0).count();
-    printf("loaded in %.0f ms, %zu bytes held\n", load, mallinfo2().uordblks + mallinfo2().hblkhd - before);
+    printf("loaded in %.0f ms, %zu bytes held\n", load, held() - before);
     char const* names[] = { "sees", "floor", "place" }; uint32 sum = 0; int rounds = int(std::max<uint64>(1, 1000000 / n));
     // The best of the rounds, since other work on the machine only ever adds.
     for (int kind = 0; kind < 3; kind++) {
