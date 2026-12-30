@@ -17,6 +17,8 @@ A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built 
 
 100% is one full CPU core. "Ships" are the boats and zeppelins: AzerothCore keeps the map loaded along their routes even when nobody is there. Leyline's ships are on.
 
+These are the default settings. If you slow AzerothCore down to Leyline's 20 updates a second, the gap in the busy tests shrinks to 5 to 7 times.
+
 Test setup and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Getting started
