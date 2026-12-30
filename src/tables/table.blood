@@ -1,0 +1,328 @@
+/// A table as MySQL keeps it: what a column takes, which rows clash, and the order that `select *` gives them in.
+/// What MySQL would bend to fit (a number that is too large, a text that is too long) ends the reading instead.
+namespace tables
+
+/// A number from a text or with a point is kept as written. `Uint` is what MySQL calls unsigned: those
+/// columns, and what comes of bits. `Hex` is 0x10 as written: a number wherever one is wanted, or else some bytes.
+pub enum Val { Null, Int(i64), Uint(u64), Hex(u64), Dec(str), Real(f64), Text(str) }
+
+@derive(Copy, Eq) pub enum Sort { Int, Float, Text, Time }
+/// How texts compare: not at all here, or without regard to capitals. Those two differ in their order only.
+@derive(Copy, Eq) pub enum Fold { None, Unicode, General }
+
+pub struct Col {
+    pub name: str, pub sort: Sort
+    // Whole numbers. `high` 0 is a column without a sign that takes all 64 bits.
+    pub low: i64 = 0, pub high: u64 = 0, pub size: u64 = 0
+    // Texts.
+    pub chars: u64 = 0, pub bytes: u64 = 0, pub trims: bool = false, pub fold: Fold = .None, pub choices: Vec<str> = []
+    pub nullable: bool = true, pub counts: bool = false, pub fallback: Option<Val> = .None
+    pub ints: Vec<i64> = [], pub reals: Vec<f32> = [], pub texts: Vec<str> = [], pub nulls: Vec<bool> = []
+}
+
+/// An index. One on only the beginning of a text, or a full text one, never decides on the order: it isn't `whole`.
+pub struct Key { pub name: str, pub cols: Vec<str>, pub primary: bool, pub unique: bool, pub whole: bool }
+
+pub struct Table {
+    pub name: str, pub cols: Vec<Col> = [], pub keys: Vec<Key> = []
+    /// What every row must meet, as written.
+    pub checks: Vec<str> = []
+    /// Rows, those that are gone included.
+    pub n: u64 = 0, pub gone: Vec<bool> = []
+    /// The next number of a column that counts.
+    pub next: u64 = 1
+    /// How its texts compare when their column doesn't say.
+    pub fold: Fold = .None
+}
+
+priv fn stop(why: str) -> Halt { Halt.Stop { why: why.clone() } }
+
+pub fn same_name(a: str, b: str) -> bool { a.len() == b.len() && std.bytes.eq_ignore_ascii_case(a, 0, a.len(), b) }
+
+pub fn Table.find(t: Table, name: str) -> Option<u64> { for i in 0..t.cols.len() { if same_name(t.cols[i].name, name) { return .Some(i) } }; .None }
+pub fn Table.col(t: Table, name: str) -> u64 fails { Halt } { t.find(name) ?? fail .Stop { why: "${t.name} has no column $name" } }
+
+/// Digits, with a point and an exponent or without. Spaces and all else make it no number.
+priv fn numeric(s: str) -> bool {
+    let i = if s.starts_with("-") || s.starts_with("+") { 1u64 } else { 0 }
+    let digits = 0u64
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1; digits += 1 }
+    if i < s.len() && s.byte(i) == '.' { i += 1; while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1; digits += 1 } }
+    if digits == 0 { return false }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+        if i == s.len() { return false }
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    }
+    i == s.len()
+}
+pub fn number_of(s: str) -> f64 fails { Halt } { if !numeric(s) { fail .Stop { why: "\"$s\" isn't a number" } }; std.num.parse_f64(s) ?? fail .Stop { why: "\"$s\" isn't a number" } }
+
+/// A number with a point as a whole one: rounded, a half away from zero.
+priv fn rounded(s: str) -> i64 fails { Halt } {
+    if !numeric(s) || s.contains("e") || s.contains("E") { fail .Stop { why: "\"$s\" isn't a whole number" } }
+    let below = s.starts_with("-")
+    let dot = s.find(".") ?? s.len()
+    let start = if below || s.starts_with("+") { 1u64 } else { 0 }
+    let v = if dot > start { std.num.parse_i64(s[start..dot]) ?? fail .Stop { why: "$s is too large" } } else { 0 }
+    if dot + 1 < s.len() && s.byte(dot + 1) >= '5' { v = v.checked_add(1) ?? fail .Stop { why: "$s is too large" } }
+    if below { -v } else { v }
+}
+
+priv fn length_of(s: str) -> u64 { let n = 0u64; let b: [u8] = s; for x in b { if x & 0xC0 != 0x80 { n += 1 } }; n }
+
+priv fn part(s: str, a: u64, b: u64) -> u64 { std.num.parse_u64(s[a..b]) ?? 0 }
+
+/// `YYYY-MM-DD hh:mm:ss`, a day there is, in the years that a timestamp has whole.
+priv fn is_time(s: str) -> bool {
+    if s.len() != 19 { return false }
+    for i in 0..19u64 {
+        let want: u8 = if i == 4 || i == 7 { '-' } else if i == 10 { ' ' } else if i == 13 || i == 16 { ':' } else { '0' }
+        let b = s.byte(i)
+        if want == '0' { if b < '0' || b > '9' { return false } } else if b != want { return false }
+    }
+    let y = part(s, 0, 4)
+    let m = part(s, 5, 7)
+    let d = part(s, 8, 10)
+    let days = if m == 2 { if y % 4 == 0 { 29u64 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+    y >= 1971 && y <= 2037 && m >= 1 && m <= 12 && d >= 1 && d <= days && part(s, 11, 13) < 24 && part(s, 14, 16) < 60 && part(s, 17, 19) < 60
+}
+
+/// The value as this column keeps it: `Null`, `Int`, `Real` or `Text`.
+pub fn Col.fit(c: Col, move v: Val) -> Val fails { Halt } {
+    if v is .Hex(u) { if c.sort == .Text || c.sort == .Time { fail stop("a hexadecimal number for a text") }; return c.fit(.Uint(u))? }
+    if v is .Null { if !c.nullable { fail .Stop { why: "${c.name} can't be NULL" } }; return .Null }
+    match c.sort {
+        .Int => {
+            let i = match move v {
+                .Int(i) => i
+                .Uint(u) => { if u > 0x7FFF_FFFF_FFFF_FFFF { if c.high == 0 { return .Int(u.to_i64()) }; fail .Stop { why: "$u is too large for ${c.name}" } }; u.to_i64() }
+                .Dec(s) => rounded(s)?
+                .Text(s) => rounded(s)?
+                .Real(_) | .Hex(_) | .Null => fail stop("a number with an exponent, or one that was reckoned with, for a column of whole numbers")
+            }
+            if i < c.low || c.high != 0 && i > 0 && i.to_u64() > c.high { fail .Stop { why: "$i is out of range for ${c.name}" } }
+            .Int(i)
+        }
+        .Float => {
+            let x = match move v {
+                .Int(i) => i.to_f64()
+                .Uint(u) => u.to_f64()
+                .Dec(s) => number_of(s)?
+                .Text(s) => number_of(s)?
+                .Real(x) => x
+                .Hex(_) | .Null => 0.0
+            }
+            if !(std.f64.abs(x) <= std.f32.MAX.to_f64()) { fail .Stop { why: "a number that is too large for ${c.name}" } }
+            .Real(x)
+        }
+        .Text => {
+            let s = match move v {
+                .Text(s) => s
+                .Dec(s) => s
+                .Int(i) => "$i"
+                .Uint(u) => "$u"
+                .Real(_) | .Hex(_) | .Null => fail stop("a number with an exponent, or one that was reckoned with, for a text")
+            }
+            if !c.choices.is_empty() && !c.choices.contains(s) { fail .Stop { why: "${c.name} can't be \"$s\"" } }
+            if c.trims { let n = s.len(); while n > 0 && s.byte(n - 1) == ' ' { n -= 1 }; s = s[0..n].clone() }
+            if s.len() > c.bytes || s.len() > c.chars && length_of(s) > c.chars { fail .Stop { why: "a text that is too long for ${c.name}" } }
+            .Text(s)
+        }
+        .Time => match move v {
+            .Text(s) => { if !is_time(s) { fail .Stop { why: "\"$s\" isn't a time that is known here" } }; .Text(s) }
+            _ => fail stop("a time that isn't in quotes")
+        }
+    }
+}
+
+/// Puts a value that fits into a row, or into a new one at the end.
+pub fn Col.put(mut c: Col, row: u64, move v: Val) {
+    let new = row == c.nulls.len()
+    let null = v is .Null
+    if new { c.nulls.push(null) } else { c.nulls[row] = null }
+    match c.sort {
+        .Int => { let i = if v is .Int(i) { i } else { 0 }; if new { c.ints.push(i) } else { c.ints[row] = i } }
+        .Float => { let x = if v is .Real(x) { x.to_f32() } else { 0.0 }; if new { c.reals.push(x) } else { c.reals[row] = x } }
+        .Text | .Time => { let s = match move v { .Text(s) => s, _ => "" }; if new { c.texts.push(s) } else { let _ = try c.texts.replace(row, s) } }
+    }
+}
+
+pub fn Col.at(c: Col, row: u64) -> Val {
+    if c.nulls[row] { return .Null }
+    match c.sort {
+        .Int => if c.low < 0 { Val.Int(c.ints[row]) } else { Val.Uint(c.ints[row].to_u64()) }
+        .Float => .Real(c.reals[row].to_f64())
+        .Text | .Time => .Text(c.texts[row].clone())
+    }
+}
+
+/// Where each ASCII letter comes in `utf8mb4_unicode_ci`: capitals and small letters together. MySQL's own
+/// `weight_string` says so. 0 is for those it passes over; whatever isn't ASCII isn't known here.
+priv const WEIGHT: [u8; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 12, 16, 28, 36, 29, 27, 15, 17, 18, 24, 30, 9, 8, 14, 25, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 11, 10, 31, 32, 33, 13,
+    23, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 19, 26, 20, 6, 7,
+    5, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 21, 34, 22, 35, 0,
+]
+
+/// Two texts as MySQL compares them: spaces at the end don't count. Fails when it comes to a letter whose place isn't known.
+pub fn by_fold(a: str, b: str) -> std.Ordering fails { Halt } {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = std.num.max(x.len(), y.len())
+    for i in 0..n {
+        let p = if i < x.len() { x[i] } else { ' ' }
+        let q = if i < y.len() { y[i] } else { ' ' }
+        let u = if p < 128 { WEIGHT[p.to_u64()] } else { 0 }
+        let v = if q < 128 { WEIGHT[q.to_u64()] } else { 0 }
+        if u == 0 || v == 0 { if a == b { return .Equal }; fail .Stop { why: "how MySQL compares \"$a\" with \"$b\" isn't known here" } }
+        if u != v { return u.cmp(v) }
+    }
+    .Equal
+}
+
+/// Two rows by one column; NULL comes first.
+priv fn Col.compare(c: Col, a: u64, b: u64) -> std.Ordering fails { Halt } {
+    if c.nulls[a] || c.nulls[b] { return (if c.nulls[a] { 0u8 } else { 1 }).cmp(if c.nulls[b] { 0u8 } else { 1 }) }
+    match c.sort {
+        .Int => if c.high == 0 { c.ints[a].to_u64().cmp(c.ints[b].to_u64()) } else { c.ints[a].cmp(c.ints[b]) }
+        .Float => if c.reals[a] < c.reals[b] { std.Ordering.Less } else if c.reals[a] == c.reals[b] { std.Ordering.Equal } else { std.Ordering.Greater }
+        .Time => c.texts[a].cmp(c.texts[b])
+        .Text => {
+            if c.fold != .Unicode || !c.choices.is_empty() { fail .Stop { why: "the order of ${c.name} isn't known here" } }
+            by_fold(c.texts[a], c.texts[b])?
+        }
+    }
+}
+
+priv fn Table.compare(t: Table, by: [u64], a: u64, b: u64) -> std.Ordering fails { Halt } {
+    for c in by { let o = t.cols[c].compare(a, b)?; if o != .Equal { return o } }
+    .Equal
+}
+
+priv fn Table.places(t: Table, k: Key) -> Vec<u64> fails { Halt } { let v: Vec<u64> = []; for c in k.cols { v.push(t.col(c)?) }; v }
+
+/// These rows in the order of these columns, and of coming in when they are the same.
+priv fn Table.sorted(t: Table, by: [u64], move rows: Vec<u64>) -> Vec<u64> fails { Halt } {
+    let right = true
+    for i in 1..std.num.max(rows.len(), 1) { if t.compare(by, rows[i - 1], rows[i])? == .Greater { right = false; break } }
+    if !right { rows.sort_by({ (a: u64, b: u64) -> std.Ordering => let o = t.compare(by, a, b)?; if o == .Equal { a.cmp(b) } else { o } })? }
+    rows
+}
+
+pub fn Table.rows(t: Table) -> Vec<u64> { let v = Vec.with_capacity<u64>(t.n); for i in 0..t.n { if !t.gone[i] { v.push(i) } }; v }
+
+/// Fails if a row from `from` on has the same unique key as another. A NULL is never the same.
+pub fn Table.clash(t: Table, from: u64) fails { Halt } {
+    for k in t.keys {
+        if !k.unique { continue }
+        if !k.whole { fail .Stop { why: "the unique index ${k.name} of ${t.name} is on only a part of a text" } }
+        let by = t.places(k)?
+        let rows: Vec<u64> = []
+        for i in from..t.n { if !t.gone[i] && !by.any({ c => t.cols[c].nulls[i] }) { rows.push(i) } }
+        if rows.is_empty() { continue }
+        rows = t.sorted(by, move rows)?
+        let twice = Halt.Stop { why: "${t.name} would have two rows with the same ${std.text.join(k.cols, ", ")}" }
+        for i in 1..rows.len() { if t.compare(by, rows[i - 1], rows[i])? == .Equal { fail move twice } }
+        // Of the older rows, only those between the least and the greatest of the first column matter.
+        let first = t.cols[by[0]]
+        let low = rows[0]
+        let high = rows[rows.len() - 1]
+        let ints = first.sort == .Int && first.high != 0
+        let a = if ints { first.ints[low] } else { 0 }
+        let z = if ints { first.ints[high] } else { 0 }
+        for i in 0..from {
+            if ints && (first.ints[i] < a || first.ints[i] > z) || t.gone[i] || by.any({ c => t.cols[c].nulls[i] }) { continue }
+            let lo = 0u64
+            let hi = rows.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let o = t.compare(by, rows[mid], i)?
+                if o == .Equal { fail move twice }
+                if o == .Less { lo = mid + 1 } else { hi = mid }
+            }
+        }
+    }
+}
+
+/// The index that InnoDB lays the rows out by: the primary key, or else the first unique one without a NULL.
+priv fn Table.clustered(t: Table) -> Option<u64> fails { Halt } {
+    for i in 0..t.keys.len() { if t.keys[i].primary { return .Some(i) } }
+    for i in 0..t.keys.len() {
+        let k = t.keys[i]
+        if !k.unique || !k.whole { continue }
+        if t.places(k)?.all({ c => !t.cols[c].nullable }) { return .Some(i) }
+    }
+    .None
+}
+pub fn Table.laid_out(t: Table) -> bool fails { Halt } { t.clustered()?.is_some() }
+
+/// The rows as InnoDB lays them out.
+pub fn Table.in_place(t: Table) -> Vec<u64> fails { Halt } {
+    match t.clustered()? { .Some(k) => t.sorted(t.places(t.keys[k])?, t.rows())?, .None => t.rows() }
+}
+
+/// The rows as `select *` gives them. MySQL reads another index instead of the table when that has all of the
+/// columns (every index has those of the primary key as well), the smallest of them: `find_shortest_key` in its
+/// sql_optimizer.cc. An index that names them all is only taken if the primary key doesn't do so too.
+priv fn Table.ordered(t: Table) -> Vec<u64> fails { Halt } {
+    let main = t.clustered()?
+    let own: Vec<u64> = match main { .Some(k) => t.places(t.keys[k])?, .None => [] }
+    let best: Option<(u64, u64)> = .None
+    for i in 0..t.keys.len() {
+        if main is .Some(m) && m == i || !t.keys[i].whole { continue }
+        let by = t.places(t.keys[i])?
+        if t.cols.len() != [c for c in 0..t.cols.len() if by.contains(c) || own.contains(c)].len() { continue }
+        let size = 0u64
+        for c in by {
+            if t.cols[c].size == 0 { fail .Stop { why: "${t.name} has an index with all of its columns, and which one MySQL reads isn't known here" } }
+            size += t.cols[c].size + (if t.cols[c].nullable { 1 } else { 0 })
+        }
+        if best is .Some(b) {
+            if b.1 == size { fail .Stop { why: "${t.name} has two indexes with all of its columns, and which one MySQL reads isn't known here" } }
+            if b.1 < size { continue }
+        }
+        best = .Some((i, size))
+    }
+    let .Some(b) = best else { return t.in_place()? }
+    if own.len() == t.cols.len() && t.keys[b.0].cols.len() >= t.cols.len() { return t.in_place()? }
+    // Rows that are the same in it are in the order of the primary key.
+    let by = t.places(t.keys[b.0])?
+    for c in own { if !by.contains(c) { by.push(c) } }
+    t.sorted(by, t.rows())?
+}
+
+/// The table as `mysql --batch` prints it: names, then rows, or nothing at all when there are no rows.
+pub fn Table.print(t: Table) -> std.bytes.Bytes fails { Halt } {
+    let out = std.bytes.Bytes.new()
+    let rows = t.ordered()?
+    if rows.is_empty() { return out }
+    for i in 0..t.cols.len() { if i > 0 { out.push_byte('\t') }; out.push_str(t.cols[i].name) }
+    out.push_byte('\n')
+    for r in rows {
+        for i in 0..t.cols.len() {
+            if i > 0 { out.push_byte('\t') }
+            let c = t.cols[i]
+            if c.nulls[r] { out.push_str("NULL"); continue }
+            match c.sort {
+                .Int => if c.high == 0 { out.push_u64(c.ints[r].to_u64()) } else { out.push_i64(c.ints[r]) }
+                .Float => push_float(mut out, c.reals[r])
+                .Text | .Time => {
+                    let s: [u8] = c.texts[r]
+                    let from = 0u64
+                    for j in 0..s.len() {
+                        let e: u8 = match s[j] { '\n' => 'n', '\t' => 't', '\\' => '\\', 0 => '0', _ => ' ' }
+                        if e == ' ' { continue }
+                        out.push_bytes(s[from..j]); out.push_byte('\\'); out.push_byte(e)
+                        from = j + 1
+                    }
+                    out.push_bytes(s[from..s.len()])
+                }
+            }
+        }
+        out.push_byte('\n')
+    }
+    out
+}

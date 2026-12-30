@@ -1,0 +1,155 @@
+/// Cuts SQL into words. What MySQL reads differently from other databases is read as MySQL does:
+/// `#` and `-- ` begin a remark, `/*!40101 ... */` isn't one, and `"` holds a text.
+namespace tables
+
+/// Why the reading ended: something in the SQL that isn't known here, or a table that a statement
+/// asks about and that hasn't been loaded.
+pub enum Halt { Stop { why: str }, Needs { table: str } }
+
+@derive(Copy, Eq)
+pub enum Kind { End, Word, Name, Var, Text, Number, Mark }
+
+/// The current word is `src[from..to]`, without its quotes.
+@derive(Copy)
+pub struct Words { src: [u8], pub at: u64, pub kind: Kind, pub from: u64, pub to: u64, priv hint: bool }
+
+/// A file may begin with the mark of UTF-8, which isn't a word.
+pub fn Words.new(src: [u8]) -> Words { Words { src: src, at: if src.len() >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { 3 } else { 0 }, kind: .End, from: 0, to: 0, hint: false } }
+
+priv fn letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '$' }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+/// The newest MySQL whose own statements in `/*!...*/` are read: 8.4.
+priv const VERSION: u64 = 80499
+
+/// Moves past spaces and remarks.
+priv fn skip(mut w: Words) fails { Halt } {
+    let s = w.src
+    let n = s.len()
+    let i = w.at
+    while i < n {
+        let b = s[i]
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' { i += 1; continue }
+        let after = if i + 1 < n { s[i + 1] } else { 0 }
+        if b == '#' || b == '-' && after == '-' && (i + 2 >= n || s[i + 2] <= ' ') { i = std.bytes.find_byte(s, i, n, '\n'); continue }
+        if b == '*' && after == '/' && w.hint { w.hint = false; i += 2; continue }
+        if b != '/' || after != '*' { break }
+        if i + 2 < n && s[i + 2] == '!' {
+            if w.hint { fail .Stop { why: "a remark within a remark" } }
+            let j = i + 3
+            let v = 0u64
+            while j < n && digit(s[j]) && v < 1_000_000 { v = v * 10 + (s[j] - '0').to_u64(); j += 1 }
+            if v <= VERSION { w.hint = true; i = j; continue }
+        }
+        let end = std.bytes.find(s, i + 2, n, b"*/")
+        if end >= n { fail .Stop { why: "a remark that doesn't end" } }
+        i = end + 2
+    }
+    w.at = i
+}
+
+/// Goes to the next word.
+pub fn Words.next(mut w: Words) fails { Halt } {
+    skip(mut w)?
+    let s = w.src
+    let n = s.len()
+    let i = w.at
+    w.from = i
+    if i >= n { w.kind = .End; w.to = i; return }
+    let b = s[i]
+    if b == '0' && i + 1 < n && s[i + 1] == 'x' {
+        let j = i + 2
+        while j < n && (digit(s[j]) || letter(s[j])) { j += 1 }
+        w.kind = .Number; w.to = j; w.at = j
+    } else if digit(b) || b == '.' && i + 1 < n && digit(s[i + 1]) {
+        let j = i
+        while j < n && digit(s[j]) { j += 1 }
+        if j < n && s[j] == '.' { j += 1; while j < n && digit(s[j]) { j += 1 } }
+        if j < n && (s[j] == 'e' || s[j] == 'E') {
+            let k = j + 1
+            if k < n && (s[k] == '-' || s[k] == '+') { k += 1 }
+            if k < n && digit(s[k]) { j = k; while j < n && digit(s[j]) { j += 1 } }
+        }
+        if j < n && (letter(s[j]) || s[j] >= 128) { fail .Stop { why: "a number with letters in it" } }
+        w.kind = .Number; w.to = j; w.at = j
+    } else if b == '\'' || b == '"' {
+        let j = i + 1
+        while true {
+            if j >= n { fail .Stop { why: "a text that doesn't end" } }
+            let c = s[j]
+            if c == '\\' { j += 2 }
+            else if c == b { if j + 1 < n && s[j + 1] == b { j += 2 } else { break } }
+            else { j += 1 }
+        }
+        w.kind = .Text; w.from = i + 1; w.to = j; w.at = j + 1
+    } else if b == '`' {
+        let j = std.bytes.find_byte(s, i + 1, n, '`')
+        if j >= n || j + 1 < n && s[j + 1] == '`' { fail .Stop { why: "a name in quotes that doesn't end, or has a quote in it" } }
+        w.kind = .Name; w.from = i + 1; w.to = j; w.at = j + 1
+    } else if letter(b) || b == '@' {
+        let j = i + 1
+        while j < n && (letter(s[j]) || digit(s[j]) || b == '@' && s[j] == '@' && j == i + 1) { j += 1 }
+        if j < n && s[j] >= 128 || b == '@' && j == i + 1 { fail .Stop { why: "a name with a letter in it that isn't known here" } }
+        w.kind = if b == '@' { Kind.Var } else { Kind.Word }; w.to = j; w.at = j
+    } else {
+        let c = if i + 1 < n { s[i + 1] } else { 0 }
+        let two = b == ':' && c == '=' || b == '<' && (c == '=' || c == '>' || c == '<') || b == '>' && (c == '=' || c == '>') || b == '!' && c == '=' || b == '&' && c == '&' || b == '|' && c == '|'
+        w.kind = .Mark; w.to = i + (if two { 2 } else { 1 }); w.at = w.to
+    }
+}
+
+pub fn Words.text(w: Words) -> str { std.text.from_utf8_lossy(w.src[w.from..w.to]) }
+/// Whether the current word is this one, in capitals or not.
+pub fn Words.is(w: Words, word: str) -> bool { w.kind == .Word && w.to - w.from == word.len() && std.bytes.eq_ignore_ascii_case(w.src, w.from, w.to, word) }
+pub fn Words.is_mark(w: Words, mark: str) -> bool { w.kind == .Mark && std.bytes.cmp(w.src[w.from..w.to], mark) == .Equal }
+/// Whether a comma or a bracket follows, so that this is all of a value.
+pub fn Words.alone(w: Words) -> bool {
+    let i = w.at
+    while i < w.src.len() && w.src[i] == ' ' { i += 1 }
+    i < w.src.len() && (w.src[i] == ',' || w.src[i] == ')')
+}
+/// Moves past the word if it is this one.
+pub fn Words.take(mut w: Words, word: str) -> bool fails { Halt } { if !w.is(word) { return false }; w.next()?; true }
+pub fn Words.take_mark(mut w: Words, mark: str) -> bool fails { Halt } { if !w.is_mark(mark) { return false }; w.next()?; true }
+
+/// Stops at the current word, which isn't what should be there.
+pub fn Words.odd(w: Words, want: str) -> Halt {
+    let found = if w.kind == .End { "the end" } else { let t = w.text(); if t.len() > 60 { t = "${std.text.from_utf8_lossy(w.src[w.from..w.from + 60])}..." }; "`$t`" }
+    Halt.Stop { why: "expected $want, not $found" }
+}
+pub fn Words.need(mut w: Words, word: str) fails { Halt } { if !w.take(word)? { fail w.odd(word) } }
+pub fn Words.need_mark(mut w: Words, mark: str) fails { Halt } { if !w.take_mark(mark)? { fail w.odd("`$mark`") } }
+
+/// A table's or a column's name.
+pub fn Words.name(mut w: Words) -> str fails { Halt } {
+    if w.kind != .Name && w.kind != .Word { fail w.odd("a name") }
+    let t = w.text()
+    w.next()?
+    t
+}
+/// Whether the statement is over.
+pub fn Words.over(w: Words) -> bool { w.kind == .End || w.is_mark(";") }
+
+/// A text without its quotes and escapes. `\%` and `\_` keep their backslash.
+pub fn Words.plain(w: Words) -> str fails { Halt } {
+    if w.kind != .Text { fail w.odd("a text") }
+    let s = w.src
+    let quote = s[w.from - 1]
+    let i = w.from
+    while i < w.to && s[i] != '\\' && s[i] != quote && s[i] != '\r' && s[i] != 0 { i += 1 }
+    if i == w.to { return w.text() }
+    let b = std.bytes.Bytes.with_capacity(w.to - w.from)
+    i = w.from
+    while i < w.to {
+        let c = s[i]
+        i += 1
+        // The `mysql` program changes line ends in what it reads, and none of the files has these.
+        if c == '\r' || c == 0 { fail .Stop { why: "a text with a bare carriage return or zero in it" } }
+        if c == quote { i += 1 }
+        if c != '\\' { b.push_byte(c); continue }
+        let e = s[i]
+        i += 1
+        if e == '%' || e == '_' { b.push_byte('\\') }
+        b.push_byte(match e { 'n' => '\n', 'r' => '\r', 't' => '\t', '0' => 0, 'b' => 8, 'Z' => 26, _ => e })
+    }
+    b.into_str_lossy()
+}
