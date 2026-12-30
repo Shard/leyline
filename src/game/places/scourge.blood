@@ -1,0 +1,474 @@
+/// The Scourge invades: necropoles over six lands, camps of the undead below them, and attacks on two cities. It has no
+/// date; whoever runs the realm lets it begin, and it ends when they say.
+///
+/// Ported from AzerothCore's `WorldState.cpp`, `scourge_invasion.cpp` and `cs_worldstate.cpp` (GPL-2.0-or-later). Left
+/// out: that fires and skulls of a camp that were gone come back with its shard.
+namespace game
+
+/// One of the lands: its zone and map, how many necropoles come, the calendar's event for it, the client's signs for
+/// whether it is attacked and by how many, and where the herald stands.
+@derive(Copy)
+pub struct Front { zone: u32, map: u32, most: u32, event: u32, sign: u32, count_sign: u32, at: (f32, f32, f32, f32) }
+priv const FRONTS: [Front; 6] = [
+    Front { zone: 16, map: 1, most: 2, event: 123, sign: 2260, count_sign: 2279, at: (3273.75, -4276.98, 125.509, 5.44543) }
+    Front { zone: 4, map: 0, most: 2, event: 124, sign: 2261, count_sign: 2280, at: (-11429.3, -3327.82, 7.73628, 1.0821) }
+    Front { zone: 46, map: 0, most: 2, event: 126, sign: 2262, count_sign: 2281, at: (-8229.53, -1118.11, 144.012, 6.17846) }
+    Front { zone: 139, map: 0, most: 2, event: 125, sign: 2264, count_sign: 2282, at: (2014.55, -4934.52, 73.9846, 0.0698132) }
+    Front { zone: 440, map: 1, most: 3, event: 122, sign: 2263, count_sign: 2283, at: (-8352.68, -3972.68, 10.0753, 2.14675) }
+    Front { zone: 618, map: 1, most: 3, event: 121, sign: 2259, count_sign: 2284, at: (7736.56, -4033.75, 696.327, 5.51524) }
+]
+priv const VICTORIES: u32 = 2219
+priv const STORMWIND: u32 = 1519
+priv const UNDERCITY: u32 = 1497
+/// Where a horror comes to a city, and the way it goes from there: two for each of Stormwind and Undercity.
+priv const HORROR_AT: [((f32, f32, f32, f32), u32); 4] = [
+    ((-8578.15, 886.382, 87.3148, 0.586275), 163941), ((-8578.15, 886.382, 87.3148, 0.586275), 163942)
+    ((1595.87, 440.539, -46.3349, 2.28207), 163944), ((1659.2, 265.988, -62.1788, 3.64283), 163943)
+]
+priv const SCOURGE_LOOK_MS: u64 = 10_000
+priv const MANUAL: u32 = 8
+
+/// What is kept of it: whether it goes on, how many lands were won back, which was the last, and the necropoles left.
+@derive(std.Json, keep.Keep)
+pub struct Scourge { pub on: bool = false, pub won: u32 = 0, pub last: u32 = 0, pub left: Vec<u32> = [] }
+priv fn Scourge.over(s: Scourge, n: u64) -> u32 { if n < s.left.len() { s.left[n] } else { 0 } }
+priv fn Scourge.set_over(mut s: Scourge, n: u64, v: u32) { while s.left.len() < 6 { s.left.push(0) }; if n < 6 { s.left[n] = v } }
+/// The heralds and horrors that are about, and when each land and city may be attacked next.
+@derive(keep.Keep)
+pub struct Onslaught { pub heralds: [u64; 6] = [0u64; 6], pub horrors: [u64; 2] = [0u64; 2], pub next_ms: [u64; 8] = [0u64; 8], pub look_ms: u64 = 0 }
+
+pub fn World.scourge_wants(w: World, id: u32) -> bool {
+    let s = w.ledger.scourge
+    if !s.on { return false }
+    match id {
+        17 | 120 => true
+        127 => s.won >= 50 && s.won < 100
+        128 => s.won >= 100 && s.won < 150
+        129 | 130 => s.won >= 150
+        _ => if FRONTS.find_index({ f => f.event == id }) is .Some(n) { w.onslaught.heralds[n] != 0 } else { false }
+    }
+}
+/// What a client is told of it.
+pub fn World.scourge_news(w: World) -> Vec<(u32, u32)> {
+    let s = w.ledger.scourge
+    if !s.on { return [] }
+    let v = [(VICTORIES, s.won)]
+    for n in 0..6u64 { let k = s.over(n); v.push((FRONTS[n].sign, if k > 0 { 1 } else { 0 })); v.push((FRONTS[n].count_sign, k)) }
+    v
+}
+priv fn World.tells_scourge(mut w: World) {
+    let v = w.scourge_news()
+    for i in 0..w.players.len() { if w.players[i].c.map < 2 { for x in v { w.tell_state(i, x.0, x.1) } } }
+}
+priv fn World.turns_scourge(mut w: World, data: content.Content) { for id in [17u32, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130] { let on = w.scourge_wants(id); let _ = w.hand_seasons.remove(id); w.turn_season(id, on, data) } }
+
+/// Lets it begin, or ends it.
+pub fn World.sets_scourge(mut w: World, on: bool, data: content.Content) {
+    if w.ledger.scourge.on == on { return }
+    w.unsaved = true
+    let gone: Vec<u64> = []
+    for g in w.onslaught.heralds { gone.push(g) }
+    for g in w.onslaught.horrors { gone.push(g) }
+    for g in gone { if w.by_guid.lookup(g) is .Some(k) { w.dismiss(k, 0, data) } }
+    w.ledger.scourge = Scourge { on: on }
+    w.onslaught = Onslaught {}
+    if on { w.calls_to_arms_by_mail(data) } else { for i in 0..w.players.len() { for n in 0..6u64 { w.tell_state(i, FRONTS[n].sign, 0); w.tell_state(i, FRONTS[n].count_sign, 0) } } }
+    w.turns_scourge(data)
+    w.runs_scourge(data)
+}
+/// The Argent Dawn writes to everyone who is of use.
+priv fn World.calls_to_arms_by_mail(mut w: World, data: content.Content) {
+    let to: Set<u32> = Set.new()
+    for id in w.characters.keys_view() { if w.characters.get_view(id) is .Some(c) && c.level >= 50 { let _ = to.insert(id) } }
+    for p in w.players { if p.c.level >= 50 { let _ = to.insert(p.guid.to_u32()) } }
+    let list = [x for x in to.items_view()]
+    list.sort()
+    for id in list {
+        let l = Letter { template: 171, marks: HAS_BODY, ..Letter.from(FROM_CREATURE, 16285, "") }
+        if data.items.contains(22723) { w.next_item += 1; l.items.push(Held { id: w.next_item, entry: 22723, count: 1, slot: NOWHERE, random: 0, seed: 0 }) }
+        w.post(id, l, 0)
+    }
+}
+priv fn World.at_front(mut w: World, n: u64, anew: bool, data: content.Content) {
+    let f = FRONTS[n]
+    let .Some(k) = w.summon(16995, content.Place { map: f.map, x: f.at.0, y: f.at.1, z: f.at.2, o: f.at.3 }, 0, MANUAL, 0, data) else { return }
+    w.onslaught.heralds[n] = w.creatures[k].guid
+    if anew { w.ledger.scourge.set_over(n, f.most); w.unsaved = true }
+    let _ = w.talk(k, 0, data)
+    w.sets_sky(f.zone, SKY_STORM, 0.25)
+    w.turns_scourge(data)
+}
+priv fn World.next_attack(mut w: World) -> u64 { w.now_ms + 2_700_000 + w.rng.next() % 900_000 }
+priv fn World.fronts_held(w: World) -> u64 { let n = 0u64; for g in w.onslaught.heralds { if g != 0 { n += 1 } }; n }
+
+/// Looks at how it goes, every ten seconds.
+pub fn World.runs_scourge(mut w: World, data: content.Content) {
+    if !w.ledger.scourge.on || w.now_ms < w.onslaught.look_ms { return }
+    let begins = w.onslaught.look_ms == 0
+    w.onslaught.look_ms = w.now_ms + SCOURGE_LOOK_MS
+    for c in 0..2u64 { if w.now_ms >= w.onslaught.next_ms[6 + c] { w.sends_horror(c, data) } }
+    // Not every invasion begins in the same land.
+    let first = w.rng.next() % 6
+    for x in 0..6u64 {
+        let n = (first + x) % 6
+        let g = w.onslaught.heralds[n]
+        if g != 0 {
+            let k = w.by_guid.lookup(g)
+            if k is .Some(h) && w.ledger.scourge.over(n) == 0 && w.onslaught.next_ms[n] < w.now_ms {
+                w.onslaught.next_ms[n] = w.next_attack()
+                w.ledger.scourge.won = std.num.min(w.ledger.scourge.won + 1, 1_000_000)
+                w.ledger.scourge.last = FRONTS[n].zone
+                w.unsaved = true
+                let _ = w.talk(h, 1, data)
+                w.sets_sky(FRONTS[n].zone, SKY_FINE, 0.0)
+                w.dismiss(h, 0, data)
+                w.onslaught.heralds[n] = 0
+                w.turns_scourge(data)
+            } else if k.is_none() { w.onslaught.heralds[n] = 0 }
+            continue
+        }
+        // What was left when the server went down goes on.
+        if w.ledger.scourge.over(n) > 0 { w.at_front(n, false, data); continue }
+        // All of them at first, but later no more than two.
+        if w.fronts_held() > 1 && (!begins || w.ledger.scourge.won > 0) { if !begins { w.onslaught.next_ms[n] = w.next_attack() }; continue }
+        if w.now_ms < w.onslaught.next_ms[n] || FRONTS[n].zone == w.ledger.scourge.last { continue }
+        w.at_front(n, true, data)
+    }
+    w.tells_scourge()
+}
+/// A pallid horror comes to Stormwind (0) or Undercity (1).
+priv fn World.sends_horror(mut w: World, city: u64, data: content.Content) {
+    w.onslaught.next_ms[6 + city] = w.next_attack()
+    if w.by_guid.lookup(w.onslaught.horrors[city]) is .Some(k) { w.dismiss(k, 0, data) }
+    let p = HORROR_AT[city * 2 + w.rng.next() % 2]
+    let .Some(k) = w.summon(16394, content.Place { map: 0, x: p.0.0, y: p.0.1, z: p.0.2, o: p.0.3 }, 0, MANUAL, 0, data) else { return }
+    w.onslaught.horrors[city] = w.creatures[k].guid
+    w.goes_round(k, p.1, data)
+    w.sets_sky(if city == 0 { STORMWIND } else { UNDERCITY }, SKY_STORM, 0.25)
+}
+
+// ---- Commands
+
+pub fn scourge_orders() -> Vec<Command> {
+    [
+        order_of(3, "worldstate scourgeinvasion show", "Shows how the Scourge's invasion goes.", scourge_status)
+        order_of(3, "worldstate scourgeinvasion state", "0 or 1: ends the invasion or lets it begin.", scourge_state)
+        order_of(3, "worldstate scourgeinvasion battleswon", "N: adds to how many lands were won back, or takes from it.", scourge_won)
+        order_of(3, "worldstate scourgeinvasion startzone", "N: 0 Azshara, 1 the Blasted Lands, 2 the Burning Steppes, 3 the Eastern Plaguelands, 4 Tanaris, 5 Winterspring, 6 Stormwind, 7 Undercity.", scourge_zone)
+    ]
+}
+priv fn scourge_status(mut w: World, t: Typed, _data: content.Content) {
+    let s = w.ledger.scourge.clone()
+    if !s.on { w.tell(t.sid, "The Scourge doesn't invade."); return }
+    let v: Vec<str> = ["${s.won} lands won back."]
+    for n in 0..6u64 { v.push("${["Azshara", "Blasted Lands", "Burning Steppes", "Eastern Plaguelands", "Tanaris", "Winterspring"][n]}: ${if w.onslaught.heralds[n] != 0 { "${s.over(n)} necropoles left" } else if w.onslaught.next_ms[n] > w.now_ms { "next in ${(w.onslaught.next_ms[n] - w.now_ms) / 60_000} min" } else { "quiet" }}") }
+    for n in 0..2u64 { v.push("${["Stormwind", "Undercity"][n]}: ${if w.by_guid.contains(w.onslaught.horrors[n]) { "attacked, " } else { "" }}next in ${(std.num.max(w.onslaught.next_ms[6 + n], w.now_ms) - w.now_ms) / 60_000} min") }
+    w.tell_list(t.sid, "The Scourge invades:", v)
+}
+priv fn scourge_state(mut w: World, t: Typed, data: content.Content) { if !t.has(0) || t.num(0) > 1 { w.tell(t.sid, "Say 0 or 1."); return }; w.sets_scourge(t.num(0) == 1, data); scourge_status(mut w, t, data) }
+priv fn scourge_won(mut w: World, t: Typed, data: content.Content) { w.ledger.scourge.won = std.num.clamp(w.ledger.scourge.won.to_i64() + std.num.clamp(t.signed(0), -1_000_000, 1_000_000), 0, 1_000_000).to_u32(); w.unsaved = true; w.turns_scourge(data); scourge_status(mut w, t, data) }
+priv fn scourge_zone(mut w: World, t: Typed, data: content.Content) {
+    let n = t.num(0).to_u64()
+    if !t.has(0) || n > 7 || !w.ledger.scourge.on { w.tell(t.sid, "Say which, from 0 to 7, while the invasion is on."); return }
+    if n > 5 { w.sends_horror(n - 6, data) } else if w.onslaught.heralds[n] == 0 { w.at_front(n, true, data) }
+    scourge_status(mut w, t, data)
+}
+
+// ---- Those who come
+
+pub fn scourge_roles(n: u32) -> Role {
+    match n {
+        0 => role("npc_herald_of_the_lich_king", lich_herald)
+        1 => role("npc_necropolis", necropolis)
+        2 => role("npc_necropolis_health", necropolis_heart)
+        3 => role("npc_necropolis_proxy", necropolis_proxy)
+        4 => role("npc_necropolis_relay", necropolis_relay)
+        5 => role("npc_necrotic_shard", necrotic_shard)
+        6 => role("npc_minion_spawner", minion_spawner)
+        7 => role("npc_cultist_engineer", cultist)
+        8 => role("npc_flameshocker", flameshocker)
+        9 => role("npc_pallid_horror", pallid_horror)
+        _ => no_role()
+    }
+}
+pub fn scourge_spells(n: u32) -> SpellRole {
+    match n {
+        0 => spell_role("spell_despawner_self", leaves_in_spirit)
+        1 => spell_role("spell_communique_trigger", camp_reports)
+        2 => spell_role("spell_scourge_invasion_scourge_strike", strikes_guards)
+        _ => no_spell()
+    }
+}
+priv const TO_NECROPOLIS: u32 = 28367
+priv const DEATH_BOLT: u32 = 28351
+priv const DESPAWNS_IT: u32 = 28349
+priv const ZAPS_IT: u32 = 28386
+priv const SHARD: u32 = 16136
+priv const DAMAGED_SHARD: u32 = 16172
+priv const CULTIST: u32 = 16230
+priv const FINDER: u32 = 16356
+priv const FLAMESHOCKER: u32 = 16383
+priv const SUMMON_CIRCLE: u32 = 181136
+priv const SUMMONER_SHIELD: u32 = 181142
+priv const CAMP_TYPES: [u32; 3] = [28197, 28198, 28199]
+/// Who gathers for each kind of camp.
+priv const CAMP_SPAWNERS: [u32; 3] = [16336, 16306, 16338]
+priv const LEAVES_NO_BODY: u64 = 10_000
+
+priv fn lich_herald(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => { w.pacify(k, true, data); w.every_calm(k, 1, (5000, 5000), (150, 3_600_000)) }
+        .Time(1) => { let _ = w.talk(k, 2, data) }
+        _ => ()
+    }
+}
+
+// Word goes from a necropolis by its proxy and its relay to the camp below, and back; the death of a camp goes up the
+// same way, and hurts the necropolis.
+priv fn World.sends_on(mut w: World, k: u64, spell: u32, to: u64, data: content.Content) { let _ = w.set_off(.Beast(k), spell, to, .None, data) }
+priv fn necropolis(mut w: World, k: u64, on: On, data: content.Content) { if on is .Hit(_, TO_NECROPOLIS) && !w.has_on(.Beast(k), 28395) { w.brings_on(.Beast(k), 28395, data) } }
+priv fn necropolis_heart(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => { let h = w.creatures[k].max_health; w.creatures[k].health = h; w.set_num(k, 0, 0) }
+        .Hit(_, DEATH_BOLT) => w.brings_on(.Beast(k), ZAPS_IT, data)
+        .Hit(_, ZAPS_IT) => { w.set_num(k, 0, w.num(k, 0) + 1); if w.num(k, 0) >= 3 { w.end_life(k, data) } }
+        .Died(_) => {
+            let zone = w.whereabouts(.Beast(k), data).zone
+            if FRONTS.find_index({ f => f.zone == zone }) is .Some(n) { let left = w.ledger.scourge.over(n); if left > 0 { w.ledger.scourge.set_over(n, left - 1); w.unsaved = true } }
+            // The whole of it goes with its heart.
+            for m in w.mates_near(k, 16401, 5.0, data) { w.dismiss(m, 0, data) }
+            let map = w.creatures[k].home.map
+            let at = w.creatures[k].at()
+            for kind in [181154u32, 181373, 181374, 181215, 181223] { for t in w.things_near(map, at, 5.0, kind, data) { w.take_thing(t, 0, data) } }
+            w.goes_away(k, LEAVES_NO_BODY)
+        }
+        _ => ()
+    }
+}
+priv fn necropolis_proxy(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Hit(_, 28373) => w.sends_on(k, 28366, 0, data)
+        .Hit(_, 28365) => w.sends_on(k, TO_NECROPOLIS, 0, data)
+        .Hit(_, DEATH_BOLT) => if w.near_mate(k, 16421, 200.0, data) is .Some(h) { let g = w.creatures[h].guid; w.sends_on(k, DEATH_BOLT, g, data); w.goes_away(k, LEAVES_NO_BODY) }
+        _ => ()
+    }
+}
+priv fn necropolis_relay(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Hit(_, 28366) => w.sends_on(k, 28326, 0, data)
+        .Hit(_, 28281) => w.sends_on(k, 28365, 0, data)
+        .Hit(_, DEATH_BOLT) => if w.near_mate(k, 16398, 200.0, data) is .Some(p) { let g = w.creatures[p].guid; w.sends_on(k, DEATH_BOLT, g, data); w.goes_away(k, LEAVES_NO_BODY) }
+        _ => ()
+    }
+}
+/// Whoever leaves does so as a spirit, unless in a fight.
+priv fn leaves_in_spirit(mut w: World, _s: u32, on: Spelled, data: content.Content) { if on is .Lands(.Some(u), _, 0, _) && !w.is_fighting(u) { w.brings_on(u, 17680, data) } }
+priv fn camp_reports(mut w: World, _s: u32, on: Spelled, data: content.Content) { if on is .Lands(_, v, 0, _) { let _ = w.set_off(v, 28281, 0, .None, data) } }
+priv fn strikes_guards(mut w: World, _s: u32, on: Spelled, _data: content.Content) { 
+    let .Asks(_, v) = on else { return }
+    let wild = if v is .Some(.Beast(k)) { w.creatures[k].master() == 0 } else { false }
+    if !wild { w.hindered = true; w.refusal = content.FAIL_BAD_TARGETS }
+ }
+
+/// How near the crystal its circle is: AzerothCore counts from their edges.
+priv const CIRCLE_NEAR: f32 = 5.0
+priv fn is_minion(kind: u32) -> bool { kind is 16299 | 16141 | 16298 | 14697 | 16380 | 16379 }
+priv fn is_rare_minion(kind: u32) -> bool { kind is 14697 | 16380 | 16379 }
+priv fn World.minions_near(w: World, k: u64, reach: f32) -> u64 {
+    let c = w.creatures[k]
+    let n = 0u64
+    for u in w.nearby(c.home.map, c.at(), reach) { if u is .Beast(m) && is_minion(w.creatures[m].entry()) && w.lives(u) { n += 1 } }
+    n
+}
+/// The kind of camp, a number of `CAMP_TYPES`, or nothing yet.
+priv fn World.camp_type(w: World, k: u64) -> Option<u64> { CAMP_TYPES.find_index { s => w.has_on(.Beast(k), s) } }
+
+/// The crystal that a camp stands around. Whole, it can't be hurt but by the death of those it called; cracked, by that
+/// of the shadows that its cultists were traded for.
+priv fn necrotic_shard(mut w: World, k: u64, on: On, data: content.Content) {
+    let cracked = w.creatures[k].entry() == DAMAGED_SHARD
+    match on {
+        .Reset => {
+            w.creatures[k].mind.react = PASSIVE
+            // Its necropolis is out of sight of the camp, and has to hear from it.
+            let c = w.creatures[k]
+            w.wakes_around(c.home.map, c.at(), 200.0, data)
+            if cracked {
+                w.every_calm(k, 1, (5000, 5000), (5000, 5000))
+                w.every_calm(k, 2, (5000, 5000), (3_600_000, 3_600_000))
+            }
+            w.every_calm(k, 3, (25_000, 25_000), (60_000, 60_000))
+        }
+        .Time(1) => w.gathers_minions(k, data)
+        // Once an hour the cultists come anew.
+        .Time(2) => {
+            for m in w.mates_near(k, 16143, 200.0, data) { if w.lives(.Beast(m)) && w.creatures[m].mode != .Fight { w.dismiss(m, 0, data) } }
+            w.calls_cultists(k, data)
+        }
+        // Without its circle there is no camp.
+        .Time(3) => { let c = w.creatures[k].home.map; let at = w.creatures[k].at(); if w.things_near(c, at, CIRCLE_NEAR, SUMMON_CIRCLE, data).is_empty() { w.clears_camp(k, data); w.goes_away(k, 0) } }
+        .Hit(_, 28056) => {
+            let part = w.creatures[k].max_health / 4
+            let me = w.creatures[k].guid
+            w.set_num(k, 0, w.num(k, 0) + 1)
+            if w.num(k, 0) >= 4 { w.end_life(k, data) } else { w.lose_health(k, part, me, data) }
+        }
+        .Hit(_, 28326) => w.brings_on(.Beast(k), 28449, data)
+        .Hit(_, 28201) => { let s = CAMP_TYPES[w.draw(0, 2).to_u64()]; w.brings_on(.Beast(k), s, data) }
+        .Hit(_, 28449) => if !cracked && w.camp_type(k).is_none() { w.brings_on(.Beast(k), 28201, data); w.every_calm(k, 1, (5000, 5000), (5000, 5000)) }
+        .Died(_) => {
+            if !cracked {
+                let c = w.creatures[k]
+                let type = w.camp_type(k)
+                if w.calls(k, DAMAGED_SHARD, [c.x, c.y, c.z, c.o], MANUAL, 0, data) is .Some(n) { w.brings_on(.Beast(n), if type is .Some(t) { CAMP_TYPES[t] } else { 28201 }, data) }
+                w.goes_away(k, 0)
+                return
+            }
+            w.brings_on(.Beast(k), 28681, data)
+            if w.near_mate(k, 16386, 200.0, data) is .Some(r) { let g = w.creatures[r].guid; w.sends_on(k, DEATH_BOLT, g, data) }
+            for m in w.mates_near(k, CULTIST, 28.0, data) { w.dismiss(m, 0, data) }
+            w.clears_camp(k, data)
+            w.goes_away(k, LEAVES_NO_BODY)
+        }
+        _ => ()
+    }
+}
+/// Up to three more of the undead come, the nearest places first, each where nobody stands yet. Such a place takes three
+/// minutes until it can again.
+priv fn World.gathers_minions(mut w: World, k: u64, data: content.Content) {
+    let .Some(type) = w.camp_type(k) else { return }
+    let at = w.creatures[k].at()
+    let map = w.creatures[k].home.map
+    let places = [(ground.apart(w.creatures[f].at(), at), f) for f in w.mates_near(k, FINDER, 60.0, data) if w.lives(.Beast(f))]
+    places.sort_by { a, b => if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less } else { .Greater } }
+    let me = w.creatures[k].guid
+    let most = w.draw(1, 3)
+    for p in places {
+        if most == 0 || w.minions_near(k, 60.0) > places.len() { break }
+        if w.minions_near(p.1, 5.0) > 0 { continue }
+        let f = w.creatures[p.1]
+        let there = content.Place { map: map, x: f.x, y: f.y, z: f.z, o: f.o }
+        let back = w.draw(150, 200)
+        w.dismiss(p.1, back, data)
+        let _ = w.summon(CAMP_SPAWNERS[type], there, me, 3, 10_000, data)
+        most -= 1
+    }
+}
+priv fn World.calls_cultists(mut w: World, k: u64, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let at = w.creatures[k].at()
+    for t in w.things_near(map, at, 28.0, SUMMONER_SHIELD, data) { w.take_thing(t, 0, data) }
+    let c = w.things_near(map, at, CIRCLE_NEAR, SUMMON_CIRCLE, data)
+    if c.is_empty() { return }
+    let o = c[0].place
+    for n in 0..4u32 {
+        let turn = n.to_f32() * 1.5707964 + o.o
+        let p = engine.Vec3 { x: o.x + 6.95 * std.f32.cos(turn), y: o.y + 6.75 * std.f32.sin(turn), z: o.z + 5.0 }
+        let z = w.ground.floor(map, p) ?? o.z
+        let _ = w.calls(k, CULTIST, [p.x, p.y, z, turn + 3.1415927], 1, 3_600_000, data)
+    }
+}
+priv fn World.clears_camp(mut w: World, k: u64, data: content.Content) {
+    let map = w.creatures[k].home.map
+    let at = w.creatures[k].at()
+    for kind in [SUMMON_CIRCLE, 181173, 181174, 181191, 181192, 181193, 181194, SUMMONER_SHIELD] { for t in w.things_near(map, at, 60.0, kind, data) { w.take_thing(t, NEVER_BACK_S, data) } }
+    for m in w.mates_near(k, FINDER, 60.0, data) { w.dismiss(m, NEVER_BACK_S, data) }
+}
+/// Until the land is attacked again, which puts everything back.
+priv const NEVER_BACK_S: u32 = 604_800
+
+priv fn minion_spawner(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => { w.creatures[k].mind.react = PASSIVE; w.later(k, 1, 5000) }
+        .Time(1) => {
+            let c = w.creatures[k]
+            let pair: (u32, u32) = match c.entry() { 16306 => (16298, 16141), 16336 => (16298, 16299), _ => (16141, 16299) }
+            let rare: (u32, u32) = match c.entry() { 16306 => (16379, 14697), 16336 => (16379, 16380), _ => (14697, 16380) }
+            // One of the others in 217, and never two of them near each other.
+            let lone = !(w.nearby(c.home.map, c.at(), 100.0).any { u => if u is .Beast(m) { is_rare_minion(w.creatures[m].entry()) } else { false } })
+            if lone && w.draw(1, 217) == 1 { pair = rare }
+            let kind = if w.odds_are(50) { pair.0 } else { pair.1 }
+            if w.calls(k, kind, [c.x, c.y, c.z, c.o], 1, 3_600_000, data) is .Some(m) { w.creatures[m].mind.roams = .Some(1.0) }
+            w.sends_on(k, 28234, 0, data)
+        }
+        _ => ()
+    }
+}
+/// Four of them hold up a cracked shard. For eight runes one dies, and a shadow comes in its place.
+priv fn cultist(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => { w.pacify(k, true, data); w.later(k, 1, 1); w.later(k, 2, 1000) }
+        .Time(1) => { w.brings_on(.Beast(k), 28132, data); w.sends_on(k, 28234, 0, data) }
+        .Time(2) => w.sends_on(k, 28078, 0, data)
+        .Picked(who, _, _) => {
+            w.shuts_window(who)
+            let .Some(i) = w.player(who) else { return }
+            if !w.lives(.Beast(k)) || w.players[i].c.count(22484) < 8 { return }
+            w.takes_away(i, 22484, 8, data)
+            let _ = w.set_off(.One(i), 31315, 0, .None, data)
+            w.brings_on(.Beast(k), 3617, data)
+        }
+        .Died(_) => {
+            w.cancel(k, 1); w.cancel(k, 2)
+            if w.near_mate(k, DAMAGED_SHARD, 15.0, data) is .Some(s) { w.brings_on(.Beast(s), 28041, data) }
+            let map = w.creatures[k].home.map
+            let at = w.creatures[k].at()
+            for t in w.things_near(map, at, 3.0, SUMMONER_SHIELD, data) { w.take_thing(t, 0, data) }
+            w.goes_away(k, LEAVES_NO_BODY)
+        }
+        _ => ()
+    }
+}
+priv fn flameshocker(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Fight(_) => w.every(k, 1, (2000, 2000), (30_000, 45_000))
+        .Time(1) => { let foe = w.creatures[k].target; let s: u32 = if w.odds_are(50) { 28314 } else { 28329 }; let _ = w.cast_on(k, s, foe, true, data) }
+        .Died(_) => w.sends_on(k, 28323, 0, data)
+        _ => ()
+    }
+}
+/// It walks through a city with its flameshockers, and more of them come wherever there is somebody to fight.
+priv fn pallid_horror(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => {
+            w.free_all(k, data)
+            w.creatures[k].mind.runs = true
+            w.brings_on(.Beast(k), 28313, data)
+            w.later(k, 1, 1)
+            w.always(k, 2, 1000, (65_000, 300_000))
+            let ms = w.draw(11_000, 81_000)
+            w.always(k, 3, ms, (11_000, 81_000))
+            w.always(k, 4, 2000, (2000, 2000))
+        }
+        .Time(1) => {
+            let me = w.creatures[k].guid
+            let most = w.draw(5, 9)
+            for n in 0..most {
+                let c = w.creatures[k]
+                if w.calls(k, FLAMESHOCKER, [c.x, c.y, c.z, 0.0], 2, 3_600_000, data) is .Some(m) { w.creatures[m].mind.runs = true; w.creatures[m].mind.order = .Follow(me, 2.5, n.to_f32() * 6.2831855 / most.to_f32()); w.sends_on(m, 28234, 0, data) }
+            }
+        }
+        .Time(2) => { let _ = w.talk(k, 0, data) }
+        .Time(3) => { let foe = w.creatures[k].target; if foe != 0 { let _ = w.cast_on(k, 28364, foe, true, data) } }
+        .Time(4) => {
+            if w.creatures[k].mind.summons.len() >= 30 { return }
+            let c = w.creatures[k]
+            let all: Vec<u64> = []
+            for u in w.nearby(c.home.map, c.at(), 90.0) { if u is .Beast(n) && n != k && w.creatures[n].entry() != FLAMESHOCKER && w.lives(u) && data.kinds.get_view(w.creatures[n].kind) is .Some(o) && o.flags_extra & 2 == 0 { all.push(n) } }
+            if all.is_empty() { return }
+            let v = w.creatures[all[w.draw(0, all.len().to_u32() - 1).to_u64()]]
+            let turn = w.draw(0, 628).to_f32() / 100.0
+            if w.calls(k, FLAMESHOCKER, [v.x + 5.0 * std.f32.cos(turn), v.y + 5.0 * std.f32.sin(turn), v.z, v.o], 4, 5000, data) is .Some(m) { w.creatures[m].mind.runs = true; w.sends_on(m, 28234, 0, data) }
+        }
+        .Died(_) => {
+            if w.near_mate(k, 10181, 100.0, data) is .Some(s) { let _ = w.talk(s, 3, data) }
+            for g in w.creatures[k].mind.summons.clone() { if w.by_guid.lookup(g) is .Some(n) { w.end_life(n, data) } }
+            let under = w.whereabouts(.Beast(k), data).zone == UNDERCITY
+            w.brings_on(.Beast(k), if under { 28699 } else { 28424 }, data)
+            let me = w.creatures[k].guid
+            for c in 0..2u64 { if w.onslaught.horrors[c] == me { w.sets_sky(if c == 0 { STORMWIND } else { UNDERCITY }, SKY_FINE, 0.0); w.onslaught.horrors[c] = 0; w.onslaught.next_ms[6 + c] = w.next_attack() } }
+            w.goes_away(k, LEAVES_NO_BODY)
+        }
+        _ => ()
+    }
+}

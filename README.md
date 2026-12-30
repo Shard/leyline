@@ -52,6 +52,18 @@ LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"
 
 By default the server only accepts connections from your own machine. That and everything else you can change is in [docs/SETTINGS.md](docs/SETTINGS.md).
 
+### Moving from AzerothCore
+
+You can bring your accounts and characters with you. Dump AzerothCore's two databases, then import them with the server stopped:
+
+```sh
+mysqldump --hex-blob acore_auth > auth.sql
+mysqldump --hex-blob acore_characters > characters.sql
+tools/play import auth.sql characters.sql
+```
+
+Everyone keeps their password, level, items, bank, spells, talents, quests, reputation, achievements, pets, mail and friends. Guilds with their banks and arena teams come too, and auctions are mailed back to their owners. Buffs, cooldowns, saved dungeons and calendar events don't. It only imports into a server that has no characters yet.
+
 ### On Linux without Docker
 
 If you have Docker, the build runs in a container and you need nothing else. Without Docker, install clang:

@@ -1,0 +1,132 @@
+/// A new race for a character who may have one, and with it the other side.
+///
+/// Ported from AzerothCore's `CharacterHandler.cpp` (GPL-2.0-or-later). What differs: whoever changes sides knows the
+/// flight points that a new character of theirs would, not all those of lands they are old enough for.
+namespace game
+
+priv const CMSG_CHAR_FACTION_CHANGE: u16 = 0x4D9
+priv const SMSG_CHAR_FACTION_CHANGE: u16 = 0x4DA
+priv const CMSG_CHAR_RACE_CHANGE: u16 = 0x4F8
+/// Why not, as the client has it.
+priv const NOT_TURNED: u8 = 0x30
+priv const NAME_IN_USE_THERE: u8 = 0x32
+priv const STILL_IN_GUILD: u8 = 0x3D
+priv const LEADS_TEAM: u8 = 0x40
+priv const HAS_MAIL: u8 = 0x41
+priv const SIDES_ONLY: u8 = 0x42
+priv const RACES_ONLY: u8 = 0x43
+/// These stay what they are: a coin, linen and the guild's tabard.
+priv const KEPT_AS_IS: [u32; 3] = [45978, 2589, 5976]
+/// Where one arrives on the new side: Stormwind and Orgrimmar.
+priv const STORMWIND_GATE: (u32, u32, f32, f32, f32) = (0, 1519, -8867.68, 673.373, 97.9034)
+priv const ORGRIMMAR_GATE: (u32, u32, f32, f32, f32) = (1, 1637, 1633.33, -4439.11, 15.7588)
+
+/// The marks that let the client offer it: a new race, or a new side.
+pub fn Habits.turning(h: Habits) -> u32 { (if h.may_turn_race { 0x10_0000 } else { 0u32 }) | if h.may_turn_side { 0x1_0000 } else { 0 } }
+
+pub fn World.handle_turning(mut w: World, sid: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if op != CMSG_CHAR_FACTION_CHANGE && op != CMSG_CHAR_RACE_CHANGE { return false }
+    let guid = r.u64()?
+    let raw = r.text()?
+    // Gender, skin, the hair's color, hair, facial hair, face and race.
+    let l: [u8; 7] = [0u8; 7]
+    for n in 0..7u64 { l[n] = r.u8()? }
+    let id = (guid & 0xFFFF_FFFF).to_u32()
+    if guid > 0xFFFF_FFFF || !w.owned(sid).contains(id) { return true }
+    let side = op == CMSG_CHAR_FACTION_CHANGE
+    let code = w.turns(id, side, raw, l, data)
+    let p = wire.Packet.new(SMSG_CHAR_FACTION_CHANGE)
+    p.u8(code)
+    if code == 0 && w.characters.get_view(id) is .Some(c) { p.u64(guid); p.text(c.name); for n in [0u64, 1, 5, 3, 2, 4, 6] { p.u8(l[n]) } }
+    w.send(sid, p)
+    true
+}
+
+/// Why they can't, or zero when it is done.
+priv fn World.turns(mut w: World, id: u32, side: bool, raw: str, l: [u8; 7], data: content.Content) -> u8 {
+    let .Some(c) = w.characters.get_cloned(id) else { return NOT_TURNED }
+    let race = l[6].to_u32()
+    if w.player(id.to_u64()).is_some() || l[0] > 1 || !(if side { c.habits.may_turn_side } else { c.habits.may_turn_race }) { return NOT_TURNED }
+    let .Some(old) = data.races.lookup(c.race) else { return NOT_TURNED }
+    let .Some(new) = data.races.lookup(race) else { return NOT_TURNED }
+    if !data.starts.contains(content.pair(race, c.class)) { return NOT_TURNED }
+    if side {
+        if w.guild_of(id).is_some() && !data.rules.together { return STILL_IN_GUILD }
+        if w.war.teams.any({ t => t.captain == id.to_u64() }) { return LEADS_TEAM }
+        if !c.mail.is_empty() { return HAS_MAIL }
+        if w.auctions.any({ a => a.owner == id || a.bidder == id }) { return NOT_TURNED }
+    }
+    if side == (old.team == new.team) { return if side { SIDES_ONLY } else { RACES_ONLY } }
+    let .Some(name) = proper(raw) else { return if raw.is_empty() { 0x59 } else { 0x5C } }
+    for x in w.characters.values_view() { if x.name == name && x.id != id { return NAME_IN_USE_THERE } }
+
+    let was = c.clone()
+    c.name = name
+    if side { c.habits.may_turn_side = false } else { c.habits.may_turn_race = false }
+    c.gender = l[0].to_u32(); c.skin = l[1].to_u32(); c.hair_color = l[2].to_u32(); c.hair = l[3].to_u32(); c.facial = l[4].to_u32(); c.face = l[5].to_u32()
+    c.race = race
+    c.ghost = false; c.corpse = []; c.health = std.num.max(c.health, 1)
+    // The languages and gifts of the old race go, and those of the new one come.
+    if was.race != race && data.starts.get_view(content.pair(was.race, c.class)) is .Some(a) && data.starts.get_view(content.pair(race, c.class)) is .Some(b) {
+        c.skills.retain { s => !a.skills.any({ x => x.id == s.id }) || b.skills.any({ x => x.id == s.id }) }
+        for s in b.skills { if !c.skills.any({ x => x.id == s.id }) { c.skills.push(Known { id: s.id, value: s.value, max: s.max, step: s.step }) } }
+        c.spells.retain { s => !a.spells.contains(s) || b.spells.contains(s) }
+        for s in b.spells { if !c.spells.contains(s) { c.spells.push(s) } }
+    }
+    if side {
+        let horde = new.team != 7
+        c.changes_sides(was, horde, data)
+        w.forget_contact(id)
+        w.forget_fighter(id.to_u64())
+    }
+    w.part(id.to_u64(), false)
+    w.characters.insert(id, c)
+    w.unsaved = true
+    0
+}
+
+/// Of each pair, what the side one leaves has and what the new one has.
+priv fn turned_pairs(list: [(u32, u32)], horde: bool) -> Vec<(u32, u32)> { [if horde { p } else { (p.1, p.0) } for p in list] }
+/// The same thing on the other side, unless they have none of it.
+priv fn swap_one(pairs: [(u32, u32)], n: u32) -> u32 { for p in pairs { if p.0 == n { return p.1 } }; n }
+
+priv fn Character.changes_sides(mut c: Character, was: Character, horde: bool, data: content.Content) {
+    let s = data.swaps
+    for p in turned_pairs(s.deeds, horde) {
+        if !c.deeds.has(p.0) { continue }
+        c.deeds.done.retain { e => e.id != p.1 }
+        for e in mut c.deeds.done { if e.id == p.0 { e.id = p.1 } }
+    }
+    let items = turned_pairs(s.items, horde)
+    for h in mut c.items { if !KEPT_AS_IS.any({ x => x == h.entry }) { h.entry = swap_one(items, h.entry) } }
+    // Nothing they were in the middle of goes on.
+    c.quests.taken = []
+    let quests = turned_pairs(s.quests, horde)
+    let done: Vec<u32> = [swap_one(quests, q) for q in c.quests.done]
+    done.sort()
+    done.dedup()
+    c.quests.done = done
+    let spells = turned_pairs(s.spells, horde)
+    for p in spells { if c.spells.contains(p.0) { c.spells.retain { x => x != p.0 && x != p.1 }; c.spells.push(p.1) } }
+    // They stand with the new side's cities as they did with the old one's.
+    for p in turned_pairs(s.factions, horde) {
+        let .Some(a) = data.reputations.find_index { r => r.faction == p.0 } else { continue }
+        let .Some(b) = data.reputations.find_index { r => r.faction == p.1 } else { continue }
+        let points = was.stands(data.reputations[a]) - born_with(c, data.reputations[b])
+        c.standing.retain { e => e.faction != p.0 && e.faction != p.1 }
+        c.standing.push(Earned { faction: p.1, points: points })
+    }
+    for p in turned_pairs(s.titles, horde) {
+        let .Some(a) = data.odds.titles.lookup(p.0) else { continue }
+        let .Some(b) = data.odds.titles.lookup(p.1) else { continue }
+        if c.habits.titles.contains(a) { c.habits.titles.retain { t => t != a && t != b }; c.habits.titles.push(b) }
+    }
+    c.friends = []
+    let g = if horde { ORGRIMMAR_GATE } else { STORMWIND_GATE }
+    c.map = g.0; c.zone = g.1
+    c.put(g.2, g.3, g.4, 0.0)
+    c.home = [g.0, g.1, g.2.to_bits(), g.3.to_bits(), g.4.to_bits()]
+    // Empty, these are filled in anew at the next login.
+    c.perches = []
+    c.flight = []; c.cabin = []; c.back = []
+}
