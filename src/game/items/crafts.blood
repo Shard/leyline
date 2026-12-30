@@ -3,8 +3,7 @@
 ///
 /// Ported from AzerothCore's `Spell.cpp`, `SpellEffects.cpp`, `PlayerUpdates.cpp`, `Player.cpp`,
 /// `GameObject.cpp`, `LootHandler.cpp`, `SkillExtraItems.cpp`, `SkillDiscovery.cpp` and
-/// `SkillHandler.cpp` (GPL-2.0-or-later). Not ported: traps on chests, sharing a chest in a group,
-/// and enchanting in a trade window.
+/// `SkillHandler.cpp` (GPL-2.0-or-later). Not ported: traps on chests.
 namespace game
 
 pub const SKILL_LOCKS: u32 = 633
@@ -229,6 +228,12 @@ priv const NO_DEATH_KNIGHT: u32 = 33
 priv const PET_DEAD: u32 = 63
 priv fn World.sees_pet(w: World, i: u64, k: u64) -> bool { let a = w.place_of(.One(i)); w.ground.reaches(a.0, eyes(a.1), eyes(w.creatures[k].at())) }
 
+/// The item a cast is aimed at: whose it is, and which of theirs.
+priv fn World.worked_on(w: World, i: u64, c: Cast) -> Option<(u64, u64)> {
+    if c.targets.mask & AT_TRADE_ITEM != 0 { return w.on_table(i) }
+    if c.targets.mask & AT_ITEM != 0 && w.players[i].c.find_held(c.targets.item) is .Some(n) { .Some((i, n)) } else { .None }
+}
+
 /// Why a craft can't be done now, with what is missing, or nothing. Asked when it begins and when it ends.
 pub fn World.hindrance(w: World, i: u64, sp: content.Spell, c: Cast, data: content.Content) -> Option<(u8, u32)> {
     match sp.first {
@@ -239,7 +244,10 @@ pub fn World.hindrance(w: World, i: u64, sp: content.Spell, c: Cast, data: conte
     }
     if w.charm_refuses(i, sp, c, data) is .Some(why) { return .Some((why, 0)) }
     let key: u32 = if w.players[i].c.find_held(c.item) is .Some(n) { w.players[i].c.items[n].entry } else { 0 }
-    let on: Option<u64> = if c.targets.mask & AT_ITEM != 0 { w.players[i].c.find_held(c.targets.item) } else { .None }
+    if c.targets.mask & AT_TRADE_ITEM != 0 && w.table_refuses(i, sp, c) is .Some(why) { return .Some(why) }
+    // What it is done to: whose, and which of theirs. Most of it only to one's own.
+    let on = w.worked_on(i, c)
+    let own: Option<u64> = if on is .Some(x) && x.0 == i { .Some(x.1) } else { .None }
     for e in sp.effects {
         match e.kind {
             DO_OPEN => {
@@ -253,10 +261,11 @@ pub fn World.hindrance(w: World, i: u64, sp: content.Spell, c: Cast, data: conte
                     if lock == 0 { return .Some((content.FAIL_BAD_TARGETS, 0)) }
                     if w.used.get_view(c.targets.thing) is .Some(u) && k.kind == 3 && u.by != w.players[i].guid { return .Some((CHEST_IN_USE, 0)) }
                 } else {
-                    let .Some(n) = on else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
-                    let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                    let .Some(x) = on else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                    let h = w.players[x.0].c.items[x.1]
+                    let .Some(it) = data.items.lookup(h.entry) else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
                     lock = data.item_u32(it, "lockid")
-                    if lock == 0 || w.players[i].c.items[n].open { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                    if lock == 0 || h.open { return .Some((content.FAIL_BAD_TARGETS, 0)) }
                 }
                 if w.opens(i, lock, sp, e, key, data) is .Err(why) { return .Some((why, 0)) }
             }
@@ -281,16 +290,19 @@ pub fn World.hindrance(w: World, i: u64, sp: content.Spell, c: Cast, data: conte
                 if !w.players[i].c.has_room(it, std.num.clamp(e.least(), 1, std.num.max(it.stack, 1).to_i32()).to_u32(), data) { return .Some((NO_WORD, 0)) }
             }
             DO_ENCHANT | DO_ENCHANT_FOR_NOW | DO_ENCHANT_SOCKET => {
-                let .Some(n) = on else { return .Some((NO_ITEM, 0)) }
-                let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return .Some((NO_ITEM, 0)) }
+                let .Some(x) = on else { return .Some((NO_ITEM, 0)) }
+                let .Some(it) = data.items.lookup(w.players[x.0].c.items[x.1].entry) else { return .Some((NO_ITEM, 0)) }
+                if vellum(it) && own.is_none() && e.item != 0 { return .Some((NOT_TRADEABLE, 0)) }
                 if vellum(it) { if e.item == 0 || key != 0 { return .Some((content.FAIL_TOTEM_CATEGORY, 0)) }; continue }
                 if !item_fits(sp, it.class.to_u32(), it.subclass.to_u32(), it.slot.to_u32()) { return .Some((content.FAIL_EQUIPPED_ITEM_CLASS, 0)) }
                 if !sp.has(ATTR2_LOW_LEVEL) && (if it.level > 0 { it.level } else { it.item_level }) < sp.base_level { return .Some((ITEM_TOO_LOW, 0)) }
                 if key != 0 && sp.max_level > 0 && it.item_level > sp.max_level { return .Some((content.FAIL_HIGHLEVEL, 0)) }
-                if !data.trades.works.contains(e.misc.to_u32()) { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                let .Some(y) = data.trades.works.lookup(e.misc.to_u32()) else { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+                // Some bind what they are put on, so they are for one's own.
+                if own.is_none() && y.flags & BINDS != 0 { return .Some((NOT_TRADEABLE, 0)) }
             }
             DO_DISENCHANT => {
-                let .Some(n) = on else { return .Some((NOT_DISENCHANTED, 0)) }
+                let .Some(n) = own else { return .Some((NOT_DISENCHANTED, 0)) }
                 let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { return .Some((NOT_DISENCHANTED, 0)) }
                 let asks = data.item_i64(it, "RequiredDisenchantSkill")
                 if asks < 0 || it.quality < 2 || it.quality > 4 || it.class != 2 && it.class != 4 || data.item_u32(it, "DisenchantID") == 0 { return .Some((NOT_DISENCHANTED, 0)) }
@@ -299,7 +311,7 @@ pub fn World.hindrance(w: World, i: u64, sp: content.Spell, c: Cast, data: conte
             DO_PROSPECT | DO_MILL => {
                 let mill = e.kind == DO_MILL
                 let no = if mill { NOT_MILLED } else { NOT_PROSPECTED }
-                let .Some(n) = on else { return .Some((no, 0)) }
+                let .Some(n) = own else { return .Some((no, 0)) }
                 let h = w.players[i].c.items[n]
                 let .Some(it) = data.items.lookup(h.entry) else { return .Some((no, 0)) }
                 if it.flags & (if mill { MILLS } else { PROSPECTS }) == 0 || !(if mill { data.trades.herbs.contains(h.entry) } else { data.trades.ore.contains(h.entry) }) { return .Some((no, 0)) }
@@ -312,6 +324,8 @@ pub fn World.hindrance(w: World, i: u64, sp: content.Spell, c: Cast, data: conte
     .None
 }
 priv const CHEST_IN_USE: u8 = 25
+priv const NOT_TRADEABLE: u8 = 70
+priv const BINDS: u32 = 1
 priv const ATTR2_LOW_LEVEL: u32 = 2 * 32 + 3
 priv fn vellum(it: content.Item) -> bool { it.class == 7 && (it.subclass == 14 || it.subclass == 15) }
 
@@ -321,14 +335,21 @@ priv fn vellum(it: content.Item) -> bool { it.class == 7 && (it.subclass == 14 |
 pub fn World.work(mut w: World, i: u64, sp: content.Spell, c: Cast, key: u32, data: content.Content) {
     // One sits down to eat.
     if sp.aura_interrupts & BY_STANDING != 0 && w.players[i].fields[U_BYTES_1] & 255 == 0 { w.stand(i, 1) }
-    let on: Option<u64> = if c.targets.mask & AT_ITEM != 0 { w.players[i].c.find_held(c.targets.item) } else { .None }
+    // What it is done to: whose, and which of theirs. Most of it only to one's own.
+    let on = w.worked_on(i, c)
+    let own: Option<u64> = if on is .Some(x) && x.0 == i { .Some(x.1) } else { .None }
+    // For what is another's it was only promised until now.
+    if c.targets.mask & AT_TRADE_ITEM != 0 {
+        for r in sp.reagents { if r.0 != 0 && !w.players[i].spares_reagents(sp) { let _ = w.players[i].c.take(r.0, r.1) } }
+        w.show_things(i, data)
+    }
     for e in sp.effects {
         match e.kind {
-            DO_OPEN => if c.targets.mask & AT_OBJECT != 0 { w.unlock(i, c.targets.thing, sp, e, key, data) } else if on is .Some(n) {
-                w.players[i].c.items[n].open = true
-                let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { continue }
+            DO_OPEN => if c.targets.mask & AT_OBJECT != 0 { w.unlock(i, c.targets.thing, sp, e, key, data) } else if on is .Some(x) {
+                w.players[x.0].c.items[x.1].open = true
+                let .Some(it) = data.items.lookup(w.players[x.0].c.items[x.1].entry) else { continue }
                 if key == 0 && w.opens(i, data.item_u32(it, "lockid"), sp, e, 0, data) is .Ok(r) { w.gathered(i, r.0, r.1, 1, data) }
-                w.show_things(i, data)
+                w.show_things(x.0, data)
             }
             DO_SKIN => w.skin(i, c.targets.thing, data)
             DO_PLACE | DO_PLACE_WILD => w.place_thing(i, sp, e, c.targets, data)
@@ -345,8 +366,9 @@ pub fn World.work(mut w: World, i: u64, sp: content.Spell, c: Cast, key: u32, da
                 w.pour(i, Loot.of(t, 1, data, { _x => false }, mut w.rng), data)
             }
             DO_ENCHANT | DO_ENCHANT_SOCKET | DO_ENCHANT_FOR_NOW => {
-                let .Some(n) = on else { continue }
-                let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { continue }
+                let .Some(o) = on else { continue }
+                let n = o.1
+                let .Some(it) = data.items.lookup(w.players[o.0].c.items[n].entry) else { continue }
                 if vellum(it) && e.kind == DO_ENCHANT {
                     w.players[i].c.items[n].count -= 1
                     w.players[i].c.items.retain { h => h.count > 0 }
@@ -359,14 +381,14 @@ pub fn World.work(mut w: World, i: u64, sp: content.Spell, c: Cast, key: u32, da
                 let id = e.misc.to_u32()
                 let .Some(x) = data.trades.works.lookup(id) else { continue }
                 let at = match e.kind { DO_ENCHANT => WORK_LASTING, DO_ENCHANT_SOCKET => WORK_SOCKET, _ => WORK_PASSING }
-                w.put_work(i, n, at, id, if at == WORK_PASSING { lasts_ms(sp) } else { 0 }, x.charges, data)
+                w.put_work_by(i, o.0, n, at, id, if at == WORK_PASSING { lasts_ms(sp) } else { 0 }, x.charges, data)
             }
-            DO_DISENCHANT => if on is .Some(n) {
+            DO_DISENCHANT => if own is .Some(n) {
                 let .Some(it) = data.items.lookup(w.players[i].c.items[n].entry) else { continue }
                 w.crafted(i, sp.id, data)
                 if data.trades.dust.get_view(data.item_u32(it, "DisenchantID")) is .Some(t) { let l = w.loot_for(i, t, 4, data); w.open_up(i, n, l, 1, data) }
             }
-            DO_PROSPECT | DO_MILL => if on is .Some(n) {
+            DO_PROSPECT | DO_MILL => if own is .Some(n) {
                 let entry = w.players[i].c.items[n].entry
                 let mill = e.kind == DO_MILL
                 if (if mill { data.trades.herbs.get_view(entry) } else { data.trades.ore.get_view(entry) }) is .Some(t) { let l = w.loot_for(i, t, if mill { 8 } else { 7 }, data); w.open_up(i, n, l, 5, data) }

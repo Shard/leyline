@@ -1,7 +1,8 @@
 /// Two players handing each other things and money.
 ///
-/// Ported from AzerothCore's `TradeHandler.cpp` (GPL-2.0-or-later). Not ported: the seventh slot,
-/// which is only there to be enchanted.
+/// What lies in the seventh slot changes no hands: the other may put an enchantment on it, or open its lock.
+///
+/// Ported from AzerothCore's `TradeHandler.cpp`, `TradeData.cpp` and `Spell.cpp` (GPL-2.0-or-later).
 namespace game
 
 priv const CMSG_INITIATE_TRADE: u16 = 0x116
@@ -36,10 +37,15 @@ priv const TRADE_REACH: f32 = 11.11
 priv const NO_ROOM: u32 = 50
 priv const TOO_POOR: u32 = 29
 priv const SLOTS: u64 = 7
+/// The slot for what is only worked on.
+pub const WORK_SLOT: u64 = 6
 
-/// One side of a trade: who the other is, and what is on offer, as the ids of carried items.
+/// One side of a trade: who the other is, and what is on offer, as the ids of carried items. `spell` is what
+/// they will do to the thing in the other's last slot.
 @derive(keep.Keep)
-pub struct Offer { pub with: u64, pub open: bool, pub items: Vec<u32>, pub money: u32, pub accepted: bool }
+pub struct Offer { pub with: u64, pub open: bool, pub items: Vec<u32>, pub money: u32, pub accepted: bool, pub spell: u32 = 0 }
+/// What the other is to have.
+priv fn Offer.gives(o: Offer) -> Vec<u32> { [o.items[n] for n in 0..std.num.min(o.items.len(), WORK_SLOT) if o.items[n] != 0] }
 
 priv fn trade_status(what: u32) -> wire.Packet { let p = wire.Packet.new(SMSG_TRADE_STATUS); p.u32(what); p }
 priv fn trade_closes(why: u32, theirs: bool) -> wire.Packet { let p = trade_status(CLOSE); p.u32(why); p.u8(if theirs { 1 } else { 0 }); p.u32(0); p }
@@ -48,6 +54,33 @@ priv fn trade_closes(why: u32, theirs: bool) -> wire.Packet { let p = trade_stat
 priv fn World.partner(w: World, i: u64) -> Option<u64> {
     let .Some(k) = w.player(w.players[i].offer.with) else { return .None }
     if w.players[k].offer.with == w.players[i].guid { .Some(k) } else { .None }
+}
+
+/// The thing that a spell cast into the trade window is for: whose it is, and which of theirs.
+pub fn World.on_table(w: World, i: u64) -> Option<(u64, u64)> {
+    let .Some(k) = w.partner(i) else { return .None }
+    let id = if w.players[k].offer.items.len() > WORK_SLOT { w.players[k].offer.items[WORK_SLOT] } else { 0 }
+    if id != 0 && w.players[k].c.items.find_index({ h => h.id == id }) is .Some(n) { .Some((k, n)) } else { .None }
+}
+/// Why nothing can be done to it now.
+pub fn World.table_refuses(w: World, i: u64, sp: content.Spell, c: Cast) -> Option<(u8, u32)> {
+    if c.item != 0 { return .Some((NOT_BY_ITEM, 0)) }
+    if w.partner(i).is_none() || !w.players[i].offer.open { return .Some((NOT_TRADING, 0)) }
+    if c.targets.item != WORK_SLOT { return .Some((content.FAIL_BAD_TARGETS, 0)) }
+    if w.on_table(i).is_none() { return .Some((ITEM_IS_GONE, 0)) }
+    if !c.triggered { return if w.players[i].offer.spell != 0 { .Some((WORKED_ON, 0)) } else { .None } }
+    if w.players[i].lacks(sp) is .Some(r) { .Some((content.FAIL_REAGENTS, r)) } else { .None }
+}
+priv const WORKED_ON: u8 = 42
+priv const ITEM_IS_GONE: u8 = 43
+priv const NOT_TRADING: u8 = 71
+priv const NOT_BY_ITEM: u8 = 182
+/// A spell for it waits until both agree; both see what it will be.
+pub fn World.lay_on_table(mut w: World, i: u64, spell: u32, data: content.Content) {
+    if w.players[i].offer.spell == spell { return }
+    w.players[i].offer.spell = spell
+    w.unaccept(i)
+    w.show_offer(i, data)
 }
 
 /// Ends a trade for both.
@@ -95,7 +128,7 @@ priv fn World.show_offer(mut w: World, i: u64, data: content.Content) {
     let .Some(k) = w.partner(i) else { return }
     for theirs in [false, true] {
         let p = wire.Packet.new(SMSG_TRADE_STATUS_EXTENDED)
-        p.u8(if theirs { 1 } else { 0 }); p.u32(0); p.u32(SLOTS.to_u32()); p.u32(SLOTS.to_u32()); p.u32(w.players[i].offer.money); p.u32(0)
+        p.u8(if theirs { 1 } else { 0 }); p.u32(0); p.u32(SLOTS.to_u32()); p.u32(SLOTS.to_u32()); p.u32(w.players[i].offer.money); p.u32(content.shown_spell(w.players[i].offer.spell))
         for n in 0..SLOTS {
             p.u8(n.to_u8())
             let id = w.players[i].offer.items[n]
@@ -107,7 +140,7 @@ priv fn World.show_offer(mut w: World, i: u64, data: content.Content) {
                 let f: Vec<u32> = Vec.filled(I_END, 0)
                 h.show_works(mut f, data)
                 for n in [WORK_LASTING, WORK_GEMS, WORK_GEMS + 1, WORK_GEMS + 2] { p.u32(f[I_WORKS + n.to_u64() * 3]) }
-                p.u64(h.maker.to_u64()); p.u32(0); p.u32(h.seed); p.u32(unsigned(h.random)); p.u32(0)
+                p.u64(h.maker.to_u64()); p.u32(0); p.u32(h.seed); p.u32(unsigned(h.random)); p.u32(data.item_u32(it, "lockid"))
                 p.u32(it.durability); p.u32(it.durability)
             } else { p.zeros(72) }
         }
@@ -130,9 +163,11 @@ priv fn World.unaccept(mut w: World, i: u64) {
 /// Whether what `from` offers fits in the bags of `to`, once what `to` offers has left them.
 priv fn World.trade_fits(w: World, from: u64, to: u64, data: content.Content) -> bool {
     let c = w.players[to].c.clone()
-    c.items.retain { h => !w.players[to].offer.items.contains(h.id) }
+    let gives = w.players[to].offer.gives()
+    let gets = w.players[from].offer.gives()
+    c.items.retain { h => !gives.contains(h.id) }
     for h in w.players[from].c.items {
-        if !w.players[from].offer.items.contains(h.id) { continue }
+        if !gets.contains(h.id) { continue }
         if !c.receive(h.clone(), false, true, data) { return false }
     }
     true
@@ -150,10 +185,22 @@ priv fn World.accept_trade(mut w: World, i: u64, data: content.Content) {
     if ground.apart(w.players[i].at(), w.players[k].at()) > TRADE_REACH || w.players[i].c.map != w.players[k].c.map { w.send(sid, trade_status(TOO_FAR)); return }
     for n in [i, k] { if w.players[n].offer.money > w.players[n].c.money { let s = w.players[n].sid; w.send(s, trade_closes(TOO_POOR, false)); w.unaccept(i); return } }
     // What was put up may have been put on since, or be a bag that something was put into.
-    for n in [i, k] { for id in w.players[n].offer.items.clone() { if id != 0 && !w.may_hand_over(n, id) { w.end_trade(i, CANCELLED); return } } }
+    for n in [i, k] { for id in w.players[n].offer.gives() { if !w.may_hand_over(n, id) { w.end_trade(i, CANCELLED); return } } }
     w.players[i].offer.accepted = true
     w.send(their, trade_status(ACCEPTED))
     if !w.players[k].offer.accepted { return }
+    // What is to be done to things has to be possible still.
+    for n in [i, k] {
+        let spell = w.players[n].offer.spell
+        if spell == 0 { continue }
+        let .Some(sp) = data.spells.get(spell) else { continue }
+        if w.hindrance(n, sp, table_cast(spell), data) is .Some(h) {
+            let s = w.players[n].sid
+            w.send(s, cast_failed(sp, 0, h.0, h.1))
+            w.lay_on_table(n, 0, data)
+            return
+        }
+    }
     for x in [(i, k), (k, i)] {
         if w.trade_fits(x.0, x.1, data) { continue }
         // Told to both, each from where they stand.
@@ -165,7 +212,7 @@ priv fn World.accept_trade(mut w: World, i: u64, data: content.Content) {
     }
     let given: Vec<Vec<Held>> = []
     for n in [i, k] {
-        let ids = w.players[n].offer.items.clone()
+        let ids = w.players[n].offer.gives()
         given.push([h.clone() for h in w.players[n].c.items if ids.contains(h.id)])
         w.players[n].c.items.retain { h => !ids.contains(h.id) }
     }
@@ -178,8 +225,22 @@ priv fn World.accept_trade(mut w: World, i: u64, data: content.Content) {
     if w.pay(k, yours) { w.give_money(i, yours) }
     w.show_things(i, data)
     w.show_things(k, data)
+    for n in [i, k] { let spell = w.players[n].offer.spell; if spell != 0 { w.finish_cast(.One(n), table_cast(spell), data) } }
     w.unsaved = true
     w.end_trade(i, COMPLETE)
+}
+
+priv fn table_cast(spell: u32) -> Cast { let t = Targets.none(); t.mask = AT_TRADE_ITEM; t.item = WORK_SLOT; let c = Cast.of(spell, 0, t); c.triggered = true; c }
+
+/// Puts something in a slot, or takes it out. What was to be done to it, or with it, isn't any more.
+priv fn World.set_slot(mut w: World, i: u64, slot: u64, id: u32, data: content.Content) {
+    let .Some(k) = w.partner(i) else { return }
+    if w.players[i].offer.items[slot] == id { return }
+    w.unaccept(i)
+    w.players[i].offer.items[slot] = id
+    w.show_offer(i, data)
+    if slot == WORK_SLOT { w.lay_on_table(k, 0, data) }
+    w.lay_on_table(i, 0, data)
 }
 
 /// Messages about trading. False when it is about something else.
@@ -206,16 +267,14 @@ pub fn World.handle_trade(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
             if w.partner(i).is_none() || !w.players[i].offer.open { return true }
             let .Some(n) = w.players[i].c.item_at(at) else { w.send(sid, trade_status(CANCELLED)); return true }
             let h = w.players[i].c.items[n]
-            let full = !w.players[i].c.is_free(n) || is_banked(at)
-            if slot >= SLOTS - 1 || full || w.players[i].offer.items.contains(h.id) { w.send(sid, trade_status(CANCELLED)); return true }
-            if h.bound { let p = trade_status(BOUND); p.u8(slot.to_u8()); w.send(sid, p); w.show_offer(i, data); return true }
-            w.unaccept(i)
-            w.players[i].offer.items[slot] = w.players[i].c.items[n].id
-            w.show_offer(i, data)
+            let full = slot != WORK_SLOT && (!w.players[i].c.is_free(n) || is_banked(at))
+            if slot >= SLOTS || full || w.players[i].offer.items.contains(h.id) { w.send(sid, trade_status(CANCELLED)); return true }
+            if h.bound && slot != WORK_SLOT { let p = trade_status(BOUND); p.u8(slot.to_u8()); w.send(sid, p); w.show_offer(i, data); return true }
+            w.set_slot(i, slot, h.id, data)
         }
         CMSG_CLEAR_TRADE_ITEM => {
             let slot = r.u8()?.to_u64()
-            if slot < SLOTS && w.players[i].offer.open && w.partner(i).is_some() { w.unaccept(i); w.players[i].offer.items[slot] = 0; w.show_offer(i, data) }
+            if slot < SLOTS && w.players[i].offer.open && w.partner(i).is_some() { w.set_slot(i, slot, 0, data) }
         }
         CMSG_SET_TRADE_GOLD => {
             let n = r.u32()?

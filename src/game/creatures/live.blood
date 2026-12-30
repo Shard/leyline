@@ -635,7 +635,7 @@ priv fn World.fill_corpse(mut w: World, k: u64, who: Vec<u64>, kind: content.Kin
     w.creatures[k].loot = move l
     w.creatures[k].sharers = [a.0 for a in asks]
     w.creatures[k].turn = 0
-    w.allot(k, data)
+    w.allot(w.creatures[k].guid, data)
 }
 
 /// An empty corpse goes sooner.
@@ -818,8 +818,11 @@ pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
     let sid = w.players[i].sid
     let ok = false
     if w.players[i].c.find_held(guid) is .Some(n) && w.players[i].c.items[n].inside is .Some(l) { w.send(sid, l.packet(guid, w.players[i].guid, data)); w.players[i].looting = guid; return }
-    if w.used.get_view(guid) is .Some(u) && u.open && u.by == w.players[i].guid && w.thing_near(i, guid, data).is_some() {
-        w.send(sid, u.loot.packet(guid, w.players[i].guid, data))
+    if w.used.get_view(guid) is .Some(u) && u.open && (u.by == w.players[i].guid || u.sharers.contains(w.players[i].guid)) && w.thing_near(i, guid, data).is_some() {
+        if !u.sharers.is_empty() { w.look_into(i, guid, data) }
+        let l = w.loot_of(guid) ?? Loot { money: 0, lots: [] }
+        let master = if w.group_of(w.players[i].guid) is .Some(n) { w.groups[n].master } else { 0 }
+        w.send(sid, l.packet_among(guid, w.players[i].guid, w.turn_at(guid), master, data))
         w.players[i].looting = guid
         w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | 0x400)
         return
@@ -828,7 +831,7 @@ pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
         let c = w.creatures[k]
         ok = w.players[i].is_alive() && c.mode == .Dead && c.is_open_to(w.players[i].guid) && c.has_for(w.players[i].guid) && ground.apart(c.at(), w.players[i].at()) < TAKE_REACH
         if ok {
-            w.look_into(i, k, data)
+            w.look_into(i, guid, data)
             let c = w.creatures[k]
             let master = if w.group_of(w.players[i].guid) is .Some(n) { w.groups[n].master } else { 0 }
             let p = c.loot.packet_among(guid, w.players[i].guid, c.turn, master, data)
@@ -839,7 +842,7 @@ pub fn World.open_loot(mut w: World, i: u64, guid: u64, data: content.Content) {
 }
 
 /// What is left in a corpse or a chest.
-priv fn World.loot_of(w: World, guid: u64) -> Option<Loot> {
+pub fn World.loot_of(w: World, guid: u64) -> Option<Loot> {
     if w.by_guid.lookup(guid) is .Some(k) { return .Some(w.creatures[k].loot.clone()) }
     if w.used.get_view(guid) is .Some(u) { return .Some(u.loot.clone()) }
     // Something carried that was opened.
@@ -847,7 +850,7 @@ priv fn World.loot_of(w: World, guid: u64) -> Option<Loot> {
     .None
 }
 
-priv fn World.put_loot(mut w: World, guid: u64, l: Loot) {
+pub fn World.put_loot(mut w: World, guid: u64, l: Loot) {
     if w.by_guid.lookup(guid) is .Some(k) { w.creatures[k].loot = l.clone() } else if w.used.index_of_opt(guid) is .Some(n) { w.used.with_value_mut(n) { u => u.loot = l.clone() } }
     else { for p in mut w.players { if p.looting == guid && p.c.find_held(guid) is .Some(n) { p.c.items[n].inside = .Some(l.clone()) } } }
 }
@@ -866,7 +869,7 @@ pub fn World.take_money(mut w: World, i: u64) {
     w.put_loot(from, l)
     let sid = w.players[i].sid
     let at = w.players[i].at()
-    let who: Vec<u64> = if w.by_guid.contains(from) { w.sharers(i, w.players[i].c.map, at) } else { [i] }
+    let who: Vec<u64> = if w.by_guid.contains(from) || w.used.get_view(from) is .Some(u) && !u.sharers.is_empty() { w.sharers(i, w.players[i].c.map, at) } else { [i] }
     let each = n / who.len().to_u32()
     for k in who {
         w.give_money(k, each)
@@ -884,7 +887,7 @@ pub fn World.take_item(mut w: World, i: u64, slot: u8, data: content.Content) {
     let .Some(l) = w.loot_of(from) else { return }
     let n = slot.to_u64()
     if !l.is_for(n, w.players[i].guid) { return }
-    if l.lots[n].held != 0 || w.by_guid.lookup(from) is .Some(k) && !l.lots[n].is_open(w.players[i].guid, w.creatures[k].turn) { return }
+    if l.lots[n].held != 0 || !l.lots[n].is_open(w.players[i].guid, w.turn_at(from)) { return }
     let lot = l.lots[n]
     if !w.may_have(i, lot.item, lot.asks, data) { w.close_loot(i, data); return }
     if !w.give_lot(i, lot, .Looted, data) { return }
@@ -910,7 +913,12 @@ pub fn World.close_loot(mut w: World, i: u64, data: content.Content) {
         if w.creatures[k].loot.is_empty() { w.emptied(k); w.bare(k, data) }
         w.show_marks(k, data)
     }
-    else if left is .Some(l) { w.closed(i, guid, l, data) }
+    else if left is .Some(l) {
+        let me = w.players[i].guid
+        if w.used.index_of_opt(guid) is .Some(x) { w.used.with_value_mut(x) { u => if u.turn == me { u.turn = 0 } } }
+        // Others may still be at it.
+        if !w.players.any({ p => p.looting == guid }) { w.closed(i, guid, l, data) }
+    }
 }
 
 // ---- Every step, for one player

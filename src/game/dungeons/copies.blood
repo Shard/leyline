@@ -6,9 +6,8 @@
 /// ground, spawns, doors, and what clients are told.
 ///
 /// Ported from AzerothCore's `MapInstanced.cpp`, `Map.cpp`, `MapMgr.cpp`, `InstanceSaveMgr.cpp`,
-/// `Player.cpp`, `PlayerMisc.cpp`, `Group.cpp` and `MiscHandler.cpp` (GPL-2.0-or-later). Not ported:
-/// how many one may enter in an hour, and that none may enter while an encounter is under way. Being
-/// saved to a raid is in `saved.blood`.
+/// `Player.cpp`, `PlayerMisc.cpp`, `Group.cpp` and `MiscHandler.cpp` (GPL-2.0-or-later). Being saved
+/// to a raid is in `saved.blood`.
 namespace game
 
 priv const SMSG_TRANSFER_ABORTED: u16 = 0x040
@@ -22,6 +21,11 @@ priv const MSG_SET_RAID_DIFFICULTY: u16 = 0x4EB
 priv const SMSG_CORPSE_NOT_IN_INSTANCE: u16 = 0x506
 priv const HALL_FULL: u8 = 2
 priv const TOO_MANY_COPIES: u8 = 10
+priv const TOO_MANY_VISITS: u8 = 4
+priv const FIGHT_IS_ON: u8 = 6
+/// How many dungeons one may go into in an hour, and the one that none may enter during a fight though it is no raid.
+priv const VISITS_AN_HOUR: u64 = 5
+priv const HALLS_OF_REFLECTION: u32 = 668
 priv const NO_SUCH_RIGOR: u8 = 8
 /// How long a copy lives on with nobody in it.
 priv const EMPTY_MS: u64 = 1_800_000
@@ -41,7 +45,12 @@ pub struct Copy {
     pub memory: Memory = Memory {}
     /// What it is saved as, or zero.
     pub lock: u32 = 0
+    /// A number no other copy had, by which visits are counted.
+    pub mark: u64 = 0
 }
+/// A copy someone was in, by its mark, and until when it counts.
+@derive(Copy, std.Json, keep.Keep)
+pub struct Visit { pub mark: u64, pub until_s: u64 }
 
 /// The low id of the `nth` creature or thing of its map in a copy; spawns' own never reach this high.
 pub fn copied_id(map: u32, nth: u16) -> u32 { 0x80_0000 | (map >> 16 & 0x7FF) << 12 | nth.to_u32() & 0xFFF }
@@ -125,7 +134,7 @@ pub fn World.way_in(mut w: World, i: u64, to: content.Place, data: content.Conte
     let me = w.players[i].guid
     let n = if w.copy_of(me, base, r.mode) is .Some(n) { n } else {
         let .Some(map) = w.free_number(base) else { w.turn_away(i, base, TOO_MANY_COPIES, 0); return .None }
-        w.copies.push(Copy { map: map, rigor: r.mode, bound: [], gone_ms: 0, lock: w.kept_for(me, base, r.mode) ?? 0 })
+        w.copies.push(Copy { map: map, rigor: r.mode, bound: [], gone_ms: 0, lock: w.kept_for(me, base, r.mode) ?? 0, mark: (w.clock_s() << 11) | (map >> 16).to_u64() })
         w.copies.len() - 1
     }
     w.bind(n, me)
@@ -226,7 +235,16 @@ pub fn World.may_enter(mut w: World, i: u64, base: u32, data: content.Content) -
         let map = w.copies[n].map
         let inside = [q.guid for q in w.players if q.c.map == map]
         let strange = inside.any { x => if g is .Some(n) { !w.groups[n].has(x) } else { true } }
-        if inside.len() >= std.num.max(r.most, 1).to_u64() || strange { w.turn_away(i, base, HALL_FULL, 0); return false }
+        if inside.len() >= std.num.max(r.most, 1).to_u64() { w.turn_away(i, base, HALL_FULL, 0); return false }
+        if (h.raid || base == HALLS_OF_REFLECTION) && w.copies[n].memory.states.contains(UNDER_WAY) { w.turn_away(i, base, FIGHT_IS_ON, 0); return false }
+        if strange { w.turn_away(i, base, HALL_FULL, 0); return false }
+    }
+    // Where commands are allowed someone is trying things out.
+    if !h.raid && !w.commands {
+        let now = w.clock_s()
+        w.players[i].c.visits.retain { v => v.until_s >= now }
+        let mark = if w.copy_of(me, base, r.mode) is .Some(n) { w.copies[n].mark } else { 0 }
+        if w.players[i].c.visits.len() >= VISITS_AN_HOUR && !w.players[i].c.visits.any({ v => v.mark == mark }) { w.turn_away(i, base, TOO_MANY_VISITS, 0); return false }
     }
     if w.players[i].c.level < r.level { w.tell_at_door(i, "You must be at least level ${r.level} to enter."); return false }
     for n in r.needs {
@@ -247,7 +265,12 @@ pub fn World.enter_hall(mut w: World, i: u64, data: content.Content) {
     w.send(sid, p)
     w.players[i].evict_ms = 0
     w.open_copy(i, data)
+    if w.copy_at(map) is .Some(n) && w.copies[n].mark != 0 {
+        let (mark, until) = (w.copies[n].mark, w.clock_s() + 3600)
+        if !w.players[i].c.visits.any({ v => v.mark == mark }) { w.players[i].c.visits.push(Visit { mark: mark, until_s: until }) }
+    }
     w.ask_lock(i)
+    w.greet_guest(i, data)
     let .Some(h) = data.halls.get_view(ground.land(map)) else { return }
     // A ghost who gets back inside finds its body there.
     if w.players[i].c.ghost && w.players[i].c.corpse.len() > 0 && ground.land(w.players[i].c.corpse[0]) == ground.land(map) { w.revive(i, 0.5) }
@@ -273,7 +296,8 @@ pub fn World.mind_guest(mut w: World, guid: u64, back: bool) {
 
 /// Follows copies: sends out those who may not stay, and drops the ones long empty.
 pub fn World.tend_copies(mut w: World, data: content.Content) {
-    if w.copies.is_empty() && w.saved.is_empty() || w.now_ms < w.copies_ms { return }
+    if w.copies.is_empty() && w.saved.is_empty() { w.resets_s = 0; return }
+    if w.now_ms < w.copies_ms { return }
     w.copies_ms = w.now_ms + 1000
     w.tend_saved(data)
     for i in 0..w.players.len() {
