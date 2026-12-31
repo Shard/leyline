@@ -2,8 +2,7 @@
 /// lessons, and a bed at the inn. The rules are in `quest.blood` and `npc.blood`; this carries them out.
 ///
 /// Ported from AzerothCore's `QuestHandler.cpp`, `NPCHandler.cpp`, `ItemHandler.cpp`, `Player.cpp`,
-/// `PlayerQuest.cpp` and `PlayerStorage.cpp` (GPL-2.0-or-later). Not ported:
-/// flights, and prices in arena points.
+/// `PlayerQuest.cpp` and `PlayerStorage.cpp` (GPL-2.0-or-later). Flights are in `flights.blood`.
 namespace game
 
 /// Within reach of someone to talk to, their size and the player's own included.
@@ -41,6 +40,8 @@ pub fn World.seeker(w: World, i: u64, data: content.Content) -> Seeker {
     s.area = w.players[i].stand.area
     s.rigor = w.rigor_of(w.players[i].c.map)
     s.deeds = [e.id for e in w.players[i].c.deeds.done]
+    s.quest_rate = w.quest_rate * w.rates.quests
+    s.more_xp = w.players[i].magic.auras.total(MORE_QUEST_XP)
     s.beast = w.pet(i) is .Some(k) && w.creatures[k].keep.tamed
     if w.copy_at(w.players[i].c.map) is .Some(n) { s.hall_facts = w.copies[n].memory.facts.clone(); s.hall_states = w.copies[n].memory.states.clone() }
     for e in w.seasons.items_view() { s.seasons.push(e) }
@@ -54,7 +55,8 @@ pub fn World.seeker(w: World, i: u64, data: content.Content) -> Seeker {
 pub fn World.giver(w: World, i: u64, guid: u64, roles: u32, data: content.Content) -> Option<Giver> {
     if w.by_guid.lookup(guid) is .Some(k) {
         let c = w.creatures[k]
-        if c.mode != .Rest || c.home.map != w.players[i].c.map || !w.players[i].seen.contains(guid) { return .None }
+        // As in AzerothCore, a fight keeps nobody from talking: only death does, and who one is at war with is below.
+        if c.mode == .Dead || c.mode == .Gone || c.home.map != w.players[i].c.map || !w.players[i].seen.contains(guid) { return .None }
         if ground.apart(c.at(), w.players[i].at()) > TALK_REACH || !w.players[i].is_alive() { return .None }
         let .Some(kind) = data.kinds.get_view(c.kind) else { return .None }
         let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
@@ -220,6 +222,8 @@ pub fn World.accept(mut w: World, i: u64, quest: u32, data: content.Content) -> 
     w.players[i].start_clock(content.CLOCK_QUEST, quest)
     w.report("quest_accept", w.players[i].guid, [.Num(quest.to_f64()), .Text(q.title.clone())])
     w.offer_quest(i, quest, data)
+    // What a quest begins with is cast on who takes it (AzerothCore's `HandleQuestgiverAcceptQuestOpcode`).
+    if q.start_spell != 0 { let g = w.players[i].guid; let _ = w.cast_freely(.One(i), q.start_spell, g, data) }
     true
 }
 
@@ -300,7 +304,6 @@ pub fn World.pay_quest(mut w: World, i: u64, q: content.Quest, choice: u32, by: 
         if n != 0.0 { w.spread(i, f.0, n, .None, q.special & NO_KIN == 0, data) }
     }
     // What is given is what the client is told.
-    r.xp = ((r.xp.to_f32() * w.quest_rate * w.rates.quests).to_u32().to_f32() * w.players[i].magic.auras.times(MORE_QUEST_XP)).to_u32()
     w.give_xp(i, r.xp, 0, data)
     // Money and honor go by the level that this may have brought.
     r.money += quest_money(q, w.players[i].c.level, data.quests) - quest_money(q, s.level, data.quests)
@@ -310,8 +313,12 @@ pub fn World.pay_quest(mut w: World, i: u64, q: content.Quest, choice: u32, by: 
     if r.honor != 0 { w.give_honor(i, r.honor, .None) }
     if q.char_title != 0 { w.give_title(i, q.char_title, data) }
     if q.talents > 0 { w.players[i].c.talents_won += q.talents; w.show_talents(i) }
+    if r.arena > 0 { w.give_arena(i, r.arena) }
     if by is .Some(g) { w.write_after(i, q.id, g, data) }
     w.send(sid, quest_complete(q, r, s, data.quests))
+    let me = w.players[i].guid
+    if r.spell != 0 { w.reward_spell(i, r.spell, if by is .Some(g) { w.soul(g.guid) } else { .None }, data) }
+    let .Some(i) = w.player(me) else { return true }
     if r.money > 0 { w.players[i].did(content.GOAL_QUEST_GOLD, r.money.to_u32(), 0, 0) }
     if q.is_daily() { for k in [content.GOAL_DAILIES, content.GOAL_DAILY_DAYS] { w.players[i].did(k, q.id, 0, 0) } }
     if q.sort > 0 { w.players[i].did(content.GOAL_ZONE_QUESTS, q.sort.to_u32(), 0, 0) }
@@ -320,6 +327,16 @@ pub fn World.pay_quest(mut w: World, i: u64, q: content.Quest, choice: u32, by: 
     w.report("quest_done", w.players[i].guid, [.Num(q.id.to_f64()), .Text(q.title.clone())])
     w.players[i].givers_stale = true
     true
+}
+
+/// Casts what a quest brings with it. Whoever takes the quest back casts it, unless it teaches, makes something or is
+/// only ever for its caster: then it is the player's own.
+priv fn World.reward_spell(mut w: World, i: u64, spell: u32, by: Option<u64>, data: content.Content) {
+    let .Some(sp) = data.spells.get(spell) else { return }
+    let own = sp.effects.any({ e => e.kind == content.EFFECT_LEARN_SPELL || e.kind == content.EFFECT_CREATE_ITEM }) || !sp.effects.any({ e => e.kind != 0 && e.target_a != ONLY_CASTER })
+    let u: Who = if by is .Some(k) && !own { .Beast(k) } else { .One(i) }
+    let me = w.players[i].guid
+    let _ = w.cast_freely(u, spell, me, data)
 }
 
 /// Takes money, if there is that much.
@@ -627,3 +644,5 @@ pub fn World.handle_talk(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
     true
 }
 const MORE_QUEST_XP: u32 = 291
+/// What an effect points at that is only for its caster.
+const ONLY_CASTER: u32 = 1

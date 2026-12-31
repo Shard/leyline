@@ -96,6 +96,39 @@ test "what was bought with tokens can be given back for two hours" {
     assert w.players[0].c.count(77) == 0 && w.players[0].c.count(10) == 1
 }
 
+priv fn World.knows_kinds(w: World) -> (u32, u32) { (w.players[0].fields[PF_KNOWN_CURRENCIES], w.players[0].fields[PF_KNOWN_CURRENCIES + 1]) }
+// Player::AddKnownCurrency, Player::SetHonorPoints, Player::SetArenaPoints
+test "the page of currencies shows every kind that was ever there" {
+    let c = stocked()
+    if c.items.lookup(77) is .Some(it) { let t = it; t.family = 0x2000; c.items.insert(77, t) }
+    c.odds.tokens.insert(77, 3); c.odds.tokens.insert(9, 1)
+    let w = entered(c, 5)
+    // What isn't kept with the tokens is none.
+    assert w.give_item(0, 9, 1, .Made, c) && w.knows_kinds() == (0, 0)
+    assert w.give_item(0, 77, 5, .Made, c) && w.knows_kinds() == (1 << 2, 0)
+    let _ = w.players[0].c.take(77, 5)
+    w.show_things(0, c)
+    assert w.players[0].c.count(77) == 0 && w.knows_kinds() == (1 << 2, 0)
+    w.give_honor(0, 10, .None)
+    assert w.knows_kinds() == (1 << 2 | 1 << 12, 0)
+    w.players[0].c.honor.arena = 5; w.players[0].c.honor.points = 0
+    w.players[0].show_honor()
+    // A kind with a high number, as later ones have.
+    w.players[0].knows_token(33); w.players[0].knows_token(4_000_000_000)
+    let all = (1u32 << 2 | 1 << 12 | 1 << 11, 2u32)
+    assert w.knows_kinds() == all
+    w.leave(1)
+    w.receive(c, 1, CMSG_PLAYER_LOGIN.to_u32(), body([1, 0]))
+    assert w.knows_kinds() == all
+    // Tokens that were there before this was kept.
+    w.players[0].c.tokens = []; w.players[0].c.honor.arena = 0
+    assert w.give_item(0, 77, 1, .Made, c)
+    w.players[0].c.tokens = []
+    w.leave(1)
+    w.receive(c, 1, CMSG_PLAYER_LOGIN.to_u32(), body([1, 0]))
+    assert w.knows_kinds() == (1 << 2, 0)
+}
+
 test "a set of gear is kept, put on, and taken off" {
     let c = stocked()
     let w = entered(c, 5)
@@ -131,6 +164,37 @@ test "a name is changed on the character screen, once, and not to one that is ta
     assert called(w, 1) == "Newname"
 }
 
+priv fn asks_new(n: str) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_str(n); b.push_byte(0); for v in [1u8, 1, 0, 0, 0, 0, 0, 0, 0] { b.push_byte(v) }; b.into_vec() }
+priv fn asks_face(n: str) -> Vec<u8> { let b = std.bytes.Bytes.from_vec(asks_name(n)); for v in [0u8, 1, 2, 3, 4, 5] { b.push_byte(v) }; b.into_vec() }
+priv fn World.hears_back(mut w: World, c: content.Content, ask: u16, reply: u16, move b: Vec<u8>) -> u8 { w.out = []; w.receive(c, 1, ask.to_u32(), move b); let r = last_of(w, reply); r.u8() ?? 0 }
+
+// normalizePlayerName, ObjectMgr::CheckPlayerName, WorldSession::HandleCharCreateOpcode, HandleCharRenameOpcode and HandleCharCustomizeOpcode
+test "names that nobody may have are refused, each for its own reason, and those there are stay" {
+    let c = plain(300.0)
+    // There is a Hero already, from before that was kept for the game.
+    let w = entered(c, 5)
+    for n in ["gamemaster", "hero"] { let _ = c.odds.reserved.insert(n.clone()) }
+    let _ = c.odds.profane.insert("darn")
+    let tries: [(str, u8); 16] = [
+        ("", 0x59), ("two words", 0x59), ("a", 0x5A), ("\u{e9}", 0x5A), ("Abcdefghijklm", 0x5B), ("Ab1", 0x5D), ("Ab-cd", 0x5D), ("Ren\u{e9}", 0x5C), ("Aaaab", 0x62), ("aaAb", 0x62), ("Baabaa", 0x2F)
+        ("GameMaster", 0x5F), ("Bigm", 0x5F), ("dARN", 0x5E), ("Darnit", 0x2F), ("Darnit", 0x32)
+    ]
+    w.leave(1)
+    for t in tries { assert w.hears_back(c, CMSG_CHAR_CREATE, SMSG_CHAR_CREATE, asks_new(t.0)) == t.1 }
+    // The same for a new name, or a new face.
+    w.alter(1, { c => c.habits.may_rename = true; c.habits.may_remake = true })
+    for t in tries { if t.1 != 0x2F { assert w.hears_back(c, CMSG_CHAR_RENAME, SMSG_CHAR_RENAME, asks_name(t.0)) == t.1 } }
+    assert w.hears_back(c, CMSG_CHAR_CUSTOMIZE, SMSG_CHAR_CUSTOMIZE, asks_face("darn")) == 0x5E
+    assert w.hears_back(c, CMSG_CHAR_CUSTOMIZE, SMSG_CHAR_CUSTOMIZE, asks_face("Hero")) == 0 && called(w, 1) == "Hero"
+    // Those who run the realm may take the game's names, but not every name.
+    w.accounts.insert("A", 1)
+    assert w.hears_back(c, CMSG_CHAR_RENAME, SMSG_CHAR_RENAME, asks_name("Darn")) == 0x5E
+    assert w.hears_back(c, CMSG_CHAR_RENAME, SMSG_CHAR_RENAME, asks_name("Gamemaster")) == 0 && called(w, 1) == "Gamemaster"
+    // A full account hears what is wrong with a name first.
+    c.rules.characters = 1
+    assert w.hears_back(c, CMSG_CHAR_CREATE, SMSG_CHAR_CREATE, asks_new("Aaaab")) == 0x62 && w.hears_back(c, CMSG_CHAR_CREATE, SMSG_CHAR_CREATE, asks_new("Fine")) == 0x35
+}
+
 test "accounts keep their settings and the tips they saw" {
     let c = plain(300.0)
     let w = entered(c, 5)
@@ -157,7 +221,16 @@ test "the barber cuts only in his chair, and is paid" {
     let r = last_of(w, SMSG_BARBER_SHOP_RESULT)
     let result = r.u32() ?? 9
     assert w.players[0].c.hair == 0 && result == 2
-    assert w.players[0].cut_price(3, 1, 2, .None, c) == 175 && w.players[0].cut_price(0, 1, 0, .None, c) == 50
+    // Hair is the whole price, a beard three quarters, a colour alone or a tauren's skin half: each in whole coppers
+    // (Player::GetBarberShopCost).
+    let of = [content.Style { kind: k, race: 1, gender: 0, look: 3, price: p } for (k, p) in [(0u32, 1.0f32), (2, 0.75), (3, 0.5)]]
+    let same = content.Style { look: 0, ..of[0] }
+    let p = w.players[0]
+    assert p.cut_price(of[0], 1, of[1], .None, c) == 175 && p.cut_price(same, 1, same, .None, c) == 50 && p.cut_price(same, 0, same, .Some(of[2]), c) == 50
+    c.odds.cuts = [1299.6]
+    assert p.cut_price(of[0], 0, same, .Some(of[2]), c) == 1950
+    c.odds.cuts = [101.4]
+    assert p.cut_price(of[0], 0, of[1], .Some(of[2]), c) == 101 + 76 + 50
 }
 
 test "a summons is followed once, and not when it is stale" {

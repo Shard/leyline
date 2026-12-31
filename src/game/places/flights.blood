@@ -2,7 +2,7 @@
 ///
 /// Ported from AzerothCore's `TaxiHandler.cpp`, `PlayerTaxi.cpp`, `Player.cpp`, `Spline.cpp`,
 /// `MovementPacketBuilder.cpp` and `FlightPathMovementGenerator` in `WaypointMovementGenerator.cpp`
-/// (GPL-2.0-or-later). Not ported: what happens at points along the way, and spells that send one flying.
+/// (GPL-2.0-or-later). A spell or a script that sends one flying gets no answer but that they are too busy for it.
 namespace game
 
 priv const CMSG_TAXINODE_STATUS_QUERY: u16 = 0x1AA
@@ -56,6 +56,10 @@ pub struct Ride {
     pub stops: Vec<Stop>
     pub passed: u64
     pub from: u32
+    /// The events of the path's nodes still ahead, each with the point it goes off at.
+    pub marks: Vec<(u64, u32)> = []
+    /// The spell that sent them, whose auras end with the ride.
+    pub spell: u32 = 0
 }
 
 // ---- The curve
@@ -219,17 +223,19 @@ priv fn World.take_off(mut w: World, i: u64, way: Vec<content.Step>, stops: Vec<
     let map = w.players[i].c.map
     let points: Vec<engine.Vec3> = [w.players[i].at()]
     let n: u64 = 0
+    let marks: Vec<(u64, u32)> = []
     while n < way.len() && way[n].map == map {
         let p = engine.Vec3 { x: way[n].x, y: way[n].y, z: way[n].z }
         // Two points in one place would take no time.
         if ground.apart(p, points[points.len() - 1]) > 0.1 || n + 1 == way.len() { points.push(p) } else { points[points.len() - 1] = p }
+        for e in [way[n].arrives, way[n].leaves] { if e != 0 { marks.push((points.len() - 1, e)) } }
         n += 1
     }
     if points.len() < 2 { points.push(points[0]) }
     // A companion waits until they land.
     w.put_pet_by(i, true)
     w.next_path += 1
-    let r = Ride { at_ms: times(points), points: points, start_ms: w.now_ms, id: w.next_path, later: [way[k] for k in n..way.len()], stops: stops.clone(), passed: passed, from: from }
+    let r = Ride { at_ms: times(points), points: points, start_ms: w.now_ms, id: w.next_path, later: [way[k] for k in n..way.len()], stops: stops.clone(), passed: passed, from: from, marks: marks }
     let guid = w.players[i].guid
     let p = r.packet(guid)
     w.players[i].ride = .Some(move r)
@@ -248,18 +254,58 @@ priv fn World.saddle(mut w: World, i: u64, from: u32, data: content.Content) -> 
     true
 }
 
+/// A spell puts someone on a path, whether or not they know either end of it, and nothing is paid
+/// (`Spell::EffectSendTaxi`). One without a mount of its own is flown none the less.
+pub fn World.send_taxi(mut w: World, i: u64, path: u32, spell: u32, data: content.Content) {
+    let .Some(ends) = data.roads.ends.lookup(path) else { return }
+    let .Some(steps) = data.roads.ways.get_view(path) else { return }
+    let way = [s for s in steps]
+    if way.is_empty() || way[0].map != w.players[i].c.map || !w.may_be_sent(i, spell, data) { return }
+    let _ = w.saddle(i, ends.0, data)
+    let stops: Vec<Stop> = [Stop { at: way.len() - 1, node: ends.1, fare: 0 }]
+    w.take_off(i, way, stops, 0, ends.0)
+    if w.players[i].ride is .Some(r) { w.players[i].ride = .Some(Ride { spell: spell, ..r.clone() }) }
+}
+/// Whether they are in a shape that no mount carries. A warrior's stance is none.
+priv fn World.is_shaped(w: World, i: u64, data: content.Content) -> bool {
+    let form = w.players[i].magic.auras.control().form
+    form != 0 && if data.spells.forms.get_view(form) is .Some(f) { f.flags & 1 == 0 } else { true }
+}
+/// Whether they are about to leave, in a fight, or can't move.
+priv fn World.is_tied_down(w: World, i: u64) -> bool {
+    let p = w.players[i]
+    p.leave_at_ms.is_some() || p.fields[U_FLAGS] & IN_COMBAT != 0 || p.held || p.magic.flags & CANT_ACT != 0
+}
+priv const CANT_ACT: u32 = 0x4_0000
+/// Nobody trades, fights or sits up there.
+priv fn World.lets_go_of_all(mut w: World, i: u64) {
+    w.end_trade(i, 3)
+    if w.players[i].attacking != 0 { let t = w.players[i].attacking; w.stop_attack(i, t) }
+    if w.players[i].fields[U_BYTES_1] & 255 != 0 { w.stand(i, 0) }
+}
+/// Whether a spell or a script may send someone off, out of whatever they were on or doing: `Player::ActivateTaxiPathTo`
+/// where there is no flight master.
+priv fn World.may_be_sent(mut w: World, i: u64, spell: u32, data: content.Content) -> bool {
+    if w.players[i].ride.is_some() || !w.players[i].is_alive() { return false }
+    if w.is_tied_down(i) { let sid = w.players[i].sid; w.send(sid, flight_reply(BUSY_NOW)); return false }
+    let u: Who = .One(i)
+    w.shed_kind(u, content.AURA_MOUNTED, data)
+    if w.is_shaped(i, data) { w.shed_kind(u, content.AURA_MOD_SHAPESHIFT, data) }
+    if w.players[i].magic.cast is .Some(c) && c.spell != spell { w.break_cast(u, INTERRUPTED, data) }
+    w.stop_shooting(i)
+    if !w.rides.is_empty() { let me = w.players[i].guid; w.unseat(me, false) }
+    w.lets_go_of_all(i)
+    true
+}
+
 priv fn World.board(mut w: World, i: u64, guid: u64, nodes: Vec<u32>, data: content.Content) {
     let sid = w.players[i].sid
     let .Some(g) = w.giver(i, guid, NPC_FLIGHTS, data) else { w.send(sid, flight_reply(NO_MASTER_NEAR)); return }
     if w.players[i].ride.is_some() || nodes.len() < 2 { return }
     for n in nodes { if !w.players[i].c.knows_perch(n) { w.send(sid, flight_reply(NOT_VISITED)); return } }
-    let f = w.players[i].fields[U_FLAGS]
-    if w.players[i].leave_at_ms.is_some() || f & IN_COMBAT != 0 || w.players[i].held || w.players[i].magic.flags != 0 || w.players[i].magic.cast.is_some() { w.send(sid, flight_reply(BUSY_NOW)); return }
+    if w.is_tied_down(i) || w.players[i].magic.flags != 0 || w.players[i].magic.cast.is_some() { w.send(sid, flight_reply(BUSY_NOW)); return }
     if w.players[i].fields[U_MOUNTDISPLAYID] != 0 { w.send(sid, flight_reply(ON_A_MOUNT)); return }
-    // A warrior's stance is no other shape.
-    let form = w.players[i].magic.auras.control().form
-    let shaped = form != 0 && if data.spells.forms.get_view(form) is .Some(f) { f.flags & 1 == 0 } else { true }
-    if shaped { w.send(sid, flight_reply(SHAPESHIFTED)); return }
+    if w.is_shaped(i, data) { w.send(sid, flight_reply(SHAPESHIFTED)); return }
     // One starts from where one is, whatever the client says.
     let .Some(here) = w.perch_of(i, guid, data) else { return }
     let share = discount(g, w.seeker(i, data), data)
@@ -274,9 +320,7 @@ priv fn World.board(mut w: World, i: u64, guid: u64, nodes: Vec<u32>, data: cont
     if total > w.players[i].c.money.to_u64() { w.send(sid, flight_reply(TOO_POOR_TO_FLY)); return }
     let .Some(r) = route_through(nodes, fares, data) else { w.send(sid, flight_reply(NO_SUCH_PATH)); return }
     if !w.saddle(i, nodes[0], data) { w.send(sid, flight_reply(NO_SUCH_PATH)); return }
-    w.end_trade(i, 3)
-    if w.players[i].attacking != 0 { let t = w.players[i].attacking; w.stop_attack(i, t) }
-    if w.players[i].fields[U_BYTES_1] & 255 != 0 { w.stand(i, 0) }
+    w.lets_go_of_all(i)
     let _ = w.pay(i, fares[1])
     w.players[i].did(content.GOAL_FLIGHTS, 1, 0, 0)
     w.players[i].did(content.GOAL_TRAVEL_GOLD, fares[1], 0, 0)
@@ -287,7 +331,7 @@ priv fn World.board(mut w: World, i: u64, guid: u64, nodes: Vec<u32>, data: cont
 /// Takes a rider along the way between two points for nothing, without asking what they know.
 pub fn World.fly_between(mut w: World, i: u64, from: u32, to: u32, data: content.Content) {
     let .Some(r) = route_through([from, to], [], data) else { return }
-    if w.saddle(i, from, data) { w.take_off(i, r.0, r.1, 0, from) }
+    if w.may_be_sent(i, 0, data) && w.saddle(i, from, data) { w.take_off(i, r.0, r.1, 0, from) }
 }
 priv fn round_up(v: f32) -> u32 { let n = std.num.max(v, 0.0).to_u32(); if n.to_f32() < v { n + 1 } else { n } }
 
@@ -320,18 +364,29 @@ pub fn World.fly(mut w: World, i: u64, data: content.Content) {
     let stops: Vec<Stop> = []
     let count: u64 = 0
     let from: u32 = 0
+    let sent: u32 = 0
     if w.players[i].ride is .Some(r) {
+        sent = r.spell
         count = r.passed + a.2
         from = r.from
         for n in 0..r.stops.len() {
             if r.stops[n].at < count { from = r.stops[n].node; if n + 1 < r.stops.len() { due += r.stops[n + 1].fare } } else { stops.push(r.stops[n]) }
         }
         if a.3 { later = r.later.clone() }
-        if stops.len() != r.stops.len() { let q = Ride { stops: stops.clone(), from: from, points: r.points.clone(), at_ms: r.at_ms.clone(), start_ms: r.start_ms, id: r.id, later: r.later.clone(), passed: r.passed }; w.players[i].ride = .Some(move q) }
+        if stops.len() != r.stops.len() { let q = Ride { stops: stops.clone(), from: from, points: r.points.clone(), at_ms: r.at_ms.clone(), start_ms: r.start_ms, id: r.id, spell: r.spell, later: r.later.clone(), passed: r.passed, marks: r.marks.clone() }; w.players[i].ride = .Some(move q) }
+    }
+    // What a node of the path sets off (`FlightPathMovementGenerator::DoEventIfAny`).
+    let ripe: Vec<u32> = []
+    if w.players[i].ride is .Some(r) { for x in r.marks { if x.0 <= a.2 { ripe.push(x.1) } } }
+    if !ripe.is_empty() {
+        if w.players[i].ride is .Some(r) { let q = Ride { marks: [x for x in r.marks if x.0 > a.2], stops: r.stops.clone(), from: r.from, points: r.points.clone(), at_ms: r.at_ms.clone(), start_ms: r.start_ms, id: r.id, spell: r.spell, later: r.later.clone(), passed: r.passed }; w.players[i].ride = .Some(move q) }
+        let me = w.players[i].guid
+        let map = w.players[i].c.map
+        for e in ripe { w.start_event(e, me, me, map, data) }
     }
     if due > 0 { let n = std.num.min(due, w.players[i].c.money); let _ = w.pay(i, n); w.players[i].did(content.GOAL_TRAVEL_GOLD, n, 0, 0) }
     if !a.3 { return }
-    if later.is_empty() { w.end_ride(i); return }
+    if later.is_empty() { if sent != 0 { w.strip_auras(.One(i), sent, data) }; w.end_ride(i); return }
     // The rest lies on another map: it goes on once the client has that.
     let next = later[0]
     w.players[i].ride = .None

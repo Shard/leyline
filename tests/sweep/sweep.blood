@@ -139,7 +139,7 @@ priv fn before(q: content.Quest, race: u32, class: u32, c: content.Content) -> (
         // One of them is enough; the first this character could have done.
         for p in x.after { let o = c.quests.all.get_view(std.num.max(p, -p).to_u32()); if o is .Some(b) { if allows(b.races, race) && allows(b.classes, class) { more.push(p); break } } }
         let group = first_group(x, race, class)
-        if id == q.id { for n in x.needs { if !n.not && n.group == group && c.quests.all.contains(n.a) { if n.kind == 8 || n.kind == 47 && n.b & 64 != 0 { more.push(n.a.to_i32()) } else if n.kind == 9 || n.kind == 28 { more.push(0 - n.a.to_i32()) } } } }
+        if id == q.id { for n in x.needs { if !n.not && n.group == group && c.quests.all.contains(n.a) { if n.kind == 8 || n.kind == 47 && n.b & 64 != 0 || n.kind == 28 && x.needs.any({ m => m.kind == 8 && !m.not && m.a == n.a }) { more.push(n.a.to_i32()) } else if n.kind == 9 || n.kind == 28 { more.push(0 - n.a.to_i32()) } } } }
         for p in more {
             let b = std.num.max(p, -p).to_u32()
             if b == q.id { continue }
@@ -164,6 +164,15 @@ pub fn Play.enter(mut p: Play, c: content.Content, q: content.Quest, race: u32, 
     let (done, going) = before(q, race, class, c)
     done.sort()
     p.w.players[p.me()].c.quests.done = done
+    // Who has done them has the standing that they pay, and has lost what that costs elsewhere.
+    for id in p.w.players[p.me()].c.quests.done.clone() {
+        let .Some(d) = c.quests.all.get_view(id) else { continue }
+        let i = p.me()
+        let r = game.quest_reward(d, 0, p.w.players[i].c.quests, p.w.seeker(i, c), c.quests)
+        for f in r.standing { p.w.earn(i, f.0, f.1.to_f32(), .Quest, .None, c) }
+        if d.spell_cast > 0 && sets_standing(d.spell_cast.to_u32(), c) { let g = p.w.players[i].guid; let _ = p.w.cast_freely(.One(i), d.spell_cast.to_u32(), g, c); p.run(c, 500) }
+        for n in d.needs { if n.kind == 43 && !n.not { p.done_today(c, n.a) } }
+    }
     for g in going { p.say(c, ".quest $g") }
     if q.skill.0 != 0 { let most = std.num.max(q.skill.1, 1); p.say(c, ".skill ${q.skill.0} $most $most") }
     for f in [q.standing_min, q.standing] { if f.0 != 0 { if p.w.seeker(p.me(), c).stands(f.0) < f.1 { p.stand(c, f.0, f.1) } } }
@@ -175,12 +184,28 @@ pub fn Play.enter(mut p: Play, c: content.Content, q: content.Quest, race: u32, 
             2 => p.say(c, ".additem ${n.a} ${n.b}")
             5 => { for rank in 0..8u32 { if n.b & (1u32 << rank) != 0 { p.stand(c, n.a, [-42000i32, -6000, -3000, 0, 3000, 9000, 21000, 42000][rank.to_u64()]); break } } }
             7 => p.say(c, ".skill ${n.a} ${std.num.max(n.b, 1)}")
+            17 => p.say(c, ".achievement add ${n.a}")
             47 => { let id = n.a; if n.b & 64 == 0 && !p.w.players[p.me()].c.quests.taken.any({ t => t.id == id }) && n.b & 1 == 0 { p.say(c, ".quest ${n.a}") } }
             25 => p.say(c, ".learn ${n.a}")
+            // Handed in earlier in the day, which only a daily can be.
+            43 => p.done_today(c, n.a)
             _ => ()
         }
     }
     if q.money < 0 { p.say(c, ".money ${0 - q.money.to_i64()}") }
+}
+/// Whether what a quest is paid with sets how the two peoples of Sholazar stand to the player.
+priv fn sets_standing(spell: u32, c: content.Content) -> bool {
+    let .Some(sp) = c.spells.get(spell) else { return false }
+    sp.effects.any({ e => c.plots.spell_parts.get_view(e.trigger) is .Some(l) && l.any({ n => n == "spell_gen_oracle_wolvar_reputation" }) })
+}
+/// Handed in earlier in the day, which only a daily can be. What it was paid with stays: the champions of a people are
+/// honored by them from that day.
+pub fn Play.done_today(mut p: Play, c: content.Content, quest: u32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let i = p.me()
+    if p.w.players[i].c.quests.today.contains(quest) { return }
+    p.w.players[i].c.quests.today.push(quest)
+    if c.quests.all.get_view(quest) is .Some(d) && d.spell_cast > 0 { let g = p.w.players[i].guid; let _ = p.w.cast_freely(.One(i), d.spell_cast.to_u32(), g, c); p.run(c, 500) }
 }
 /// Standing with a faction as a quest wants it.
 pub fn Play.stand(mut p: Play, c: content.Content, faction: u32, to: i32) {
@@ -198,18 +223,43 @@ pub fn Play.follow(mut p: Play, c: content.Content, a: Atlas, x: Plan) -> bool n
     true
 }
 
-/// Someone cold, but not at war with one's side, warms to one who has done the quests before this.
+/// Whether the quests done once and for all with a faction, other than this one, give so much standing with it.
+priv fn earned_once(c: content.Content, faction: u32, want: i32, not: u32) -> bool {
+    let sum = 0i32
+    for q in c.quests.all.values() {
+        if q.id == not || q.is_repeatable() || q.is_daily() || q.is_weekly() { continue }
+        for f in q.factions {
+            if f.0 != faction || f.1 < 0 || f.2 < 0 { continue }
+            sum += if f.2 != 0 { f.2 / 100 } else if f.1 < 10 { c.quests.standing[0][f.1.to_u64()] } else { 0 }
+        }
+        if sum >= want { return true }
+    }
+    false
+}
+
+/// Whether nobody of any people is born to better than hatred of a faction: one to be won, and no side's enemy.
+priv fn hates_all(r: content.Reputation) -> bool {
+    // Below nothing is written from the top: hatred is what lies between half way and -6000.
+    for i in 0..4u64 { if (r.races[i] != 0 || r.classes[i] != 0) && !(r.base[i] >= 0x8000_0000 && r.base[i] <= 4294961296) { return false } }
+    true
+}
+
+/// Someone cold, but not at war with one's side, warms to one who has done the quests before this. One who hates
+/// everybody at first warms to one who has done for them what could be done once. Another side's people stay hostile:
+/// a quest of theirs that goes through without their friendship needs no help.
 pub fn Play.befriend(mut p: Play, c: content.Content, guid: u64) {
     let .Some(k) = p.w.by_guid.lookup(guid) else { return }
     if p.w.regard(p.me(), p.w.creatures[k].faction, c) > game.UNFRIENDLY { return }
     let .Some(f) = c.factions.lookup(p.w.creatures[k].faction) else { return }
     let has = p.w.seeker(p.me(), c).stands(f.faction)
-    if c.reputations.any({ r => r.faction == f.faction }) && has < 0 && has > -6000 { p.stand(c, f.faction, 0); p.mark("standing") }
+    if has >= 0 || !c.reputations.any({ r => r.faction == f.faction && (has > -6000 || hates_all(r) && earned_once(c, f.faction, 0 - has, p.q)) }) { return }
+    p.stand(c, f.faction, 0)
+    p.mark("standing")
 }
 
 /// Some deal only with one of their own, or who looks the part: gets what makes one look it, and puts that
 /// on. Where nothing in the tables does, nothing happens.
-priv fn Play.disguise(mut p: Play, c: content.Content, a: Atlas, guid: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+pub fn Play.disguise(mut p: Play, c: content.Content, a: Atlas, guid: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let .Some(k) = p.w.by_guid.lookup(guid) else { return }
     if p.w.regard(p.me(), p.w.creatures[k].faction, c) > game.UNFRIENDLY {
         // In disguise one may still have been seen at something else.
@@ -443,8 +493,12 @@ priv fn attempt(mut p: Play, c: content.Content, a: Atlas, q: content.Quest, rac
     if p.failed() { return fell(3, "failed", p) }
 
     // 3. Somebody takes it back, pays, and offers what comes next.
+    // One who still rides gets off first, as one must to walk anywhere.
+    if p.w.seat_of(p.w.players[p.me()].guid).is_some() { p.send(c, 0x476, []); p.run(c, 1500) }
     let last = Planner { q: q.id, tools: [], folk: [] }
     let to = 0u64
+    // Who still looks through other eyes can't go anywhere: a player ends it by hand.
+    p.lets_go(c)
     match p.meet(c, a, list_of(a.takers, q.id), list_of(a.thing_takers, q.id), mut last) { .Ok(g) => to = g, .Err(s) => return fell(4, blame(last, "ender: $s", p), p) }
     p.befriend(c, to)
     p.disguise(c, a, to)
@@ -481,7 +535,8 @@ priv fn attempt(mut p: Play, c: content.Content, a: Atlas, q: content.Quest, rac
     for h in had { if p.has(h.0) < h.1 { return fell(5, "no reward: item ${h.0}", p) } }
     if more {
         let s = p.w.seeker(p.me(), c)
-        if c.quests.all.get_view(next) is .Some(x) { if game.can_take(x, p.w.players[p.me()].c.quests, s, c.quests) && !p.ear.offered.contains(next) { return fell(5, "next not offered", p) } }
+        // One that is done as soon as it is heard is shown by the window that asks for it, or pays.
+        if c.quests.all.get_view(next) is .Some(x) { if game.can_take(x, p.w.players[p.me()].c.quests, s, c.quests) && !p.ear.offered.contains(next) && !p.ear.asked.contains(next) && !p.ear.payable.contains(next) { return fell(5, "next not offered", p) } }
     }
     End { ok: true, far: 9, reason: "", means: std.text.join(p.means, ","), marks: std.text.join(p.marks, ",") }
 }

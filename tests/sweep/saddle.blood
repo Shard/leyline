@@ -1,0 +1,136 @@
+/// Fighting from the saddle of a tournament mount: takes up a lance, gets a mount that lets one, rides it with the
+/// messages a client sends, and fights with what is on its bar.
+namespace sweep
+
+/// The lance anyone may take from a rack, and those of the two sides; holding one is this spell.
+priv const LANCES: [u32; 3] = [46106, 46069, 46070]
+priv const LANCE_HELD: u32 = 62853
+priv const THRUST: u32 = 62544
+priv const DEFEND: u32 = 62552
+priv const REFRESH: u32 = 64077
+
+pub fn Play.mount(p: Play) -> Option<u64> { p.w.driven_by(p.w.players[p.me()].guid) }
+
+/// Whoever already sits on what an item calls has no need to call another.
+pub fn Play.sits_on(p: Play, c: content.Content, a: Atlas, item: u32) -> bool {
+    let .Some(k) = p.mount() else { return false }
+    let kind = p.w.creatures[k].kind
+    c.spells.get(a.tool_of.lookup(item) ?? 0) is .Some(sp) && sp.effects.any({ e => e.kind == 28 && e.misc.to_u32() == kind })
+}
+
+/// Stables whose mount carries a lance.
+priv fn stables(c: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for (kind, l) in c.rides.clicks.entries() {
+        for x in l {
+            let .Some(sp) = c.spells.get(x.spell) else { continue }
+            if sp.effects.any({ e => e.kind == 28 && c.rides.bars.lookup(e.misc.to_u32()) is .Some(bar) && bar[0] == THRUST }) && !v.contains(kind) { v.push(kind) }
+        }
+    }
+    v.sort()
+    v
+}
+
+/// Whether such a stable stands within a ride of here.
+pub fn Play.stables_near(p: Play, c: content.Content, a: Atlas) -> bool {
+    let at = p.at()
+    let map = p.map()
+    stables(c).any({ kind => list_of(a.spawns, kind).any({ n => c.spawns[n.to_u64()].place.map == map && ground.apart(engine.Vec3 { x: c.spawns[n.to_u64()].place.x, y: c.spawns[n.to_u64()].place.y, z: c.spawns[n.to_u64()].place.z }, at) < 700.0 }) })
+}
+
+/// Into the saddle of whichever mount will have one. True when there.
+pub fn Play.saddle(mut p: Play, c: content.Content, a: Atlas) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if p.mount().is_some() { return true }
+    if p.saddling { return false }
+    p.saddling = true
+    let ok = p.saddle_up(c, a)
+    p.saddling = false
+    ok
+}
+priv fn Play.saddle_up(mut p: Play, c: content.Content, a: Atlas) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    if !p.w.has_on(.One(p.me()), LANCE_HELD) {
+        for l in LANCES { if p.has(l) > 0 { let _ = p.act(c, a, .Wear(l), .Whole, 99); break } }
+        if !p.w.has_on(.One(p.me()), LANCE_HELD) && !p.act(c, a, .Wear(LANCES[0]), .Whole, 99) { p.tell("no lance"); return false }
+    }
+    for kind in stables(c) {
+        if !a.spawns.contains(kind) { continue }
+        let .Some(k) = p.find(c, a, kind) else { continue }
+        if !p.w.shows_wheel(p.me(), k, c) { continue }
+        p.send(c, 0x3F8, hands.guid_body(p.w.creatures[k].guid))
+        p.run(c, 1500)
+        if p.mount().is_some() { p.tell("in the saddle of $kind"); return true }
+    }
+    false
+}
+
+/// Rides to a point, as a client says that it did.
+pub fn Play.ride_to(mut p: Play, c: content.Content, k: u64, at: engine.Vec3, facing: engine.Vec3) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let o = game.facing(at.x, at.y, facing.x, facing.y)
+    let guid = p.w.creatures[k].guid
+    hands.walk(mut p.w, c, SID, guid, at, o, false)
+    p.listen(c)
+    p.run(c, 100)
+}
+
+/// Casts what is on the mount's bar.
+priv fn Play.tilt_cast(mut p: Play, c: content.Content, k: u64, spell: u32, on: u64) {
+    let b = wire.Packet.new(0)
+    b.u64(p.w.creatures[k].guid); b.u8(1); b.u32(spell); b.u8(0)
+    hands.put_targets(mut b, p.w, c, SID, spell, on)
+    p.send(c, 0x1F0, b.body.into_vec())
+}
+
+/// Fights someone from what one drives, until the quest is further, they are beaten or it has gone on too long. With
+/// the lance that is riding at them and away again; any other vehicle casts what is on its bar at them in turn. False
+/// when there was no fight.
+pub fn Play.tilt(mut p: Play, c: content.Content, target: u64, aim: Aim, had: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let .Some(first) = p.mount() else { return false }
+    let guid = p.w.creatures[target].guid
+    let lance = (c.rides.bars.lookup(p.w.creatures[first].kind) ?? [0u32; 8])[0] == THRUST
+    // Who has something to say first may not be struck yet. What a vehicle throws may be for what nobody strikes.
+    for _n in 0..30 { if !lance || p.w.creatures[target].guid != guid || p.w.may_attack(p.me(), target, c) { break }; p.run(c, 1000) }
+    if p.w.creatures[target].guid != guid || lance && !p.w.may_attack(p.me(), target, c) { return false }
+    let fought = false
+    for round in 0..120u32 {
+        if p.have(aim) > had { return true }
+        if p.failed() { return fought }
+        let .Some(k) = p.mount() else { break }
+        if p.w.creatures[target].guid != guid || !p.w.lives(.Beast(target)) || lance && !p.w.may_attack(p.me(), target, c) { break }
+        let bar = c.rides.bars.lookup(p.w.creatures[k].kind) ?? [0u32; 8]
+        // Shields are broken first, one layer a throw; then the charge and the lunge. Second on the bar is the throw.
+        let others = [x for x in bar if x != 0]
+        if others.is_empty() { break }
+        let spell = if lance { bar[[1u64, 1, 1, 1, 2, 0][(round % 6).to_u64()]] } else { others[round.to_u64() % others.len()] }
+        let Some_range: Option<(f32, f32)> = if c.spells.get(spell) is .Some(sp) { .Some((sp.range.least[0], sp.range.most[0])) } else { .None }
+        let .Some(r) = Some_range else { continue }
+        // A lunge from where it reaches, a charge or a throw from well off.
+        let far: f32 = if r.0 > 0.0 { (r.0 + r.1) / 2.0 } else { 3.0 }
+        let t = p.w.creatures[target].at()
+        let me = p.w.creatures[k].at()
+        let d = ground.apart(t, me)
+        if d < 0.5 { me = engine.Vec3 { x: t.x + 1.0, y: t.y, z: t.z }; d = 1.0 }
+        // Whatever else one sits on stays where it is while it reaches.
+        if !lance && d <= std.num.max(r.1, 30.0) && (r.0 == 0.0 || d >= r.0) { me = t; far = 0.0 }
+        // Whoever has been drawn away from where it stands is met from that side, so the fight doesn't wander off.
+        let home = p.w.creatures[target].home
+        let back = engine.Vec3 { x: home.x, y: home.y, z: t.z }
+        if ground.apart(t, back) > 10.0 { me = back; d = ground.apart(t, back) }
+        let at = engine.Vec3 { x: t.x + (me.x - t.x) * far / d, y: t.y + (me.y - t.y) * far / d, z: t.z }
+        // The guard is put back each time, for blows take it off, and a mount that has lost half is refreshed.
+        if bar.any({ s => s == DEFEND }) { p.tilt_cast(c, k, DEFEND, p.w.creatures[k].guid); p.run(c, 1600) }
+        if p.w.creatures[k].health * 2 < p.w.creatures[k].max_health && bar.any({ s => s == REFRESH }) { p.tilt_cast(c, k, REFRESH, p.w.creatures[k].guid); p.run(c, 1600) }
+        if lance || far != 0.0 { p.ride_to(c, k, at, t) }
+        p.ear.cast_failed = .None
+        p.tilt_cast(c, k, spell, guid)
+        fought = true
+        p.run(c, 1800)
+        p.say(c, ".heal")
+        // Fought down like any other, once the lance has been tried on it.
+        if p.w.creatures[target].guid == guid && !p.w.creatures[target].dummy && p.w.creatures[target].mode == .Fight {
+            p.send(c, 0x13D, hands.guid_body(guid))
+            p.say(c, ".wound ${[60u32, 40, 25, 15, 5, 2][std.num.min(round, 5).to_u64()]}")
+            p.run(c, 1000)
+        }
+    }
+    p.have(aim) > had || fought
+}

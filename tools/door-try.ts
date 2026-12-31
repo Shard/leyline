@@ -82,7 +82,7 @@ const connect = async (name: string, more: object = {}) => {
 };
 const letters = (n: number) => { let s = ""; for (; n > 0; n = Math.floor(n / 26)) s += String.fromCharCode(97 + (n % 26)); return s; };
 /** A name nobody has yet. */
-const fresh = (start: string) => (start + letters(Date.now() % 1e9)).slice(0, 12);
+const fresh = (start: string) => (start + letters(Date.now() % 1e9)).replace(/(.)\1(?=\1)/gi, "$1$1x").slice(0, 12);
 
 let failed = 0;
 const check = (what: string, ok: unknown, more: unknown = "") => {
