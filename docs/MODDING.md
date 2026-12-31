@@ -153,7 +153,7 @@ Run `tools/live` next to `tools/play server`. It rebuilds the server when you sa
 
 `client.lua` in a mod's folder runs inside the players' game client. They need the addon in `addon/Leyline`: `tools/play` installs it for you, and others copy that folder into `Interface/AddOns`. The server sends the code to the client, and again whenever it changes.
 
-**The addon runs whatever the server sends, so only use it on servers you trust.**
+**The addon runs whatever the server sends, so only use it on servers you trust.** Other players can't send it code: the server drops such messages, and the addon only listens to the server.
 
 The two sides can send each other messages. In `mods.d/talk/main.lua`:
 
