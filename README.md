@@ -8,16 +8,16 @@ A world server for WoW 3.3.5a written in [Blood](https://blood-lang.org), built 
 
 | | AzerothCore | AzerothCore, ships off | Leyline |
 |---|---:|---:|---:|
-| CPU, empty server | 86% | 7% | 0% |
-| CPU, 120 players standing around | 95% | 47% | 3% |
-| CPU, 120 players walking | 124% | 98% | 12% |
-| CPU, 120 players killing mobs | 118% | 105% | 10% |
-| CPU, 120 players hitting a raid dummy | 116% | 86% | 10% |
-| Memory | 2.1 GB | 1.0 GB | 0.3 GB |
+| CPU, empty server | 76% | 6% | 0% |
+| CPU, 120 players standing around | 88% | 36% | 2% |
+| CPU, 120 players walking | 125% | 101% | 8% |
+| CPU, 120 players killing mobs | 114% | 86% | 8% |
+| CPU, 120 players hitting a raid dummy | 114% | 77% | 8% |
+| Memory | 2.0 GB | 1.0 GB | 0.3 GB |
 
 100% is one full CPU core. "Ships" are the boats and zeppelins: AzerothCore keeps the map loaded along their routes even when nobody is there. Leyline's ships are on.
 
-These are the default settings. If you turn AzerothCore's ships off and also slow it down to Leyline's 20 updates a second, the gap in the busy tests shrinks to 5 to 7 times.
+These are the default settings. If you turn AzerothCore's ships off and also slow it down to Leyline's 20 updates a second, the gap in the busy tests shrinks to 6 to 7 times.
 
 Test setup and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 

@@ -77,9 +77,9 @@ Measured on a Ryzen desktop with 16 threads that was also doing other work:
 
 | Task | Reset | Instructions per call | Instructions per episode | Episodes/s, 1 process | Episodes/s, 16 processes | Faster than real time, 16 processes | Memory with 1, 100 and 1,000 worlds |
 |---|---:|---:|---:|---:|---:|---:|---|
-| duel | 0.5 ms | 0.4 M | 12 M | 385 | 3,200 | 104,000x | 250, 320, 505 MB |
-| boss | 0.3 ms | 1.0 M | 53 M | 69 | 510 | 38,000x | 250, 270, 545 MB |
-| levels | 9 ms | 4.1 M | 1,670 M | 1.7 | 16 | 17,000x | 250, 315, 1,120 MB |
+| duel | 0.4 ms | 0.4 M | 13 M | 610 | 3,700 | 119,000x | 265, 355, 650 MB |
+| boss | 0.3 ms | 1.2 M | 62 M | 104 | 720 | 50,000x | 260, 300, 685 MB |
+| levels | 4 ms | 4.3 M | 1,770 M | 4.8 | 33 | 36,000x | 260, 345, 1,315 MB |
 
 Each process uses one core, so run one per core.
 
