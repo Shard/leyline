@@ -9,7 +9,8 @@
 -- Frames made with CreateFrame are put away when the code changes, so just make them again.
 --
 -- What is said between the two: "hello 2" is that this addon is here, and its version. "c" brings code, "s" a text to a
--- mod here and "m" one to a mod there, all at once. "t" brings a value either way, in pieces, as `written` has it.
+-- mod here and "m" one to a mod there, all at once. "t" brings a value here and "u" one there, in pieces, as `written` has it. What
+-- this addon says comes back to it as well, like any whisper to oneself, so the two ways never share a letter.
 local PREFIX, WHOLE, PIECE, MOST = "LEY", 230, 180, 16384
 local HELLO = "hello 2"
 local mods, coming, parts = {}, {}, {}
@@ -78,7 +79,7 @@ local function tell_all(name, text)
     all[#all + 1] = text:sub(from, to)
     from = to + 1
   end
-  for i, piece in ipairs(all) do tell("t" .. name .. "\1" .. i .. "/" .. #all .. "\1" .. piece) end
+  for i, piece in ipairs(all) do tell("u" .. name .. "\1" .. i .. "/" .. #all .. "\1" .. piece) end
 end
 
 local function stop(name)
