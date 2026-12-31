@@ -1,0 +1,100 @@
+/// What clients are told of whom a creature hates and how much, for threat meters, the glow of its frame and the colors
+/// of a raid's: the whole list at most once a second and only when something in it changed, at once whom it turned to and
+/// who is off the list, and that the fight is over.
+///
+/// Ported from AzerothCore's `ThreatManager.cpp` (GPL-2.0-or-later): `CanHaveThreatList`, `Update`, `UpdateVictim`,
+/// `ThreatReference::UpdateOffline`, `SendThreatListToClients`, `SendRemoveToClients` and `SendClearAllThreatToClients`.
+/// How threat comes about is in `foes.blood`, whom a creature turns to in `rare.blood`.
+/// AzerothCore notes every change as it is made. Here scripts change the numbers in many places, so what was told last is
+/// kept and compared. One who can be struck again is told of with the next list, where AzerothCore waits for more threat.
+/// With more than a raid on its list a creature tells it less often: see `beat`.
+namespace game
+
+pub const SMSG_HIGHEST_THREAT_UPDATE: u16 = 0x482
+pub const SMSG_THREAT_UPDATE: u16 = 0x483
+pub const SMSG_THREAT_REMOVE: u16 = 0x484
+pub const SMSG_THREAT_CLEAR: u16 = 0x485
+
+/// The list as clients have it: of whom, and how much in hundredths. And how many foes there were at the last look and
+/// who was the last of them, which says whether any have gone since: new ones come at the end, and those who stay keep
+/// their order.
+@derive(keep.Keep)
+pub struct Told { list: Vec<(u64, u32)> = [], top: u64 = 0, next_ms: u64 = 0, foes: u64 = 0, last: u64 = 0 }
+
+priv const TELL_MS: u64 = 1000
+/// A full raid with all its pets.
+priv const A_RAID: u64 = 100
+/// How long until a list of so many is told again. Everybody around gets all of it, so a crowd that fights one creature
+/// would pay for its size twice over. This way nobody is told more of one creature than of a raid's in a second.
+priv fn beat(many: u64) -> u64 { TELL_MS * std.num.max(many, A_RAID) / A_RAID }
+
+/// Whether a creature has a list to tell of: guardians of players, those who come with a vehicle and what only stands
+/// for a place have none.
+priv fn World.keeps_list(w: World, k: u64, data: content.Content) -> bool {
+    let c = w.creatures[k]
+    if c.keep.sort != 0 || c.stay.guards || c.stay.bound && c.on != 0 { return false }
+    if data.kinds.get_view(c.kind) is .Some(o) { o.flags_extra & TRIGGER == 0 } else { false }
+}
+/// Its foes that it could turn to, and how much it hates each in hundredths.
+priv fn World.hated(w: World, k: u64, data: content.Content) -> Vec<(u64, u32)> {
+    let all: Vec<(u64, u32)> = []
+    for f in w.creatures[k].foes {
+        let .Some(v) = w.who(f.guid) else { continue }
+        if w.under(v, LEFT_ALONE) || w.leaves_be(k, v, data) { continue }
+        let much = if v is .One(i) { w.players[i].magic.auras.felt(f.threat) } else { f.threat }
+        all.push((f.guid, (much * 100.0).to_u32()))
+    }
+    all
+}
+
+/// A creature's turn to tell what is new about whom it hates.
+pub fn World.tells_threat(mut w: World, k: u64, data: content.Content) {
+    let n = w.creatures[k].foes.len()
+    if n == 0 && w.creatures[k].told.foes == 0 { return }
+    let guid = w.creatures[k].guid
+    let was = w.creatures[k].told.foes
+    let same = n >= was && (was == 0 || w.creatures[k].foes[was - 1].guid == w.creatures[k].told.last)
+    let to = w.creatures[k].target
+    // One to be practised on turns to nobody, and yet has someone it would.
+    if w.creatures[k].dummy && (!same || w.now_ms >= w.creatures[k].told.next_ms || w.creatures[k].told.top == 0) { to = w.best_foe(k, data) }
+    let turned = to != 0 && to != w.creatures[k].told.top
+    if same && !turned && w.now_ms < w.creatures[k].told.next_ms { return }
+    w.creatures[k].told.foes = n
+    w.creatures[k].told.last = if n > 0 { w.creatures[k].foes[n - 1].guid } else { 0 }
+    let due = w.now_ms >= w.creatures[k].told.next_ms
+    // Whoever comes to see it later is told as if it had just begun.
+    if !w.has_watchers(guid) || !w.keeps_list(k, data) { w.creatures[k].told.list.clear(); w.creatures[k].told.top = 0; w.creatures[k].told.next_ms = w.now_ms + TELL_MS; return }
+    if n == 0 {
+        if !w.creatures[k].told.list.is_empty() { let p = wire.Packet.new(SMSG_THREAT_CLEAR); p.packed(guid); w.around(guid, p, false) }
+        w.creatures[k].told = Told {}
+        return
+    }
+    let now = w.hated(k, data)
+    // Who was on the list and no longer is.
+    let had = w.creatures[k].told.list.len()
+    let whole = now.len() >= had
+    if whole { for i in 0..had { if now[i].0 != w.creatures[k].told.list[i].0 { whole = false; break } } }
+    if !whole {
+        let stay: Set<u64> = Set.new()
+        for x in now { let _ = stay.insert(x.0) }
+        for x in w.creatures[k].told.list.clone() {
+            if stay.contains(x.0) { continue }
+            let p = wire.Packet.new(SMSG_THREAT_REMOVE)
+            p.packed(guid); p.packed(x.0)
+            w.around(guid, p, false)
+            if w.creatures[k].told.top == x.0 { w.creatures[k].told.top = 0 }
+        }
+        w.creatures[k].told.list.retain { x => stay.contains(x.0) }
+    }
+    let turns = turned && now.any({ x => x.0 == to })
+    if !turns && !due { return }
+    w.creatures[k].told.next_ms = w.now_ms + beat(now.len())
+    if !turns && now == w.creatures[k].told.list { return }
+    let p = wire.Packet.new(if turns { SMSG_HIGHEST_THREAT_UPDATE } else { SMSG_THREAT_UPDATE })
+    p.packed(guid)
+    if turns { p.packed(to); w.creatures[k].told.top = to }
+    p.u32(now.len().to_u32())
+    for x in now { p.packed(x.0); p.u32(x.1) }
+    w.around(guid, p, false)
+    w.creatures[k].told.list = move now
+}
