@@ -110,6 +110,8 @@ Good to know:
 - **Memory:** ground that nobody has been near for 15 minutes is unloaded, but buildings stay loaded once visited.
 - **Raid browser:** it doesn't show which bosses a player has already killed this week.
 - **Line of sight:** closed doors block spells in dungeons, battlegrounds and arenas, but not in the open world.
+- **Argent Tournament:** jousting works, but pennants, duels in the saddle and summoning your own tournament mount don't.
+- **Raids:** every raid is in, and scripted fights test them. No real raid group has played them, so expect bugs, and expect some damage and timing to be off.
 - **Holidays:** a few small things are left out. The comment at the top of each file in `src/game/feasts` says which.
 
 ## Contributing
