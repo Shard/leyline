@@ -46,7 +46,7 @@ By default AzerothCore runs its main loop up to 1,000 times a second. Leyline up
 
 - **These are scripted players, not real game clients.** They connect to AzerothCore through [wrath-mcp](https://github.com/Shard/wrath-mcp)'s module, and to Leyline through its built-in version of the same API. The module also writes a log of everything it does, which adds to AzerothCore's CPU use.
 - **AzerothCore's database is not counted.** Its CPU and memory would come on top. Leyline's saving is included.
-- **Nothing above 120 players has been tested.**
+- **Nothing above 120 players has been compared.** Leyline alone has run 2,000 players, all in the starting areas, on two thirds of a core of an M-series Mac Studio.
 - **The machine was also doing other work**, so expect the numbers to vary a little.
 - **Leyline does less.** Some features are [still missing](../README.md#whats-missing).
 - **Leyline's memory grows** as players explore, up to about 3 GB if they visit the whole world.

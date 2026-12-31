@@ -1,0 +1,99 @@
+namespace server
+
+priv fn said(to: [u64], op: u16, size: u64) -> game.Out {
+    let p = wire.Packet.new(op)
+    for i in 0..size { p.u8((i * 7 + op.to_u64() & 255).to_u8()) }
+    game.Out { sid: to[0], to: if to.len() > 1 { to.to_vec() } else { [] }, packet: move p }
+}
+priv fn greeting() -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str("hello"); b }
+/// What a connection without a cipher gets of these.
+priv fn plainly(all: [game.Out], sid: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for o in all { if o.to.contains(sid) || o.to.is_empty() && o.sid == sid { let none: Option<auth.Cipher> = .None; auth.seal(mut none, o.packet, mut b) } }
+    b
+}
+/// Two ends of a connection: the server's, which never waits, and the client's.
+priv fn ends(port: u16, listener: std.os.Fd) -> (i32, i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let client = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+    let server = std.os.into_raw(std.sys.Net.accept(listener)?)
+    let again = std.os.from_raw(server)
+    let _ = try std.sys.Net.set_nonblocking(again, true)
+    let _ = std.os.into_raw(move again)
+    (server, client)
+}
+/// All that comes until the other end closes.
+priv fn heard(fd: i32) -> std.bytes.Bytes needs { std.sys.Net } {
+    let all = std.bytes.Bytes.new()
+    let f = std.os.from_raw(fd)
+    while (try std.sys.Net.recv_upto(f, mut all, 65536)) is .Ok(n) && n > 0 { continue }
+    std.sys.Net.close_quiet(move f)
+    all
+}
+
+test "every player gets his own packets, all of them and in their order, and the last words too" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for threads in [1u64, 4] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+            let port = std.sys.Net.local_port(listener)?
+            let loads: std.sync.Channel<Load> = std.sync.Channel.new(0)
+            defer { std.sync.Channel.release(move loads) }
+            let reports: std.sync.Channel<Report> = std.sync.Channel.new(0)
+            defer { std.sync.Channel.release(move reports) }
+            // The third of them reads nothing for now: more waits for him than a socket holds.
+            let all: Vec<game.Out> = []
+            for n in 0..3000u64 { let to: Vec<u64> = if n % 3 == 0 { [1, 2, 3] } else if n % 3 == 1 { [2] } else { [1, 77, 3] }; all.push(said(to, (n % 900).to_u16(), n % 700)) }
+            let want = [plainly(all, 1), plainly(all, 2), plainly(all, 3)]
+            let clients: Vec<i32> = []
+            let got: Vec<std.bytes.Bytes> = []
+            scope {
+                let carrier = fork { carry_all(loads, reports, threads) }
+                defer { std.sync.Channel.close(loads); std.tasks.Task.join_ok(move carrier) }
+                for sid in 1..4u64 { let (server, client) = ends(port, listener)?; clients.push(client); let _ = loads.try_send(.Open { sid: sid, fd: server, tx: .None, outbox: greeting() }) }
+                // In pieces, the way the world has them.
+                let some: Vec<game.Out> = []
+                for o in move all { some.push(move o); if some.len() == 130 { let _ = loads.try_send(.Packets(std.mem.take(mut some))) } }
+                let _ = loads.try_send(.Packets(move some))
+                for sid in 1..4u64 { let _ = loads.try_send(.End(sid)) }
+                for c in clients { got.push(heard(c)) }
+            }
+            for i in 0..3u64 {
+                assert got[i].len() == want[i].len() + 5
+                assert got[i].view_range(0, 5) == greeting().view_of() && got[i].view_range(5, got[i].len()) == want[i].view_of()
+            }
+            assert reports.try_recv() is .Err(_)
+        }
+    }
+}
+
+test "whoever hangs up is reported once, and all comes back when another build takes over" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let loads: std.sync.Channel<Load> = std.sync.Channel.new(0)
+        defer { std.sync.Channel.release(move loads) }
+        let reports: std.sync.Channel<Report> = std.sync.Channel.new(0)
+        defer { std.sync.Channel.release(move reports) }
+        scope {
+            let carrier = fork { carry_all(loads, reports, 1) }
+            defer { std.sync.Channel.close(loads); std.tasks.Task.join_ok(move carrier) }
+            let (server, client) = ends(port, listener)?
+            let (other, stays) = ends(port, listener)?
+            let _ = loads.try_send(.Open { sid: 5, fd: server, tx: .None, outbox: std.bytes.Bytes.new() })
+            let _ = loads.try_send(.Open { sid: 6, fd: other, tx: .None, outbox: std.bytes.Bytes.new() })
+            close(client)
+            let lost: u64 = 0
+            for _n in 0..200 {
+                let _ = loads.try_send(.Packets([said([5u64, 6], 100, 50)]))
+                if reports.recv_timeout(1_000_000) is .Ok(.Lost(sid)) { assert sid == 5; lost += 1 }
+            }
+            assert lost == 1
+            let _ = loads.try_send(.Halt)
+            let back: Vec<u64> = []
+            if (try reports.recv()) is .Ok(.Lines(lines)) { for l in lines { back.push(l.sid); assert l.dead == (l.sid == 5) } }
+            assert back == [5u64, 6]
+            close(server); close(other); close(stays)
+        }
+    }
+}

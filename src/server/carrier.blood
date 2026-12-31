@@ -1,0 +1,209 @@
+/// Brings the world's packets to its players, on a thread of its own.
+///
+/// Encrypting and sending is most of the work of a crowd: whoever takes a step is heard by everyone near. The
+/// world only lists what it says and to whom, and goes on; this thread sorts that by connection and sends it. While
+/// it is busy more comes together, which then goes out in fewer and larger pieces, so that it can't fall
+/// behind for long. Each connection gets its packets in the world's order.
+///
+/// A connection is the main thread's until its handshake is done. From then on that one only reads from
+/// it, and all that is written, the cipher for it and closing the socket are up to this one.
+namespace server
+
+/// What the main thread hands over, in this order.
+priv enum Load {
+    /// A connection has entered the world. What its handshake left to be written goes first.
+    Open { sid: u64, fd: i32, tx: Option<auth.Cipher>, outbox: std.bytes.Bytes }
+    Packets(Vec<game.Out>)
+    /// Nothing more comes for it: what waits is written, and its socket closed.
+    End(u64)
+    /// Everything goes back to the main thread, for the build that takes over.
+    Halt
+}
+/// What it has to say to the main thread: that a connection is over, or what it gives back.
+priv enum Report { Lost(u64), Lines(Vec<Line>) }
+
+/// The writing side of one connection.
+priv struct Line {
+    sid: u64, fd: i32
+    tx: Option<auth.Cipher>
+    outbox: std.bytes.Bytes
+    /// Its packets in what is carried now, by their number.
+    mail: Vec<u32>
+    /// Over: nothing is written any more, and whether the main thread knows.
+    dead: bool
+    told: bool = false
+    /// When it is closed even if something still waits; zero for one that goes on.
+    ends_ns: u64
+}
+
+/// So long the last words of a connection may take.
+priv const LAST_NS: u64 = 3_000_000_000
+/// When sockets that were full are tried again.
+priv const AGAIN_NS: u64 = 10_000_000
+/// In a crowd packets are gathered for so long, by how many went out the last time. A connection then gets
+/// many at once, which costs hardly more than one alone, for the server and for the client. A step of
+/// the world is 50 ms.
+priv const GATHERS: [(u64, u64); 3] = [(10_000, 10_000_000), (2_000, 5_000_000), (500, 2_000_000)]
+
+/// So many packets keep a thread busy for longer than it takes to wake it.
+priv const WORTH: u64 = 1000
+
+/// How long to gather after so many.
+fn gather_ns(packets: u64) -> u64 { for g in GATHERS { if packets >= g.0 { return g.1 } }; 0 }
+
+/// Writes what it can to the socket, and answers whether that went well.
+fn push_out(fd: i32, mut outbox: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: u64 = 0
+    let ok = true
+    while ok && sent < outbox.len() {
+        let f = std.os.from_raw(fd)
+        let more = try { sent += std.sys.Net.send_from(f, outbox, sent)?; true } catch { std.sys.IoError { kind, .. } => { ok = kind is .WouldBlock; false } }
+        let _ = std.os.into_raw(move f)
+        if !more { break }
+    }
+    outbox.consume(sent)
+    ok && outbox.len() <= BEHIND
+}
+
+/// The connections, each in a place that it keeps, and where to find them: by a session's number the place and one more, or zero.
+priv struct Round { lines: Vec<Line>, free: Vec<u64>, spots: Vec<u32> }
+
+priv fn Round.open(mut r: Round, move l: Line) {
+    let sid = l.sid
+    while r.spots.len() <= sid { r.spots.push(0) }
+    let at = r.lines.len()
+    if r.free.len() > 0 { at = r.free[r.free.len() - 1]; r.free.truncate(r.free.len() - 1); r.lines[at] = move l } else { r.lines.push(move l) }
+    r.spots[sid] = at.to_u32() + 1
+}
+/// Nobody has that number any more, but the place stays taken until its socket is closed.
+priv fn Round.end(mut r: Round, sid: u64, at_ns: u64) {
+    if sid >= r.spots.len() || r.spots[sid] == 0 { return }
+    r.lines[r.spots[sid].to_u64() - 1].ends_ns = at_ns
+    r.spots[sid] = 0
+}
+
+/// Writes down for each connection which packets it gets, from one on, and answers how many go out in all.
+priv fn Round.sort(mut r: Round, out: [game.Out], from: u64) -> u64 {
+    let count: u64 = 0
+    for n in from..out.len() {
+        let one: [u64; 1] = [out[n].sid]
+        let to = if out[n].to.is_empty() { one[0..1] } else { out[n].to[0..out[n].to.len()] }
+        for sid in to {
+            // Agents at the door have numbers of another kind, and no connection of their own.
+            if sid >= r.spots.len() || r.spots[sid] == 0 { continue }
+            r.lines[r.spots[sid].to_u64() - 1].mail.push(n.to_u32())
+            count += 1
+        }
+    }
+    count
+}
+
+/// Encrypts what a connection gets and sends what the socket takes.
+priv fn Line.carry(mut l: Line, out: [game.Out]) needs { std.sys.Net } {
+    if l.fd < 0 { return }
+    if !l.dead {
+        for n in l.mail { auth.seal(mut l.tx, out[n.to_u64()].packet, mut l.outbox) }
+        if !l.outbox.is_empty() { l.dead = !push_out(l.fd, mut l.outbox) }
+    }
+    l.mail.clear()
+}
+
+/// Goes on until the main thread has nothing more to hand over, and then closes what is left.
+fn carry_all(loads: std.sync.Channel<Load>, reports: std.sync.Channel<Report>, threads: u64) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    let r = Round { lines: [], free: [], spots: [] }
+    let more = true
+    let waiting = false
+    let gather: u64 = 0
+    while more {
+        // What comes meanwhile is taken together.
+        if gather != 0 { let _ = try std.tasks.sleep(std.time.nanos(gather)); gather = 0 }
+        let some: Vec<Load> = []
+        if waiting {
+            let got = loads.recv_timeout(AGAIN_NS)
+            if got is .Err(why) && why != .Timeout { more = false }
+            if move got is .Ok(x) { some.push(move x) }
+        } else {
+            let got: std.Result<Load, std.sync.ChannelClosed> = try loads.recv()
+            match move got { .Ok(x) => some.push(move x), .Err(_) => more = false }
+        }
+        if !some.is_empty() { let _ = loads.drain(mut some) }
+        let out: Vec<game.Out> = []
+        let packets: u64 = 0
+        let halt = false
+        for x in move some {
+            match move x {
+                .Open { sid, fd, tx, outbox } => r.open(Line { sid: sid, fd: fd, tx: move tx, outbox: move outbox, mail: [], dead: false, ends_ns: 0 })
+                .Packets(v) => { let from = out.len(); if from == 0 { out = move v } else { for o in move v { out.push(move o) } }; packets += r.sort(out, from) }
+                .End(sid) => r.end(sid, std.sys.Clock.now() + LAST_NS)
+                .Halt => halt = true
+            }
+        }
+        let team = std.num.min(std.num.min(threads, std.tasks.Tasks.width()), packets / WORTH)
+        let each = r.lines.len() / std.num.max(team, 1) + 1
+        if team < 2 { for l in mut r.lines { l.carry(out) } } else { std.tasks.par_for_chunks_mut(mut r.lines, each) { _, some => for l in mut some { l.carry(out) } } }
+        gather = gather_ns(packets)
+        waiting = false
+        let now = std.sys.Clock.now()
+        for at in 0..r.lines.len() {
+            let (sid, fd, dead, told, empty, ends) = (r.lines[at].sid, r.lines[at].fd, r.lines[at].dead, r.lines[at].told, r.lines[at].outbox.is_empty(), r.lines[at].ends_ns)
+            if fd < 0 { continue }
+            if ends != 0 && (dead || empty || now >= ends || !more) {
+                close(fd)
+                r.lines[at] = Line { sid: 0, fd: -1, tx: .None, outbox: std.bytes.Bytes.new(), mail: [], dead: true, ends_ns: 0 }
+                r.free.push(at)
+                continue
+            }
+            if dead { if !told { let _ = reports.try_send(.Lost(sid)); r.lines[at].told = true } } else if !empty { waiting = true }
+        }
+        if halt { let all = [l for l in move r.lines if l.fd >= 0]; r = Round { lines: [], free: [], spots: [] }; let _ = reports.try_send(.Lines(move all)); waiting = false; gather = 0 }
+    }
+}
+
+// ---- The main thread's side
+
+/// Hands over what has come together.
+fn Host.ship(mut h: Host, loads: std.sync.Channel<Load>) { for x in move std.mem.take(mut h.loads) { let _ = loads.try_send(move x) } }
+
+/// A connection is over, as whoever writes to it found out.
+fn Host.lose(mut h: Host, mut poll: std.sys.Poller, sid: u64) needs { script.Lua, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    let .Some(fd) = h.sockets.lookup(sid) else { return }
+    let .Some(c) = h.conns.remove(fd) else { return }
+    Host.hang_up(mut h, mut poll, fd, move c)
+}
+
+/// Takes the writing side of all connections back, for a build that takes over.
+fn Host.regain(mut h: Host, loads: std.sync.Channel<Load>, reports: std.sync.Channel<Report>) needs { std.sys.Net } {
+    h.loads.push(.Halt)
+    Host.ship(mut h, loads)
+    loop {
+        let .Ok(x) = try reports.recv() else { return }
+        let .Lines(all) = move x else { continue }
+        for l in move all {
+            if l.ends_ns != 0 { close(l.fd); continue }
+            let .Some(c) = h.conns.remove(l.fd) else { continue }
+            let talk = std.mem.replace(mut c.talk, .Agent)
+            if move talk is .World { gate, sid } { let g = move gate; g.take_back(move l.tx); c.talk = .World { gate: move g, sid: sid } }
+            c.outbox = move l.outbox
+            if l.dead { c.closing = true }
+            h.conns.insert(l.fd, move c)
+        }
+        return
+    }
+}
+/// Hands it over again: for the build that took over, or for this one when that came to nothing.
+fn Host.lend_all(mut h: Host) {
+    for fd in h.conns.keys_view().to_vec() {
+        let .Some(c) = h.conns.remove(fd) else { continue }
+        let talk = std.mem.replace(mut c.talk, .Agent)
+        match move talk {
+            .World { gate, sid } => {
+                let g = move gate
+                if !g.account.is_empty() { h.loads.push(.Open { sid: sid, fd: fd, tx: g.lend(), outbox: std.mem.take(mut c.outbox) }) }
+                c.talk = .World { gate: move g, sid: sid }
+            }
+            .Login(l) => c.talk = .Login(move l)
+            .Agent => ()
+        }
+        h.conns.insert(fd, move c)
+    }
+}

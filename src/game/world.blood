@@ -65,8 +65,12 @@ pub struct World {
     pub rng: engine.Rng
     pub sessions: Vec<Session>
     pub players: Vec<Player>
-    /// Where each of them is in `players`.
+    /// Where each of them is in `players`, by GUID and by session; and where each session is in `sessions`.
     priv seats: Map<u64, u64>
+    priv lines: Map<u64, u64> = []
+    priv desks: Map<u64, u64> = []
+    /// Who has what in view; see `watchers.blood`.
+    priv watchers: Watchers = Watchers {}
     pub creatures: Vec<Creature>
     pub by_guid: Map<u64, u64>
     /// Live creatures by the cell they stand in now.
@@ -325,26 +329,36 @@ pub fn World.restore_characters(mut w: World, move all: Vec<Character>) {
 pub fn World.clock_s(w: World) -> u64 { w.epoch_s + w.now_ms / 1000 }
 
 pub fn World.send(mut w: World, sid: u64, move p: wire.Packet) { w.out.push(Out { sid: sid, to: [], packet: move p }) }
-pub fn World.session(w: World, sid: u64) -> Option<u64> { w.sessions.find_index { s => s.sid == sid } }
-pub fn World.player_of(w: World, sid: u64) -> Option<u64> { w.players.find_index { p => p.sid == sid } }
+pub fn World.session(w: World, sid: u64) -> Option<u64> {
+    if w.desks.lookup(sid) is .Some(k) && k < w.sessions.len() && w.sessions[k].sid == sid { return .Some(k) }
+    w.sessions.find_index { s => s.sid == sid }
+}
+pub fn World.player_of(w: World, sid: u64) -> Option<u64> {
+    if w.lines.lookup(sid) is .Some(i) && i < w.players.len() && w.players[i].sid == sid { return .Some(i) }
+    w.players.find_index { p => p.sid == sid }
+}
 pub fn World.player(w: World, guid: u64) -> Option<u64> { w.seats.lookup(guid) }
 /// After someone came or left.
-priv fn World.seat(mut w: World) { w.seats.clear(); for i in 0..w.players.len() { w.seats.insert(w.players[i].guid, i) } }
+priv fn World.seat(mut w: World) {
+    w.seats.clear(); w.lines.clear()
+    for i in 0..w.players.len() { w.seats.insert(w.players[i].guid, i); w.lines.insert(w.players[i].sid, i) }
+}
+priv fn World.seat_sessions(mut w: World) { w.desks.clear(); for k in 0..w.sessions.len() { w.desks.insert(w.sessions[k].sid, k) } }
 
 /// Sends to every player who has `guid` in view, and to `guid` itself when `also`.
 pub fn World.around(mut w: World, guid: u64, p: wire.Packet, also: bool) {
-    let to: Vec<u64> = []
-    for q in w.players { if q.guid == guid && also || q.guid != guid && q.seen.contains(guid) { to.push(q.sid) } }
+    let to = [w.players[i].sid for i in w.watching(guid, w.player(guid), also)]
     if to.len() > 0 { w.out.push(Out { sid: to[0], to: move to, packet: p.clone() }) }
 }
 
 /// A new connection that proved it holds `account`.
-pub fn World.connect(mut w: World, sid: u64, account: str) { w.sessions.push(Session { sid: sid, account: account.clone(), guid: 0 }); w.tell_tips(sid) }
+pub fn World.connect(mut w: World, sid: u64, account: str) { w.sessions.push(Session { sid: sid, account: account.clone(), guid: 0 }); w.seat_sessions(); w.tell_tips(sid) }
 
 /// The connection is gone: the character is kept and leaves at once.
 pub fn World.disconnect(mut w: World, sid: u64) {
     w.leave(sid)
     w.sessions.retain { s => s.sid != sid }
+    w.seat_sessions()
 }
 
 /// Takes a player out of the world, keeping the character.
@@ -378,8 +392,8 @@ pub fn World.leave(mut w: World, sid: u64) {
     let p = wire.Packet.new(SMSG_DESTROY_OBJECT)
     p.u64(guid); p.u8(0)
     w.around(guid, p, false)
-    for q in mut w.players { let _ = q.seen.remove(guid) }
-    let _ = w.players.swap_remove(i) ?? return
+    let _ = w.unsee(guid)
+    w.unseat_player(i)
     w.seat()
     if w.session(sid) is .Some(s) { w.sessions[s].guid = 0 }
     w.group_presence(guid)
@@ -917,7 +931,7 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
             u.create_unit(g, TYPE_PLAYER, false, b, w.players[k].fields, if ride != 0 { DRIVABLE } else { 0 })
         }
     }
-    w.players[i].seen = now
+    w.has_in_view(i, move now, lost)
     if !u.is_empty() { let sid = w.players[i].sid; w.send(sid, u.packet()) }
     for g in new {
         let .Some(v) = w.who(g) else { continue }

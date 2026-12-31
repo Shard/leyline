@@ -1,0 +1,67 @@
+/// Keeps the books on a thread of its own: what was kept is read there when the server starts, and what
+/// the world hands over is written there while the world goes on.
+///
+/// Turning two thousand characters into text and writing them takes longer than a step of the world may. The
+/// world only makes a copy of them. It hands over no more while the last is still being written, so a slow
+/// disk makes for fewer saves, never for a queue of them.
+namespace server
+
+/// All that there is to keep at one moment. Characters are most of it, and become text on the other thread.
+priv struct Page { characters: Vec<game.Character>, rows: Vec<store.Row> }
+
+/// What the thread with the books has to say: first what was kept, or that it can't be read; then, for each
+/// page, what went wrong with it, or nothing.
+priv enum Word { Old(Map<str, Vec<str>>), Broken(str), Wrote(str) }
+
+/// Reads everything, and writes pages until there are no more to come.
+fn keep_books(file: str, keeps: bool, pages: std.sync.Channel<Page>, words: std.sync.Channel<Word>) needs { std.sys.Fs } {
+    try {
+        let s = if keeps { store.Store.open(file)? } else { store.Store.forgetful()? }
+        defer { store.Store.close(move s) }
+        let old: Map<str, Vec<str>> = Map.new()
+        for t in store.TABLES { old.insert(t.clone(), s.read(t)?) }
+        let _ = words.try_send(.Old(move old))
+        loop {
+            let .Ok(p) = try pages.recv() else { break }
+            let rows = move p.rows
+            for c in p.characters { rows.push(store.Row { table: "characters", key: "${c.id}", body: std.json.encode(c) }) }
+            let wrong = try { let _ = s.save(rows)?; "" } catch { e => "$e" }
+            let _ = words.try_send(.Wrote(wrong))
+        }
+    } catch { e => { let _ = words.try_send(.Broken("$e")) } }
+}
+
+/// What was kept, by table. None when it can't be read, which is said.
+fn kept_before(file: str, words: std.sync.Channel<Word>) -> Option<Map<str, Vec<str>>> needs { std.sys.Stdio } {
+    match try words.recv() {
+        .Ok(.Old(m)) => .Some(move m)
+        .Ok(.Broken(why)) => { say("leyline: $file: $why"); .None }
+        _ => .None
+    }
+}
+
+/// Hears whether the last page is written, and waits for that if told to.
+fn Host.hear_books(mut h: Host, words: std.sync.Channel<Word>, wait: bool) needs { std.sys.Stdio } {
+    while h.writing {
+        let word: Option<Word> = if wait { match try words.recv() { .Ok(x) => .Some(move x), .Err(_) => .None } } else { match words.try_recv() { .Ok(x) => .Some(move x), .Err(_) => .None } }
+        let .Some(x) = move word else { if wait { h.writing = false }; return }
+        h.writing = false
+        // What didn't get there is written with the next page, which has everything again.
+        if x is .Wrote(why) && !why.is_empty() { h.world.unsaved = true; say("could not save: $why; trying again in a while") }
+    }
+}
+
+/// Hands over all there is to keep. False when the last page isn't written yet, and then nothing is handed over.
+fn Host.save(mut h: Host, pages: std.sync.Channel<Page>, words: std.sync.Channel<Word>) -> bool needs { std.sys.Stdio, script.Lua } {
+    Host.hear_books(mut h, words, false)
+    if h.writing { return false }
+    let p = Host.page(mut h)
+    h.writing = pages.try_send(move p).is_ok()
+    true
+}
+/// The same, and comes back when it is written.
+fn Host.save_now(mut h: Host, pages: std.sync.Channel<Page>, words: std.sync.Channel<Word>) needs { std.sys.Stdio, script.Lua } {
+    Host.hear_books(mut h, words, true)
+    let _ = Host.save(mut h, pages, words)
+    Host.hear_books(mut h, words, true)
+}
