@@ -131,7 +131,7 @@ int main(int argc, char** argv)
     { Table t(dir + "/quest_template_addon.tsv"); while (t.next()) if (t.n("SpecialFlags") & 1) again.insert(t.n("ID")); }
     std::vector<Condition*> all; std::map<std::pair<int, std::pair<uint32, uint32>>, ConditionList> asks;
     { Table t(dir + "/conditions.tsv"); while (t.next()) {
-        auto s = t.n("SourceTypeOrReferenceId"), y = t.n("ConditionTypeOrReference"); bool line = s == 14 || s == 15 || s == 19; if (!line && (s < 1 || s > 12)) continue;
+        auto s = t.n("SourceTypeOrReferenceId"), y = t.n("ConditionTypeOrReference"); bool line = s == 14 || s == 15 || s == 19; if (!line && s != 28 && (s < 1 || s > 12)) continue;
         if (y < 0) { fprintf(stderr, "a condition refers to others: compare those too\n"); return 1; }
         auto c = new Condition; c->SourceType = s; c->SourceGroup = t.n("SourceGroup"); c->SourceEntry = t.n("SourceEntry"); c->ElseGroup = t.n("ElseGroup"); c->ConditionType = ConditionTypes(y); c->ConditionTarget = t.n("ConditionTarget");
         c->ConditionValue1 = t.n("ConditionValue1"); c->ConditionValue2 = t.n("ConditionValue2"); c->ConditionValue3 = t.n("ConditionValue3"); c->NegativeCondition = t.n("NegativeCondition"); if (line) asks[{int(s), {c->SourceGroup, uint32(c->SourceEntry)}}].push_back(c); else all.push_back(c);
@@ -157,9 +157,9 @@ int main(int argc, char** argv)
         printf("%d %u %u 0 0 %llu\n", at.first, at.second.first, at.second.second, (unsigned long long)may);
     }
     char const* names[] = {"creature", "disenchant", "fishing", "gameobject", "item", "mail", "milling", "pickpocketing", "prospecting", "reference", "skinning", "spell"};
-    for (uint32 s = 1; s <= 12; ++s) {
+    for (uint32 s : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 28}) {
         std::map<uint32, LootTemplate> tables; std::vector<std::pair<uint32, LootStoreItem*>> lines;
-        Table t(dir + "/" + names[s - 1] + "_loot_template.tsv");
+        Table t(dir + "/" + (s == 28 ? "player" : names[s - 1]) + "_loot_template.tsv");
         while (t.next()) { auto l = new LootStoreItem{ uint32(t.n("Item")), int32(t.n("Reference")), t.x("Chance"), uint8(t.n("GroupId")), {} }; uint32 e = t.n("Entry"); tables[e].AddEntry(l); lines.push_back({e, l}); }
         for (auto c : all) if (c->SourceType == s && tables.count(c->SourceGroup)) tables[c->SourceGroup].addConditionItem(c);
         for (auto& [e, l] : lines) {

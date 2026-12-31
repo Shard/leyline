@@ -30,11 +30,48 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 |---|---|---|
 | `LEYLINE_NAME` | `Leyline` | Realm name |
 | `LEYLINE_MOTD` | `Welcome to Leyline.` | Message shown at login |
+| `LEYLINE_NOTICES` | none | A text file of notices, one a line, that are read out in everyone's chat in turn. Lines that begin with `#` are left out |
+| `LEYLINE_NOTICE_MINUTES` | `10` | Minutes between two notices |
 | `LEYLINE_PVP` | off | `1` makes it a PvP realm |
-| `LEYLINE_COMMANDS` | off | `1` lets **everyone** use admin commands. Type `.help` in chat for the list |
+| `LEYLINE_COMMANDS` | off | `1` lets **everyone** use admin commands, but for those on accounts, bans and the server itself. Type `.help` in chat for the list |
 | `LEYLINE_OWNERS` | nobody | Accounts that see mod errors in chat, separated by commas |
 | `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
 | `LEYLINE_SIGNATURES` | `9` | Signatures needed to found a guild |
+| `LEYLINE_BOTH_SIDES` | off | `1` lets Alliance and Horde group up, trade, whisper, find each other with `/who` and share a guild |
+| `LEYLINE_START_LEVEL` | `1` | Level of new characters. Death knights never start below 55 |
+| `LEYLINE_START_MONEY` | `0` | Copper that new characters start with |
+| `LEYLINE_CHARACTERS` | `10` | Characters an account may have, at most 10 |
+| `LEYLINE_KNIGHT_FROM` | `0` | Level that one of an account's characters needs before it can make a death knight, and then only one. `0` asks for nothing; AzerothCore asks for `55` |
+| `LEYLINE_MAIL_DELAY` | `3600` | Seconds that letters with items or an auction's money take |
+
+### Rates
+
+These multiply AzerothCore's default values. `2` means twice as much, `0.5` half.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_RATE_XP_KILL` | `1` | Experience from kills |
+| `LEYLINE_RATE_XP_QUEST` | `1` | Experience from quests |
+| `LEYLINE_RATE_XP_EXPLORE` | `1` | Experience from finding new places |
+| `LEYLINE_RATE_LOOT` | `1` | Chance of each item that creatures and chests can drop |
+| `LEYLINE_RATE_MONEY` | `1` | Money that creatures drop |
+| `LEYLINE_RATE_REPUTATION` | `1` | Reputation gained |
+| `LEYLINE_RATE_HONOR` | `1` | Honor gained |
+| `LEYLINE_RATE_SKILL` | `1` | Points a skill rises at a time |
+| `LEYLINE_MAX_LEVEL` | `80` | Highest level players can reach |
+
+### Game masters
+
+Each account has a level. It decides which commands it may use, and nobody can touch an account above their own.
+
+| Level | Who | What it adds |
+|---|---|---|
+| 0 | Everyone (default) | `.help`, `.server info`, `.account`, `.dismount`, `.save` |
+| 1 | Moderators | `.gm`, `.appear`, `.go`, `.tele`, and `.lookup`, `.list`, `.gps`, `.npc info` and others that only look |
+| 2 | Game masters | `.ticket`, `.mute`, `.kick`, `.announce`, `.summon`, `.modify`, `.additem`, `.learn`, `.quest`, `.send`, `.event`, `.instance unbind` and others for players |
+| 3 | Operators | `.ban`, `.account set`, `.server restart`, `.npc add` and `.gobject add` for good, `.reset`, `.reload` and the test commands |
+
+Give someone a level with `tools/play rights NAME 3`, which counts from their next login, or with `.account set gmlevel NAME 3` in the game. The names and words are AzerothCore's, and each word can be shortened: `.mod mon 5g`. Commands of accounts above level 0 are written to the server's log.
 
 ## Battlegrounds, arenas and dungeons
 
@@ -44,6 +81,8 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_FIELD_READY` | the game's own | Seconds before the gates open |
 | `LEYLINE_FINDER_MIN` | `5` | Players the dungeon finder needs for a group. Use `2` on a small server |
 | `LEYLINE_WINTERGRASP` | on | `0` turns off the battle for Wintergrasp |
+| `LEYLINE_ARENA_DAYS` | `7` | Days between handing out arena points to teams that played ten games. `0` leaves it to `.flusharenapoints` |
+| `LEYLINE_OUTDOOR_PVP` | on | `0` turns off fighting over towers and the like in the open world |
 | `LEYLINE_ARENAS` | all | Only use these arena maps, by number, such as `4,8` |
 
 ## Agent API

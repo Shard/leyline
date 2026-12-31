@@ -1,0 +1,227 @@
+/// The ground both sides fight over in the open world, on the real tables: one of each side takes every objective
+/// in every zone that has any, and what the client is told, the blessings and the pay are looked at.
+namespace acts
+
+/// What the two were told since they last forgot it.
+priv struct Rumor { signs: Map<(u64, u32), u32>, said: Vec<str> }
+priv fn word_at(b: Vec<u8>, at: u64) -> u32 { b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24 }
+priv fn Rumor.goes_round(mut r: Rumor, mut w: game.World) {
+    for o in w.out {
+        let b = o.packet.body.clone().into_vec()
+        if o.packet.op == 0x2C3 { r.signs.insert((o.sid, word_at(b, 0)), word_at(b, 4)) }
+        if o.packet.op == 0x2C2 { let n = 14u64; while n + 8 <= b.len() { r.signs.insert((o.sid, word_at(b, n)), word_at(b, n + 4)); n += 8 } }
+        if o.packet.op == 0x096 && o.sid == 1 { r.said.push(str.from_utf8_lossy(b)) }
+    }
+    w.out.clear()
+}
+priv fn Rumor.sign(r: Rumor, sid: u64, id: u32) -> u32 { r.signs.lookup((sid, id)) ?? 0xFFFF }
+priv fn Rumor.heard(r: Rumor, text: str) -> bool { r.said.any({ s => s.contains(text) }) }
+
+/// As `hands.wait`, but listens.
+priv fn listens(mut r: Rumor, mut w: game.World, c: content.Content, data: str, ms: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    r.goes_round(mut w)
+    for _n in 0..ms / 50 { let to = w.now_ms + 50; w.step(c, to); loader.load(mut w.ground, data); hands.arrive(mut w, c); r.goes_round(mut w) }
+}
+priv fn travels(mut r: Rumor, mut w: game.World, c: content.Content, data: str, sid: u64, map: u32, x: f32, y: f32, z: f32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    hands.say(mut w, c, sid, ".go $x $y $z $map")
+    hands.arrive(mut w, c)
+    listens(mut r, mut w, c, data, 2500)
+    let i = at(w, sid)
+    w.flag_until(i, game.NEVER_MS)
+    // Halaa's guards and beasts are not what this is about.
+    w.spare(w.players[i].guid, 1_000_000)
+}
+/// Goes to a banner and stays until it is theirs. A few steps short of it when `hurried`: how long it takes is
+/// what one of them shows.
+priv fn wins_banner(mut r: Rumor, mut w: game.World, c: content.Content, data: str, sid: u64, n: u64, hurried: bool) -> u64 needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let b = content.BANNERS[n]
+    travels(mut r, mut w, c, data, sid, b.map, b.at.0 + 1.0, b.at.1, b.at.2 + 0.5)
+    let .Some(k) = c.things.kinds.get_view(b.kind) else { return 0 }
+    let side = sid - 1
+    let grey = if n == 3 { k.data[17].to_f32() } else { game.reach_of(k).grey }
+    if hurried { w.strife.bars[n].won = if side == 0 { grey - 3.0 } else { 3.0 - grey } }
+    let from = w.now_ms
+    while game.holder_of(w.strife.bars[n].state) != side && w.now_ms < from + 1_300_000 { listens(mut r, mut w, c, data, 1000) }
+    listens(mut r, mut w, c, data, 500)
+    (w.now_ms - from) / 1000
+}
+priv fn owns(w: game.World, sid: u64, item: u32) -> u32 { w.players[at(w, sid)].c.count(item) }
+/// Uses the nearest thing of a kind there; whether there is one.
+priv fn works_on(mut r: Rumor, mut w: game.World, c: content.Content, data: str, sid: u64, kind: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let i = at(w, sid)
+    let found: Option<content.Place> = .None
+    let guid = 0u64
+    for g in w.players[i].seen.items_view() { if w.thing_of(g, c) is .Some(t) { if t.kind == kind { found = .Some(t.place); guid = g } } }
+    let .Some(p) = found else { return false }
+    travels(mut r, mut w, c, data, sid, p.map, p.x + 1.0, p.y, p.z + 0.5)
+    w.receive(c, sid, 0x0B1, hands.guid_body(guid))
+    listens(mut r, mut w, c, data, 1000)
+    true
+}
+priv fn asks_front(mut w: game.World, c: content.Content, sid: u64, kind: u32, line: u32) -> bool {
+    let .Some(k) = sees(w, sid, kind) else { return false }
+    let guid = w.creatures[k].guid
+    w.receive(c, sid, 0x17B, hands.guid_body(guid))
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(guid); b.push_u32_le(w.players[at(w, sid)].menu); b.push_u32_le(line)
+    w.receive(c, sid, 0x17C, b.into_vec())
+    true
+}
+/// The first kills the second, by a blow.
+priv fn beats_foe(mut r: Rumor, mut w: game.World, c: content.Content, data: str, by: u64, who: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let i = at(w, who)
+    let me = w.players[i].guid
+    w.spare(me, 0)
+    let foe = w.players[at(w, by)].guid
+    w.hurt_player_by(i, foe, 10_000_000, c)
+    listens(mut r, mut w, c, data, 500)
+    hands.say(mut w, c, who, ".revive")
+    listens(mut r, mut w, c, data, 500)
+}
+
+pub fn takes_fronts(mut t: Told, c: content.Content, data: str) needs { nav.Ways, nav.Detour, std.sys.Stdio, std.sys.Fs } {
+    let wrong = t.wrong
+    ask(mut t, c.fronts.banners.len() == 16 && c.fronts.flags.len() == 7 && c.fronts.guards[0].len() == 15 && c.fronts.guards[1].len() == 15, "the banners stand, and Halaa has its guards")
+    let w = game.World.new(11, 1_700_000_000, "")
+    w.commands = true
+    w.strife.on = true
+    let r = Rumor { signs: Map.new(), said: [] }
+    hands.come_in(mut w, c, 1, "A", "Alli", 1, 1)
+    hands.come_in(mut w, c, 2, "B", "Hord", 2, 1)
+    listens(mut r, mut w, c, data, 1500)
+    for s in [1u64, 2] { hands.say(mut w, c, s, ".levelup 64") }
+
+    // Hellfire: the first from nothing, by one alone.
+    travels(mut r, mut w, c, data, 2, 530, -300.0, 3300.0, 40.0)
+    let took = wins_banner(mut r, mut w, c, data, 1, 0, false)
+    ask(mut t, took >= 119 && took <= 124, "one alone needs two minutes for Broken Hill: $took s")
+    ask(mut t, r.sign(1, 2483) == 1 && r.sign(1, 2485) == 0 && r.sign(2, 2476) == 1 && r.sign(1, 2473) == 1 && r.sign(1, 2475) == 20 && r.sign(1, 2474) >= 60, "Broken Hill is the Alliance's on the map, and its bar shows")
+    ask(mut t, r.heard("The Alliance has taken Broken Hill!"), "it is said that Broken Hill was taken")
+    for n in [1u64, 2] { let _ = wins_banner(mut r, mut w, c, data, 1, n, true) }
+    ask(mut t, bears(w, 1, 32071) && !bears(w, 2, 32049) && r.sign(2, 2476) == 3, "all three make the Alliance mightier")
+    let tokens = owns(w, 1, 24579)
+    travels(mut r, mut w, c, data, 2, 530, -285.0, 3702.0, 57.0)
+    beats_foe(mut r, mut w, c, data, 1, 2)
+    ask(mut t, owns(w, 1, 24579) > tokens, "a kill by a tower gives a mark of Honor Hold")
+    // With one of each there nothing moves.
+    travels(mut r, mut w, c, data, 1, 530, -291.0, 3702.0, 57.0)
+    travels(mut r, mut w, c, data, 2, 530, -289.0, 3704.0, 57.0)
+    let won = w.strife.bars[2].won
+    listens(mut r, mut w, c, data, 3000)
+    ask(mut t, w.strife.near_.len() == 2 && w.strife.bars[2].won == won, "two who are even hold each other up")
+    travels(mut r, mut w, c, data, 1, 530, -300.0, 3300.0, 40.0)
+    for n in 0..3u64 { let _ = wins_banner(mut r, mut w, c, data, 2, n, true) }
+    ask(mut t, bears(w, 2, 32049) && !bears(w, 1, 32071) && r.sign(1, 2478) == 3 && r.sign(1, 2476) == 0 && r.sign(1, 2484) == 1 && r.heard("The Alliance lost The Overlook!"), "the Horde takes all three from them")
+    travels(mut r, mut w, c, data, 2, 0, 2200.0, -4300.0, 75.0)
+    ask(mut t, !bears(w, 2, 32049) && r.sign(2, 2490) == 0 && r.sign(2, 2478) == 0, "none of it lasts outside")
+
+    // The Plaguelands.
+    for x in [(11u64, 11413u32), (12, 11414), (13, 11415), (14, 1386)] { let _ = wins_banner(mut r, mut w, c, data, 1, x.0, true); ask(mut t, bears(w, 1, x.1), "banner ${x.0} gives ${x.1}") }
+    ask(mut t, r.sign(2, 2327) == 4 && r.sign(2, 2354) == 1 && r.sign(2, 2372) == 1 && r.sign(2, 2370) == 1 && r.sign(2, 2378) == 1, "the four towers are the Alliance's on the map")
+    travels(mut r, mut w, c, data, 1, 0, 3167.0, -4356.0, 139.0)
+    ask(mut t, sees(w, 1, 17635).is_some() && sees(w, 1, 17647).is_some() && sees(w, 1, 17995).is_none(), "the Alliance's soldiers stand by Northpass")
+    travels(mut r, mut w, c, data, 1, 0, 2985.0, -3049.0, 121.0)
+    ask(mut t, asks_front(mut w, c, 1, 17209, 1), "a gryphon master came to Plaguewood")
+    listens(mut r, mut w, c, data, 2000)
+    ask(mut t, w.players[at(w, 1)].ride.is_some(), "and flies one to Eastwall")
+    for n in [12u64, 11, 14, 13] { let _ = wins_banner(mut r, mut w, c, data, 2, n, true) }
+    ask(mut t, bears(w, 2, 29520) && r.sign(2, 2328) == 4 && r.sign(2, 2373) == 1 && w.strife.crown == 1 && w.strife.soldiers == 1, "all four are the Horde's")
+
+    // Zangarmarsh.
+    travels(mut r, mut w, c, data, 2, 530, 260.0, 7090.0, 37.0)
+    ask(mut t, r.sign(2, 2560) == 1 && r.sign(2, 2647) == 1 && r.sign(2, 2656) == 1, "the beacons and the graveyard are nobody's")
+    travels(mut r, mut w, c, data, 1, 530, 372.0, 6232.0, 23.0)
+    let _ = asks_front(mut w, c, 1, 18581, 2)
+    ask(mut t, !bears(w, 1, 32430), "no flag without the beacons")
+    for n in [4u64, 5] { let _ = wins_banner(mut r, mut w, c, data, 1, n, true) }
+    ask(mut t, r.sign(1, 2558) == 1 && r.sign(1, 2555) == 1 && r.sign(1, 2655) == 1 && r.sign(1, 2656) == 0, "both beacons are the Alliance's, and the flag is ready")
+    travels(mut r, mut w, c, data, 1, 530, 372.0, 6232.0, 23.0)
+    ask(mut t, asks_front(mut w, c, 1, 18581, 2) && bears(w, 1, 32430), "the scout gives a flag")
+    travels(mut r, mut w, c, data, 1, 530, 255.0, 7085.0, 37.0)
+    ask(mut t, works_on(mut r, mut w, c, data, 1, 182529) && bears(w, 1, 33779) && !bears(w, 1, 32430) && !bears(w, 2, 33779), "it goes up between the beacons, and blesses the Alliance")
+    ask(mut t, r.sign(2, 2648) == 1 && r.sign(2, 2647) == 0 && r.heard("The Alliance has captured the Twin Spire Graveyard!"), "the graveyard is the Alliance's")
+    for n in [4u64, 5] { let _ = wins_banner(mut r, mut w, c, data, 2, n, true) }
+    travels(mut r, mut w, c, data, 2, 530, 296.0, 7816.0, 43.0)
+    ask(mut t, asks_front(mut w, c, 2, 18564, 2) && bears(w, 2, 32431), "the Horde's scout gives one too")
+    travels(mut r, mut w, c, data, 2, 530, 255.0, 7085.0, 37.0)
+    ask(mut t, works_on(mut r, mut w, c, data, 2, 182527) && bears(w, 2, 33779) && !bears(w, 1, 33779) && r.sign(1, 2649) == 1, "and it is the Horde's then")
+
+    // Terokkar.
+    travels(mut r, mut w, c, data, 2, 530, -3400.0, 4900.0, 20.0)
+    ask(mut t, r.sign(2, 2620) == 1, "the spirit towers are open")
+    for n in 6..11u64 { let _ = wins_banner(mut r, mut w, c, data, 1, n, true) }
+    // The clock goes out with the next second.
+    listens(mut r, mut w, c, data, 1500)
+    ask(mut t, bears(w, 1, 33377) && !bears(w, 2, 33377) && r.sign(2, 2620) == 0 && r.sign(2, 2767) == 1 && r.sign(2, 2509) == 5 && r.sign(2, 2621) == 5, "all five bless Terokkar for six hours")
+    travels(mut r, mut w, c, data, 2, 530, content.BANNERS[6].at.0, content.BANNERS[6].at.1, content.BANNERS[6].at.2)
+    let had = w.strife.bars[6].won
+    listens(mut r, mut w, c, data, 4000)
+    ask(mut t, w.strife.bars[6].won >= had, "the Horde can't have them back yet")
+    w.strife.locked_ms = w.now_ms + 500
+    listens(mut r, mut w, c, data, 1500)
+    ask(mut t, r.sign(2, 2620) == 1 && r.sign(2, 2767) == 0 && w.strife.locked_ms == 0, "until the six hours are over")
+
+    // Halaa: won, its guards killed, its roosts rebuilt and burnt, and won by the others.
+    travels(mut r, mut w, c, data, 2, 530, -1700.0, 7900.0, -20.0)
+    ask(mut t, r.sign(2, 2671) == 1 && r.sign(2, 2503) == 0 && r.sign(2, 2502) == 0, "Halaa is nobody's")
+    let _ = wins_banner(mut r, mut w, c, data, 2, 3, true)
+    listens(mut r, mut w, c, data, 1500)
+    ask(mut t, w.strife.halaa == 1 && bears(w, 2, 33795) && r.sign(2, 2503) == 1 && r.sign(2, 2491) == 15 && r.sign(2, 2672) == 1 && r.sign(2, 2670) == 1, "Halaa is the Horde's, with fifteen guards")
+    ask(mut t, r.heard("The Horde has captured Halaa!") || r.sign(1, 2503) != 1, "it is said that Halaa was taken")
+    ask(mut t, sees(w, 2, 18192).is_some() && sees(w, 2, 18816).is_some() && sees(w, 2, 18256).is_none(), "its people are there")
+    travels(mut r, mut w, c, data, 1, 530, -1815.0, 8030.0, -25.0)
+    ask(mut t, works_on(mut r, mut w, c, data, 1, 182266) && r.sign(1, 2670) == 0 && r.sign(1, 2669) == 1, "the Alliance rebuilds the southern roost")
+    travels(mut r, mut w, c, data, 2, 530, -1820.0, 8035.0, -25.0)
+    ask(mut t, works_on(mut r, mut w, c, data, 2, 182222) && r.sign(1, 2670) == 1, "its wagon burns it down")
+    ask(mut t, works_on(mut r, mut w, c, data, 1, 182266) && works_on(mut r, mut w, c, data, 1, 182267) && w.players[at(w, 1)].ride.is_some() && owns(w, 1, 24538) == 10, "from it one flies over Halaa with ten bombs")
+    for s in c.fronts.guards[1] {
+        let x = c.spawns[s.to_u64()]
+        if w.creatures.find_index({ q => q.guid & 0xFF_FFFF == (x.id & 0xFF_FFFF).to_u64() && q.entry() == x.kind }) is .Some(k) { let h = w.creatures[k].health; w.hurt_by(k, .One(at(w, 1)), h, 0.0, c) }
+    }
+    listens(mut r, mut w, c, data, 1500)
+    ask(mut t, w.strife.guards == 0 && w.strife.open && r.sign(2, 2491) == 0 && r.heard("Halaa is defenseless!"), "Halaa is without guards: ${w.strife.guards}")
+    travels(mut r, mut w, c, data, 1, 530, -1580.0, 7950.0, -22.0)
+    travels(mut r, mut w, c, data, 2, 530, -1575.0, 7947.0, -22.0)
+    let dust = owns(w, 1, 26045)
+    beats_foe(mut r, mut w, c, data, 1, 2)
+    ask(mut t, owns(w, 1, 26045) > dust, "a kill in Halaa gives a battle token")
+    travels(mut r, mut w, c, data, 2, 530, -1200.0, 7300.0, 20.0)
+    w.strife.bars[3].won = 2.0
+    let _ = wins_banner(mut r, mut w, c, data, 1, 3, true)
+    listens(mut r, mut w, c, data, 1500)
+    ask(mut t, w.strife.halaa == 0 && bears(w, 1, 33795) && !bears(w, 2, 33795) && r.sign(2, 2502) == 1 && r.sign(2, 2503) == 0 && sees(w, 1, 18256).is_some() && sees(w, 1, 18192).is_none(), "Halaa changes hands")
+
+    // Venture Bay.
+    travels(mut r, mut w, c, data, 1, 571, 2700.0, -1900.0, 30.0)
+    ask(mut t, r.sign(1, 3466) == 0 && r.sign(1, 3467) == 50, "Venture Bay is known")
+    let _ = wins_banner(mut r, mut w, c, data, 1, 15, true)
+    listens(mut r, mut w, c, data, 1000)
+    ask(mut t, sees(w, 1, 27758).is_some() && sees(w, 1, 27748).is_none(), "Venture Bay is the Alliance's")
+    travels(mut r, mut w, c, data, 1, 571, 2700.0, -1900.0, 30.0)
+    let _ = wins_banner(mut r, mut w, c, data, 2, 15, true)
+    listens(mut r, mut w, c, data, 1000)
+    ask(mut t, sees(w, 2, 27748).is_some() && sees(w, 2, 27758).is_none(), "and the Horde's")
+
+    // Silithus.
+    travels(mut r, mut w, c, data, 1, 1, -7478.0, 1449.0, 7.0)
+    travels(mut r, mut w, c, data, 2, 1, -7484.0, 1449.0, 7.0)
+    ask(mut t, r.sign(1, 2317) == 200 && r.sign(1, 2313) == 0, "no silithyst yet")
+    ask(mut t, works_on(mut r, mut w, c, data, 1, 181598) && bears(w, 1, 29519), "a geyser gives silithyst")
+    w.strip_auras(.One(at(w, 1)), 29519, c)
+    listens(mut r, mut w, c, data, 500)
+    ask(mut t, works_on(mut r, mut w, c, data, 1, 181597) && bears(w, 1, 29519), "dropped, it lies there for anyone")
+    ask(mut t, !works_on(mut r, mut w, c, data, 2, 181597), "but only once")
+    w.strife.silithyst[0] = 198
+    let honor = w.players[at(w, 1)].c.honor.points
+    travels(mut r, mut w, c, data, 1, 1, -7142.0, 1397.9, 4.4)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(4162)
+    w.receive(c, 1, 0x0B4, b.clone().into_vec())
+    listens(mut r, mut w, c, data, 500)
+    ask(mut t, !bears(w, 1, 29519) && r.sign(2, 2313) == 199 && w.players[at(w, 1)].c.honor.points > honor && bears(w, 1, 29534), "the camp takes it, for honor and a trace of it")
+    w.cast_free(at(w, 1), 29519, c)
+    w.receive(c, 1, 0x0B4, b.into_vec())
+    listens(mut r, mut w, c, data, 500)
+    ask(mut t, bears(w, 1, 30754) && !bears(w, 2, 30754) && r.sign(1, 2313) == 0 && r.heard("The Alliance has collected 200 silithyst!"), "two hundred of it bless the Alliance")
+    if t.wrong == wrong { std.sys.Stdio.write_out("acts: every tower, beacon, camp and town of the open world was won, by one side and then the other\n") ?? () }
+}

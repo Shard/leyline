@@ -59,7 +59,7 @@ pub fn World.giver(w: World, i: u64, guid: u64, roles: u32, data: content.Conten
         let .Some(kind) = data.kinds.get_view(c.kind) else { return .None }
         let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
         if roles != 0 && flags & roles == 0 || w.regard(i, c.faction, data) <= UNFRIENDLY { return .None }
-        return .Some(Giver { guid: guid, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data) })
+        return .Some(Giver { guid: guid, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data), menu: c.menu, withheld: c.mind.part.withheld.clone() })
     }
     if roles & ~(NPC_GOSSIP | NPC_QUESTS) != 0 { return .None }
     if w.thing_near(i, guid, data) is .Some(t) { return .Some(Giver { guid: guid, entry: t.kind, flags: 0, is_object: true, extra: w.season_quests(t.kind, true, data) }) }
@@ -89,7 +89,7 @@ pub fn World.show_givers(mut w: World, i: u64, data: content.Content) {
             let .Some(kind) = data.kinds.get_view(c.kind) else { continue }
             let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
             if flags & NPC_QUESTS == 0 { continue }
-            marks.push((g, if w.is_enemy(i, c.faction, data) { 0 } else { giver_mark(Giver { guid: g, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data) }, l, s, data.quests) }))
+            marks.push((g, if w.is_enemy(i, c.faction, data) { 0 } else { giver_mark(Giver { guid: g, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data), withheld: c.mind.part.withheld.clone() }, l, s, data.quests) }))
         } else if g >> 48 == THING_ID >> 48 {
             let entry = (g >> 24 & 0xFF_FFFF).to_u32()
             let .Some(k) = data.things.kinds.get_view(entry) else { continue }
@@ -247,16 +247,31 @@ pub fn World.greet(mut w: World, i: u64, guid: u64, data: content.Content) {
     if w.soul(guid) is .Some(k) && !w.creatures[k].is_spirit() { w.hear(k, GREETED, w.players[i].guid, 0, 0, 0, data) }
 }
 
+/// The text that someone's own window opens with for a player.
+pub fn World.window_text(w: World, i: u64, guid: u64, data: content.Content) -> u32 {
+    let .Some(g) = w.giver(i, guid, 0, data) else { return NO_TEXT }
+    menu_text(own_menu(g, data.npcs), w.players[i].c.quests, w.asker(i, g, 0, data), data.quests, data.npcs)
+}
+
 priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Content) {
     let .Some(g) = w.giver(i, a.npc, NPC_QUESTS, data) else { return }
     let .Some(q) = data.quests.all.get_view(a.quest) else { return }
     if !takes_back(g, a.quest, data.quests) { return }
-    let sid = w.players[i].sid
     w.count_quests(i, data)
     let s = w.seeker(i, data)
     if !can_reward(q, w.players[i].c.quests, s, data.quests) { return }
     if a.choice > 5 || q.choices[0].0 != 0 && q.choices[a.choice.to_u64()].0 == 0 { return }
-    let r = quest_reward(q, a.choice, w.players[i].c.quests, s, data.quests)
+    if !w.pay_quest(i, q, a.choice, .Some(g.clone()), data) { return }
+    if w.soul(a.npc) is .Some(k) { w.hear(k, QUEST_PAID, w.players[i].guid, a.quest, 0, 0, data) }
+    let s = w.seeker(i, data)
+    let l = w.players[i].c.quests.clone()
+    if next_quest(q, g, l, s, data.quests) is .Some(n) && data.quests.all.get_view(n) is .Some(nq) { let x = show_quest(nq, a.npc, l, s, data.quests, data.items); w.say_window(i, a.npc, x, data) }
+}
+/// Hands a finished quest in: what it takes and what it pays. False when there is no room for that.
+pub fn World.pay_quest(mut w: World, i: u64, q: content.Quest, choice: u32, by: Option<Giver>, data: content.Content) -> bool {
+    let sid = w.players[i].sid
+    let s = w.seeker(i, data)
+    let r = quest_reward(q, choice, w.players[i].c.quests, s, data.quests)
     // See whether everything fits before anything changes hands.
     let bags = w.players[i].c.clone()
     let next = w.next_item
@@ -264,7 +279,7 @@ priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Con
     for x in r.give {
         let ok = if data.items.lookup(x.0) is .Some(it) { bags.store(it, x.1, data, mut next) } else { true }
         // 4 is "your bags are full".
-        if !ok { w.send(sid, quest_failed(a.quest, 4)); return }
+        if !ok { w.send(sid, quest_failed(q.id, 4)); return false }
     }
     for t in r.take { let n = std.num.min(t.1, w.players[i].c.count(t.0)); let _ = w.players[i].c.take(t.0, n) }
     w.players[i].c.quests.finish(q, if data.quests.yearly.contains(q.id) { .Some(w.clock_s()) } else { .None })
@@ -273,8 +288,9 @@ priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Con
     for x in r.give { let _ = w.give_item(i, x.0, x.1, .Bought, data) }
     w.players[i].show_quests()
     // Some are handed in without ever being in the log, where a change would be noticed.
-    w.quest_turned(i, a.quest, data)
-    w.valley_quest(i, a.quest, data)
+    w.quest_turned(i, q.id, data)
+    w.valley_quest(i, q.id, data)
+    w.sun_quest(q.id, data)
     // From here in the order of `Player::RewardQuest`: fame, experience, money, honor, a title, points, a letter, and then that it is done.
     let from = if q.is_daily() { Repute.Daily } else if q.is_weekly() { Repute.Weekly } else if q.is_monthly() { Repute.Monthly } else if q.is_repeatable() { Repute.Again } else { Repute.Quest }
     for f in r.standing {
@@ -284,7 +300,7 @@ priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Con
         if n != 0.0 { w.spread(i, f.0, n, .None, q.special & NO_KIN == 0, data) }
     }
     // What is given is what the client is told.
-    r.xp = ((r.xp.to_f32() * w.quest_rate).to_u32().to_f32() * w.players[i].magic.auras.times(MORE_QUEST_XP)).to_u32()
+    r.xp = ((r.xp.to_f32() * w.quest_rate * w.rates.quests).to_u32().to_f32() * w.players[i].magic.auras.times(MORE_QUEST_XP)).to_u32()
     w.give_xp(i, r.xp, 0, data)
     // Money and honor go by the level that this may have brought.
     r.money += quest_money(q, w.players[i].c.level, data.quests) - quest_money(q, s.level, data.quests)
@@ -294,19 +310,16 @@ priv fn World.choose_reward(mut w: World, i: u64, a: QuestAsk, data: content.Con
     if r.honor != 0 { w.give_honor(i, r.honor, .None) }
     if q.char_title != 0 { w.give_title(i, q.char_title, data) }
     if q.talents > 0 { w.players[i].c.talents_won += q.talents; w.show_talents(i) }
-    w.write_after(i, a.quest, g, data)
+    if by is .Some(g) { w.write_after(i, q.id, g, data) }
     w.send(sid, quest_complete(q, r, s, data.quests))
     if r.money > 0 { w.players[i].did(content.GOAL_QUEST_GOLD, r.money.to_u32(), 0, 0) }
-    if q.is_daily() { for k in [content.GOAL_DAILIES, content.GOAL_DAILY_DAYS] { w.players[i].did(k, a.quest, 0, 0) } }
+    if q.is_daily() { for k in [content.GOAL_DAILIES, content.GOAL_DAILY_DAYS] { w.players[i].did(k, q.id, 0, 0) } }
     if q.sort > 0 { w.players[i].did(content.GOAL_ZONE_QUESTS, q.sort.to_u32(), 0, 0) }
     w.players[i].did(content.GOAL_QUESTS, 0, 0, 0)
-    w.players[i].did(content.GOAL_QUEST, a.quest, 0, 0)
-    w.report("quest_done", w.players[i].guid, [.Num(a.quest.to_f64()), .Text(q.title.clone())])
+    w.players[i].did(content.GOAL_QUEST, q.id, 0, 0)
+    w.report("quest_done", w.players[i].guid, [.Num(q.id.to_f64()), .Text(q.title.clone())])
     w.players[i].givers_stale = true
-    if w.soul(a.npc) is .Some(k) { w.hear(k, QUEST_PAID, w.players[i].guid, a.quest, 0, 0, data) }
-    let s = w.seeker(i, data)
-    let l = w.players[i].c.quests.clone()
-    if next_quest(q, g, l, s, data.quests) is .Some(n) && data.quests.all.get_view(n) is .Some(nq) { let x = show_quest(nq, a.npc, l, s, data.quests, data.items); w.say_window(i, a.npc, x, data) }
+    true
 }
 
 /// Takes money, if there is that much.
@@ -338,7 +351,7 @@ priv fn World.restock(mut w: World, vendor: u64, stock: u32, data: content.Conte
     w.scarce.retain { x => x.gone > 0 }
 }
 
-priv fn World.show_wares(mut w: World, i: u64, guid: u64, stock: u32, data: content.Content) {
+pub fn World.show_wares(mut w: World, i: u64, guid: u64, stock: u32, data: content.Content) {
     let .Some(g) = w.giver(i, guid, NPC_VENDOR, data) else { return }
     let from = if stock != 0 { stock } else { g.entry }
     w.players[i].talking = guid
@@ -450,7 +463,7 @@ priv fn World.train(mut w: World, i: u64, guid: u64, spell: u32, data: content.C
     }
 }
 
-priv fn World.show_lessons(mut w: World, i: u64, guid: u64, data: content.Content) {
+pub fn World.show_lessons(mut w: World, i: u64, guid: u64, data: content.Content) {
     let .Some(g) = w.giver(i, guid, NPC_TRAINER, data) else { return }
     let s = w.seeker(i, data)
     let sid = w.players[i].sid
@@ -475,11 +488,17 @@ pub fn World.tell_home(mut w: World, i: u64, data: content.Content) {
     w.send(sid, p)
 }
 
-priv fn World.settle_in(mut w: World, i: u64, guid: u64, data: content.Content) {
+pub fn World.settle_in(mut w: World, i: u64, guid: u64, data: content.Content) {
     if w.giver(i, guid, NPC_INN, data).is_none() { return }
+    w.makes_home(i, guid, 0, data)
+    let sid = w.players[i].sid
+    w.send(sid, gossip_complete())
+}
+/// Someone's hearthstone leads here from now on, by whoever's doing; the place goes by `named` if that is any.
+pub fn World.makes_home(mut w: World, i: u64, guid: u64, named: u32, data: content.Content) {
     let m = w.players[i].move_
     // The place itself rather than its zone, as the hearthstone names it.
-    let area = w.whereabouts(.One(i), data).area
+    let area = if named != 0 { named } else { w.whereabouts(.One(i), data).area }
     let zone = if area != 0 { area } else { w.players[i].c.zone }
     w.players[i].c.home = [ground.land(w.players[i].c.map), zone, m.x.to_bits(), m.y.to_bits(), m.z.to_bits()]
     w.tell_home(i, data)
@@ -487,13 +506,21 @@ priv fn World.settle_in(mut w: World, i: u64, guid: u64, data: content.Content) 
     p.u64(guid); p.u32(zone)
     let sid = w.players[i].sid
     w.send(sid, p)
-    w.send(sid, gossip_complete())
+}
+/// A quest out of someone's log, with what belongs to it.
+pub fn World.drops_quest(mut w: World, i: u64, slot: u32, data: content.Content) {
+    let .Some(x) = w.players[i].c.quests.abandon(slot, data.quests) else { return }
+    w.players[i].stop_clock(content.CLOCK_QUEST, x.0)
+    for t in x.1 { let n = std.num.min(t.1, w.players[i].c.count(t.0)); if n > 0 { let _ = w.players[i].c.take(t.0, n) } }
+    w.show_things(i, data)
+    w.players[i].show_quests()
+    w.players[i].givers_stale = true
 }
 
 // ---- What the client asks
 
 priv fn World.pick_line(mut w: World, i: u64, a: GossipPick, data: content.Content) {
-    if w.players[i].talking != a.npc || w.ghost_picks(i, a.npc, a.choice, data) { return }
+    if w.players[i].talking != a.npc || w.ghost_picks(i, a.npc, a.choice, data) || !w.was_shown(i, a.choice) { return }
     let .Some(g) = w.giver(i, a.npc, 0, data) else { return }
     let from = w.players[i].menu
     let s = w.asker(i, g, from, data)
@@ -516,6 +543,7 @@ priv fn World.pick_line(mut w: World, i: u64, a: GossipPick, data: content.Conte
         PICK_TAXI => { w.show_flights(i, a.npc, data); return }
         PICK_INN => SMSG_BINDER_CONFIRM
         PICK_BATTLE => { if w.battlemaster(i, a.npc, data) is .Some(kind) { w.show_field(i, a.npc, kind, 0, data) }; return }
+        PICK_STANDARD => { let entry = g.entry; w.takes_standard(i, entry, data); return }
         PICK_AUCTION => { w.open_house(i, a.npc, data); return }
         PICK_STABLE => { w.show_stable(i, a.npc, data); return }
         PICK_BANK => { w.show_bank(i, a.npc, data); return }
@@ -538,7 +566,7 @@ pub fn World.handle_talk(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
             let s = w.seeker(i, data)
             let g = if w.by_guid.lookup(guid) is .Some(k) && data.kinds.get_view(w.creatures[k].kind) is .Some(kind) {
                 if w.is_enemy(i, w.creatures[k].faction, data) { w.send(sid, quest_status(guid, 0)); return true }
-                Giver { guid: guid, entry: kind.entry, flags: w.creatures[k].npc_flags(kind, data.spawns[w.creatures[k].spawn.to_u64()]), extra: w.season_quests(kind.entry, false, data) }
+                Giver { guid: guid, entry: kind.entry, flags: w.creatures[k].npc_flags(kind, data.spawns[w.creatures[k].spawn.to_u64()]), extra: w.season_quests(kind.entry, false, data), withheld: w.creatures[k].mind.part.withheld.clone() }
             } else { Giver { guid: guid, entry: (guid >> 24 & 0xFF_FFFF).to_u32(), flags: 0, is_object: true, extra: w.season_quests((guid >> 24 & 0xFF_FFFF).to_u32(), true, data) } }
             w.send(sid, quest_status(guid, giver_mark(g, w.players[i].c.quests, s, data.quests)))
         }
@@ -580,13 +608,9 @@ pub fn World.handle_talk(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
         CMSG_QUESTGIVER_CHOOSE_REWARD => w.choose_reward(i, read_quest_ask(op, mut r)?, data)
         CMSG_QUESTLOG_REMOVE_QUEST => {
             let slot = r.u8()?.to_u32()
-            if w.players[i].c.quests.abandon(slot, data.quests) is .Some(x) {
-                w.players[i].stop_clock(content.CLOCK_QUEST, x.0)
+            if w.players[i].c.quests.at_slot(slot).is_some() {
                 w.players[i].did(content.GOAL_GIVEN_UP, 1, 0, 0)
-                for t in x.1 { let n = std.num.min(t.1, w.players[i].c.count(t.0)); if n > 0 { let _ = w.players[i].c.take(t.0, n) } }
-                w.show_things(i, data)
-                w.players[i].show_quests()
-                w.players[i].givers_stale = true
+                w.drops_quest(i, slot, data)
             }
         }
         CMSG_QUESTLOG_SWAP_QUEST => { let a = r.u8()?.to_u32(); let b = r.u8()?.to_u32(); w.players[i].c.quests.swap_slots(a, b); w.players[i].show_quests() }

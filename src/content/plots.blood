@@ -9,6 +9,18 @@ namespace content
 @derive(Copy, keep.Keep)
 pub struct Deed { pub after_s: u32, pub deed: u32, pub a: u32, pub b: u32, pub c: i32, pub at: [f32; 4] }
 
+/// What there is to a point of a route besides where it is.
+@derive(Copy)
+pub struct Stop {
+    /// The steps it sets off, in `Plots.stop_steps`, and how often, in percent.
+    pub event: u32, pub chance: u32
+    /// Which way someone who waits there faces.
+    pub o: f32, pub faces: bool
+    /// How fast one goes there, or zero.
+    pub speed: f32
+}
+pub fn stop_key(route: u32, n: u64) -> u64 { route.to_u64() << 32 | n }
+
 /// A creature's part in a company: whom it follows, how, and what the company does for each other.
 @derive(Copy)
 pub struct Rank { pub leader: u32, pub far: f32, pub angle: f32, pub ways: u32 }
@@ -34,6 +46,9 @@ pub struct Plots {
     pub steps: Map<u32, Vec<Deed>> = []
     /// The steps a spell's effect sets off, by `effect_key`.
     pub spell_steps: Map<u32, Vec<Deed>> = []
+    /// The points of routes with more to them, by `stop_key`, and what those set off.
+    pub stops: Map<u64, Stop> = []
+    pub stop_steps: Map<u32, Vec<Deed>> = []
     /// By spawn id, and by the leader's.
     pub ranks: Map<u32, Rank> = []
     pub companies: Map<u32, Vec<u32>> = []
@@ -67,6 +82,20 @@ pub fn effect_key(spell: u32, n: u64) -> u32 { spell & 0xFF_FFFF | (n & 3).to_u3
 /// Rows of `event_scripts`, or of `spell_scripts`, which say of which effect they are.
 pub fn Plots.put_steps(mut p: Plots, move r: Rows) fails { BadContent } { take_steps(mut p.steps, r, .None)? }
 pub fn Plots.put_spell_steps(mut p: Plots, move r: Rows) fails { BadContent } { let n = r.col("effIndex")?; take_steps(mut p.spell_steps, r, .Some(n))? }
+pub fn Plots.put_stop_steps(mut p: Plots, move r: Rows) fails { BadContent } { take_steps(mut p.stop_steps, r, .None)? }
+/// Rows of `waypoint_data`, in the order in which the route has them.
+pub fn Plots.put_stops(mut p: Plots, move r: Rows) fails { BadContent } {
+    let c = (r.col("id")?, r.col("orientation")?, r.col("delay")?, r.col("action")?, r.col("action_chance")?, r.col("velocity")?)
+    let route = 0u32
+    let n = 0u64
+    while r.next() {
+        if r.u32(c.0) != route { route = r.u32(c.0); n = 0 }
+        let faces = r.u32(c.2) > 0 && r.raw(c.1) != "NULL"
+        let one = Stop { event: r.u32(c.3), chance: r.u32(c.4), o: if faces { r.f32(c.1) } else { 0.0 }, faces: faces, speed: r.f32(c.5) }
+        if one.event != 0 || faces || one.speed > 0.0 { p.stops.insert(stop_key(route, n), one) }
+        n += 1
+    }
+}
 priv fn take_steps(mut all: Map<u32, Vec<Deed>>, move r: Rows, part: Option<u64>) fails { BadContent } {
     let c = (r.col("id")?, r.col("delay")?, r.col("command")?, r.col("datalong")?, r.col("datalong2")?, r.col("dataint")?, r.col("x")?)
     while r.next() {
@@ -82,7 +111,12 @@ pub fn Plots.put_ranks(mut p: Plots, move r: Rows) fails { BadContent } {
     }
 }
 
-pub fn load_plots(content: str, dbc: str, spawns: Vec<Spawn>, things: Things, halls: Map<u32, Hall>) -> Plots needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+/// Scripts that only say how many a spell reaches.
+priv const MOST_OF: [(str, u32); 10] = [("spell_gen_select_target_count_15_1", 1), ("spell_gen_select_target_count_15_2", 2), ("spell_gen_select_target_count_15_3", 3)
+    ("spell_gen_select_target_count_15_4", 4), ("spell_gen_select_target_count_15_5", 5), ("spell_gen_select_target_count_24_1", 1), ("spell_gen_select_target_count_30_1", 1)
+    ("spell_gen_select_target_count_7_1", 1), ("spell_item_sleepy_willy", 1), ("spell_item_fetch_ball", 1)]
+
+pub fn load_plots(content: str, dbc: str, mut spells: Spells, spawns: Vec<Spawn>, things: Things, halls: Map<u32, Hall>) -> Plots needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
     let d = Dir { content: content.clone(), dbc: dbc.clone() }
     let p = Plots {}
     p.parts = names(d.rows("creature_template")?, "entry")?
@@ -95,9 +129,19 @@ pub fn load_plots(content: str, dbc: str, spawns: Vec<Spawn>, things: Things, ha
     // One below zero stands for every rank of a spell.
     let r = d.rows("spell_script_names")?
     let c = (r.col("spell_id")?, r.col("ScriptName")?)
-    while r.next() { p.spell_parts.push_entry((r.i64(c.0).abs() & 0xFFFF_FFFF).to_u32(), r.text(c.1)) }
+    while r.next() {
+        let id = r.i64(c.0)
+        let name = r.text(c.1)
+        let first = (id.abs() & 0xFFFF_FFFF).to_u32()
+        p.spell_parts.push_entry(first, name.clone())
+        if id < 0 { let n = spells.next_rank(first); while n != 0 { p.spell_parts.push_entry(n, name.clone()); n = spells.next_rank(n) } }
+        if MOST_OF.find_index({ m => m.0 == name }) is .Some(k) { spells.reach_at_most(first, MOST_OF[k].1) }
+    }
     p.put_steps(d.rows("event_scripts")?)?
     p.put_spell_steps(d.rows("spell_scripts")?)?
+    p.put_stops(d.rows("waypoint_data")?)?
+    // Tables from before it was read don't have it.
+    if std.sys.Fs.exists("$content/waypoint_scripts.tsv")? { p.put_stop_steps(d.rows("waypoint_scripts")?)? }
     p.put_ranks(d.rows("creature_formations")?)?
     let r = d.rows("linked_respawn")?
     let c = (r.col("guid")?, r.col("linkedGuid")?, r.col("linkType")?)

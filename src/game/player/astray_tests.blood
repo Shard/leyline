@@ -1,0 +1,134 @@
+namespace game
+
+priv const LOST_CONTROL: u16 = 0x159
+
+/// Two players by a creature that hates everyone: the first is `hero`, the other `other`.
+priv fn haunted() -> (World, content.Content) needs { nav.Ways } fails { std.sys.IoError, content.BadContent } {
+    let c = arena([
+        but(badge(910, content.AURA_MOD_FEAR, 0, 0), [(46, 13), (86, 6)])
+        but(badge(911, content.AURA_MOD_CHARM, 0, 0), [(46, 13), (86, 6)])
+        but(badge(912, content.AURA_MOD_POSSESS, 0, 0), [(46, 13), (86, 6)])
+        but(made(913, 4, [1, 0, 0], 2), [(46, 13)])
+        but(badge(914, content.AURA_MOD_CONFUSE, 0, 0), [(46, 13), (86, 6)])
+    ], [913])?
+    c.factions.insert(1, content.Faction { faction: 1, ours: 1, friendly: 0, hostile: 0, enemies: [0u32; 4], friends: [0u32; 4] })
+    c.factions.insert(14, content.Faction { faction: 14, ours: 8, friendly: 8, hostile: 1, enemies: [0u32; 4], friends: [0u32; 4] })
+    let w = begun(c)
+    joined(mut w, c)
+    w.creatures[0].faction = 14
+    w.creatures[0].mind.react = PASSIVE
+    w.pass(c, 200)
+    w.out.clear()
+    (w, c)
+}
+/// The last word a session had on whether it steers someone.
+priv fn World.last_reins(w: World, sid: u64) -> Option<u8> {
+    let v: Option<u8> = .None
+    for o in w.out { if o.packet.op == LOST_CONTROL && (o.sid == sid || o.to.contains(sid)) { v = .Some(o.packet.body.byte(o.packet.body.len() - 1)) } }
+    v
+}
+/// A step that a client says it took.
+priv fn steps_to(guid: u8, x: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1); b.push_byte(guid)
+    b.push_u32_le(1); b.push_byte(0); b.push_byte(0); b.push_u32_le(1)
+    b.push_u32_le(x.to_bits()); for _n in 0..4 { b.push_u32_le(0) }
+    b.into_vec()
+}
+
+test "whoever is afraid runs where fear takes them, and steers again once it is over" {
+    provide { nav.Ways.None } {
+        for spell in [910u32, 914] {
+            let (w, c) = haunted()?
+            let me = w.players[0].guid
+            let from = w.players[0].at()
+            w.receive(c, 1, 0x0EE, steps_to(1, from.x + 1.0))
+            assert std.f32.abs(w.players[0].move_.x - from.x - 1.0) < 0.01
+            assert w.set_off(.Beast(0), spell, me, .None, c)
+            w.pass(c, 200)
+            assert w.players[0].astray.lost && w.last_reins(1) == .Some(0)
+            w.pass(c, 4000)
+            let at = w.players[0].at()
+            assert ground.apart(at, from) > 1.2
+            // What their client says meanwhile doesn't count.
+            w.receive(c, 1, 0x0EE, steps_to(1, 500.0))
+            assert w.players[0].move_.x < 400.0
+            w.take_aura(.One(0), spell, 0, c)
+            w.pass(c, 100)
+            assert !w.players[0].astray.lost && w.players[0].astray.path.is_none() && w.last_reins(1) == .Some(1)
+            w.receive(c, 1, 0x0EE, steps_to(1, 7.0))
+            assert w.players[0].move_.x == 7.0
+        }
+    }
+}
+
+test "a creature that has a player's will sends them against their friends, and leaves them alone" {
+    provide { nav.Ways.None } {
+        let (w, c) = haunted()?
+        let me = w.players[0].guid
+        let friend = w.players[1].guid
+        w.players[1].move_.x = 12.0
+        assert !w.foes(0, 1, c)
+        assert w.set_off(.Beast(0), 911, me, .None, c)
+        assert w.players[0].astray.by == w.creatures[0].guid && w.players[0].fields[U_FACTIONTEMPLATE] == 14 && w.foes(0, 1, c) && w.foes(1, 0, c)
+        assert !w.feelings(.Beast(0), .One(0), c).0 && w.feelings(.Beast(0), .One(1), c).0
+        // The creature has nobody to fight but the one it won over.
+        w.creatures[0].foes.push(Foe { guid: me, threat: 100.0 })
+        assert w.best_foe(0, c) == 0
+        w.creatures[0].foes.push(Foe { guid: friend, threat: 1.0 })
+        assert w.best_foe(0, c) == friend
+        let had = w.players[1].fields[U_HEALTH]
+        w.pass(c, 6000)
+        assert w.players[0].attacking == friend && w.players[1].fields[U_HEALTH] < had && ground.apart(w.players[0].at(), w.players[1].at()) < 5.0
+        // They can do nothing about it themselves.
+        w.receive(c, 1, CMSG_ATTACKSTOP.to_u32(), [])
+        assert w.players[0].attacking == friend
+        // Another can't take what is taken.
+        assert !w.sways(0, .One(1), 912, true, c)
+        w.take_aura(.One(0), 911, 0, c)
+        assert w.players[0].astray.by == 0 && w.players[0].fields[U_FACTIONTEMPLATE] == 1 && w.players[0].attacking == 0 && !w.foes(0, 1, c)
+        assert w.players[0].magic.auras.list.is_empty()
+        w.pass(c, 100)
+        assert !w.players[0].astray.lost
+    }
+}
+
+test "whoever had a player's will and is gone has it no more, and one that gives up leaves nobody alive" {
+    provide { nav.Ways.None } {
+        for gives_up in [false, true] {
+            let (w, c) = haunted()?
+            let me = w.players[0].guid
+            assert w.set_off(.Beast(0), 911, me, .None, c)
+            w.players[0].magic.auras.list[0].max_ms = -1
+            if gives_up { w.creatures[0].mode = .Home } else { w.creatures[0].mode = .Dead; w.creatures[0].gone_ms = w.now_ms + 60_000 }
+            w.tend_astray(0, c)
+            assert w.players[0].astray.by == 0 && w.players[0].is_alive() != gives_up && w.players[0].fields[U_FACTIONTEMPLATE] == 1
+        }
+    }
+}
+
+test "a player steers another whom they possess, until they leave" {
+    provide { nav.Ways.None } {
+        let (w, c) = haunted()?
+        let other = w.players[1].guid
+        assert w.sways(1, .One(0), 912, true, c)
+        w.pass(c, 100)
+        assert w.last_reins(1) == .Some(1) && w.last_reins(2) == .Some(0) && w.players[0].fields[U_CHARM] == other.to_u32() && w.players[0].fields[U_FLAGS] & TIED != 0
+        w.receive(c, 1, 0x0EE, steps_to(2, 5.0))
+        assert w.players[1].move_.x == 5.0
+        w.receive(c, 2, 0x0EE, steps_to(2, 9.0))
+        assert w.players[1].move_.x == 5.0
+        // Nobody steers one who isn't theirs.
+        w.receive(c, 2, 0x0EE, steps_to(1, 9.0))
+        assert w.players[0].move_.x != 9.0
+        w.disconnect(1)
+        assert w.players.len() == 1 && w.players[0].astray.by == 0 && w.players[0].fields[U_FACTIONTEMPLATE] == 1
+        w.pass(c, 100)
+        assert w.last_reins(2) == .Some(1)
+        // Who leaves while under someone's will comes back with their own.
+        let g = w.creatures[0].guid
+        assert w.sways(0, .Beast(0), 911, false, c) && w.players[0].astray.by == g
+        w.disconnect(2)
+        assert w.players.is_empty() && w.creatures[0].guid == g
+    }
+}

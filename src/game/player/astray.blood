@@ -1,0 +1,392 @@
+/// Players who don't steer themselves: they run in fear, reel in confusion, or do what someone wants who has their will.
+///
+/// Ported from AzerothCore's `Unit.cpp` (`SetFeared`, `SetConfused`, `SetCharmedBy`, `RemoveCharmedBy`, `SetCharm`),
+/// `PlayerUpdates.cpp` (`UpdateCharmedAI`), `Player.cpp` (`PrepareCharmAISpells`), `CharmInfo.cpp`,
+/// `FleeingMovementGenerator.cpp` and `ConfusedMovementGenerator.cpp` (GPL-2.0-or-later). Left out: which rank of two
+/// spells is picked by chance, and that whoever is charmed for long may act on a script of a boss.
+namespace game
+
+/// One spell of each sort, as a charmed player would use it; zero for none.
+priv const STUNS_THEM: u64 = 0
+priv const HOLDS_THEM: u64 = 1
+/// The two that hurt most at once, then the two that take their time.
+priv const HURTS: u64 = 2
+priv const HURTS_SLOWLY: u64 = 4
+priv const HURTS_ON: u64 = 6
+priv const RUNS_UP: u64 = 7
+priv const WARDS: u64 = 8
+priv const HURRIES: u64 = 9
+
+@derive(keep.Keep)
+pub struct Astray {
+    /// Their own client doesn't steer them now.
+    pub lost: bool = false
+    /// The way the server sends them, and on which map.
+    pub path: Option<Path> = .None
+    pub map: u32 = 0
+    pub next_ms: u64 = 0
+    /// Who has their will, or zero, and by which spell; `by_hand` when another player steers them.
+    pub by: u64 = 0
+    pub spell: u32 = 0
+    pub by_hand: bool = false
+    /// Whose side they are on meanwhile, and were on before.
+    pub side: u32 = 0
+    pub was: u32 = 0
+    pub tricks: [u32; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pub trick_ms: u64 = 0
+    /// At another player's side: whom to fight, whether to stay where they are, and how ready to fight, as a companion.
+    pub prey: u64 = 0
+    pub stays: bool = false
+    pub react: u32 = 0
+}
+
+/// Unit flag: another player steers this one.
+priv const HANDLED: u32 = 0x100_0000
+/// Mages, warlocks, druids, hunters and priests fight from afar.
+priv const FROM_AFAR: u32 = 1 << 8 | 1 << 9 | 1 << 11 | 1 << 3 | 1 << 5
+priv const SMSG_THEIR_BAR: u16 = 0x179
+priv const NOT_THEMSELVES: u8 = 24
+
+// ---- Ways they are sent
+
+priv fn World.sends_player(mut w: World, i: u64, move way: Vec<engine.Vec3>, speed: f32, eyes_on: u64) {
+    if way.len() < 2 { return }
+    w.next_path += 1
+    let p = Path.new(move way, speed * w.players[i].magic.speed, w.now_ms, w.next_path)
+    p.eyes_on = eyes_on
+    let guid = w.players[i].guid
+    w.around(guid, p.packet(guid), true)
+    w.players[i].astray.map = w.players[i].c.map
+    w.players[i].astray.path = .Some(move p)
+}
+/// Where they are now. True while they are on their way.
+priv fn World.walks_on(mut w: World, i: u64) -> bool {
+    let at: Option<(engine.Vec3, f32, bool)> = .None
+    if w.players[i].astray.path is .Some(p) { let q = p.place(w.now_ms); at = .Some((q.0, q.1, p.is_over(w.now_ms))) }
+    let .Some(a) = at else { return false }
+    // They were taken elsewhere meanwhile.
+    if w.players[i].astray.map != w.players[i].c.map { w.players[i].astray.path = .None; return false }
+    w.players[i].move_.x = a.0.x; w.players[i].move_.y = a.0.y; w.players[i].move_.z = a.0.z; w.players[i].move_.o = a.1
+    w.players[i].move_.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+    w.players[i].fall_z = a.0.z
+    if a.2 { w.players[i].astray.path = .None }
+    !a.2
+}
+priv fn World.stops_short(mut w: World, i: u64) {
+    if !w.walks_on(i) { return }
+    w.players[i].astray.path = .None
+    w.next_path += 1
+    let guid = w.players[i].guid
+    let p = stop_packet(guid, w.players[i].at(), w.next_path)
+    w.around(guid, p, true)
+}
+/// Someone who was moved at once goes no further on the way they were on.
+pub fn Player.is_put(mut p: Player) { p.astray.path = .None }
+
+/// The turn of one who may not be their own master.
+pub fn World.tend_astray(mut w: World, i: u64, data: content.Content) needs { nav.Ways } {
+    let flags = w.players[i].magic.flags & (FLEEING | CONFUSED)
+    if flags == 0 && w.players[i].astray.by == 0 && !w.players[i].astray.lost { return }
+    if w.players[i].astray.by != 0 { w.minds_charmer(i, data) }
+    let guid = w.players[i].guid
+    let adrift = flags != 0 && w.players[i].is_alive() && w.players[i].ride.is_none() && w.seat_of(guid).is_none()
+    let lost = adrift || w.players[i].astray.by != 0
+    if lost != w.players[i].astray.lost {
+        if !lost { w.stops_short(i) }
+        w.players[i].astray.lost = lost
+        w.players[i].move_.flags = w.players[i].move_.flags & ~MOVES
+        w.hold_still(i, lost)
+    }
+    if !lost { return }
+    let _ = w.walks_on(i)
+    if w.players[i].held { w.stops_short(i); return }
+    if adrift { w.runs_wild(i, flags & FLEEING != 0) } else if !w.players[i].astray.by_hand { w.does_bidding(i, data) }
+}
+
+/// Away from whoever frightened them, or a few steps anywhere.
+priv fn World.runs_wild(mut w: World, i: u64, flees: bool) needs { nav.Ways } {
+    if w.players[i].astray.path.is_some() || w.now_ms < w.players[i].astray.next_ms { return }
+    let me = w.players[i].at()
+    let map = w.players[i].c.map
+    let turn = (w.rng.next() % 1000).to_f32() / 1000.0
+    let angle = turn * 6.2831855
+    let long = 1.0 + (w.rng.next() % 300).to_f32() / 100.0
+    if flees {
+        let from = 0u64
+        for a in w.players[i].magic.auras.list { if a.parts.any({ p => p.kind == content.AURA_MOD_FEAR }) { from = a.caster } }
+        let at = if w.who(from) is .Some(u) { w.place_of(u).1 } else { me }
+        let far = std.num.min(ground.apart(me, at), FLED_FAR)
+        if far >= 0.2 { angle = facing(at.x, at.y, me.x, me.y) + (turn - 0.5) * 0.7853982 }
+        long = std.num.max((0.4 + (w.rng.next() % 900).to_f32() / 1000.0) * (FLED_FAR - far), 3.0)
+    }
+    w.players[i].astray.next_ms = w.now_ms + if flees { 200u64 } else { 1000 + w.rng.next() % 1000 }
+    let to = engine.Vec3 { x: me.x + std.f32.cos(angle) * long, y: me.y + std.f32.sin(angle) * long, z: me.z }
+    w.ground.ask(map, to.x, to.y, 0.0)
+    let .Some(z) = w.ground.floor(map, to) else { return }
+    to.z = z
+    w.sends_player(i, w.ground.route(map, me, to), if flees { 7.0 } else { 2.5 }, 0)
+}
+/// Nobody runs further than this from what frightens them.
+priv const FLED_FAR: f32 = 28.0
+
+// ---- Under another's will
+
+/// The player whom another player has under their will.
+pub fn World.thrall_of(w: World, guid: u64) -> Option<u64> { w.players.find_index { p => p.astray.by == guid && guid != 0 } }
+
+/// Someone has a player's will from now on. False when they can't.
+pub fn World.sways(mut w: World, i: u64, by: Who, spell: u32, steers: bool, data: content.Content) -> bool {
+    if by == Who.One(i) || w.players[i].astray.by != 0 || !w.players[i].is_alive() || w.players[i].ride.is_some() || w.players[i].is_master() { return false }
+    let guid = w.players[i].guid
+    let them = w.guid_of(by)
+    let hand = steers && by is .One(_)
+    if !hand { w.shed_kind(.One(i), content.AURA_MOUNTED, data) }
+    if by is .One(m) { w.shed_kind(.One(m), content.AURA_MOUNTED, data) } else { w.shed_kind(.One(i), content.AURA_MOD_SHAPESHIFT, data) }
+    w.break_cast(.One(i), INTERRUPTED, data)
+    let t = w.players[i].attacking
+    if t != 0 { w.stop_attack(i, t) }
+    // Whom they had under their own will is free.
+    w.lets_all_go(guid)
+    let side = w.side_of(by)
+    let a = Astray { by: them, spell: spell, by_hand: hand, side: side, was: w.players[i].fields[U_FACTIONTEMPLATE], tricks: if hand { [0u32; 10] } else { w.tricks_of(i, data) }, path: .None, lost: w.players[i].astray.lost }
+    w.players[i].astray = move a
+    w.players[i].set(U_FACTIONTEMPLATE, side)
+    w.players[i].set_id(CHARMED_BY, them)
+    if hand { w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | HANDLED) }
+    let .One(m) = by else { return true }
+    let sid = w.players[m].sid
+    w.players[m].set_id(U_CHARM, guid)
+    if hand {
+        w.players[m].set(U_FLAGS, w.players[m].fields[U_FLAGS] | TIED)
+        w.looks_through(m, guid)
+        let p = wire.Packet.new(SMSG_REINS)
+        p.packed(guid); p.u8(1)
+        w.send(sid, p)
+    }
+    w.show_thrall_bar(i, sid)
+    true
+}
+priv const CHARMED_BY: u64 = 12
+
+priv fn World.show_thrall_bar(mut w: World, i: u64, sid: u64) {
+    let p = wire.Packet.new(SMSG_THEIR_BAR)
+    let a = w.players[i].astray
+    p.u64(w.players[i].guid); p.u16(0); p.u32(0)
+    p.u8(a.react.to_u8()); p.u8(if a.stays { 0 } else { 1 }); p.u16(0)
+    let bar: Vec<u32> = if a.by_hand { [7u32 << 24 | 2] } else { [7u32 << 24 | 2, 7u32 << 24 | 1, 7u32 << 24, 1u32 << 24, 1u32 << 24, 1u32 << 24, 1u32 << 24, 6u32 << 24 | 2, 6u32 << 24 | 1, 6u32 << 24] }
+    for n in 0..10u64 { p.u32(if n < bar.len() { bar[n] } else { 1u32 << 24 }) }
+    p.u8(0); p.u8(0)
+    w.send(sid, p)
+}
+
+/// Someone has their own will again. What is left of the spell goes with it.
+pub fn World.comes_to(mut w: World, i: u64) {
+    let by = w.players[i].astray.by
+    if by == 0 { return }
+    let guid = w.players[i].guid
+    let spell = w.players[i].astray.spell
+    let hand = w.players[i].astray.by_hand
+    let t = w.players[i].attacking
+    if t != 0 { w.stop_attack(i, t) }
+    w.players[i].astray.by = 0; w.players[i].astray.by_hand = false; w.players[i].astray.prey = 0
+    w.players[i].set(U_FACTIONTEMPLATE, w.players[i].astray.was)
+    w.players[i].set_id(CHARMED_BY, 0)
+    w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] & ~HANDLED)
+    if w.player(by) is .Some(m) {
+        let sid = w.players[m].sid
+        w.players[m].set_id(U_CHARM, 0)
+        if hand {
+            w.players[m].set(U_FLAGS, w.players[m].fields[U_FLAGS] & ~TIED)
+            w.looks_through(m, 0)
+            for x in [(guid, 0u8), (by, 1)] { let p = wire.Packet.new(SMSG_REINS); p.packed(x.0); p.u8(x.1); w.send(sid, p) }
+        }
+        let p = wire.Packet.new(SMSG_THEIR_BAR)
+        p.u64(0)
+        w.send(sid, p)
+        // Whoever held on by channeling has nothing left to hold.
+        if w.players[m].magic.cast is .Some(c) { if c.channel && c.spell == spell { let over = c.clone(); over.ends_ms = w.now_ms; w.players[m].magic.cast = .Some(over) } }
+    }
+    let gone = w.players[i].magic.auras.take { a => a.spell == spell && a.caster == by }
+    for a in gone { if a.slot != NO_SLOT { w.around(guid, aura_gone(guid, a.slot), true) } }
+}
+/// Everyone a player had under their will comes to.
+pub fn World.lets_thralls_go(mut w: World, by: u64) { while w.thrall_of(by) is .Some(k) { w.comes_to(k) } }
+
+/// Whether whoever has their will still can; one that gives up its fight kills those it had for good.
+priv fn World.minds_charmer(mut w: World, i: u64, data: content.Content) {
+    let by = w.players[i].astray.by
+    let spell = w.players[i].astray.spell
+    let there = if w.who(by) is .Some(u) { w.lives(u) && w.place_of(u).0 == w.players[i].c.map } else { false }
+    if there && w.players[i].is_alive() {
+        if !(w.by_guid.lookup(by) is .Some(k) && w.creatures[k].mode == .Home) { return }
+        if !w.players[i].magic.auras.list.any({ a => a.spell == spell && a.caster == by && a.max_ms < 0 }) { return }
+        let all = w.players[i].fields[U_HEALTH]
+        w.hurt_player_by(i, by, all, data)
+    }
+    w.take_aura(.One(i), spell, by, data)
+    w.comes_to(i)
+    w.reckon(.One(i), data)
+}
+
+/// Which of their spells one would use without a will of their own.
+priv fn World.tricks_of(mut w: World, i: u64, data: content.Content) -> [u32; 10] {
+    let v = [0u32; 10]
+    let most = [0i32; 4]
+    let on = 0i32
+    let spells = w.players[i].c.spells.clone()
+    for id in spells {
+        let .Some(sp) = data.spells.get(id) else { continue }
+        if sp.family == 0 || sp.is_passive() || sp.is_finisher() || sp.stances != 0 && !sp.has(content.ATTR2_ALLOW_WHILE_NOT_SHAPESHIFTED) { continue }
+        let ms = std.num.max(sp.cast_ms ?? 0, 0)
+        if ms > 3000 { continue }
+        for n in 0..3u64 {
+            let e = sp.effects[n]
+            if e.kind == content.EFFECT_SCHOOL_DAMAGE {
+                let hurt = w.worth(.One(i), sp, n, data)
+                let k: u64 = if ms > 0 { 2 } else { 0 }
+                if ms > 0 { hurt = (hurt.to_i64() * 1000 / ms.to_i64()).to_i32() }
+                if most[k] < hurt { v[HURTS + k + 1] = v[HURTS + k]; most[k + 1] = most[k]; v[HURTS + k] = id; most[k] = hurt }
+                else if most[k + 1] < hurt { v[HURTS + k + 1] = id; most[k + 1] = hurt }
+                break
+            }
+            if e.kind == content.EFFECT_CHARGE { v[RUNS_UP] = id; break }
+            match e.aura {
+                content.AURA_MOD_INCREASE_SPEED => { v[HURRIES] = id; break }
+                content.AURA_SCHOOL_IMMUNITY => { v[WARDS] = id; break }
+                content.AURA_PERIODIC_DAMAGE => { let hurt = w.worth(.One(i), sp, n, data); if on < hurt { v[HURTS_ON] = id; on = hurt; break } }
+                content.AURA_MOD_STUN => { v[STUNS_THEM] = id; break }
+                content.AURA_MOD_ROOT | content.AURA_MOD_FEAR => { v[HOLDS_THEM] = id; break }
+                _ => ()
+            }
+        }
+    }
+    v
+}
+
+/// Whether someone may be fought by one who has no say in it: whom their new side hates, and other players of another.
+priv fn World.is_prey(w: World, i: u64, guid: u64, data: content.Content) -> bool {
+    let .Some(v) = w.who(guid) else { return false }
+    if v == Who.One(i) || !w.lives(v) || w.place_of(v).0 != w.players[i].c.map || !w.feelings(.One(i), v, data).0 { return false }
+    if v is .One(_) { return true }
+    w.hates(.One(i), v, data) || w.hates(v, .One(i), data) || w.players[i].astray.prey == guid
+}
+priv fn World.nearest_prey(w: World, i: u64, data: content.Content) -> u64 {
+    let me = w.players[i].at()
+    let map = w.players[i].c.map
+    let far: f32 = if data.halls.contains(ground.land(map)) { 100.0 } else { 30.0 }
+    let best = 0u64
+    for v in w.nearby(map, me, far) {
+        let g = w.guid_of(v)
+        let d = ground.apart(w.place_of(v).1, me)
+        if d < far && w.is_prey(i, g, data) && w.sees(.One(i), v) { best = g; far = d }
+    }
+    best
+}
+
+/// One turn of a player whom a creature or another player has at their side.
+priv fn World.does_bidding(mut w: World, i: u64, data: content.Content) needs { nav.Ways } {
+    let .Some(u) = w.who(w.players[i].astray.by) else { return }
+    let led = u is .One(_)
+    let foe = w.players[i].astray.prey
+    if foe != 0 && !w.is_prey(i, foe, data) { foe = 0 }
+    let due = w.now_ms >= w.players[i].astray.next_ms
+    if foe == 0 && due {
+        let react = w.players[i].astray.react
+        if u is .One(m) && react == 1 { foe = w.players[m].attacking }
+        if !led || react == 2 { foe = w.nearest_prey(i, data) }
+        if foe != 0 && !w.is_prey(i, foe, data) { foe = 0 }
+    }
+    w.players[i].astray.prey = foe
+    let me = w.players[i].at()
+    let map = w.players[i].c.map
+    if foe == 0 {
+        let t = w.players[i].attacking
+        if t != 0 { w.stop_attack(i, t) }
+        if !due || w.players[i].astray.stays { return }
+        w.players[i].astray.next_ms = w.now_ms + 500
+        let it = w.place_of(u).1
+        if ground.apart(me, it) < 4.0 || w.players[i].magic.cast.is_some() { return }
+        let way = w.ground.route(map, me, it)
+        cut(mut way, 2.0)
+        w.sends_player(i, move way, 7.0, 0)
+        return
+    }
+    w.attack(i, foe, data)
+    let .Some(v) = w.who(foe) else { return }
+    if w.players[i].magic.cast.is_some() { return }
+    let it = w.place_of(v).1
+    let off = ground.apart(me, it)
+    let caster = FROM_AFAR >> w.players[i].c.class & 1 != 0
+    // Whoever has hardly any mana left fights by hand.
+    let mana = w.players[i].power_of(0)
+    let dry = caster && mana.to_u64() * 10 < w.players[i].stats.mana.to_u64()
+    let near = if caster && !dry { 15.0 } else { std.num.max(melee_of(w.reach_of(.One(i)), w.reach_of(v)) - 1.0, 2.0) }
+    if off > near || !w.sees(.One(i), v) {
+        if due {
+            w.players[i].astray.next_ms = w.now_ms + 500
+            let way = w.ground.route(map, me, it)
+            cut(mut way, near * 0.8)
+            w.sends_player(i, move way, 7.0, foe)
+        }
+    } else {
+        w.stops_short(i)
+        w.players[i].move_.o = facing(me.x, me.y, it.x, it.y)
+    }
+    if dry || w.now_ms < w.players[i].astray.trick_ms { return }
+    let k = w.trick_for(i, caster, off)
+    let s = w.players[i].astray.tricks[k]
+    let .Some(sp) = data.spells.get(s) else { w.players[i].astray.trick_ms = w.now_ms + 200; return }
+    if (sp.cast_ms ?? 0) > 0 { w.stops_short(i); w.players[i].move_.o = facing(me.x, me.y, it.x, it.y) }
+    let own = k == WARDS || k == HURRIES
+    let done = w.begin_cast(.One(i), Cast.of(s, 0, Targets.unit(if own { w.players[i].guid } else { foe })), data)
+    w.players[i].astray.trick_ms = w.now_ms + if done { 1500u64 } else { 500 }
+}
+/// What they try next.
+priv fn World.trick_for(mut w: World, i: u64, caster: bool, off: f32) -> u64 {
+    let t = w.players[i].astray.tricks
+    let other = w.rng.next() % 2
+    if caster && off <= 3.0 {
+        if w.rng.next() % 2 == 0 { return if t[STUNS_THEM] != 0 { STUNS_THEM } else if t[HOLDS_THEM] != 0 { HOLDS_THEM } else { WARDS } }
+        return if w.rng.next() % 2 == 0 { HURTS + other } else { HURTS_ON }
+    }
+    if !caster && off > 10.0 { return if t[RUNS_UP] != 0 { RUNS_UP } else { HURRIES } }
+    match w.rng.next() % 3 { 0 => HURTS_SLOWLY + other, 1 => HURTS + other, _ => HURTS_ON }
+}
+
+/// What a player tells one they have under their will.
+pub fn World.tells_thrall(mut w: World, i: u64, k: u64, what: u32, at: u64, data: content.Content) {
+    let s = what & 0xFF_FFFF
+    let sid = w.players[i].sid
+    if what >> 24 == 7 {
+        if s < 2 { let t = w.players[k].attacking; if t != 0 { w.stop_attack(k, t) }; w.players[k].astray.prey = 0; w.players[k].astray.stays = s == 0; w.players[k].astray.next_ms = 0 }
+        else if s == 2 { if w.is_prey(k, at, data) { w.players[k].astray.prey = at; w.attack(k, at, data) } }
+        else if s == 3 { let g = w.players[k].astray.spell; let me = w.players[i].guid; w.take_aura(.One(k), g, me, data); w.comes_to(k); return }
+        if s == 2 { return }
+    } else if what >> 24 == 6 && s < 3 { w.players[k].astray.react = s; if s == 0 { w.players[k].astray.prey = 0 } } else { return }
+    w.show_thrall_bar(k, sid)
+}
+/// Another player steers this one by hand: a step of theirs.
+pub fn World.steers(mut w: World, i: u64, k: u64, op: u16, m: Movement) {
+    if !m.is_sane() || w.players[k].held || w.players[k].magic.flags != 0 { return }
+    let me = w.players[i].guid
+    let guid = w.players[k].guid
+    let m = Movement { on: 0, flags: m.flags & ~ON_TRANSPORT, time: (w.now_ms & 0xFFFF_FFFF).to_u32(), ..m }
+    w.players[k].move_ = m
+    w.fall(k, op)
+    let p = wire.Packet.new(op)
+    p.packed(guid)
+    m.write(mut p.body)
+    let to = [q.sid for q in w.players if q.guid != me && (q.guid == guid || q.seen.contains(guid))]
+    for t in to { w.send(t, p.clone()) }
+}
+
+/// Whoever has no will of their own does nothing by themselves. True for what is ignored.
+pub fn World.is_powerless(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
+    if w.players[i].astray.by == 0 { return false }
+    match op {
+        CMSG_CAST_SPELL => { let q = read_cast(mut r)?; if data.spells.get(q.spell) is .Some(sp) { let sid = w.players[i].sid; w.send(sid, cast_failed(sp, q.count, NOT_THEMSELVES, 0)) } }
+        CMSG_ATTACKSWING | CMSG_ATTACKSTOP | CMSG_GAMEOBJ_USE | CMSG_USE_ITEM | CMSG_LOOT | CMSG_GOSSIP_HELLO | CMSG_QUESTGIVER_HELLO | CMSG_AREATRIGGER | CMSG_STANDSTATECHANGE | CMSG_CANCEL_CAST | CMSG_PET_ACTION | CMSG_PET_CAST_SPELL => ()
+        _ => return false
+    }
+    true
+}

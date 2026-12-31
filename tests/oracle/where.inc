@@ -14,6 +14,8 @@ uint32 Player::GetAreaId() const { return now.area; } uint32 Player::GetZoneId()
 bool Player::HasIncreaseMountedFlightSpeedAura() const { return now.k & 1; } bool Player::HasFlyAura() const { return now.k & 2; } bool Player::HasTransformAura() const { return now.k & 4; }
 float Player::GetPositionZ() const { return now.k & 1 ? 600.0f : 700.0f; }
 bool Player::InBattleground() const { return now.fielded; }
+// The same ones are in a copy of a dungeon, where the gifts of Icecrown Citadel are to be had.
+InstanceScript* Player::GetInstanceScript() { static InstanceScript s; return now.fielded ? &s : nullptr; }
 
 static void where() {
     sAreaGroupStore.Load("AreaGroup.dbc", AreaGroupEntryfmt); sAreaTableStore.Load("AreaTable.dbc", AreaTableEntryfmt); sMapStore.Load("Map.dbc", MapEntryfmt); sWorldMapAreaStore.Load("WorldMapArea.dbc", WorldMapAreaEntryfmt);

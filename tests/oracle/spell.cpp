@@ -195,9 +195,9 @@ public:
 };
 class Player : public Unit { public: template <class... A> void ApplySpellMod(A&&...) {} float GetRatingBonusValue(int) const { return 0; } float GetExpertiseDodgeOrParryReduction(int) const { return 0; } bool HasItemFitToSpellRequirements(SpellInfo const*) const { return true; } int32 GetSpellPenetrationItemMod() const { return 0; }
     bool HasSpell(uint32) const; uint8 getGender() const; uint32 getRaceMask() const; uint32 GetQuestStatus(uint32) const; bool HasAura(uint32) const; uint32 GetAreaId() const; uint32 GetZoneId() const; float GetPositionZ() const; bool InBattleground() const;
-    bool HasIncreaseMountedFlightSpeedAura() const; bool HasFlyAura() const; bool HasTransformAura() const; bool canFlyInZone(uint32, uint32, SpellInfo const*); TeamId GetTeamId() const { return TEAM_ALLIANCE; } struct Battleground* GetBattleground() const { return nullptr; } struct InstanceScript* GetInstanceScript() { return nullptr; } };
+    bool HasIncreaseMountedFlightSpeedAura() const; bool HasFlyAura() const; bool HasTransformAura() const; bool canFlyInZone(uint32, uint32, SpellInfo const*); TeamId GetTeamId() const { return TEAM_ALLIANCE; } struct Battleground* GetBattleground() const { return nullptr; } struct InstanceScript* GetInstanceScript(); };
 struct Battlefield { bool CanFlyIn() { return true; } bool IsWarTime() { return false; } uint32 GetData(uint32) { return 0; } TeamId GetDefenderTeam() { return TEAM_ALLIANCE; } uint32 GetTypeId() { return 0; } };
-struct Battleground { uint32 GetBgTypeID(bool) { return 0; } Battleground* ToBattlegroundIC() { return this; } uint8 GetNodeState(uint8) { return 0; } }; struct InstanceScript { uint32 GetData(uint32) { return 0; } };
+struct Battleground { uint32 GetBgTypeID(bool) { return 0; } Battleground* ToBattlegroundIC() { return this; } uint8 GetNodeState(uint8) { return 0; } }; struct InstanceScript { uint32 GetData(uint32) { return 1; } };
 struct { Battlefield* GetBattlefieldToZoneId(uint32) { return nullptr; } Battlefield* GetBattlefieldByBattleId(uint32) { return nullptr; } } static battlefields, *sBattlefieldMgr = &battlefields; struct { uint32 GetPlayableRaceMask() { return 1791; } } static races, *sRaceMgr = &races;
 enum { BATTLEFIELD_BATTLEID_WG = 1, BATTLEFIELD_WG = 1, NODE_TYPE_REFINERY, NODE_TYPE_QUARRY, NODE_STATE_CONTROLLED_A, NODE_STATE_CONTROLLED_H };
 

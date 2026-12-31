@@ -52,6 +52,18 @@ LEYLINE_CLIENT_DATA="/path/to/WoW 3.3.5a/Data"
 
 By default the server only accepts connections from your own machine. That and everything else you can change is in [docs/SETTINGS.md](docs/SETTINGS.md).
 
+### Moving from AzerothCore
+
+You can bring your accounts and characters with you. Dump AzerothCore's two databases, then import them with the server stopped:
+
+```sh
+mysqldump --hex-blob acore_auth > auth.sql
+mysqldump --hex-blob acore_characters > characters.sql
+tools/play import auth.sql characters.sql
+```
+
+Everyone keeps their password, level, items, bank, spells, talents, quests, reputation, achievements, pets, mail and friends. Guilds with their banks and arena teams come too, and auctions are mailed back to their owners. Buffs, cooldowns, saved dungeons and calendar events don't. It only imports into a server that has no characters yet.
+
 ### On Linux without Docker
 
 If you have Docker, the build runs in a container and you need nothing else. Without Docker, install clang:
@@ -76,7 +88,9 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 
 ## Features
 
-- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas, all six battlegrounds, Wintergrasp and the dungeon finder.
+- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas, all six battlegrounds, Wintergrasp, PvP objectives in the open world, the dungeon finder and the raid browser.
+- **Events:** holidays start and stop by date, with their quests, vendors and bosses. There is weather, a fishing contest and fireworks. Operators can start the Scourge invasion and set how far the Isle of Quel'Danas has been won back.
+- **Running a realm:** game master commands with AzerothCore's names and four levels of rights, bans, mutes, tickets, repeating notices, and [settings](docs/SETTINGS.md) for rates, levels and more.
 - **Mods:** write them in Lua, JSON or Blood. Save a file and the running server picks it up, without a restart. See [docs/MODDING.md](docs/MODDING.md).
 - **AI agents:** programs can play over HTTP and WebSocket, using the same API as [wrath-mcp](https://github.com/Shard/wrath-mcp). See [docs/AGENT-API.md](docs/AGENT-API.md).
 - **Training:** small, fast environments for reinforcement learning, with a Python package. See [training/python](training/python/README.md).
@@ -85,23 +99,22 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 
 Not there at all:
 
-- The raid browser
-- PvP objectives in the open world: the Plaguelands towers, Silithus, Hellfire Peninsula, Zangarmarsh, Terokkar Forest, Halaa and Grizzly Hills
+- A remote console (telnet or SOAP)
+- Warden, the check for cheating clients
+- Watching arenas as a spectator
 
 Only basic boss fights, without their scripted abilities:
 
-- All raids except Molten Core, Onyxia's Lair and Zul'Gurub
-- Old Hillsbrad and the Black Morass
-- The world bosses
+- These raids: Blackwing Lair, both Ahn'Qiraj raids, Ulduar and the Trial of the Crusader
 
 Good to know:
 
 - **Quests:** about 91% of open-world quests can be completed: 99% up to level 20, 95% from 21 to 40, and 82% from 71 up. An automated test checks this. It proves a quest can be finished, not that it plays well.
 - **Clients:** it has only been tested with WrathPlus so far, not with Blizzard's own client.
-- **Memory:** map areas stay loaded once visited. The whole world takes about 3 GB.
-- **Mind control:** creatures and players can't mind-control a player.
-- **Dual spec:** talent spell ranks learned from a trainer count for both specs.
-- **Small things:** no drunkenness, no Scourge invasion, no fishing contest winner, no looting players in battlegrounds, and no Sentry Totem view.
+- **Memory:** ground that nobody has been near for 15 minutes is unloaded, but buildings stay loaded once visited.
+- **Raid browser:** it doesn't show which bosses a player has already killed this week.
+- **Line of sight:** closed doors block spells in dungeons, battlegrounds and arenas, but not in the open world.
+- **Holidays:** a few small things are left out. The comment at the top of each file in `src/game/feasts` says which.
 
 ## Contributing
 

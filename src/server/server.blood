@@ -1,6 +1,7 @@
 /// The program: one thread that owns every socket, file and clock reading, around one world.
 ///
 ///   leyline account NAME     makes or changes an account; the password comes from LEYLINE_PASSWORD
+///   leyline rights NAME N    lets its players use commands: 1 moderates, 2 is a game master, 3 runs the realm
 ///   leyline serve            runs the login server and the world
 ///
 /// Settings come from the environment; `Settings.read` lists them.
@@ -18,7 +19,7 @@ priv const AGENT_DOOR: u64 = 1 << 43
 /// The most that one request may move a held clock.
 priv const ADVANCE_MOST: u64 = 3_600_000
 
-priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, commands: bool, owners: Vec<str>, pvp: bool, mods: str, seasons: bool, grasp: bool, field_min: u64, field_ready: u64, finder_min: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32 }
+priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, name: str, motd: str, notices: str, notice_minutes: u64, commands: bool, owners: Vec<str>, pvp: bool, mods: str, seasons: bool, grasp: bool, fronts: bool, field_min: u64, field_ready: u64, finder_min: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32, rates: game.Rates, loot: f32, last_level: u32, rules: content.Rules }
 
 priv fn setting(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? other.clone() }
 priv fn number(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -30,6 +31,12 @@ priv fn port(name: str, other: u16) -> u16 needs { std.sys.Env } {
     if n == 0 || n > 65535 { other } else { n.to_u16() }
 }
 
+/// A number of times, up to a thousand; once when nothing or nonsense is said.
+priv fn rate(name: str) -> f32 needs { std.sys.Env } {
+    let n = (std.num.parse_f64(setting(name, "1")) ?? 1.0).to_f32()
+    if n >= 0.0 && n <= 1000.0 { n } else { 1.0 }
+}
+
 priv fn Settings.read() -> Settings needs { std.sys.Env } {
     let listen = setting("LEYLINE_LISTEN", "127.0.0.1")
     Settings {
@@ -38,7 +45,7 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         // The address to listen on, and the one clients are sent to for the world.
         address: setting("LEYLINE_ADDRESS", listen), listen: listen
         login_port: port("LEYLINE_LOGIN_PORT", 3725), world_port: port("LEYLINE_WORLD_PORT", 8086)
-        name: setting("LEYLINE_NAME", "Leyline"), motd: setting("LEYLINE_MOTD", "Welcome to Leyline.")
+        name: setting("LEYLINE_NAME", "Leyline"), motd: setting("LEYLINE_MOTD", "Welcome to Leyline."), notices: setting("LEYLINE_NOTICES", ""), notice_minutes: number("LEYLINE_NOTICE_MINUTES") ?? 10
         // Lets anyone type commands such as .levelup into chat; for a server of one's own.
         commands: setting("LEYLINE_COMMANDS", "") == "1"
         // Accounts that are told in the game what goes wrong with mods; with commands for all and nobody named, all are.
@@ -47,10 +54,18 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         pvp: setting("LEYLINE_PVP", "") == "1"
         // A folder of mods, each a folder of .lua files. Changes are picked up as they are saved.
         mods: setting("LEYLINE_MODS", "mods.d")
+        // How much is gained, against AzerothCore's own numbers, and the last level.
+        rates: game.Rates {
+            kills: rate("LEYLINE_RATE_XP_KILL"), quests: rate("LEYLINE_RATE_XP_QUEST"), finds: rate("LEYLINE_RATE_XP_EXPLORE"), honor: rate("LEYLINE_RATE_HONOR")
+            fame: rate("LEYLINE_RATE_REPUTATION"), money: rate("LEYLINE_RATE_MONEY"), skill: std.num.clamp(number("LEYLINE_RATE_SKILL") ?? 1, 1, 100).to_u32()
+        }
+        loot: rate("LEYLINE_RATE_LOOT"), last_level: std.num.clamp(number("LEYLINE_MAX_LEVEL") ?? 80, 1, 80).to_u32()
         // Holidays and other events of the calendar.
         seasons: setting("LEYLINE_SEASONS", "1") != "0"
         // The battle for Wintergrasp, every three hours.
         grasp: setting("LEYLINE_WINTERGRASP", "1") != "0"
+        // The towers, Halaa and the like in the open world.
+        fronts: setting("LEYLINE_OUTDOOR_PVP", "1") != "0"
         // How many a side a match needs at most, for a small server, and the seconds to get ready; zero
         // is as the tables say. And the arenas that are played, by their numbers, or none for all.
         field_min: number("LEYLINE_FIELD_MIN") ?? 0, field_ready: number("LEYLINE_FIELD_READY") ?? 0, finder_min: number("LEYLINE_FINDER_MIN") ?? 0, arenas: setting("LEYLINE_ARENAS", "")
@@ -73,12 +88,20 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         epoch: number("LEYLINE_EPOCH")
         // How many must sign a charter for a guild.
         signatures: std.num.min(number("LEYLINE_SIGNATURES") ?? 9, 9).to_u32()
+        // With what one begins, whether the sides mix, and how often arena points are paid out.
+        rules: content.Rules {
+            start_level: std.num.clamp(number("LEYLINE_START_LEVEL") ?? 1, 1, 80).to_u32(), start_money: std.num.min(number("LEYLINE_START_MONEY") ?? 0, 2_000_000_000).to_u32()
+            together: setting("LEYLINE_BOTH_SIDES", "") == "1"
+            characters: std.num.clamp(number("LEYLINE_CHARACTERS") ?? 10, 1, 10).to_u32(), knight_from: std.num.min(number("LEYLINE_KNIGHT_FROM") ?? 0, 80).to_u32()
+            mail_s: std.num.min(number("LEYLINE_MAIL_DELAY") ?? 3600, 2_592_000).to_u32()
+            arena_days: std.num.min(number("LEYLINE_ARENA_DAYS") ?? 7, 365).to_u32()
+        }
     }
 }
 
 priv enum Talk { Login { login: auth.Login }, World { gate: auth.Gate, sid: u64 }, Agent }
 
-priv struct Conn { talk: Talk, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, closing: bool }
+priv struct Conn { talk: Talk, inbox: std.bytes.Bytes, outbox: std.bytes.Bytes, closing: bool, address: u32 }
 
 /// What one mod wants remembered.
 @derive(std.Json)
@@ -113,7 +136,11 @@ priv struct Host {
     mixing: bool = false
     /// What accounts keep, as it was saved last.
     desks: Vec<store.Row> = []
+    /// Whoever asked for the tables to be read again.
+    asked: u64 = 0
     mods_at_ms: u64
+    /// When the ground is next looked over for what nobody needs any more, in seconds of the world's time.
+    forgets_s: u32 = 0
     door: door.Door
     /// Where a held clock's time went, in nanoseconds: the world, the door, the sockets.
     spent: [u64; 3]
@@ -133,6 +160,58 @@ priv fn Host.read_accounts(mut h: Host) needs { std.sys.Fs, std.sys.Stdio } {
     let text = std.sys.Fs.read_text("${h.set.state}/accounts.tsv") ?? ""
     let bad = h.accounts.load(text)
     if bad > 0 { say("accounts.tsv: $bad lines could not be read") }
+    h.world.accounts.clear()
+    for a in h.accounts.all.values_view() { h.world.accounts.insert(a.name.clone(), a.rank) }
+    h.accounts.barred = h.world.barred()
+    h.accounts.least = h.world.ledger.closed
+}
+/// Changes the file of accounts. False when it can't be read or written, and then nothing changes.
+priv fn change_accounts(state: str, how: (mut auth.Accounts) -> bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "$state/accounts.tsv"
+    let all = auth.Accounts.new()
+    let bad = all.load(std.sys.Fs.read_text(path) ?? "")
+    if bad > 0 { say("$path has $bad lines that can't be read; not touching it"); return false }
+    if !how(mut all) { return false }
+    if (try std.sys.Fs.write_atomic(path, all.save())) is .Err(_) { say("$path can't be written"); return false }
+    true
+}
+/// Whether the server goes on, and if not, how it ends: 2 has whoever runs it start it again.
+priv enum Goes { On, Ends(u8) }
+/// What commands left for the server to do.
+priv fn Host.run_errands(mut h: Host, orders: std.sync.Channel<Order>) -> Goes needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    if h.world.errands.is_empty() { return .On }
+    let goes = Goes.On
+    for e in move std.mem.take(mut h.world.errands) {
+        match e {
+            .Log(text) => say(text)
+            .HangUp(sid) => if h.sockets.contains(sid) { h.door.evicted.push(sid) } else { h.world.disconnect(sid) }
+            .Stop(again) => goes = .Ends(if again { 2 } else { 0 })
+            .Account(sid, name, password, new) => {
+                let salt: Option<[u8; 32]> = try random32()
+                let ok = if salt is .Some(r) {
+                    change_accounts(h.set.state, { all =>
+                        let old: Option<u8> = if all.all.get_view_str(name) is .Some(a) { .Some(a.rank) } else { .None }
+                        if old.is_some() == new { false } else { let a = auth.Account { rank: old ?? 0, ..auth.Account.new(name, password, r) }; all.all.insert(name.clone(), a); true }
+                    })
+                } else { false }
+                h.read_accounts()
+                h.world.tell(sid, if ok { "The account $name is ready." } else { "That didn't work; the server's log may say why." })
+            }
+            .Strike(sid, name) => {
+                let ok = change_accounts(h.set.state, { all => all.all.remove(name).is_some() })
+                if ok { let _ = h.accounts.all.remove(name) }
+                h.read_accounts()
+                h.world.tell(sid, if ok { "The account $name is gone." } else { "That didn't work; the server's log may say why." })
+            }
+            .Rank(sid, name, rank) => {
+                let ok = change_accounts(h.set.state, { all => if all.all.get_cloned_str(name) is .Some(a) { all.all.insert(name.clone(), auth.Account { rank: rank, ..a }); true } else { false } })
+                h.read_accounts()
+                h.world.tell(sid, if ok { "The account $name has level $rank." } else { "That didn't work; the server's log may say why." })
+            }
+            .Reload(sid) => if h.mixing { h.world.tell(sid, "They are being read already.") } else { h.asked = sid; h.mixing = orders.try_send(.Again(h.made_seen.clone())).is_ok() }
+        }
+    }
+    goes
 }
 
 /// What goes wrong in a mod that runs, perhaps many times a second: the log has it each time, owners
@@ -181,8 +260,8 @@ priv fn Host.look(mut h: Host) -> Vec<mods.Folder> needs { std.sys.Fs, std.sys.S
 /// The part of them about creatures, items, spells and quests.
 priv fn made_by(all: Vec<mods.Folder>) -> Vec<content.MadeBy> { [content.MadeBy { owner: f.name.clone(), files: f.tables.clone() } for f in all if !f.tables.is_empty()] }
 
-/// What `mix` is asked for: the tables with this over them, or to be rid of old ones, which takes a while too.
-priv enum Order { Mix(Vec<content.MadeBy>), Drop(content.Content) }
+/// What `mix` is asked for: the tables with this over them, the same with the tables' files read anew, or to be rid of old ones, which takes a while too.
+priv enum Order { Mix(Vec<content.MadeBy>), Again(Vec<content.MadeBy>), Drop(content.Content) }
 /// The tables, when they can be read, and what there is to say about them.
 priv struct Mixed { data: Option<content.Content>, said: Vec<str>, ms: u64 }
 
@@ -193,7 +272,7 @@ priv fn mix(set: Settings, orders: std.sync.Channel<Order>, done: std.sync.Chann
     let right: Map<str, Vec<(str, str)>> = Map.new()
     loop {
         let .Ok(order) = try orders.recv() else { return }
-        let .Mix(made) = move order else { continue }
+        let made: Vec<content.MadeBy> = match move order { .Mix(m) => m, .Again(m) => { tables = content.Tables.new(set.content, "${set.data}/dbc"); right.clear(); m }, .Drop(_) => continue }
         let began = std.sys.Clock.now()
         right.retain { k, _v => made.any({ m => m.owner == k }) }
         let said: Vec<str> = []
@@ -208,10 +287,12 @@ priv fn mix(set: Settings, orders: std.sync.Channel<Order>, done: std.sync.Chann
 /// The game's content with mods' work in it, from a folder of whole tables when there is any.
 priv fn mixed(set: Settings, mut t: content.Tables, made: Vec<content.MadeBy>, mut right: Map<str, Vec<(str, str)>>, mut said: Vec<str>) -> content.Content needs { std.sys.Fs } fails { std.sys.IoError, content.BadContent } {
     for x in t.make(made, mut right)? { said.push(x.clone()) }
-    if !t.is_changed() { return content.load(set.content, "${set.data}/dbc")? }
+    if !t.is_changed() { let plain = content.load(set.content, "${set.data}/dbc")?; plain.drop_more(set.loot); plain.rules = set.rules; return plain }
     t.write("${set.state}/content")?
     let data = content.load("${set.state}/content", "${set.data}/dbc")?
     data.own = t.own()
+    data.drop_more(set.loot)
+    data.rules = set.rules
     data
 }
 
@@ -220,6 +301,7 @@ priv fn Host.change_over(mut h: Host, orders: std.sync.Channel<Order>, done: std
     let .Ok(m) = done.try_recv() else { return }
     h.mixing = false
     for line in m.said { h.note(line) }
+    if h.asked != 0 { let sid = h.asked; h.asked = 0; h.world.tell(sid, if m.data.is_some() { "The tables are as their files are now." } else { "The tables can't be read; all is as before." }) }
     let .Some(data) = move m.data else { return }
     let began = std.sys.Clock.now()
     let old = std.mem.replace(mut h.data, move data)
@@ -265,7 +347,9 @@ priv fn Host.rows(mut h: Host) -> Vec<store.Row> needs { script.Lua } {
     for s in h.world.keep_saved(h.data) { rows.push(store.Row { table: "saved_copies", key: "${s.id}", body: std.json.encode(s) }) }
     for c in h.world.guildhall.charters { rows.push(store.Row { table: "charters", key: "${c.id}", body: std.json.encode(c) }) }
     for g in h.world.keep_parties() { rows.push(store.Row { table: "parties", key: "${g.id}", body: std.json.encode(g) }) }
+    rows.push(store.Row { table: "ledgers", key: "realm", body: std.json.encode(h.world.ledger) })
     if h.world.battle.ready { rows.push(store.Row { table: "battles", key: "wintergrasp", body: std.json.encode(h.world.keep_battle()) }) }
+    if h.world.keep_spirits() is .Some(t) { rows.push(store.Row { table: "fronts", key: "terokkar", body: std.json.encode(t) }) }
     for x in h.world.keep_vaults() { rows.push(store.Row { table: "vaults", key: x.0.clone(), body: x.1.clone() }) }
     for a in h.world.auctions { rows.push(store.Row { table: "auctions", key: "${a.id}", body: std.json.encode(a) }) }
     for s in h.mods.save() { h.mod_states.insert(s.0.clone(), s.1.clone()) }
@@ -315,20 +399,22 @@ priv fn fill(fd: i32, mut c: Conn) -> bool needs { std.sys.Net } {
     ok
 }
 
-priv fn Host.accept(mut h: Host, mut poll: std.sys.Poller, listener: i32, kind: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+priv fn Host.accept(mut h: Host, mut poll: std.sys.Poller, listener: i32, kind: u64) needs { Exec, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
     loop {
         let l = std.os.from_raw(listener)
         let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
         let _ = std.os.into_raw(move l)
         let .Some(f) = next else { break }
         let fd = std.os.into_raw(move f)
-        let c = Conn { talk: .Login(auth.Login.new()), inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), closing: false }
+        let c = Conn { talk: .Login(auth.Login.new()), inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), closing: false, address: Exec.peer(fd) }
+        if kind != AGENT_DOOR && h.world.is_barred_from(c.address) { say("${game.address_text(c.address)} is banned"); close(fd); continue }
         let seed: Option<[u8; 32]> = try random32()
         let .Some(r) = seed else { close(fd); continue }
         if kind == AGENT_DOOR { c.talk = .Agent; if !h.door.open(fd.to_u64()) { close(fd); continue } } else if kind == WORLD_DOOR {
             h.next_sid += 1
             c.talk = .World { gate: auth.Gate.open(r, mut c.outbox, h.data.own.version()), sid: h.next_sid }
-        } else { h.read_accounts() }
+        }
+        if kind != AGENT_DOOR { h.read_accounts() }
         if watch(mut poll, fd, fd.to_u64() + 1, true, false) && flush(mut poll, fd, mut c) { h.conns.insert(fd, c) } else { close(fd) }
         continue
     }
@@ -369,6 +455,7 @@ priv fn Host.hear(mut h: Host, fd: i32, mut c: Conn) needs { nav.Ways, std.sys.R
                         let old = h.world.sessions.find_index { s => s.account == g.account }
                         if old is .Some(k) { let gone = h.world.sessions[k].sid; if h.sockets.lookup(gone) is .Some(sock) { h.drop_later(sock); h.door.evicted.push(gone) }; h.world.disconnect(gone) }
                         h.world.connect(sid, g.account)
+                        for s in mut h.world.sessions { if s.sid == sid { s.address = c.address } }
                         h.sockets.insert(sid, fd)
                         say("${g.account} connected")
                     }
@@ -436,11 +523,16 @@ priv fn Host.event(mut h: Host, mut poll: std.sys.Poller, ev: std.sys.PollEvent)
     if open { h.conns.insert(fd, c) } else { h.hang_up(mut poll, fd, move c) }
 }
 
+/// How long the ground stays loaded after the last who was near it.
+priv const GROUND_STAYS_S: u32 = 900
+
 /// Moves the world on to a time, with all that hangs on it.
 priv fn Host.move_on(mut h: Host, to_ms: u64) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Fs, std.sys.Clock } {
     let a = std.sys.Clock.now()
     h.world.step(h.data, to_ms)
     loader.load(mut h.world.ground, h.set.data)
+    // Ground that nobody has been near for a while is let go, a look a minute.
+    if h.world.ground.clock >= h.forgets_s { h.forgets_s = h.world.ground.clock + 60; h.world.ground.stays_s = GROUND_STAYS_S; let _ = h.world.ground.forget() }
     let b = std.sys.Clock.now()
     h.door.tick(mut h.world, h.data)
     h.mods.hear(mut h.world, h.data)
@@ -522,10 +614,12 @@ priv fn Host.restore(mut h: Host, mut s: store.Store, new: bool) needs { std.sys
     let parties: Vec<game.Fellowship> = []
     for t in s.read("parties")? { parties.push(std.json.decode<game.Fellowship>(t)?) }
     h.world.restore_parties(move parties)
+    for t in s.read("ledgers")? { h.world.restore_ledger(std.json.decode<game.Ledger>(t)?) }
     for t in s.read("battles")? { h.world.restore_battle(std.json.decode<game.Truce>(t)?) }
+    for t in s.read("fronts")? { h.world.restore_spirits(std.json.decode<game.WonSpirits>(t)?, h.data) }
 }
 
-priv fn serve(set: Settings) needs { std.tasks.Tasks, script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
+priv fn serve(set: Settings) -> u8 needs { std.tasks.Tasks, script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
     let orders: std.sync.Channel<Order> = std.sync.Channel.new(0)
     defer { std.sync.Channel.release(move orders) }
     let done: std.sync.Channel<Mixed> = std.sync.Channel.new(0)
@@ -542,7 +636,7 @@ priv fn serve(set: Settings) needs { std.tasks.Tasks, script.Lua, nav.Ways, nav.
     }
 }
 
-priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.sync.Channel<Mixed>, stop: std.sys.SignalWatcher) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
+priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.sync.Channel<Mixed>, stop: std.sys.SignalWatcher) -> u8 needs { script.Lua, nav.Ways, nav.Detour, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, Exec } fails { std.sys.IoError, std.Malformed, std.json.Bad, content.BadContent, std.os.Errno, bsqlite.Error } {
     let began = std.sys.Clock.now()
     std.sys.Fs.make_dir_all(set.state)?
     let folders: Map<str, mods.Folder> = Map.new()
@@ -555,7 +649,8 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
         if (try done.recv()) is .Ok(m) { for line in m.said { amiss.push(line.clone()) }; first = move m.data }
     }
     for x in amiss { say(x) }
-    let data = if move first is .Some(d) { d } else { content.load(set.content, "${set.data}/dbc")? }
+    let data = if move first is .Some(d) { d } else { let d = content.load(set.content, "${set.data}/dbc")?; d.drop_more(set.loot); d }
+    data.rules = set.rules
     let wall = set.epoch ?? (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
     let seed = set.seed ?? std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
     let agents = set.agent_port != 0 && door.is_strong(set.agent_secret)
@@ -569,7 +664,10 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     h.world.pvp = set.pvp
     h.world.guildhall.signatures = set.signatures
     h.world.keeps_seasons = set.seasons
+    h.world.rates = set.rates
+    h.world.last_level = set.last_level
     h.world.battle.on = set.grasp
+    h.world.strife.on = set.fronts
     h.world.war.least = std.num.min(set.field_min, 80).to_u32()
     h.world.finder.least = if set.finder_min == 0 { 0 } else { std.num.min(std.num.max(set.finder_min, 2), 5).to_u32() }
     h.world.war.ready_ms = std.num.min(set.field_ready, 3600) * 1000
@@ -586,6 +684,10 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     let (login, world, agent) = (doors[0], doors[1], doors[2])
     let poll = std.sys.Poll.open()?
     if move before is .Some(b) { Host.take_over(mut h, move b, mut poll) }
+    h.world.notices = game.Notices {
+        lines: if set.notices.is_empty() { [] } else { game.notice_lines(std.sys.Fs.read_text(set.notices) ?? { say("leyline: can't read the notices in ${set.notices}"); "" }) }
+        every_ms: std.num.min(set.notice_minutes, 1440) * 60_000
+    }
     // A world from before the last build may know other tables.
     h.world.take_tables(h.data)
     h.read_mods(found)
@@ -600,7 +702,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
         if !now.is_empty() { let t = ""; for n in now { if !t.is_empty() { t.push("; ") }; t.push(n) }; say("leyline: on today: $t") }
     }
     say("leyline: login on ${set.listen}:${set.login_port}, world on ${set.address}:${set.world_port}")
-    if agents && !loader.load_looks(mut h.world.ground, set.data) { say("leyline: no usable GameObjectModels.dtree among the vmaps; agents walk through doors") }
+    if !loader.load_looks(mut h.world.ground, set.data) { say("leyline: no usable GameObjectModels.dtree among the vmaps; shut doors stop neither sight nor agents") }
     if agents { say("leyline: agents on ${set.listen}:${set.agent_port}${if set.held { ", the clock held" } else { "" }}") }
     h.door.rules = set.agent_rules.clone()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
@@ -608,7 +710,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     loop {
         let now = h.now_ms()
         // With nobody connected there is nothing to move, so the thread sleeps until someone knocks.
-        let asleep = h.world.sessions.is_empty() || set.held
+        let asleep = h.world.sessions.is_empty() && h.world.closing.is_none() || set.held
         // What isn't saved yet still has to be, whoever is on.
         let wait: Option<u64> = if asleep && h.world.unsaved { .Some((std.num.max(h.save_at_ms, now + 20) - now) * 1_000_000) } else if asleep { .None } else if next > now { .Some((next - now) * 1_000_000) } else { .Some(0) }
         h.door.real_ms = now
@@ -632,7 +734,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     odd.sort_by_key { x => x.0 }
     for x in odd { say("leyline: clients sent message ${x.0} ${x.1} times, which nothing here answers") }
     if set.held { say("leyline: held for ${h.world.now_ms / 1000} s of game: ${h.spent[0] / 1_000_000} ms in the world, ${h.spent[1] / 1_000_000} ms at the door, ${h.spent[2] / 1_000_000} ms on sockets") }
-    say("leyline: stopped"); return }
+    say("leyline: stopped"); return 0 }
             if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, LOGIN_DOOR) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, WORLD_DOOR) } else if ev.token.raw == AGENT_DOOR { h.accept(mut poll, agent, AGENT_DOOR) } else { h.event(mut poll, ev) }
         }
         let t = h.now_ms()
@@ -655,7 +757,9 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
         h.door.retell(mut h.world, h.data)
         h.door.drain(mut h.world, h.data)
         for x in h.mods.said() { if x.wrong { h.note_again(x.text) } else { say(x.text) } }
+        let goes = h.run_errands(orders)
         h.deliver(mut poll)
+        if goes is .Ends(code) { h.save(mut kept); say(if code == 0 { "leyline: stopped by a command" } else { "leyline: to start again, by a command" }); return code }
         // What a player would miss, such as a new character, waits a second at most.
         if h.world.unsaved { h.save_at_ms = std.num.min(h.save_at_ms, t + 1000) }
         if t >= h.save_at_ms { h.save_at_ms = t + SAVE_MS; if h.world.unsaved || !h.world.players.is_empty() { h.save(mut kept) } }
@@ -707,29 +811,35 @@ priv fn make_account(set: Settings, name: str) -> bool needs { std.sys.Env, std.
         return false
     }
     std.sys.Fs.make_dir_all(set.state)?
-    let path = "${set.state}/accounts.tsv"
-    let all = auth.Accounts.new()
-    let bad = all.load(std.sys.Fs.read_text(path) ?? "")
-    if bad > 0 { say("$path has $bad lines that can't be read; not touching it"); return false }
-    let a = auth.Account.new(name, password, random32()?)
-    let key = a.name.clone()
-    all.all.insert(key, a)
-    std.sys.Fs.write_atomic(path, all.save())?
-    say("account $name is ready")
-    true
+    let salt = random32()?
+    // A new password takes no rights away.
+    let ok = change_accounts(set.state, { all => let a = auth.Account.new(name, password, salt); let key = a.name.clone(); if all.all.get_view_str(key) is .Some(old) { a.rank = old.rank }; all.all.insert(key, a); true })
+    if ok { say("account $name is ready") }
+    ok
+}
+
+/// Gives an account a level: 0 plays, 1 moderates, 2 is a game master, 3 runs the realm.
+priv fn give_rights(set: Settings, name: str, level: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let n = std.num.parse_u64(level) ?? 9
+    if n > 3 { say("a level from 0, which plays, to 3, which runs the realm"); return false }
+    let key = std.text.ascii_upper_str(name)
+    let ok = change_accounts(set.state, { all => if all.all.get_cloned_str(key) is .Some(a) { all.all.insert(key.clone(), auth.Account { rank: n.to_u8(), ..a }); true } else { false } })
+    say(if ok { "account $key has level $n; a server that runs knows once somebody logs in" } else { "there is no account $key" })
+    ok
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process } {
     let args = std.os.args()
     let set = Settings.read()
     let what = if args.len() > 0 { args[0].clone() } else { "" }
+    let code = 0u8
     try {
-        if what == "check" { provide { nav.Detour, nav.Ways.Mesh } { check(set)? }; 0 } else if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua, Exec, std.tasks.PoolTasks } { serve(set)? }; 0 } else if what == "test" {
+        if what == "check" { provide { nav.Detour, nav.Ways.Mesh } { check(set)? }; 0 } else if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua, Exec, std.tasks.PoolTasks } { code = serve(set)? }; code } else if what == "test" {
             let good = false
             provide { nav.Detour, nav.Ways.Mesh, script.Lua } { good = test_mods(set, args[1..args.len()].to_vec())? }
             if good { 0 } else { 1 }
-        } else if what == "guide" { std.sys.Stdio.write_out(modtest.reference())?; 0 } else if what == "account" && args.len() == 2 { if make_account(set, args[1])? { 0 } else { 1 } } else {
-            say("usage: leyline serve | leyline check | leyline test [MOD...] | leyline guide | leyline account NAME")
+        } else if what == "guide" { std.sys.Stdio.write_out(modtest.reference())?; 0 } else if what == "account" && args.len() == 2 { if make_account(set, args[1])? { 0 } else { 1 } } else if what == "rights" && args.len() == 3 { if give_rights(set, args[1], args[2]) { 0 } else { 1 } } else {
+            say("usage: leyline serve | leyline check | leyline test [MOD...] | leyline guide | leyline account NAME | leyline rights NAME 0-3")
             2
         }
     } catch {

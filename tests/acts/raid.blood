@@ -1,0 +1,83 @@
+/// What the acts of raids and world bosses share: a band of players nothing can kill, and what their foes cast and said.
+namespace acts
+
+pub struct Band { pub casts: Map<(u32, u32), u32>, pub words: Map<u32, u32>, pub size: u64 }
+priv fn who_casts(b: [u8]) -> (u64, u32) fails { wire.Short } {
+    let r = wire.Reader.new([x for x in b])
+    let _ = r.packed()?
+    let by = r.packed()?
+    let _ = r.u8()?
+    (by, r.u32()?)
+}
+/// How often a kind of creature cast a spell since the band last forgot, and how often it spoke.
+pub fn Band.cast(b: Band, kind: u32, spell: u32) -> u32 { b.casts.lookup((kind, spell)) ?? 0 }
+pub fn Band.said(b: Band, kind: u32) -> u32 { b.words.lookup(kind) ?? 0 }
+/// Whether it cast all of these; those it didn't are told.
+pub fn Band.saw(b: Band, mut t: Told, kind: u32, spells: [u32], what: str) needs { std.sys.Stdio } { for s in spells { ask(mut t, b.cast(kind, s) > 0, "$what casts $s") } }
+pub fn Band.forgets(mut b: Band) { b.casts.clear(); b.words.clear() }
+priv fn Band.hears(mut b: Band, mut w: game.World) {
+    for o in w.out {
+        if o.sid != 1 { continue }
+        if o.packet.op == 0x096 {
+            let x = o.packet.body.view_of()
+            // A creature's words name it at once.
+            if x.len() > 13 { let g = 0u64; for n in 0..8u64 { g |= x[5 + n].to_u64() << (n * 8).to_u32() }; if w.by_guid.lookup(g) is .Some(k) { let e = w.creatures[k].entry(); b.words.insert(e, b.said(e) + 1) } }
+        }
+        if o.packet.op != 0x132 { continue }
+        let cast = who_casts(o.packet.body.view_of()) catch { wire.Short { .. } => continue }
+        let .Some(k) = w.by_guid.lookup(cast.0) else { continue }
+        let key = (w.creatures[k].entry(), cast.1)
+        b.casts.insert(key, (b.casts.lookup(key) ?? 0) + 1)
+    }
+    w.out.clear()
+}
+/// Lets time pass, and listens.
+pub fn Band.waits(mut b: Band, mut w: game.World, c: content.Content, data: str, ms: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    b.hears(mut w)
+    for _n in 0..ms / 50 { let to = w.now_ms + 50; w.step(c, to); loader.load(mut w.ground, data); hands.arrive(mut w, c); b.hears(mut w) }
+}
+/// A band of humans of these classes, all in one party as far as it goes.
+pub fn band_of(mut w: game.World, c: content.Content, data: str, classes: [u8]) -> Band needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let names = ["Aaa", "Bbb", "Ccc", "Ddd", "Eee"]
+    w.commands = true
+    let b = Band { casts: Map.new(), words: Map.new(), size: classes.len() }
+    for n in 0..classes.len() { hands.come_in(mut w, c, n + 1, names[n], names[n], 1, classes[n]) }
+    b.waits(mut w, c, data, 500)
+    for n in 1..classes.len() { hands.join(mut w, c, 1, n + 1, names[n]) }
+    for n in 0..classes.len() { hands.say(mut w, c, n + 1, ".levelup 79") }
+    b.guards(mut w)
+    b
+}
+/// Nothing hurts them from now on.
+pub fn Band.guards(b: Band, mut w: game.World) { for n in 0..b.size { let g = w.players[at(w, n + 1)].guid; w.spare(g, 1_000_000_000) } }
+/// One of them goes somewhere, or all do.
+pub fn Band.sends(mut b: Band, mut w: game.World, c: content.Content, data: str, sid: u64, map: u32, x: f32, y: f32, z: f32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    hands.say(mut w, c, sid, ".go $x $y $z $map")
+    hands.arrive(mut w, c)
+    b.waits(mut w, c, data, 100)
+}
+pub fn Band.goes(mut b: Band, mut w: game.World, c: content.Content, data: str, map: u32, x: f32, y: f32, z: f32) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for n in 0..b.size { b.sends(mut w, c, data, n + 1, map, x + n.to_f32() * 1.5, y, z) }
+    b.waits(mut w, c, data, 2000)
+}
+/// Brings a creature down to a part of its health, by the first of them; to nothing kills it.
+pub fn wounds(mut w: game.World, c: content.Content, k: u64, part: u32) {
+    let left = (w.creatures[k].max_health.to_u64() * part.to_u64() / 100).to_u32()
+    let has = w.creatures[k].health
+    if has > left { w.hurt_by(k, .One(at(w, 1)), has - left, 1.0, c) }
+}
+/// Something kills one of them, who then stands up again.
+pub fn Band.loses(mut b: Band, mut w: game.World, c: content.Content, data: str, sid: u64, to: u64) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    let i = at(w, sid)
+    let g = w.players[i].guid
+    let m = w.players[i].move_
+    let map = w.players[i].c.map
+    w.spare(g, 0)
+    w.hurt_player_by(i, to, 10_000_000, c)
+    // A blow or a spell of its own would tell it.
+    if w.by_guid.lookup(to) is .Some(k) { w.hear(k, game.KILLED, g, 0, 0, 0, c) }
+    b.waits(mut w, c, data, 300)
+    hands.say(mut w, c, sid, ".revive")
+    w.spare(g, 1_000_000_000)
+    b.sends(mut w, c, data, sid, map & 0xFFFF, m.x, m.y, m.z)
+}

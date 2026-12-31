@@ -21,6 +21,47 @@ pub enum Way { Room, Passage, Hole }
 @derive(Copy, keep.Keep)
 pub struct Gate { pub kind: u32, pub boss: u32, pub way: Way }
 
+/// A part of a map as it is on a sheet of paper, or between two heights.
+@derive(Copy, keep.Keep)
+pub enum Shape {
+    /// Where its middle is, and how far it reaches.
+    Circle(f32, f32, f32)
+    /// Two corners.
+    Box(f32, f32, f32, f32)
+    /// Three corners, the first of which is beside both others.
+    Slant(f32, f32, f32, f32, f32, f32)
+    /// Its middle and how far it reaches to the north and to the west.
+    Oval(f32, f32, f32, f32)
+    Heights(f32, f32)
+}
+/// Where the boss of an encounter may be, or with `out` where not; it goes home when it gets anywhere else.
+@derive(Copy, keep.Keep)
+pub struct Bound { pub boss: u32, pub shape: Shape, pub out: bool = false }
+pub fn Shape.holds(s: Shape, at: engine.Vec3) -> bool {
+    match s {
+        .Circle(x, y, r) => flat(at.x, at.y, x, y) <= r
+        .Box(a, b, c, d) => at.x >= std.num.min(a, b) && at.x <= std.num.max(a, b) && at.y >= std.num.min(c, d) && at.y <= std.num.max(c, d)
+        .Slant(ax, ay, bx, by, cx, cy) => {
+            let u = (bx - ax, by - ay)
+            let v = (cx - ax, cy - ay)
+            let whole = u.0 * v.1 - u.1 * v.0
+            if whole == 0.0 { return false }
+            let p = (at.x - ax, at.y - ay)
+            let s = (p.0 * v.1 - p.1 * v.0) / whole
+            let t = (u.0 * p.1 - u.1 * p.0) / whole
+            s >= 0.0 && s <= 1.0 && t >= 0.0 && t <= 1.0
+        }
+        .Oval(x, y, a, b) => { let p = ((at.x - x) / a, (at.y - y) / b); p.0 * p.0 + p.1 * p.1 <= 1.0 }
+        .Heights(a, b) => at.z >= a && at.z <= b
+    }
+}
+/// Whether a place is where the boss of an encounter may be.
+pub fn World.in_bounds(w: World, map: u32, boss: u32, at: engine.Vec3) -> bool {
+    let .Some(n) = w.copy_plan(map) else { return true }
+    for b in w.copies[n].memory.bounds { if b.boss == boss && b.shape.holds(at) == b.out { return false } }
+    true
+}
+
 /// Something that happens to a dungeon. Creatures are by index, players and things by id.
 @derive(Copy, keep.Keep)
 pub enum Word {
@@ -39,6 +80,8 @@ pub enum Word {
     Time(u32)
     /// A script of the table asked something of the dungeon.
     Asked(u32)
+    /// A player, by index, came to another area of it.
+    Trod(u64, u32)
 }
 
 pub struct Plan {
@@ -52,6 +95,8 @@ pub struct Plan {
     pub ends: Vec<(u32, u32)> = []
     /// Numbers that scripts know creatures and things by, and their kinds.
     pub names: Vec<(u32, u32)> = []
+    /// Where bosses may be.
+    pub bounds: Vec<Bound> = []
     pub act: fn(mut World, u32, Word, content.Content) -> ()
 }
 /// A plan with so many encounters, to be filled in.
@@ -68,12 +113,15 @@ pub struct Memory {
     pub guards: Vec<(u32, u32)> = []
     pub ends: Vec<(u32, u32)> = []
     pub names: Vec<(u32, u32)> = []
+    pub bounds: Vec<Bound> = []
     pub states: Vec<u32> = []
     pub facts: Vec<(u32, u32)> = []
     pub clocks: Vec<(u64, u32)> = []
     /// Creatures that were called here.
     pub made: Vec<u64> = []
     pub open: bool = false
+    /// Spells that come by themselves in its areas elsewhere, but not here.
+    pub withholds: Vec<u32> = []
 }
 
 pub fn World.copy_at(w: World, map: u32) -> Option<u64> { if map <= 0xFFFF { .None } else { w.copies.find_index { c => c.map == map } } }
@@ -97,7 +145,7 @@ pub fn World.open_copy(mut w: World, i: u64, data: content.Content) {
             if w.book.plans.lookup_str(name) is .Some(p) {
                 let x = plan_in(p - 1)
                 let made = w.copies[n].memory.made.clone()
-                w.copies[n].memory = Memory { made: made, plan: p, gates: x.gates.clone(), guards: x.guards.clone(), ends: x.ends.clone(), names: x.names.clone(), states: Vec.filled(x.bosses.to_u64(), NOT_BEGUN), open: true }
+                w.copies[n].memory = Memory { made: made, plan: p, gates: x.gates.clone(), guards: x.guards.clone(), ends: x.ends.clone(), names: x.names.clone(), bounds: x.bounds.clone(), states: Vec.filled(x.bosses.to_u64(), NOT_BEGUN), open: true }
             }
         }
         w.recall(map)
@@ -108,7 +156,10 @@ pub fn World.open_copy(mut w: World, i: u64, data: content.Content) {
         if w.copy_at(map) is .Some(m) { w.tell_plan(m, .Opened, data) }
     }
     if w.copy_at(map) is .Some(m) { w.tell_plan(m, .Entered(i), data) }
+    for k in 0..w.creatures.len() { if w.creatures[k].mind.awake && w.creatures[k].home.map == map { w.stir(k) } }
 }
+/// Has it live on wherever everyone on its map is.
+pub fn World.wakes(mut w: World, k: u64) { w.creatures[k].mind.awake = true; w.stir(k) }
 
 // ---- Numbers and names
 
@@ -123,7 +174,7 @@ pub fn World.set_fact(mut w: World, map: u32, key: u32, value: u32, data: conten
 pub fn World.note_fact(mut w: World, map: u32, key: u32, value: u32) {
     let .Some(n) = w.copy_at(map) else { return }
     w.copies[n].memory.facts.retain { f => f.0 != key }
-    if w.copies[n].memory.facts.len() < 256 { w.copies[n].memory.facts.push((key, value)) }
+    if w.copies[n].memory.facts.len() < 512 { w.copies[n].memory.facts.push((key, value)) }
 }
 /// Tells the plan something after a while.
 pub fn World.plan_after(mut w: World, map: u32, id: u32, ms: u64) { if w.copy_at(map) is .Some(n) { let at = w.now_ms + ms; w.copies[n].memory.clocks.retain { c => c.1 != id }; w.copies[n].memory.clocks.push((at, id)) } }
@@ -251,7 +302,8 @@ pub fn World.all_in(mut w: World, k: u64, data: content.Content) {
     let map = w.creatures[k].home.map
     if !w.lives(.Beast(k)) || w.creatures[k].mode == .Home { return }
     let at = w.creatures[k].at()
-    for i in 0..w.players.len() { if i < w.players.len() && w.players[i].c.map == map && !w.players[i].away && w.players[i].is_alive() && !w.players[i].c.ghost && ground.apart(w.players[i].at(), at) < SIGHT { w.provoke(k, .One(i), 0.0, data) } }
+    let keeps = w.creatures[k].mind.ring.is_some()
+    for i in 0..w.players.len() { if i < w.players.len() && w.players[i].c.map == map && !(keeps && w.passes_over(k, .One(i))) && !w.players[i].away && w.players[i].is_alive() && !w.players[i].c.ghost && ground.apart(w.players[i].at(), at) < SIGHT { w.provoke(k, .One(i), 0.0, data) } }
 }
 
 // ---- Companies: creatures that walk and fight together
