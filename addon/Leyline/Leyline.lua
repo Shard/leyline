@@ -125,9 +125,10 @@ end
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("CHAT_MSG_ADDON")
-frame:SetScript("OnEvent", function(_, event, prefix, text)
+frame:SetScript("OnEvent", function(_, event, prefix, text, way, sender)
   if event == "PLAYER_ENTERING_WORLD" then return tell(HELLO) end
-  if prefix ~= PREFIX then return end
+  -- The server speaks as if one whispered to oneself. From anyone else it would be a player who wants their code run here.
+  if prefix ~= PREFIX or way ~= "WHISPER" or sender ~= UnitName("player") then return end
   if text == "?" then return tell(HELLO) end
   -- Code comes in pieces: which mod, which piece of how many.
   local name, i, n, piece = text:match("^c([^\1]+)\1(%d+)/(%d+)\1(.*)$")
