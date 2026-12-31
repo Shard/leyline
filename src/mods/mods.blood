@@ -19,9 +19,13 @@ pub struct Host {
     priv changed: Vec<str>
     /// How much kills and quests give, by which mod and of what; the last of them counts.
     priv rates: Vec<(str, str, f32)>
-    /// The part of each mod that runs in clients, and the players whose client takes it.
+    /// The part of each mod that runs in clients, and the players whose client takes it, by the version of its addon.
     priv sent: Map<str, str>
-    priv clients: Set<u64>
+    priv clients: Map<u64, u32>
+    /// Messages from clients of which pieces are missing still.
+    priv coming: Map<u64, Coming>
+    /// The ids of the lines in each player's window, and the mod whose window it is.
+    priv menus: Map<u64, (str, Vec<script.Value>)>
     /// Code that clients have yet to be sent.
     priv fresh: Vec<str>
 }
@@ -29,11 +33,16 @@ pub struct Host {
 /// What the addon in `addon/Leyline` listens for, and how much fits in one of its messages.
 priv const PREFIX: str = "LEY"
 priv const PIECE: u64 = 200
+/// The first version of the addon that knows tables and messages in pieces.
+priv const KNOWS_TABLES: u32 = 2
+/// The longest messages to a client and from one.
+priv const MOST_SENT: u64 = 32_768
+priv const MOST_HEARD: u64 = 16_384
 
 pub fn Host.new() -> Host needs { script.Lua } {
     let m = script.Mods.new([x.name() for x in deeds()], [x.name() for x in questions()], script.Limits {})
     m.only_events([x.name() for x in events()])
-    Host { mods: move m, said: [], second: 0, changed: [], rates: [], sent: Map.new(), clients: Set.new(), fresh: [] }
+    Host { mods: move m, said: [], second: 0, changed: [], rates: [], sent: Map.new(), clients: Map.new(), coming: Map.new(), menus: Map.new(), fresh: [] }
 }
 
 pub fn Host.close(move h: Host) needs { script.Lua } { let Host { mods, .. } = move h; script.Mods.close(move mods) }
@@ -75,7 +84,7 @@ pub fn Host.for_test(mut h: Host, mut w: game.World, data: content.Content, by: 
     let got = script.Value.Nil
     let all = args.to_vec()
     if questions().any({ x => x.name() == what }) {
-        let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [] }
+        let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [], kept: [] }
         got = answer(w, data, mut a, by, what, args)
         w.next_named = a.nth
         for n in a.notes { h.wrong(n) }
@@ -103,13 +112,21 @@ pub fn Host.hear(mut h: Host, mut w: game.World, data: content.Content) needs { 
         if news.is_empty() { return }
         for n in news {
             if n.name == "addon" { h.hear_client(mut w, data, n.facts); continue }
-            if n.name == "logout" && n.facts[0] is .Num(id) { let _ = h.clients.remove(id.to_u64()) }
+            if n.name == "logout" && n.facts[0] is .Num(id) { let g = id.to_u64(); let _ = h.clients.remove(g); let _ = h.coming.remove(g); let _ = h.menus.remove(g) }
             let args: Vec<script.Value> = []
             for f in n.facts { args.push(match f { .Num(x) => script.Value.Num(x), .Text(s) => script.Value.Str(s.clone()), .Nobody => script.Value.Nil }) }
+            if n.name == "pick" { h.name_line(n.to, mut args) }
             if n.to.is_empty() { h.tell(mut w, data, n.name, args) } else { h.tell_one(mut w, data, n.to, n.name, args) }
         }
     }
     w.news.clear()
+}
+
+/// The id that a mod gave the line which a player took, for that mod.
+priv fn Host.name_line(h: Host, by: str, mut args: Vec<script.Value>) {
+    if args.len() != 3 { return }
+    let (.Num(who), .Num(line)) = (args[0].clone(), args[2].clone()) else { return }
+    if h.menus.get_view(who.to_u64()) is .Some(m) && m.0 == by && line >= 1.0 && line.to_u64() <= m.1.len() { args.push(m.1[line.to_u64() - 1].clone()) }
 }
 
 /// Clears away what mods left that changed or are gone, and lets the new ones start.
@@ -139,17 +156,9 @@ pub fn Host.put_client(mut h: Host, name: str, code: str) {
 priv fn Host.has_client_code(h: Host) -> bool { for c in h.sent.values_view() { if !c.is_empty() { return true } }; !h.fresh.is_empty() }
 
 /// Sends a mod's code to one player's client, in pieces that end between letters.
-priv fn send_code(mut w: game.World, i: u64, name: str, code: str) {
-    let pieces: Vec<str> = []
-    let from: u64 = 0
-    while from < code.len() {
-        let to = std.num.min(from + PIECE, code.len())
-        while to < code.len() && !code.is_char_boundary(to) { to -= 1 }
-        pieces.push(code[from..to].clone())
-        from = to
-    }
-    if pieces.is_empty() { pieces.push("") }
-    for n in 0..pieces.len() { w.tell_addon(i, PREFIX, "c$name\u{1}${n + 1}/${pieces.len()}\u{1}${pieces[n]}") }
+priv fn send_all(mut w: game.World, i: u64, what: str, name: str, text: str) {
+    let all = pieces(text, PIECE)
+    for n in 0..all.len() { w.tell_addon(i, PREFIX, "$what$name\u{1}${n + 1}/${all.len()}\u{1}${all[n]}") }
 }
 
 /// Keeps clients up to date with the mods' own code. `new` is a client that just said it is there.
@@ -162,7 +171,7 @@ priv fn Host.update_clients(mut h: Host, mut w: game.World, new: Option<u64>) {
         let all = new == Option.Some(guid)
         for n in h.sent.keys_view() {
             let code = h.sent.get_cloned(n) ?? ""
-            if fresh.contains(n) || all && !code.is_empty() { send_code(mut w, i, n, code) }
+            if fresh.contains(n) || all && !code.is_empty() { send_all(mut w, i, "c", n, code) }
         }
     }
 }
@@ -174,7 +183,20 @@ priv fn Host.hear_client(mut h: Host, mut w: game.World, data: content.Content, 
     let .Text(prefix) = facts[1] else { return }
     let .Text(text) = facts[2] else { return }
     if prefix != PREFIX { return }
-    if text.starts_with("hello") { let guid = id.to_u64(); let _ = h.clients.insert(guid); h.update_clients(mut w, .Some(guid)); return }
+    let guid = id.to_u64()
+    if text.starts_with("hello") {
+        let version: Option<u32> = try std.num.parse_u32(text[5..text.len()].trim())
+        h.clients.insert(guid, version ?? 1)
+        h.update_clients(mut w, .Some(guid))
+        return
+    }
+    if text.starts_with("u") {
+        let had = h.coming.remove(guid)
+        let whole = gather(mut had, text[1..text.len()], MOST_HEARD)
+        if had is .Some(c) { h.coming.insert(guid, c) }
+        if whole is .Some(m) && understood(m.1) is .Some(v) { h.tell_one(mut w, data, m.0, "client", [.Num(id), v]) }
+        return
+    }
     if !text.starts_with("m") { return }
     let cut = try std.text.split_once(text[1..text.len()], "\u{1}")
     let .Ok(p) = cut else { return }
@@ -182,11 +204,12 @@ priv fn Host.hear_client(mut h: Host, mut w: game.World, data: content.Content, 
 }
 
 /// What questions need besides the world, which they only read: dice of their own, the ids of
-/// creatures to come, and what is to be said of questions that make no sense.
-priv struct Asked { dice: engine.Rng, nth: u32, notes: Vec<str> }
+/// creatures to come, what is to be said of questions that make no sense, and what mods had kept
+/// with characters since the last time that commands were carried out: whom, which mod, the key, and the value as text.
+priv struct Asked { dice: engine.Rng, nth: u32, notes: Vec<str>, kept: Vec<(u64, str, str, str)> }
 
 priv fn Host.tell(mut h: Host, mut w: game.World, data: content.Content, event: str, args: [script.Value]) needs { script.Lua } {
-    let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [] }
+    let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [], kept: [] }
     // One after another, since a name in a question is the asking mod's own; what they want is done when all have heard.
     let all = script.Fired { replies: [], commands: [], failures: [] }
     for m in h.mods.names().to_owned() {
@@ -199,7 +222,7 @@ priv fn Host.tell(mut h: Host, mut w: game.World, data: content.Content, event: 
 
 /// As `tell`, for one mod alone.
 priv fn Host.tell_one(mut h: Host, mut w: game.World, data: content.Content, name: str, event: str, args: [script.Value]) needs { script.Lua } {
-    let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [] }
+    let a = Asked { dice: engine.Rng.new(w.rng.next()), nth: w.next_named, notes: [], kept: [] }
     let r = h.mods.fire_one(name, event, args, { what, about => answer(w, data, mut a, name, what, about) })
     h.settle(mut w, data, r, a)
     // A window closes when a line of it was taken, unless the mod opened another.
@@ -353,6 +376,27 @@ priv fn answer(w: game.World, data: content.Content, mut a: Asked, by: str, what
     let .One(i) = u else { return .Nil }
     match what {
         "world.money" => n(w.players[i].c.money)
+        "world.recall" => {
+            let key = text(args, 1)
+            for x in a.kept { if x.0 == w.players[i].guid && x.1 == by && x.2 == key { return understood(x.3) ?? .Nil } }
+            if w.kept_with(i, by, key) is .Some(s) { understood(s) ?? .Nil } else { .Nil }
+        }
+        "world.remember" => {
+            let key = text(args, 1)
+            if key.is_empty() { a.notes.push("mod $by: ${form("world.remember")} was given something it can't use"); return .Nil }
+            let value = if has(args, 2) { written(args[2]) ?? "" } else { "" }
+            if has(args, 2) && value.is_empty() { a.notes.push("mod $by: world.remember: only numbers, texts, booleans and tables of those can be kept"); return .Nil }
+            // All it will be once what waits is done.
+            let g = w.players[i].guid
+            let size = key.len() + value.len()
+            let others: Vec<str> = [key.clone()]
+            for x in a.kept { if x.0 == g && x.1 == by && x.2 != key { size += x.2.len() + x.3.len(); others.push(x.2.clone()) } }
+            for x in w.players[i].c.kept { if x.by == by && !others.contains(x.key) { size += x.key.len() + x.value.len() } }
+            if !value.is_empty() && size > game.MOST_REMEMBERED { a.notes.push("mod $by: world.remember: a mod can keep ${game.MOST_REMEMBERED} letters with a character, and with \"$key\" it would be $size"); return .Nil }
+            a.kept.retain { x => x.0 != g || x.1 != by || x.2 != key }
+            a.kept.push((g, by.clone(), key, value))
+            .Bool(true)
+        }
         "world.items" => { if thing(data, by, content.OWN_ITEM, args, 1) is .Some(e) { n(w.players[i].c.count(e)) } else { .Nil } }
         _ => .Nil
     }
@@ -379,6 +423,11 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
             let (.Some(g), .Some(at)) = (id_of(args, 0), place(w, args, 2)) else { return true }
             return w.make_for(c.mod_name, g, at, (span(args, 3) ?? 300_000).to_u64(), data)
         }
+        // That it can be kept was the answer.
+        "world.remember" => {
+            if args.len() > 2 && who(w, args, 1) is .Some(.One(i)) { w.keeps_with(i, c.mod_name, text(args, 2), if has(args, 3) { written(args[3]) ?? "" } else { "" }) }
+            return true
+        }
         "world.watch" => {
             let which: Option<u64> = id_of(args, 0)
             if which.is_none() && thing(data, c.mod_name, content.OWN_CREATURE, args, 0) is .Some(e) { which = .Some(e.to_u64()) }
@@ -396,6 +445,11 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
             match u { .One(i) => if w.players[i].is_alive() { w.players[i].heal(std.num.min(v, 1_000_000_000)) }, .Beast(k) => { let now = w.creatures[k].health; w.sets_health(k, now + std.num.min(v, 0xFFFF_FFFF - now)) } }
             return true
         }
+        "world.set_health" => {
+            let .Some(v) = whole(args, 1) else { return false }
+            match u { .Beast(k) => w.sets_health(k, v), .One(i) => if w.lives(u) { let most = w.health_of(u).1; w.players[i].set(game.U_HEALTH, std.num.clamp(v, 1, std.num.max(most, 1))) } }
+            return true
+        }
         "world.hurt" => {
             let .Some(v) = whole(args, 1) else { return false }
             if has(args, 2) && id_of(args, 2).is_none() { return false }
@@ -404,6 +458,27 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
             return true
         }
         "world.spare" => { let .Some(ms) = span(args, 1) else { return false }; let g = w.guid_of(u); w.spare(g, ms.to_u64()); return true }
+        "world.rule" => {
+            let what = text(args, 1)
+            let .Some(r) = game.RULES.find_index({ x => x.0 == what }) else { return false }
+            let g = w.guid_of(u)
+            w.holds_to(g, game.RULES[r].1, flag(args, 2), c.mod_name)
+            return true
+        }
+        "world.kill" => {
+            if has(args, 1) && id_of(args, 1).is_none() { return false }
+            let by = who(w, args, 1)
+            w.slain_by(u, by, data)
+            return true
+        }
+        "world.emote" => {
+            let .Some(e) = whole(args, 1) else { return false }
+            if e > 0xFFFF || has(args, 2) && span(args, 2).is_none() { return false }
+            let ms = span(args, 2) ?? 0
+            if !w.lives(u) { return true }
+            if ms > 0 || e == 0 { w.holds_pose(u, e, if e == 0 { 0 } else { ms.to_u64() }) } else { w.gesture(u, e) }
+            return true
+        }
         "world.cast" => {
             let .Some(spell) = thing(data, c.mod_name, content.OWN_SPELL, args, 1) else { return false }
             if data.spells.get(spell).is_none() || has(args, 2) && id_of(args, 2).is_none() { return false }
@@ -420,15 +495,15 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
             return true
         }
         "world.take_aura" => { let spell = thing(data, c.mod_name, content.OWN_SPELL, args, 1) ?? 0; if spell == 0 { return false }; w.strip_auras(u, spell, data); return true }
-        "world.stun" | "world.root" => {
+        "world.stun" | "world.root" | "world.peace" => {
             let .Some(ms) = span(args, 1) else { return false }
-            let spell = if c.name == "world.stun" { game.PLAIN_STUN } else { game.PLAIN_ROOT }
-            if ms == 0 { w.strip_auras(u, spell, data) } else if w.lives(u) { w.give_aura(u, spell, u, data, ms.to_i32()) }
+            let spell = match c.name { "world.stun" => game.PLAIN_STUN, "world.root" => game.PLAIN_ROOT, _ => game.PLAIN_PEACE }
+            if ms == 0 { w.strip_auras(u, spell, data) } else if w.lives(u) { w.give_aura(u, spell, u, data, ms.to_i32(), c.name == "world.peace") }
             return true
         }
         _ => ()
     }
-    match u { .One(i) => to_player(h, mut w, data, i, c), .Beast(k) => to_creature(mut w, data, k, c) }
+    match u { .One(i) => to_player(mut h, mut w, data, i, c), .Beast(k) => to_creature(mut w, data, k, c) }
 }
 
 priv fn to_creature(mut w: game.World, data: content.Content, k: u64, c: script.Command) -> bool {
@@ -438,8 +513,9 @@ priv fn to_creature(mut w: game.World, data: content.Content, k: u64, c: script.
         "world.move" => { let .Some(at) = place(w, args, 1) else { return false }; if at.map == w.creatures[k].home.map && w.lives(.Beast(k)) { w.walks_to(k, point(at), at.o, flag(args, 2)) } }
         "world.attack" => { if id_of(args, 1).is_none() { return false }; if who(w, args, 1) is .Some(v) { w.goes_for(k, v, data) } }
         "world.calm" => w.calms(k, data)
+        "world.stop" => w.stays_here(k)
+        "world.face" => { let .Some(at) = place(w, args, 1) else { return id_of(args, 1).is_some() }; if ground.land(at.map) == ground.land(w.creatures[k].home.map) { w.looks_at(k, point(at)) } }
         "world.speak" => { let to = id_of(args, 3) ?? 0; return w.says_as(k, text(args, 2), text(args, 1), to, data) }
-        "world.set_health" => { let .Some(v) = whole(args, 1) else { return false }; w.sets_health(k, v) }
         "world.set_max_health" => { let .Some(v) = whole(args, 1) else { return false }; w.sets_most(k, v) }
         "world.set_size" => { let .Some(s) = num(args, 1) else { return false }; if s < 0.1 || s > 10.0 { return false }; w.resizes(k, s.to_f32()) }
         "world.set_faction" => { let .Some(f) = whole(args, 1) else { return false }; if !data.factions.contains(f) { return false }; w.take_side(k, f, data) }
@@ -449,12 +525,33 @@ priv fn to_creature(mut w: game.World, data: content.Content, k: u64, c: script.
     true
 }
 
-priv fn to_player(h: Host, mut w: game.World, data: content.Content, i: u64, c: script.Command) -> bool {
+/// A line of a menu, a text or a table, and the id it has for its mod.
+priv fn line_of(v: script.Value, nth: u32) -> Option<(content.Choice, script.Value)> {
+    let words = if v is .Str(s) { s.clone() } else if v.field("text") is .Some(.Str(s)) { s.clone() } else { return .None }
+    let of = [v.field("icon") ?? .Num(0.0), v.field("ask") ?? .Str("")]
+    let (.Some(icon), .Str(ask)) = (whole(of, 0), of[1].clone()) else { return .None }
+    let id = v.field("id") ?? .Nil
+    if icon > 20 || !(id is .Nil | .Num(_) | .Str(_)) { return .None }
+    .Some((content.Choice { id: nth, icon: icon.to_u8(), kind: 1, flags: 0, text: (words.clone(), words), box: (ask.clone(), ask) }, id))
+}
+
+priv fn to_player(mut h: Host, mut w: game.World, data: content.Content, i: u64, c: script.Command) -> bool {
     let args = c.args
     let sid = w.players[i].sid
     match c.name {
         // To this mod's own code in the player's client.
-        "world.send" => { let s = text(args, 1); if h.clients.contains(w.players[i].guid) { w.tell_addon(i, PREFIX, "s${c.mod_name}\u{1}$s") }; return true }
+        "world.send" => {
+            let .Some(version) = h.clients.lookup(w.players[i].guid) else { return true }
+            let is_table = args.len() > 1 && args[1] is .Table(_)
+            let s = text(args, 1)
+            // The addon as it was first knows only texts, whole.
+            if !is_table && (s.len() <= PIECE || version < KNOWS_TABLES) { w.tell_addon(i, PREFIX, "s${c.mod_name}\u{1}$s"); return true }
+            let .Some(all) = written(args[1]) else { return false }
+            if all.len() > MOST_SENT { h.wrong("mod ${c.mod_name}: world.send: a message can have $MOST_SENT letters, and this has ${all.len()}") }
+            else if version < KNOWS_TABLES { h.wrong("mod ${c.mod_name}: world.send: ${w.players[i].c.name} has an old addon/Leyline, which can't take tables") }
+            else { send_all(mut w, i, "t", c.mod_name, all) }
+            return true
+        }
         "world.say" => { w.tell(sid, text(args, 1)); return true }
         "world.teleport" => {
             let o = w.players[i].move_.o
@@ -474,10 +571,18 @@ priv fn to_player(h: Host, mut w: game.World, data: content.Content, i: u64, c: 
         }
         "world.menu" => {
             if id_of(args, 1).is_none() { return false }
-            let lines: Vec<str> = []
-            if has(args, 3) { if args[3] is .Table(t) { for x in t { if x.1 is .Str(s) { lines.push(s.clone()) } else { return false } } } else { return false } }
+            let lines: Vec<content.Choice> = []
+            let ids: Vec<script.Value> = []
+            if has(args, 3) {
+                let .Table(t) = args[3].clone() else { return false }
+                for x in t {
+                    let .Some(l) = line_of(x.1, lines.len().to_u32()) else { return false }
+                    lines.push(l.0.clone()); ids.push(l.1.clone())
+                }
+            }
+            // No client shows more.
             if lines.len() > 32 { return false }
-            if who(w, args, 1) is .Some(.Beast(k)) { w.shows_words(i, k, text(args, 2), lines, data) }
+            if who(w, args, 1) is .Some(.Beast(k)) { h.menus.insert(w.players[i].guid, (c.mod_name.clone(), move ids)); w.shows_words(i, k, text(args, 2), lines, data) }
             return true
         }
         _ => ()

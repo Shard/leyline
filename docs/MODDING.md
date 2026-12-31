@@ -39,7 +39,7 @@ Change `8` to `20`, save, and type `.hello` again to jump higher. If you make a 
 - `world.…` functions ask about the world or change it. The [reference](#reference) lists all of them.
 - Players are numbers and creatures are strings. If one is gone, questions return `nil` and commands do nothing.
 - Questions are answered right away. Commands run after your function ends, so you won't see their effect inside it. The exception is `world.spawn`, which returns the new creature's id right away.
-- Events arrive after they happened. To change something as it happens, use a [Blood plugin](#blood-plugins).
+- Events arrive after they happened. To change something as it happens, hold someone to a [rule](#rules), or use a [Blood plugin](#blood-plugins).
 - `state` is a table that is saved across reloads and restarts. It can hold numbers, strings, booleans and tables of those. Everything else is reset on each reload, and creatures the mod spawned are removed. Use the `start` event to set things up again.
 - `world` functions only work inside functions passed to `on`, not at the top level of a file.
 - It is Lua 5.1, like the game's addons, without file access, `require`, coroutines or `os` (except `os.time`).
@@ -47,6 +47,30 @@ Change `8` to `20`, save, and type `.hello` again to jump higher. If you make a 
 - A function that runs too long is stopped.
 
 `examples/mods/greeter` is a small example.
+
+### Rules
+
+`world.rule` changes what happens to someone before it does. With the rule `"undying"`, a blow that would kill a player or a creature leaves them with 1 health instead, and your mod hears `brink`:
+
+```lua
+on("login", function(player) world.rule(player, "undying", true) end)
+
+on("brink", function(player, by)
+  world.peace(player, 10)      -- nobody attacks them
+  world.stun(player, 10)
+  world.emote(player, 65, 10)  -- they lie there
+end)
+```
+
+Nothing hurts them until your function is done. If it does nothing, the next blow brings `brink` again. `world.kill` lets them die after all.
+
+`examples/mods/last-stand` is a whole mod: players go down, and a friend can help them up in time.
+
+### Keeping things about a character
+
+`world.remember(player, "helped", 3)` keeps a value with a character, and `world.recall(player, "helped")` gives it back. It is saved with the character and goes when they are deleted. Use `state` for what belongs to the mod or the world.
+
+Names are your mod's own, so two mods can both use `"helped"`. Both functions only work while the player is online.
 
 ## Tests
 
@@ -148,10 +172,13 @@ server.send("hello")
 
 Chat shows `Anna says hello`, with your own name, each time you save `client.lua`.
 
-- Messages to the server can be up to 230 characters. Players can send anything, so check what you receive.
+- A message is a text or a table: `server.send({ choice = 2, words = { "a", "b" } })` arrives as the same table, and so does `world.send(player, { … })`. A table can hold numbers, texts, booleans and more tables.
+- Messages to the server can be up to 16 KB, and those to a client up to 32 KB. Long ones are sent in pieces, so don't send them all the time.
+- Players can send anything, so check what you receive: that it is a table, and what is in it.
+- Players whose addon is older get no tables. The log says so.
 - When the file changes, frames made with `CreateFrame` are removed, but hooks stay.
 
-`examples/mods/dodge-roll` uses both sides.
+`examples/mods/dodge-roll` uses both sides, and `examples/mods/roll-call` sends tables both ways.
 
 ## mod.json
 
@@ -178,14 +205,15 @@ This is version 1 of the API.
 
 - `start()`: This mod's code is in the world, for the first time or after a change. What the old code made is gone.
 - `second(now)`: Once a second, by `world.clock()`.
-- `client(player, text)`: `server.send(text)` in this mod's own `client.lua`.
+- `client(player, what)`: `server.send(what)` in this mod's own `client.lua`: a text or a table.
 - `creature_fight(creature, by)`: It begins a fight.
 - `creature_calm(creature)`: Its fight is over and it lives.
 - `creature_death(creature, by)`: It died; `by` is nil when nobody did it.
 - `creature_arrived(creature)`: It is where `world.move` sent it.
 - `creature_gone(creature)`: It left the world for good.
 - `talk(player, creature)`: A player speaks to one that `world.talks`.
-- `pick(player, creature, line)`: They took a line of a `world.menu`: its number, from 1.
+- `pick(player, creature, line, [id])`: They took a line of a `world.menu`: its number, from 1, and its `id` if it has one.
+- `brink(unit, by)`: What would have killed one whom this mod holds to the rule "undying" left them with 1 health; `by` is nil when nobody did it. Nothing else hurts them until this handler is done. Then `world.kill` lets them die after all, and `world.spare`, `world.peace` or `world.stun` keep them down.
 - `login(player, name, level)`
 - `logout(player, name)`: They are gone already, so only the name tells who it was.
 - `command(player, name, rest)`: They typed `.name rest` in chat, which nobody else sees.
@@ -193,7 +221,7 @@ This is version 1 of the API.
 - `party_chat(player, text)`
 - `guild_chat(player, text)`
 - `level(player, level)`
-- `death(player)`
+- `death(player, by)`: `by` is the unit whose doing it was, nil when it was nobody's.
 - `kill(player, entry, name, creature)`: A creature died and it counts for them; everyone in a party hears of it. `entry` is its kind.
 - `quest_accept(player, quest, title)`
 - `quest_ready(player, quest)`: The last goal is met.
@@ -208,7 +236,8 @@ This is version 1 of the API.
 - `achievement(player, id, name, points)`
 - `flight(player, from, to)`: They took a flight, between places of the taxi map.
 - `barber(player, price)`
-- `duel(winner, winner_name, loser_name)`
+- `duel_begun(player, other)`: The countdown is over.
+- `duel(winner, winner_name, loser_name, loser)`: It has been won. The loser has 1 health left, or ran away.
 - `slain(player, by)`: Another player killed them.
 - `honor_kill(player, victim)`
 - `field_queued(player, field, size)`: They wait for a battleground or an arena.
@@ -252,6 +281,8 @@ Answered at once.
 - `world.entry(creature)`: Which kind it is: its number in the tables. nil for a player.
 - `world.money(player)`: In copper.
 - `world.items(player, item)`: How many they carry.
+- `world.recall(player, key)`: What this mod had `world.remember` keep with them; nil when there is nothing.
+- `world.remember(player, key, value)`: See below. Gives true, or nil when it can't be kept.
 - `os.time()`: Seconds since 1970, by the world's clock.
 - `math.random([low], [high])`: As Lua's own, but the same again when the world is replayed.
 
@@ -261,7 +292,8 @@ Done when the handler is, in their order. They give nothing back, but for `world
 
 - `world.say(player, text)`: A line in the player's chat window, from nobody.
 - `world.announce(text)`: The same for everyone.
-- `world.send(player, text)`: To this mod's own `client.lua`, which hears it by `server.on`. Nothing if the player has no addon.
+- `world.send(player, text or table)`: To this mod's own `client.lua`, which hears it by `server.on`. A table may hold numbers, texts, booleans and tables of those, 32 KB in all. Nothing if the player has no addon.
+- `world.remember(player, key, value)`: Keeps a number, text, boolean or table with the character, under a name of this mod's own: it is saved with them, and goes when they are deleted. nil forgets it. Up to 16 KB for each mod and character. `world.recall` gives it back, also in the same handler.
 - `world.teleport(player, place)`: Takes a player anywhere. Also `world.teleport(player, x, y, z, [map])`.
 - `world.give_item(player, item, [count])`: Puts items in the bags, if there is room.
 - `world.take_item(player, item, [count])`: Takes them out, if there are so many.
@@ -272,8 +304,13 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.push(player, way, speed, up)`: Sends a player flying: "forward", "back", "left", "right" or an angle from where they face, yards a second over the ground, and upwards.
 - `world.set_rate(what, times)`: How much of its worth a kill ("xp") or a quest ("quest") gives, for everyone.
 - `world.heal(unit, amount)`: Gives back health, up to what they can have.
+- `world.set_health(unit, health)`: Their health now, from 1 up to what they can have. Outside of a fight they soon get back what they lack.
 - `world.hurt(unit, amount, [by])`: Takes health, past armor and shields. `by`, a unit, gets the kill and the enmity.
 - `world.spare(unit, seconds)`: Nothing hurts them for so long.
+- `world.peace(unit, seconds)`: Nobody can attack them for so long, and those who do leave off. A player who attacks someone ends it. 0 ends it now.
+- `world.rule(unit, rule, on)`: Holds them to a rule, or lets them off. "undying": what would kill them leaves them with 1 health, and this mod hears "brink"; a few ends that a raid's script brings kill all the same. "no_regen": they don't get health back by resting. A rule lasts until `on` is false, they log out or this mod's code changes, so set it in "login" and "start".
+- `world.kill(unit, [by])`: They die, whatever `world.rule` and `world.spare` say. `by`, a unit, gets the kill.
+- `world.emote(unit, emote, [seconds])`: A gesture, or with `seconds` how they hold themselves for so long; 0 as the emote ends that, and so does walking for a player who sits, sleeps, kneels or lies there. By the numbers of the client's Emotes.dbc: 1 talks, 4 cheers, 10 dances, 12 sleeps, 13 sits, 65 lies dead, 68 kneels.
 - `world.cast(unit, spell, [target], [at_once])`: Has them cast: as they would themselves, with its time and cost, or at once and for nothing when `at_once` is true.
 - `world.give_aura(unit, spell, [seconds], [by])`: Leaves a spell's lasting effects on them without a cast, for its own time unless you say how long.
 - `world.take_aura(unit, spell)`: Takes them off.
@@ -283,15 +320,16 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.despawn(creature)`: Takes it away. One of the world's own comes back in its time.
 - `world.watch(creature or entry)`: This mod hears of that creature, or of all of a kind, as of one it made.
 - `world.move(creature, place, [run])`: Sends it to a place on its map, on foot unless `run` is true, where it stays from then on; "creature_arrived" when it is there.
+- `world.stop(creature)`: It leaves off where it was going, and its rounds, and stays where it is. Not one that fights; see `world.calm`.
+- `world.face(creature, unit or place)`: It turns that way, if it stands still.
 - `world.attack(creature, unit)`: Has it fight someone before anyone else. A player can only strike back at one whose faction lets them.
 - `world.calm(creature)`: It stops fighting, where it stands. One that hates whoever is near starts again.
 - `world.speak(creature, text, [how], [to])`: It says something for all to hear: "say", "yell", "emote", or "whisper" to one player. `$n` in the text is the name of whom it speaks to.
-- `world.set_health(creature, health)`: Its health now. At rest it soon gets back what it lacks.
 - `world.set_max_health(creature, health)`: The most it can have, and all of that now.
 - `world.set_size(creature, times)`: 1 is its own size, from 0.1 to 10.
 - `world.set_faction(creature, faction)`: Whose side it is on: 35 is everyone's friend, 14 everyone's enemy, 7 may be attacked and starts nothing.
 - `world.talks(creature, on)`: Players can talk to it, and this mod hears "talk" instead of the game showing a window. Not one that is their enemy.
-- `world.menu(player, creature, text, [lines])`: Opens a window at the creature with a text and up to 32 lines to pick from, a list of texts; "pick" has the number of the one they took. `$N` is the player's name.
+- `world.menu(player, creature, text, [lines])`: Opens a window at the creature with a text and up to 32 lines to pick from; "pick" tells which one they took. A line is a text, or a table with `text` and any of `id`, a number or text that "pick" gives back; `icon`, from 0 to 20; and `ask`, a question to say yes to first. `$N` is the player's name.
 - `log(text)`: A line in the server's log.
 
 ### Words of `.json` files
@@ -384,7 +422,7 @@ In `*_test.lua`, besides all of the above, which there happen at once.
 - `test.pick(player, creature, line)`: They take a line of the window that `world.menu` opened, from 1.
 - `test.take_quest(player, creature, quest)`: They take a quest from it.
 - `test.hand_in(player, creature, quest)`: They hand it in, and take the first of the rewards to choose from.
-- `test.client(player, text)`: As `server.send(text)` in `client.lua`, which itself doesn't run here.
+- `test.client(player, what)`: As `server.send(what)` in `client.lua`, which itself doesn't run here.
 - `test.sent(player)`: What `world.send` told `client.lua` since you last asked, as a list.
 - `test.log()`: What the mod wrote or did wrong since you last asked, as one text. What you asked for doesn't fail the test.
 

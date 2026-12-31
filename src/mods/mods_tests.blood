@@ -319,3 +319,282 @@ test "a client that came in before there was any mod is asked, and a mod may be 
         assert told(mut w).is_empty()
     }
 }
+
+test "one who doesn't die is left with the last of their health, and only the mod that wished it says what comes next" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let _ = put_one(mut h, "m", """
+            on("start", function()
+              state.wolf = world.spawn(5, {map = 0, x = 4, y = 0, z = 0})
+              world.rule(7, "undying", true) world.rule(state.wolf, "undying", true)
+            end)
+            on("brink", function(who, by)
+              log("brink " .. (who == 7 and "Ann" or "wolf") .. " " .. (by == 7 and "Ann" or by == state.wolf and "wolf" or tostring(by)) .. " " .. world.health(who))
+              if state.mercy == false then world.kill(who, by) end
+            end)
+            on("death", function(player, by) log("death " .. (by == state.wolf and "wolf" or tostring(by))) end)
+            on("creature_death", function(who, by) log("dead by " .. tostring(by)) end)
+            on("chat", function(player, text) if text == "no more" then state.mercy = false end end)
+            """)
+        let _ = put_one(mut h, "n", "on('brink', function() log('not mine') end)")
+        let _ = live(mut h, mut w, c, 100)
+        let hurt = "world.hurt(7, 5000, world.creatures(7, 50, 5)[1]) world.hurt(7, 5000) for _, k in ipairs(world.creatures(7, 50, 5)) do world.hurt(k, 5000, 7) world.hurt(k, 5000) end"
+        // However often they are struck in a step, that is told once; and the next time again.
+        for _n in 0..2 {
+            let _ = once(mut h, mut w, c, hurt)
+            assert w.players[0].fields[game.U_HEALTH] == 1 && w.players[0].is_alive()
+        }
+        let _ = put_one(mut h, "o", "on('chat', function(p, text) if text == 'hit' then $hurt end end)")
+        w.report("chat", 7, [.Text("hit")])
+        assert live(mut h, mut w, c, 100) == ["brink Ann wolf 1", "brink wolf Ann 1"]
+        // Then it is over with them.
+        w.report("chat", 7, [.Text("no more")])
+        let _ = live(mut h, mut w, c, 100)
+        w.report("chat", 7, [.Text("hit")])
+        assert live(mut h, mut w, c, 100) == ["brink Ann wolf 1", "brink wolf Ann 1", "death wolf", "dead by 7"]
+        assert !w.players[0].is_alive() && w.ruled.is_empty()
+    }
+}
+
+test "what a mod wished of someone goes with the mod, and with them" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let on = "on('start', function() world.rule(7, 'undying', true) end)"
+        let _ = put_one(mut h, "m", on)
+        let _ = put_one(mut h, "n", on)
+        let _ = live(mut h, mut w, c, 50)
+        assert w.ruled.len() == 1
+        let _ = h.drop("m")
+        let _ = live(mut h, mut w, c, 50)
+        assert w.ruled.get_cloned(7) is .Some(x) && x.by == [("n", game.RULE_UNDYING)]
+        let _ = put_one(mut h, "n", "")
+        let _ = live(mut h, mut w, c, 50)
+        assert w.ruled.is_empty()
+        let _ = put_one(mut h, "n", on)
+        let _ = live(mut h, mut w, c, 50)
+        assert w.ruled.len() == 1
+        w.disconnect(1)
+        assert w.ruled.is_empty()
+    }
+}
+
+test "one held to no regen gets nothing back by resting, until they are let off" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        w.players[0].stats.health = 1000
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let k = w.creatures.find_index({ x => x.kind == 6 }) ?? 99
+        let both = "for _, who in ipairs({ 7, world.creatures(7, 90, 6)[1] }) do"
+        let _ = put_one(mut h, "m", "on('start', function() $both world.set_health(who, 20) world.rule(who, 'no_regen', true) end end) on('chat', function() $both world.rule(who, 'no_regen', false) end end)")
+        let _ = live(mut h, mut w, c, 10_000)
+        assert w.players[0].fields[game.U_HEALTH] == 20 && w.creatures[k].health == 20
+        w.report("chat", 7, [])
+        let _ = live(mut h, mut w, c, 5000)
+        // Nobody told this world how fast players get better; examples/mods/last-stand tries that in the real one.
+        assert w.creatures[k].health > 20 && w.ruled.is_empty()
+        assert once(mut h, mut w, c, "world.rule(7, 'immortal', true)") == ["world.rule(unit, rule, on) was given something it can't use"]
+    }
+}
+
+test "peace: whoever fights them leaves off, until they strike someone themselves" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        c.spells = content.made_spells([(game.PLAIN_PEACE, [(28, 1), (71, 6), (95, 93), (86, 1), (40, 3), (208, 0)])], "", "")?
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let _ = put_one(mut h, "m", """
+            on("start", function() state.wolf = world.spawn(5, {map = 0, x = 4, y = 0, z = 0}) world.set_max_health(state.wolf, 5000) world.rule(7, "undying", true) world.attack(state.wolf, 7) end)
+            on("creature_fight", function(_, foe) log("fights " .. foe) end)
+            on("chat", function(_, text) if text == "peace" then world.peace(7, 20) elseif text == "war" then world.peace(7, 0) end end)
+            """)
+        assert live(mut h, mut w, c, 1000) == ["fights 7"]
+        let k = w.creatures.len() - 1
+        assert w.creatures[k].mode == .Fight
+        w.out.clear()
+        w.report("chat", 7, [.Text("peace")])
+        let _ = live(mut h, mut w, c, 6000)
+        assert !w.out.any({ o => o.packet.op == game.SMSG_AURA_UPDATE })
+        assert w.creatures[k].mode != .Fight && w.players[0].is_alive()
+        assert w.players[0].fields[game.U_FLAGS] & 2 != 0
+        w.report("chat", 7, [.Text("war")])
+        let _ = live(mut h, mut w, c, 500)
+        assert w.players[0].fields[game.U_FLAGS] & 2 == 0
+        // Striking someone ends it too.
+        w.report("chat", 7, [.Text("peace")])
+        let _ = live(mut h, mut w, c, 500)
+        let wolf = w.creatures[k].guid
+        w.attack(0, wolf, c)
+        let _ = live(mut h, mut w, c, 100)
+        assert w.players[0].fields[game.U_FLAGS] & 2 == 0
+    }
+}
+
+test "someone holds a pose for as long as a mod says, and a creature then goes back to its own" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let smith = w.creatures.find_index({ x => x.kind == 6 }) ?? 99
+        w.shows_emote(smith, 69)
+        let both = "for _, k in ipairs(world.creatures(7, 50, 6)) do"
+        w.out.clear()
+        let _ = once(mut h, mut w, c, "world.emote(7, 4) $both world.emote(k, 4) end")
+        assert w.out.count({ o => o.packet.op == 0x103 }) == 2 && w.creatures[smith].emote == 69 && w.posed.is_empty()
+        let _ = once(mut h, mut w, c, "world.emote(7, 65, 2) $both world.emote(k, 68, 1) world.emote(k, 65, 2) end")
+        // To lie dead is a stance: clients play nothing for that emote.
+        assert w.players[0].fields[game.U_NPC_EMOTESTATE] == 0 && w.creatures[smith].emote == 0
+        assert w.players[0].fields[game.U_BYTES_1] & 255 == 7 && w.creatures[smith].bytes1 & 255 == 7
+        let _ = live(mut h, mut w, c, 1500)
+        assert w.players[0].fields[game.U_BYTES_1] & 255 == 7 && w.creatures[smith].bytes1 & 255 == 7
+        let _ = live(mut h, mut w, c, 1000)
+        assert w.players[0].fields[game.U_BYTES_1] & 255 == 0 && w.creatures[smith].bytes1 & 255 == 0
+        assert w.creatures[smith].emote == 69 && w.posed.is_empty()
+        // From a stance to an emote and back to how they were.
+        let _ = once(mut h, mut w, c, "world.emote(7, 68, 60) $both world.emote(k, 68, 60) end")
+        let _ = once(mut h, mut w, c, "world.emote(7, 10, 60) $both world.emote(k, 10, 60) end")
+        assert w.players[0].fields[game.U_BYTES_1] & 255 == 0 && w.creatures[smith].bytes1 & 255 == 0
+        assert w.players[0].fields[game.U_NPC_EMOTESTATE] == 10 && w.creatures[smith].emote == 10
+        let _ = once(mut h, mut w, c, "world.emote(7, 0) $both world.emote(k, 0) end")
+        assert w.players[0].fields[game.U_NPC_EMOTESTATE] == 0 && w.creatures[smith].emote == 69
+        // Someone who sat down by themselves meanwhile stays seated.
+        let _ = once(mut h, mut w, c, "world.emote(7, 65, 60)")
+        w.stand(0, 1)
+        let _ = once(mut h, mut w, c, "world.emote(7, 0)")
+        assert w.players[0].fields[game.U_BYTES_1] & 255 == 1
+        assert once(mut h, mut w, c, "world.emote(7, 'wave')") == ["world.emote(unit, emote, [seconds]) was given something it can't use"]
+    }
+}
+
+test "a creature stops where a mod says, stays there, and turns to someone" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let k = w.creatures.find_index({ x => x.kind == 6 }) ?? 99
+        let it = "world.creatures(7, 90, 6)[1]"
+        let _ = once(mut h, mut w, c, "world.move($it, {map = 0, x = 40, y = 0, z = 0})")
+        let _ = live(mut h, mut w, c, 3000)
+        let _ = once(mut h, mut w, c, "world.stop($it)")
+        let at = w.creatures[k].x
+        assert at > 5.0 && at < 30.0
+        let _ = live(mut h, mut w, c, 20_000)
+        assert w.creatures[k].x == at && w.creatures[k].home.x == at
+        let _ = once(mut h, mut w, c, "world.face($it, 7)")
+        assert std.f32.abs(w.creatures[k].o - 3.1415927) < 0.2
+        let _ = once(mut h, mut w, c, "world.face($it, {map = 0, x = 90, y = 0, z = 0})")
+        assert w.creatures[k].o < 0.2 || w.creatures[k].o > 6.1
+    }
+}
+
+test "what a mod remembers of a character is there at once, is its own, and is saved with them" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let _ = put_one(mut h, "m", """
+            local function n() return world.recall(7, "n") or 0 end
+            on("start", function()
+              for _ = 1, 3 do world.remember(7, "n", n() + 1) end
+              log(n() .. " " .. tostring(world.remember(7, "deep", { name = "x", list = { 1, 2, { yes = true } } })) .. " " .. world.recall(7, "deep").list[2])
+              log(tostring(world.remember(7, "big", ("x"):rep(20000))) .. " " .. tostring(world.recall(7, "big")) .. " " .. tostring(world.recall(12, "n")) .. " " .. tostring(world.remember(12, "n", 1)))
+            end)
+            on("chat", function() world.remember(7, "deep", nil) log(tostring(world.recall(7, "deep")) .. " " .. n()) end)
+            """)
+        let heard = live(mut h, mut w, c, 50)
+        assert heard.len() == 3 && heard.contains("3 true 2") && heard.contains("nil nil nil nil") && heard.any({ x => x.contains("a mod can keep 16384 letters") })
+        assert once(mut h, mut w, c, "log(tostring(world.recall(7, 'n')))") == ["nil"]
+        // With the character: through leaving, and as text and back.
+        w.disconnect(1)
+        let kept = std.json.encode(w.characters.get_cloned(7) ?? { assert false; return })
+        let back = std.json.decode<game.Character>(kept)?
+        assert back.kept.len() == 2 && back.kept.any({ x => x.by == "m" && x.key == "n" && understood(x.value) == Option.Some(script.Value.Num(3.0)) })
+        w.connect(1, "A")
+        w.receive(c, 1, 0x3D, [7, 0, 0, 0, 0, 0, 0, 0])
+        let _ = live(mut h, mut w, c, 1000)
+        w.report("chat", 7, [])
+        assert live(mut h, mut w, c, 50) == ["nil 3"] && w.players[0].c.kept.len() == 1
+    }
+}
+
+test "lines of a window have ids, icons and a question, and only the mod whose window it is hears the id" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let _ = put_one(mut h, "m", """
+            on("start", function() for _, k in ipairs(world.creatures(7, 50, 6)) do world.talks(k, true) end end)
+            on("talk", function(player, who) world.menu(player, who, "Well?", { "Plain", { text = "Sword", id = "sword", icon = 1, ask = "Really?" }, { text = "Third", id = 33 } }) end)
+            on("pick", function(player, who, line, id) log(line .. " " .. tostring(id)) end)
+            """)
+        let _ = put_one(mut h, "n", "on('start', function() world.watch(6) end) on('pick', function(p, who, line, id) log('other ' .. tostring(id)) end)")
+        let _ = live(mut h, mut w, c, 500)
+        let smith = w.creatures[0].guid
+        for want in [(0u32, "1 nil"), (1, "2 sword"), (2, "3 33")] {
+            let hello = wire.Packet.new(0)
+            hello.u64(smith)
+            w.out.clear()
+            w.receive(c, 1, 0x17B, hello.body.clone().into_vec())
+            let _ = live(mut h, mut w, c, 50)
+            let shown: Vec<u8> = []
+            for o in w.out { if o.packet.op == 0x17D { shown = o.packet.body.clone().into_vec() } }
+            assert str.from_utf8_lossy(shown.clone()).contains("Sword\0Really?\0")
+            let p = wire.Packet.new(0)
+            p.u64(smith); p.u32(std.bytes.load_u32_le(shown, 8)); p.u32(want.0)
+            w.receive(c, 1, 0x17C, p.body.clone().into_vec())
+            let heard = live(mut h, mut w, c, 50)
+            assert heard.len() == 2 && heard.contains(want.1) && heard.any({ x => x.contains("other nil") })
+        }
+        let bad = "for _, k in ipairs(world.creatures(7, 50, 6)) do world.menu(7, k, 'x', { { id = 1 } }) world.menu(7, k, 'x', { { text = 'a', icon = 99 } }) end"
+        assert once(mut h, mut w, c, bad).len() == 2
+    }
+}
+
+test "tables go to a client and come from one in pieces, and an old addon gets what it knows" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = yard()
+        let w = with_ann(c)
+        let h = Host.new()
+        let _ = live(mut h, mut w, c, 1000)
+        let _ = put_one(mut h, "m", """
+            on("client", function(player, what)
+              if type(what) == "table" then log(#what.list .. " " .. what.list[50]) world.send(player, what) else world.send(player, "text " .. #what) end
+            end)
+            """)
+        let _ = live(mut h, mut w, c, 50)
+        w.report("addon", 7, [.Text("LEY"), .Text("hello 2")])
+        let _ = live(mut h, mut w, c, 50)
+        let _ = told(mut w)
+        let list: Vec<(script.Value, script.Value)> = [(.Num(n.to_f64()), .Str("löng $n")) for n in 1..101u32]
+        let v = script.Value.Table([(.Str("list"), .Table(list))])
+        let all = pieces(written(v) ?? "", 180)
+        for n in 0..all.len() { w.report("addon", 7, [.Text("LEY"), .Text("um\u{1}${n + 1}/${all.len()}\u{1}${all[n]}")]) }
+        assert live(mut h, mut w, c, 50) == ["100 löng 50"]
+        let got: Option<(str, str)> = .None
+        let part: Option<Coming> = .None
+        for t in told(mut w) { assert t.starts_with("tm") && t.len() < 250; got = gather(mut part, t[1..t.len()], 100_000) }
+        assert got is .Some(m) && understood(m.1) == Option.Some(v.clone())
+        // Rubbish in between is nothing.
+        for bad in ["u", "um", "um\u{1}1/1\u{1}{", "um\u{1}2/2\u{1}T", "unobody\u{1}1/1\u{1}T"] { w.report("addon", 7, [.Text("LEY"), .Text(bad.clone())]) }
+        assert live(mut h, mut w, c, 50) == [] && told(mut w).is_empty()
+        w.report("addon", 7, [.Text("LEY"), .Text("hello 1")])
+        for n in 0..all.len() { w.report("addon", 7, [.Text("LEY"), .Text("um\u{1}${n + 1}/${all.len()}\u{1}${all[n]}")]) }
+        let heard = live(mut h, mut w, c, 50)
+        assert heard.len() == 2 && heard[1].contains("old addon") && !told(mut w).any({ t => t.starts_with("t") })
+        w.report("addon", 7, [.Text("LEY"), .Text("mm\u{1}hi")])
+        let _ = live(mut h, mut w, c, 50)
+        assert told(mut w).any({ t => t == "sm\u{1}text 2" })
+    }
+}

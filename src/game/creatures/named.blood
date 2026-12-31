@@ -17,6 +17,23 @@ pub struct Named {
     pub talks: bool = false
 }
 
+/// What mods can hold someone to with `world.rule`: a word for each, and its bit.
+pub const RULES: [(str, u32); 2] = [("undying", RULE_UNDYING), ("no_regen", RULE_NO_REGEN)]
+/// They keep the last of their health.
+pub const RULE_UNDYING: u32 = 0x1
+/// They don't get better by resting.
+pub const RULE_NO_REGEN: u32 = 0x2
+/// Someone whom mods hold to rules: which mod to which, and the last time that they would have died, as `now_ms` and one more.
+@derive(keep.Keep)
+pub struct Ruled { pub by: Vec<(str, u32)>, pub told: u64 = 0 }
+
+/// How someone holds themselves for a mod: until when, the emote and the stance they had before, and the stance they were given.
+@derive(Copy, keep.Keep)
+pub struct Posed { pub until_ms: u64, pub had: u32, pub stood: u32, pub given: u32 }
+/// Emotes that are no movement of their own but a stance, by Emotes.dbc: sleeping, sitting, lying dead and kneeling.
+/// Clients play nothing for them as an emote that is held.
+const STANCES: [(u32, u32); 4] = [(12, 3), (13, 1), (65, 7), (68, 8)]
+
 /// Texts of mods' windows that are kept at once. A client asks for one as soon as its window opens.
 priv const MOST_WORDS: u64 = 4000
 /// Above every text of the tables.
@@ -26,6 +43,9 @@ pub const PLAIN_STUN: u32 = 9179
 pub const PLAIN_ROOT: u32 = 23414
 /// More than this would be too much for the sums that rules do with it.
 priv const MOST_HEALTH: u32 = 1_000_000_000
+/// The spell whose rule a mod's own peace borrows: nobody attacks whoever is under it, and it does nothing else. Clients
+/// would draw them half see-through, so they aren't told of the spell, only that nobody may attack.
+pub const PLAIN_PEACE: u32 = 4511
 /// The number of the walks that mods send creatures on.
 priv const MOD_WALK: u32 = 0xFF_FFFD
 
@@ -66,11 +86,13 @@ pub fn World.disown(mut w: World, by: str, data: content.Content) {
         n.by.retain { m => m != by }
         if n.by.is_empty() { let _ = w.named.remove(g) } else { w.named.insert(g, n) }
     }
+    for g in w.ruled.keys_view().to_vec() { w.holds_to(g, 0xFFFF_FFFF, false, by) }
 }
 /// The mods that made or named anything.
 pub fn World.namers(w: World) -> Vec<str> {
     let v: Vec<str> = []
     for n in w.named.values_view() { for m in n.by { if !v.contains(m) { v.push(m.clone()) } } }
+    for n in w.ruled.values_view() { for m in n.by { if !v.contains(m.0) { v.push(m.0.clone()) } } }
     v
 }
 
@@ -94,6 +116,8 @@ pub fn World.unname(mut w: World, guid: u64) {
     w.tell_of(guid, "creature_gone", [fact_of(guid)])
     let _ = w.named.remove(guid)
 }
+/// What mods wished of someone goes with them.
+pub fn World.leaves_mods(mut w: World, guid: u64) { let _ = w.ruled.remove(guid); let _ = w.posed.remove(guid) }
 priv fn World.tell_of(mut w: World, guid: u64, what: str, facts: [Fact]) {
     if !w.listened { return }
     let to: Vec<str> = []
@@ -115,11 +139,10 @@ pub fn World.lets_talk(mut w: World, k: u64, on: bool, by: str, data: content.Co
     w.set_roles(k, if on { w.creatures[k].roles | NPC_GOSSIP } else { w.creatures[k].roles & ~NPC_GOSSIP | had })
 }
 /// Opens a window at a creature with a text and lines to pick from, for one player.
-pub fn World.shows_words(mut w: World, i: u64, k: u64, text: str, lines: [str], data: content.Content) {
+pub fn World.shows_words(mut w: World, i: u64, k: u64, text: str, lines: Vec<content.Choice>, data: content.Content) {
     let id = w.word_id(text)
-    let me = w.players[i].guid
     let guid = w.creatures[k].guid
-    w.offers(me, guid, id, lines, data)
+    w.offers_own(i, guid, id, lines, data)
 }
 /// The number a client asks for a text by. It keeps what it once was told, so another text is another number.
 priv fn World.word_id(mut w: World, text: str) -> u32 {
@@ -188,6 +211,121 @@ pub fn World.sets_most(mut w: World, k: u64, n: u32) {
     w.creatures[k].max_health = std.num.clamp(n, 1, MOST_HEALTH)
     w.show(k, [(U_MAXHEALTH, w.creatures[k].max_health)])
     w.sets_health(k, n)
+}
+/// Kills someone whatever a mod or a script says. `by` gets the kill.
+pub fn World.slain_by(mut w: World, u: Who, by: Option<Who>, data: content.Content) {
+    if !w.lives(u) { return }
+    let guid = w.guid_of(u)
+    let _ = w.ruled.remove(guid)
+    let _ = w.spared.remove(guid)
+    match u {
+        .One(i) => { let h = w.players[i].fields[U_HEALTH]; w.takes_harm(u, by, h, data) }
+        .Beast(k) => {
+            w.creatures[k].mind.floor = 0
+            let h = w.creatures[k].health
+            if by is .Some(b) && b != u { w.hurt_by(k, b, h, h.to_f32(), data) }
+            // One that was on its way home, or that shrugged some of it off.
+            if w.lives(u) { w.end_life(k, data) }
+        }
+    }
+}
+
+// ---- What mods keep with a character
+
+/// How much one mod may keep with one character, names included.
+pub const MOST_REMEMBERED: u64 = 16_384
+
+pub fn World.kept_with(w: World, i: u64, by: str, key: str) -> Option<str> {
+    for x in w.players[i].c.kept { if x.key == key && x.by == by { return .Some(x.value.clone()) } }
+    .None
+}
+/// How much that is of one mod, without what it has under `key`.
+pub fn World.kept_beside(w: World, i: u64, by: str, key: str) -> u64 {
+    let n = 0u64
+    for x in w.players[i].c.kept { if x.by == by && x.key != key { n += x.key.len() + x.value.len() } }
+    n
+}
+/// Keeps a value with a character for as long as there is one, or with "" nothing any more.
+pub fn World.keeps_with(mut w: World, i: u64, by: str, key: str, value: str) {
+    w.unsaved = true
+    if value.is_empty() { w.players[i].c.kept.retain { x => x.by != by || x.key != key }; return }
+    for x in mut w.players[i].c.kept { if x.by == by && x.key == key { x.value = value.clone(); return } }
+    w.players[i].c.kept.push(ModNote { by: by.clone(), key: key.clone(), value: value.clone() })
+}
+
+// ---- Rules that mods hold someone to
+
+/// Holds someone to a mod's rules, or lets them off.
+pub fn World.holds_to(mut w: World, guid: u64, rules: u32, on: bool, by: str) {
+    let x = w.ruled.get_cloned(guid) ?? Ruled { by: [] }
+    let had = 0u32
+    for m in x.by { if m.0 == by { had = m.1 } }
+    x.by.retain { m => m.0 != by }
+    let now = if on { had | rules } else { had & ~rules }
+    if now != 0 { x.by.push((by.clone(), now)) }
+    if x.by.is_empty() { let _ = w.ruled.remove(guid) } else { w.ruled.insert(guid, x) }
+}
+/// Whether any mod holds them to this rule.
+pub fn World.is_held_to(w: World, guid: u64, rule: u32) -> bool {
+    if w.ruled.is_empty() { return false }
+    if w.ruled.get_view(guid) is .Some(x) { x.by.any { m => m.1 & rule != 0 } } else { false }
+}
+/// Whether someone at the end of their health keeps the last of it. The mods that wished it hear of that after this step,
+/// once however many blows there were, and what comes next is for them to say.
+pub fn World.holds_on(mut w: World, guid: u64, by: u64) -> bool {
+    if !w.is_held_to(guid, RULE_UNDYING) { return false }
+    let .Some(x) = w.ruled.get_cloned(guid) else { return false }
+    // Once in a step is enough.
+    if x.told == w.now_ms + 1 { return true }
+    let to = [m.0.clone() for m in x.by if m.1 & RULE_UNDYING != 0]
+    w.ruled.insert(guid, Ruled { told: w.now_ms + 1, ..x })
+    let news: (str, Vec<Fact>) = ("brink", [fact_of(guid), fact_of(by)])
+    for m in to { w.news.push(News { name: news.0.clone(), facts: news.1.clone(), to: m.clone() }) }
+    true
+}
+
+// ---- How they stand
+
+/// Has someone hold an emote for so long, or no longer.
+pub fn World.holds_pose(mut w: World, u: Who, emote: u32, ms: u64) {
+    let guid = w.guid_of(u)
+    let stands = match u { .One(i) => w.players[i].fields[U_BYTES_1], .Beast(k) => w.creatures[k].bytes1 } & 255
+    let before = w.posed.lookup(guid)
+    if ms == 0 && before.is_none() { return }
+    let was = before ?? Posed { until_ms: 0, had: if u is .Beast(k) { w.creatures[k].emote } else { 0 }, stood: stands, given: stands }
+    let stance: Option<u32> = if STANCES.find_index({ x => x.0 == emote }) is .Some(n) { .Some(STANCES[n].1) } else { .None }
+    let (now, stance) = if ms == 0 { (was.had, was.stood) } else if stance is .Some(s) { (0u32, s) } else { (emote, was.stood) }
+    if ms == 0 { let _ = w.posed.remove(guid) } else { w.posed.insert(guid, Posed { until_ms: w.now_ms + ms, given: stance, ..was }) }
+    // Who got up by themselves meanwhile, or died, stays as they are.
+    let turns = stance != stands && (ms != 0 || stands == was.given) && w.lives(u)
+    match u {
+        .One(i) => { w.players[i].set(U_NPC_EMOTESTATE, now); if turns { w.stand(i, stance) } }
+        .Beast(k) => { w.shows_emote(k, now); if turns { w.pose(k, stance) } }
+    }
+}
+pub fn World.tend_posed(mut w: World) {
+    if w.posed.is_empty() { return }
+    for g in w.posed.keys_view().to_vec() {
+        if !(w.posed.lookup(g) is .Some(p) && p.until_ms <= w.now_ms) { continue }
+        if w.who(g) is .Some(u) { w.holds_pose(u, 0, 0) } else { let _ = w.posed.remove(g) }
+    }
+}
+/// Turns a creature that stands about towards a point.
+pub fn World.looks_at(mut w: World, k: u64, at: engine.Vec3) {
+    let c = w.creatures[k]
+    if !w.lives(.Beast(k)) || std.f32.hypot(at.x - c.x, at.y - c.y) < 0.01 { return }
+    let o = facing(c.x, c.y, at.x, at.y)
+    w.turn_to(k, o)
+}
+/// Has a creature leave off where it was going, and its rounds, and stay where it is.
+pub fn World.stays_here(mut w: World, k: u64) {
+    if !w.lives(.Beast(k)) { return }
+    if w.creatures[k].mode == .Fight { return }
+    w.halt(k)
+    w.creatures[k].mind.order = .None
+    w.creatures[k].mind.walk = .None
+    w.creatures[k].mind.roams = .Some(0.0)
+    w.settles_here(k)
 }
 /// Has someone cast at someone: as they would themselves, or at once and for nothing.
 pub fn World.has_cast(mut w: World, u: Who, spell: u32, to: u64, at_once: bool, data: content.Content) -> bool { w.bid(u, spell, to, if at_once { CAST_FREE } else { 0 }, data) }
