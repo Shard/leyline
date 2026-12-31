@@ -103,10 +103,6 @@ Not there at all:
 - Warden, the check for cheating clients
 - Watching arenas as a spectator
 
-Only basic boss fights, without their scripted abilities:
-
-- These raids: Ulduar and the Trial of the Crusader
-
 Good to know:
 
 - **Quests:** about 91% of open-world quests can be completed: 99% up to level 20, 95% from 21 to 40, and 82% from 71 up. An automated test checks this. It proves a quest can be finished, not that it plays well.

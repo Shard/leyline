@@ -139,6 +139,13 @@ pub fn World.under(w: World, u: Who, kind: u32) -> bool { match u { .One(i) => w
 /// Hands a unit's auras out to be changed; `put_auras` brings them back.
 pub fn World.lift_auras(mut w: World, u: Who) -> Auras { match u { .One(i) => std.mem.replace(mut w.players[i].magic.auras, Auras.new()), .Beast(k) => std.mem.replace(mut w.creatures[k].magic.auras, Auras.new()) } }
 pub fn World.put_auras(mut w: World, u: Who, move a: Auras) { match u { .One(i) => w.players[i].magic.auras = move a, .Beast(k) => w.creatures[k].magic.auras = move a } }
+/// Whether help for an area passes a creature nobody may attack or pick.
+pub fn World.unhelped(w: World, u: Who, t: Who, sp: content.Spell) -> bool {
+    if t == u { return false }
+    let .Beast(k) = t else { return false }
+    let f = w.creatures[k].flags
+    f & 0x200_0000 != 0 && !sp.has(content.ATTR6_CAN_TARGET_UNTARGETABLE) || (f & 0x2 != 0 || u is .One(_) && f & 0x100 != 0) && !sp.has(content.ATTR6_CAN_ASSIST_IMMUNE)
+}
 pub fn World.place_of(w: World, u: Who) -> (u32, engine.Vec3) { match u { .One(i) => (w.players[i].c.map, w.players[i].body()), .Beast(k) => (w.creatures[k].home.map, w.creatures[k].at()) } }
 pub fn World.lives(w: World, u: Who) -> bool { match u { .One(i) => w.players[i].is_alive(), .Beast(k) => w.creatures[k].mode != .Dead && w.creatures[k].mode != .Gone } }
 
@@ -359,7 +366,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
     // What finds its own targets and spares its caster wasn't aimed at them.
     if c.triggered && sp.has(content.ATTR1_EXCLUDE_CASTER) && sp.target_mask & AT_ANY == 0 && c.targets.thing == w.guid_of(u) { c.targets.thing = 0; c.targets.mask &= ~AT_ANY }
     // One that isn't for anybody needs nobody alive, nor a player: what bursts out of the dead goes off where they lie.
-    if c.triggered && sp.target_mask & AT_ANY == 0 && w.pointed(c.targets) is .Some(d) && (!w.lives(d) || d == u && u is .Beast(_) && sp.has(content.ATTR3_ONLY_ON_PLAYER)) {
+    if c.triggered && sp.target_mask & AT_ANY == 0 && w.pointed(c.targets) is .Some(d) && (!w.lives(d) || d is .Beast(_) && sp.has(content.ATTR3_ONLY_ON_PLAYER)) {
         if sp.target_mask & AT_GROUND != 0 { c.targets.ground.at = w.place_of(d).1; c.targets.mask |= AT_GROUND }
         c.targets.mask &= ~AT_ANY; c.targets.thing = 0
     }
@@ -525,7 +532,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     w.ends_delve(here.0, true, sp.id, data)
     let spot: Option<engine.Vec3> = if c.targets.mask & AT_GROUND != 0 { .Some(c.targets.ground.at) } else { .None }
     let aim: Option<engine.Vec3> = if v.is_some() { .Some(x.at) } else { .None }
-    let near = w.nearest_for(u, sp, data)
+    let near = w.nearest_for(u, sp, c.only, data)
     if near.1 is .Some(at) { spot = near.1; c.targets.mask |= AT_GROUND; c.targets.ground = Spot { ship: 0, at: at } }
     // What goes off around a place that the tables give is about that place.
     if spot.is_none() && sp.is_area() { for n in 0..3u64 { if spot.is_none() && sp.effects[n].target_a == KNOWN_PLACE && data.spells.places.lookup(sp.id << 2 | n.to_u32()) is .Some(p) { if p.map == ground.land(here.0) { let at = engine.Vec3 { x: p.x, y: p.y, z: p.z }; spot = .Some(at); c.targets.mask |= AT_GROUND; c.targets.ground = Spot { ship: 0, at: at } } } } }
@@ -534,7 +541,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     // One's companion, for what is meant for it.
     let side: Option<u64> = if u is .One(i) { w.pet(i) } else { .None }
     if side is .Some(k) { if !some.contains(.Beast(k)) && sp.effects.any({ e => e.target_a == 5 || e.target_b == 5 }) { some.push(.Beast(k)) } }
-    let head: Option<Who> = if sp.effects.any({ e => e.target_a == 27 }) { w.heeds(u) } else { .None }
+    let head = w.led_by(u, sp)
     if head is .Some(m) { if !some.contains(m) { some.push(m) } }
     // The spirit of a thing isn't among those who are about, though what a trap sets off by the way is its own.
     if sp.is_area() && (spot.is_some() || u is .Beast(k) && w.creatures[k].is_spirit()) && !some.contains(u) { some.push(u) }
@@ -568,6 +575,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
         if t == other && !f.0 && sp.has(content.ATTR2_ALLOW_DEAD_TARGET) { f.0 = w.was_foe(u, t, data) }
         // What strikes a whole area spares players, unless its caster is out for them.
         if f.0 && t != other && u is .One(i) && t is .One(k) && !w.is_flagged(i) && !w.dueling(w.players[i].guid, w.players[k].guid) { f.0 = false }
+        if f.1 && t != other && sp.is_area() && w.unhelped(u, t, sp) { f.1 = false }
         let seen = Seen { hostile: f.0, friendly: f.1, party: t == u || w.beside(u, t), raid: t == u || w.together(u, t), aimed: v.is_some() && t == other, pet: side is .Some(k) && t == Who.Beast(k) || head == Option.Some(t) }
         if t != u || sp.is_area() { seen.sought = w.sought(u, t, sp, data) }
         for n in 0..3u64 { if near.0[n] == Option.Some(t) { seen.nearest |= 1u32 << n.to_u32() } }
@@ -776,6 +784,8 @@ priv fn World.land(mut w: World, f: Flight, data: content.Content) {
     let .Some(v) = w.who(f.target) else { return }
     if v is .Beast(k) && w.creatures[k].mode == .Home { return }
     let u = w.who(f.caster)
+    // What was on its way passes someone who can't be struck any more.
+    if sp.speed > 0.0 && f.caster != f.target && v is .Beast(k) && w.creatures[k].flags & 0x2 != 0 && w.guid_of(w.master_of(v)) != f.caster { return }
     if u is .Some(x) { sp.school = w.school_of(x, sp, data) }
     let me = if u is .Some(x) { w.actor(x, data) } else { Actor.plain(f.caster, 1) }
     let ca = if u is .Some(x) { w.minds_of(x) } else { Auras.new() }
@@ -816,8 +826,9 @@ priv fn World.land(mut w: World, f: Flight, data: content.Content) {
         w.wear(v, BY_SPELL_HIT, sp.id, data)
         // Harm without damage makes an enemy as well.
         if !harmed && !sp.has(NO_THREAT) && u is .Some(x) && v is .Beast(k) { if x is .One(i) { w.hurt_creature(k, i, 0, data) } else if x != v { w.hurt_by(k, x, 0, 0.0, data) } }
-        // Some only do so to whoever is in a fight already.
-        if u is .Some(.Beast(k)) && v is .One(i) && (!sp.has(NO_THREAT) && !sp.has(content.ATTR3_SUPPRESS_TARGET_PROCS) || w.players[i].fields[U_FLAGS] & IN_COMBAT != 0) { w.rouse(k, i, 0.0, data) }
+        // Some only do so to whoever is in a fight already; and what was on its way doesn't bring back one who made peace.
+        let quit = if u is .Some(.Beast(k)) { sp.speed > 0.0 && w.creatures[k].mode != .Fight && w.creatures[k].mind.react == PASSIVE } else { false }
+        if u is .Some(.Beast(k)) && !quit && v is .One(i) && (!sp.has(NO_THREAT) && !sp.has(content.ATTR3_SUPPRESS_TARGET_PROCS) || w.players[i].fields[U_FLAGS] & IN_COMBAT != 0) { w.rouse(k, i, 0.0, data) }
         if u is .Some(.One(i)) && v is .One(k) && i != k { w.defy(i, k) }
     } else if u is .Some(.One(i)) && v is .One(k) && i != k { w.side_with(i, k) }
     let lack = { let h = w.health_of(v); std.num.max(h.1, h.0) - h.0 }
@@ -1651,7 +1662,7 @@ priv fn World.named_deed(mut w: World, u: Option<Who>, v: Who, sp: content.Spell
     match kind {
         // To the nearest of what the spell looks for, and without a place of its own home.
         content.EFFECT_TELEPORT_UNITS if content.target_kind(sp.effects[n].target_b).choice == 3 => if v is .One(i) {
-            if w.nearest_for(u ?? v, sp, data).1 is .Some(p) { w.teleport(i, content.Place { map: w.players[i].c.map, x: p.x, y: p.y, z: p.z, o: w.players[i].move_.o }) }
+            if w.nearest_for(u ?? v, sp, 0, data).1 is .Some(p) { w.teleport(i, content.Place { map: w.players[i].c.map, x: p.x, y: p.y, z: p.z, o: w.players[i].move_.o }) }
         }
         // To a place of the tables that they don't have, which is where they are.
         content.EFFECT_TELEPORT_UNITS if sp.effects[n].target_b == KNOWN_PLACE => ()
