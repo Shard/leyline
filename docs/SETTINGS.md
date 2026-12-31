@@ -39,6 +39,7 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
 | `LEYLINE_SIGNATURES` | `9` | Signatures needed to found a guild |
 | `LEYLINE_BOTH_SIDES` | off | `1` lets Alliance and Horde group up, trade, whisper, find each other with `/who` and share a guild |
+| `LEYLINE_AUTO_ACCEPT` | on | Most quests of the starting areas are accepted as soon as somebody opens them, as in the original game. With `0` they wait for the Accept button, like all others |
 | `LEYLINE_START_LEVEL` | `1` | Level of new characters. Death knights never start below 55 |
 | `LEYLINE_START_MONEY` | `0` | Copper that new characters start with |
 | `LEYLINE_CHARACTERS` | `10` | Characters an account may have, at most 10 |
