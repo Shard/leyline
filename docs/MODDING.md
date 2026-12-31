@@ -66,6 +66,19 @@ Nothing hurts them until your function is done. If it does nothing, the next blo
 
 `examples/mods/last-stand` is a whole mod: players go down, and a friend can help them up in time.
 
+### How gear looks
+
+`world.wear` changes what everyone sees, not what somebody wears:
+
+```lua
+on("login", function(player)
+  world.wear(player, "head", 0)        -- no helmet to be seen
+  world.wear(player, "chest", 6834)    -- a black tuxedo instead of whatever it is
+end)
+```
+
+`world.wear(player, "head")` shows the helmet again, and `world.wear(player)` everything. New gear underneath doesn't show, not even for a moment.
+
 ### Keeping things about a character
 
 `world.remember(player, "helped", 3)` keeps a value with a character, and `world.recall(player, "helped")` gives it back. It is saved with the character and goes when they are deleted. Use `state` for what belongs to the mod or the world.
@@ -301,6 +314,7 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.give_xp(player, amount)`: Experience; levels come by themselves.
 - `world.learn(player, spell)`: Puts a spell in their book. Clients show one of a mod's own as the spell it looks like.
 - `world.unlearn(player, spell)`: Takes it out.
+- `world.wear(player, [slot], [item])`: Has what they wear there look like another item to everyone, or like nothing with 0. Without an item it looks as it is again, and without a slot all does. What they really wear stays, with all that it does. The slots are "head", "shoulders", "back", "chest", "shirt", "tabard", "wrists", "hands", "waist", "legs", "feet", "main_hand", "off_hand" and "ranged". It lasts until they leave, so do it again on "login".
 - `world.push(player, way, speed, up)`: Sends a player flying: "forward", "back", "left", "right" or an angle from where they face, yards a second over the ground, and upwards.
 - `world.set_rate(what, times)`: How much of its worth a kill ("xp") or a quest ("quest") gives, for everyone.
 - `world.heal(unit, amount)`: Gives back health, up to what they can have.
