@@ -79,6 +79,19 @@ end)
 
 `world.wear(player, "head")` shows the helmet again, and `world.wear(player)` everything. New gear underneath doesn't show, not even for a moment.
 
+### Animations of your own
+
+A mod's folder can have animations for clients, in `client/animations`; [wrathblood's guide](https://github.com/Shard/wrathblood/blob/main/docs/MODDING.md) says how to make them. `world.play` has somebody play one, for everyone who sees them:
+
+```lua
+world.play(player, "spin/dance", { emote = 10 })
+world.play(friend, "spin/dance", { emote = 10, with = player, ahead = 1.4, turn = math.pi })
+```
+
+All see the same moment, also those who come later. Here `friend` is seen 1.4 yards in front of the player and turned to them. Only the picture moves: they still stand where they stood. That's how to make scenes with two or more. Blizzard's client can't show such animations, so give an `emote` for its players.
+
+Walking or a fight ends it, and your mod hears `play_over`. The server doesn't know how long an animation is, so say `seconds` when it should end by itself. For the next part of a scene, play the next animation.
+
 ### Keeping things about a character
 
 `world.remember(player, "helped", 3)` keeps a value with a character, and `world.recall(player, "helped")` gives it back. It is saved with the character and goes when they are deleted. Use `state` for what belongs to the mod or the world.
@@ -225,6 +238,7 @@ This is version 1 of the API.
 - `creature_arrived(creature)`: It is where `world.move` sent it.
 - `creature_gone(creature)`: It left the world for good.
 - `talk(player, creature)`: A player speaks to one that `world.talks`.
+- `play_over(unit, animation, why)`: What this mod had them play with `world.play` is over: "done", "moved", "fight", "dead", "gone", or "alone" when the one it was with isn't there any more. Not when the mod ended it.
 - `pick(player, creature, line, [id])`: They took a line of a `world.menu`: its number, from 1, and its `id` if it has one.
 - `brink(unit, by)`: What would have killed one whom this mod holds to the rule "undying" left them with 1 health; `by` is nil when nobody did it. Nothing else hurts them until this handler is done. Then `world.kill` lets them die after all, and `world.spare`, `world.peace` or `world.stun` keep them down.
 - `login(player, name, level)`
@@ -325,6 +339,7 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.rule(unit, rule, on)`: Holds them to a rule, or lets them off. "undying": what would kill them leaves them with 1 health, and this mod hears "brink"; a few ends that a raid's script brings kill all the same. "no_regen": they don't get health back by resting. A rule lasts until `on` is false, they log out or this mod's code changes, so set it in "login" and "start".
 - `world.kill(unit, [by])`: They die, whatever `world.rule` and `world.spare` say. `by`, a unit, gets the kill.
 - `world.emote(unit, emote, [seconds])`: A gesture, or with `seconds` how they hold themselves for so long; 0 as the emote ends that, and so does walking for a player who sits, sleeps, kneels or lies there. By the numbers of the client's Emotes.dbc: 1 talks, 4 cheers, 10 dances, 12 sleeps, 13 sits, 65 lies dead, 68 kneels.
+- `world.play(unit, [animation], [how])`: Has them play an animation that a mod brings to clients, such as "spin/dance", for everyone who sees them, at the same moment for all. `how` is a table with any of `seconds`, how long, or until you end it; `from`, how many seconds in; `speed`; `emote`, what they hold meanwhile for clients that don't have it; `through = true`, so that neither walking nor a fight ends it; and `with`, a unit beside whom they are seen, `ahead`, `left` and `up` in yards from where that one looks and `turn` in radians. Without an animation it ends.
 - `world.cast(unit, spell, [target], [at_once])`: Has them cast: as they would themselves, with its time and cost, or at once and for nothing when `at_once` is true.
 - `world.give_aura(unit, spell, [seconds], [by])`: Leaves a spell's lasting effects on them without a cast, for its own time unless you say how long.
 - `world.take_aura(unit, spell)`: Takes them off.
