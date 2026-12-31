@@ -28,6 +28,7 @@ pub fn escorts(n: u32) -> Role {
         15 => role("npc_twiggy_flathead", twiggy)
         16 => role("npc_doctor", doctor)
         17 => role("npc_injured_patient", patient)
+        18 => role("npc_cork_gizelton", cork)
         _ => no_role()
     }
 }
@@ -414,6 +415,140 @@ priv fn kodo(mut w: World, k: u64, on: On, data: content.Content) {
         }
         _ => ()
     }
+}
+
+// ---- The Gizeltons' caravan
+
+priv const BODYGUARD: u32 = 5821
+priv const CARAVAN_QUEST: u32 = 5943
+priv const RIGGER: u32 = 11626
+priv const PACK_KODO: u32 = 11564
+/// What the caravan keeps: who was hired, and whether it heads north.
+priv const HIRED: u32 = 0
+priv const SOUTHWARD: u32 = 5
+priv const RESUMES: u32 = 1
+priv const HIRE_OVER: u32 = 2
+
+/// Rigger and two kodos behind Cork; new ones if one is dead or has strayed. Whether all were still there.
+priv fn World.caravan_whole(mut w: World, k: u64, data: content.Content) -> bool {
+    let near = 0u32
+    for g in w.creatures[k].mind.summons.clone() {
+        if w.by_guid.lookup(g) is .Some(n) && (w.creatures[n].entry() == RIGGER || w.creatures[n].entry() == PACK_KODO) && w.lives(.Beast(n)) && w.gap(.Beast(k), .Beast(n)) <= 25.0 { near += 1 }
+    }
+    if near >= 3 { return true }
+    w.free_all(k, data)
+    w.set_roles(k, w.creatures[k].roles & ~NPC_QUESTS)
+    let me = w.creatures[k].guid
+    let here = [w.creatures[k].x, w.creatures[k].y, w.creatures[k].z, w.creatures[k].o]
+    let behind: f32 = 1.0
+    for kind in [RIGGER, PACK_KODO, PACK_KODO] {
+        let .Some(m) = w.calls(k, kind, here, TILL_DISMISSED, 0, data) else { continue }
+        w.set_roles(m, w.creatures[m].roles & ~NPC_QUESTS)
+        w.flag(m, IMMUNE_TO_NPC, true, data)
+        w.creatures[m].mind.order = .Follow(me, behind, 3.1415927)
+        behind += if kind == PACK_KODO { 9.5 } else { 3.0 }
+    }
+    false
+}
+priv fn World.caravan_one(w: World, k: u64, kind: u32) -> Option<u64> {
+    for g in w.creatures[k].mind.summons { if w.by_guid.lookup(g) is .Some(n) && w.creatures[n].entry() == kind { return .Some(n) } }
+    .None
+}
+/// Who speaks and is asked at the stop it heads for: Cork going south, his rigger going north.
+priv fn World.caravan_voice(w: World, k: u64) -> u64 { if w.num(k, SOUTHWARD) == 0 { k } else { w.caravan_one(k, RIGGER) ?? k } }
+/// All of it takes a side, and is open to attack or not.
+priv fn World.caravan_sides(mut w: World, k: u64, side: u32, open: bool, data: content.Content) {
+    w.take_side(k, side, data)
+    w.flag(k, IMMUNE_TO_NPC, !open, data)
+    for g in w.creatures[k].mind.summons.clone() {
+        if w.by_guid.lookup(g) is .Some(n) && (w.creatures[n].entry() == RIGGER || w.creatures[n].entry() == PACK_KODO) { w.take_side(n, side, data); w.flag(n, IMMUNE_TO_NPC, !open, data) }
+    }
+}
+priv fn World.sets_out_again(mut w: World, k: u64, data: content.Content) {
+    w.creatures[k].mind.store(ESCORTED, [])
+    w.creatures[k].mind.runs = true
+    w.set_num(k, SOUTHWARD, 0)
+    let _ = w.caravan_whole(k, data)
+    w.send_along(k, Walk { path: LED | w.creatures[k].entry(), ours: false, escort: true, repeats: false, at: 0, going: false, waits_ms: 0, quest: 0, then_ms: 0, roles: 0, check_ms: NO_TIME }, 0, data)
+    w.stir(k)
+}
+priv fn World.hires_out(mut w: World, k: u64, who: u64, data: content.Content) {
+    w.keep_id(k, HIRED, who)
+    let n = w.caravan_voice(k)
+    w.set_roles(n, w.creatures[n].roles & ~NPC_QUESTS)
+    w.cancel(k, HIRE_OVER)
+    w.waits_here(k, false)
+}
+/// A quest is done for whoever was hired if the caravan is whole, and lost if not.
+priv fn World.caravan_arrives(mut w: World, k: u64, quest: u32, data: content.Content) {
+    if w.player(w.id_kept(k, HIRED)) is .Some(i) && w.works_on(w.id_kept(k, HIRED), quest, data) {
+        if w.caravan_whole(k, data) { w.all_did(i, quest, data) } else { w.fail_quest(i, quest, data) }
+    }
+    w.keep_id(k, HIRED, 0)
+    w.caravan_sides(k, 35, false, data)
+}
+/// Those who lie in wait, so many around it.
+priv fn World.caravan_waylaid(mut w: World, k: u64, kinds: [u32], far: f32, data: content.Content) {
+    let who = w.id_kept(k, HIRED)
+    let .Some(i) = w.player(who) else { return }
+    w.caravan_sides(k, w.side_of(.One(i)), true, data)
+    let (map, at, me) = (w.creatures[k].home.map, w.creatures[k].at(), w.creatures[k].guid)
+    let n = kinds.len()
+    let last = 0u64
+    for m in 0..n {
+        let turn = m.to_f32() * 6.2831855 / n.to_f32() + if n == 4 { 0.7853982 } else { 0.0 }
+        let (x, y) = (at.x + std.f32.cos(turn) * far, at.y + std.f32.sin(turn) * far)
+        w.ground.ask(map, x, y, at.z)
+        let z = w.ground.height(map, x, y) ?? at.z
+        let .Some(foe) = w.calls(k, kinds[m], [x, y, z, 0.0], TIMED_AT_REST, 30_000, data) else { continue }
+        w.sets_on(foe, me, 1.0, data)
+        last = w.creatures[foe].guid
+    }
+    if last != 0 { w.sets_on(k, last, 1.0, data) }
+}
+/// The caravan goes round Desolace for good: a stop at each shop, and before each dangerous stretch it waits to be
+/// hired.
+priv fn cork(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Reset => if w.creatures[k].mind.walk is .None { w.sets_out_again(k, data) }
+        .Set(1, 1) => { let who = w.nearest_visitor(k, 50.0); if who != 0 { w.hires_out(k, who, data) } }
+        .Taken(who, BODYGUARD) => w.hires_out(k, who, data)
+        .Passed(52) => { w.shop(k, 12245, [-694.61, 1460.7, 90.794, 2.4], data) }
+        .Passed(193) => { w.shop(k, 12246, [-1905.5, 2463.3, 61.52, 5.87], data) }
+        .Time(RESUMES) => {
+            w.waits_here(k, false)
+            let n = w.caravan_voice(k)
+            let _ = w.talk(n, 0, data)
+            let south = w.num(k, SOUTHWARD)
+            w.set_num(k, SOUTHWARD, 1 - south)
+        }
+        .Passed(77) => {
+            w.waits_here(k, true)
+            w.set_roles(k, w.creatures[k].roles | NPC_QUESTS)
+            let _ = w.talk(k, 1, data)
+            w.later(k, HIRE_OVER, 240_000)
+        }
+        .Passed(208) => {
+            w.waits_here(k, true)
+            if w.caravan_one(k, RIGGER) is .Some(n) { w.set_roles(n, w.creatures[n].roles | NPC_QUESTS); let _ = w.talk(n, 1, data) }
+            w.later(k, HIRE_OVER, 240_000)
+        }
+        .Time(HIRE_OVER) => { let n = w.caravan_voice(k); w.set_roles(n, w.creatures[n].roles & ~NPC_QUESTS); w.waits_here(k, false) }
+        .Passed(83) | .Passed(93) | .Passed(100) => w.caravan_waylaid(k, [12976, 12977, 12976, 12977], 15.0, data)
+        .Passed(221) | .Passed(228) | .Passed(233) => w.caravan_waylaid(k, [4676, 4677, 4684], 10.0, data)
+        .Passed(103) => w.caravan_arrives(k, BODYGUARD, data)
+        .Passed(235) => w.caravan_arrives(k, CARAVAN_QUEST, data)
+        .WayOver => w.sets_out_again(k, data)
+        .Died(_) => { w.free_all(k, data); w.keep_id(k, HIRED, 0) }
+        _ => ()
+    }
+}
+/// Waits ten minutes where a goblin sets up shop.
+priv fn World.shop(mut w: World, k: u64, goblin: u32, at: [f32; 4], data: content.Content) {
+    let _ = w.calls(k, goblin, at, TIMED, 615_000, data)
+    w.waits_here(k, true)
+    let _ = w.caravan_whole(k, data)
+    w.later(k, RESUMES, 600_000)
 }
 
 // ---- Ashenvale
