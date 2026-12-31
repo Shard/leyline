@@ -39,7 +39,7 @@ Change `8` to `20`, save, and type `.hello` again to jump higher. If you make a 
 - `world.…` functions ask about the world or change it. The [reference](#reference) lists all of them.
 - Players are numbers and creatures are strings. If one is gone, questions return `nil` and commands do nothing.
 - Questions are answered right away. Commands run after your function ends, so you won't see their effect inside it. The exception is `world.spawn`, which returns the new creature's id right away.
-- Events arrive after they happened. To change something as it happens, use a [Blood plugin](#blood-plugins).
+- Events arrive after they happened. To change something as it happens, hold someone to a [rule](#rules), or use a [Blood plugin](#blood-plugins).
 - `state` is a table that is saved across reloads and restarts. It can hold numbers, strings, booleans and tables of those. Everything else is reset on each reload, and creatures the mod spawned are removed. Use the `start` event to set things up again.
 - `world` functions only work inside functions passed to `on`, not at the top level of a file.
 - It is Lua 5.1, like the game's addons, without file access, `require`, coroutines or `os` (except `os.time`).
@@ -47,6 +47,30 @@ Change `8` to `20`, save, and type `.hello` again to jump higher. If you make a 
 - A function that runs too long is stopped.
 
 `examples/mods/greeter` is a small example.
+
+### Rules
+
+`world.rule` changes what happens to someone before it does. With the rule `"undying"`, a blow that would kill a player or a creature leaves them with 1 health instead, and your mod hears `brink`:
+
+```lua
+on("login", function(player) world.rule(player, "undying", true) end)
+
+on("brink", function(player, by)
+  world.peace(player, 10)      -- nobody attacks them
+  world.stun(player, 10)
+  world.emote(player, 65, 10)  -- they lie there
+end)
+```
+
+Nothing hurts them until your function is done. If it does nothing, the next blow brings `brink` again. `world.kill` lets them die after all.
+
+`examples/mods/last-stand` is a whole mod: players go down, and a friend can help them up in time.
+
+### Keeping things about a character
+
+`world.remember(player, "helped", 3)` keeps a value with a character, and `world.recall(player, "helped")` gives it back. It is saved with the character and goes when they are deleted. Use `state` for what belongs to the mod or the world.
+
+Names are your mod's own, so two mods can both use `"helped"`. Both functions only work while the player is online.
 
 ## Tests
 
@@ -148,7 +172,10 @@ server.send("hello")
 
 Chat shows `Anna says hello`, with your own name, each time you save `client.lua`.
 
-- Messages to the server can be up to 230 characters. Players can send anything, so check what you receive.
+- A message is a text or a table: `server.send({ choice = 2, words = { "a", "b" } })` arrives as the same table, and so does `world.send(player, { … })`. A table can hold numbers, texts, booleans and more tables.
+- Messages to the server can be up to 16 KB, and those to a client up to 32 KB. Long ones are sent in pieces, so don't send them all the time.
+- Players can send anything, so check what you receive: that it is a table, and what is in it.
+- Players whose addon is older get no tables. The log says so.
 - When the file changes, frames made with `CreateFrame` are removed, but hooks stay.
 
 `examples/mods/dodge-roll` uses both sides.

@@ -1,0 +1,132 @@
+/// Lua's values as text: what `world.remember` keeps with a character, and what mods and their code in clients send each
+/// other. `addon/Leyline/Leyline.lua` has the same in Lua.
+///
+/// A number is `n1.5;`, a text `"like this"`, true and false `T` and `F`, and a table `{` with each key and its value `}`.
+/// Within a text a backslash stands before what would end it or what chat can't carry.
+namespace mods
+
+/// Tables within tables, at most.
+priv const DEEPEST: u32 = 16
+
+/// A value as text; nothing for one that is too deep, or a number that is none.
+pub fn written(v: script.Value) -> Option<str> { let out = ""; if put(mut out, v, 0) { .Some(out) } else { .None } }
+
+priv fn put(mut out: str, v: script.Value, deep: u32) -> bool {
+    match v {
+        .Nil => return false
+        .Bool(b) => out.push(if b { "T" } else { "F" })
+        .Num(x) => { if !(x - x == 0.0) { return false }; out.push("n"); if x == std.f64.floor(x) && x.abs() < 1.0e15 { out.push("${x.to_i64()}") } else { out.push("$x") }; out.push(";") }
+        .Str(s) => {
+            out.push("\"")
+            // What stands between two marks goes over in one piece.
+            let from: u64 = 0
+            for at in 0..s.len() {
+                let mark = match s.byte(at) { '\\' => "\\\\", '"' => "\\\"", 0 => "\\0", 1 => "\\1", '\n' => "\\n", '\r' => "\\r", _ => continue }
+                out.push(s[from..at]); out.push(mark)
+                from = at + 1
+            }
+            out.push(s[from..s.len()])
+            out.push("\"")
+        }
+        .Table(all) => {
+            if deep >= DEEPEST { return false }
+            out.push("{")
+            for e in all { if !put(mut out, e.0, deep + 1) || !put(mut out, e.1, deep + 1) { return false } }
+            out.push("}")
+        }
+    }
+    true
+}
+
+/// The value that a text stands for; nothing when it isn't one whole value. Clients may send anything.
+pub fn understood(s: str) -> Option<script.Value> {
+    let at: u64 = 0
+    let v = take(s, mut at, 0)?
+    if at == s.len() { .Some(v) } else { .None }
+}
+
+priv fn take(s: str, mut at: u64, deep: u32) -> Option<script.Value> {
+    if at >= s.len() { return .None }
+    let first = s.byte(at)
+    at += 1
+    match first {
+        'T' => .Some(.Bool(true))
+        'F' => .Some(.Bool(false))
+        'n' => {
+            let from = at
+            while at < s.len() && s.byte(at) != ';' { at += 1 }
+            if at >= s.len() || at - from > 40 { return .None }
+            let x: Option<f64> = try std.num.parse_f64(s[from..at])
+            at += 1
+            if x is .Some(v) && v - v == 0.0 { .Some(.Num(v)) } else { .None }
+        }
+        '"' => {
+            let out = ""
+            let from = at
+            while at < s.len() {
+                let b = s.byte(at)
+                if b == '"' { out.push(s[from..at]); at += 1; return .Some(.Str(out)) }
+                if b != '\\' { at += 1; continue }
+                if at + 1 >= s.len() { return .None }
+                out.push(s[from..at])
+                out.push(match s.byte(at + 1) { '\\' => "\\", '"' => "\"", '0' => "\0", '1' => "\u{1}", 'n' => "\n", 'r' => "\r", _ => return .None })
+                at += 2
+                from = at
+            }
+            .None
+        }
+        '{' => {
+            if deep >= DEEPEST { return .None }
+            let all: Vec<(script.Value, script.Value)> = []
+            while at < s.len() && s.byte(at) != '}' {
+                let k = take(s, mut at, deep + 1)?
+                let v = take(s, mut at, deep + 1)?
+                all.push((k, v))
+            }
+            if at >= s.len() { return .None }
+            at += 1
+            .Some(.Table(all))
+        }
+        _ => .None
+    }
+}
+
+/// A text in pieces that fit into messages, none of which cuts a letter in two.
+pub fn pieces(s: str, most: u64) -> Vec<str> {
+    let v: Vec<str> = []
+    let from: u64 = 0
+    while from < s.len() {
+        let to = std.num.min(from + most, s.len())
+        while to < s.len() && !s.is_char_boundary(to) { to -= 1 }
+        v.push(s[from..to].clone())
+        from = to
+    }
+    if v.is_empty() { v.push("") }
+    v
+}
+
+/// A message of which not all pieces are here yet: for which mod, how many there will be, how many came, and what they say.
+pub struct Coming { pub to: str, pub of: u64, pub came: u64, pub text: str }
+
+/// Takes in one piece, `mod\1 number/of\1 text` as the addon sends them. The whole message, once it is there. They come
+/// in order, one message after another; what doesn't is dropped, and so is one that gets longer than `most`.
+pub fn gather(mut c: Option<Coming>, piece: str, most: u64) -> Option<(str, str)> {
+    let had = std.mem.take(mut c)
+    let first = try std.text.split_once(piece, "\u{1}")
+    let .Ok(a) = first else { return .None }
+    let second = try std.text.split_once(a.after, "\u{1}")
+    let .Ok(b) = second else { return .None }
+    let count = try std.text.split_once(b.before, "/")
+    let .Ok(n) = count else { return .None }
+    let nth: Option<u32> = try std.num.parse_u32(n.before)
+    let of: Option<u32> = try std.num.parse_u32(n.after)
+    let (.Some(i), .Some(all)) = (nth, of) else { return .None }
+    if i == 0 || i > all || b.after.len() > most { return .None }
+    let now = if i == 1 { Coming { to: a.before.clone(), of: all.to_u64(), came: 0, text: "" } } else { had ?? return .None }
+    if now.to != a.before || now.of != all.to_u64() || now.came + 1 != i.to_u64() || now.text.len() + b.after.len() > most { return .None }
+    now.came += 1
+    now.text.push(b.after)
+    if now.came == now.of { return .Some((now.to.clone(), now.text.clone())) }
+    c = .Some(now)
+    .None
+}
