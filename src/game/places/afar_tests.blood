@@ -85,6 +85,186 @@ test "a ghost walks on water on another map, and when it logs in" {
     }
 }
 
+/// A client answers an order to stay or go: where it stands, and that it still runs.
+priv fn says_so(guid: u64, number: u32, x: f32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    wire.push_packed(mut b, guid); b.push_u32_le(number)
+    let m = Movement.at(content.Place { map: 0, x: x, y: 0.0, z: 0.0, o: 1.0 })
+    m.flags = FORWARD | ROOT | 0x10
+    m.write(mut b)
+    b.into_vec()
+}
+
+/// A step of the first player's, as their client tells of it.
+fn World.steps(mut w: World, c: content.Content, x: f32, flags: u32) {
+    let b = std.bytes.Bytes.new()
+    wire.push_packed(mut b, w.players[0].guid)
+    Movement { flags: flags, x: x, ..w.players[0].move_ }.write(mut b)
+    w.receive(c, 1, MSG_MOVE_HEARTBEAT.to_u32(), b.into_vec())
+}
+
+// WorldSession::ReadMovementInfo
+test "ways that undo each other are dropped, and nothing else is" {
+    provide { nav.Ways.None } {
+        let c = plain(500.0)
+        let w = begun(c)
+        joined(mut w, c)
+        run(mut w, c, 1000)
+        // Rising and sinking in water, each alone; then the five pairs.
+        for x in [(0x60_0001u32, 0x60_0001u32), (0xA0_0001, 0xA0_0001), (0xE0_0001, 0x20_0001), (0x3, 0), (0xD, 0x1), (0x31, 0x1), (0xC1, 0x1)] {
+            w.out.clear()
+            w.steps(c, 2.0, x.0)
+            let r = last_of(w, MSG_MOVE_HEARTBEAT)
+            assert r.packed()? == w.players[0].guid && r.u32()? == x.1 && w.players[0].move_.flags == x.1
+        }
+    }
+}
+
+/// The first player's client says it is where it was put.
+priv fn World.lands(mut w: World, c: content.Content, guid: u64, number: u32) {
+    let b = std.bytes.Bytes.new()
+    wire.push_packed(mut b, guid); b.push_u32_le(number); b.push_u32_le(7)
+    w.receive(c, 1, MSG_MOVE_TELEPORT_ACK.to_u32(), b.into_vec())
+}
+
+// WorldSession::HandleMovementOpcodes, WorldSession::HandleMoveTeleportAck, WorldSession::RelayAckDuringTeleport
+test "whoever is put elsewhere is there, whatever their client says before it has heard" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(26, 26, 1, 0)], [])?
+        let w = begun(c)
+        joined(mut w, c)
+        run(mut w, c, 1000)
+        let me = w.players[0].guid
+        let put = w.players[0].orders
+        w.teleport(0, few_steps())
+        w.teleport(0, content.Place { x: 40.0, ..few_steps() })
+        w.out.clear()
+        // Neither the answer to the first, nor somebody else's, nor one to an order that nobody gave.
+        w.lands(c, me, put); w.lands(c, me + 1, put + 1); w.lands(c, me, put + 2)
+        w.steps(c, 2.0, FORWARD)
+        assert w.players[0].move_.x == 40.0 && times_sent(w, MSG_MOVE_HEARTBEAT) == 0
+        // Others hear that it is held all the same, and where it really is.
+        assert w.set_off(.One(0), 26, me, .None, c)
+        w.receive(c, 1, CMSG_FORCE_MOVE_ROOT_ACK.to_u32(), says_so(me, put + 2, 38.0))
+        let r = last_of(w, MSG_MOVE_ROOT)
+        assert r.packed()? == me
+        let m = Movement.read_with(mut r, 0xFFFF_FFFF)?
+        assert m.x == 40.0 && m.flags == 0 && w.players[0].move_.x == 40.0
+        w.take_aura(.One(0), 26, me, c)
+        w.receive(c, 1, CMSG_MOVE_KNOCK_BACK_ACK.to_u32(), says_so(me, 0, 38.0))
+        assert w.players[0].move_.x == 40.0 && times_sent(w, MSG_MOVE_KNOCK_BACK) == 0
+        w.lands(c, me, put + 1)
+        w.steps(c, 41.0, FORWARD)
+        assert w.players[0].move_.x == 41.0 && times_sent(w, MSG_MOVE_HEARTBEAT) == 1
+        // Another map: nothing counts on the way, and everything once there, though it was put elsewhere meanwhile.
+        w.cross(0, content.Place { map: 36, x: 50.0, ..few_steps() }, .None)
+        w.steps(c, 41.0, FORWARD)
+        assert w.players[0].away && w.players[0].move_.x == 50.0
+        w.teleport(0, content.Place { map: 36, x: 60.0, ..few_steps() })
+        w.receive(c, 1, 0xDC, [])
+        w.steps(c, 61.0, FORWARD)
+        assert w.players[0].c.map == 36 && w.players[0].move_.x == 61.0
+    }
+}
+
+// WorldSession::HandleMoveRootAck, PlayerMovementMgr::OnMoveRootSent
+test "others are told who is held where they stand, and who may go again" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(26, 26, 1, 0)], [])?
+        let w = begun(c)
+        joined(mut w, c)
+        w.players[1].move_.x = 5.0
+        run(mut w, c, 1000)
+        let me = w.players[0].guid
+        assert w.players[1].seen.contains(me) && w.set_off(.One(0), 26, me, .None, c)
+        let held = w.players[0].orders - 1
+        // Not for an order that nobody gave, and once for the one that was.
+        w.receive(c, 1, CMSG_FORCE_MOVE_ROOT_ACK.to_u32(), says_so(me, held + 1, 2.0))
+        assert times_sent(w, MSG_MOVE_ROOT) == 0
+        for _n in 0..2 { w.receive(c, 1, CMSG_FORCE_MOVE_ROOT_ACK.to_u32(), says_so(me, held, 2.0)) }
+        assert times_sent(w, MSG_MOVE_ROOT) == 1 && w.players[0].move_.x == 2.0 && w.players[0].move_.flags == 0x10
+        assert w.out.any({ o => o.packet.op == MSG_MOVE_ROOT && o.to == [2u64] })
+        let r = last_of(w, MSG_MOVE_ROOT)
+        assert r.packed()? == me
+        let m = Movement.read_with(mut r, 0xFFFF_FFFF)?
+        assert m.flags == 0x10 && m.x == 2.0 && r.left() == 0
+        w.take_aura(.One(0), 26, me, c)
+        // It was put far away before it heard: what it says of where it is counts no more.
+        w.players[0].move_.x = 90.0
+        w.receive(c, 1, CMSG_FORCE_MOVE_UNROOT_ACK.to_u32(), says_so(me, held + 1, 2.0))
+        assert times_sent(w, MSG_MOVE_UNROOT) == 1 && w.players[0].move_.x == 90.0
+        // Held and freed before it answers: only the last counts.
+        w.out.clear()
+        assert w.set_off(.One(0), 26, me, .None, c)
+        w.take_aura(.One(0), 26, me, c)
+        w.receive(c, 1, CMSG_FORCE_MOVE_ROOT_ACK.to_u32(), says_so(me, held + 2, 90.0))
+        assert times_sent(w, MSG_MOVE_ROOT) == 0
+        w.receive(c, 1, CMSG_FORCE_MOVE_UNROOT_ACK.to_u32(), says_so(me, held + 3, 90.0))
+        assert times_sent(w, MSG_MOVE_UNROOT) == 1
+    }
+}
+
+// WorldSession::VerifyMovementInfo, whose bounds hold for a transport's offsets too
+test "what an answer says of a ship is nothing that others hear, nor what is kept" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(26, 26, 1, 0)], [])?
+        let w = begun(c)
+        joined(mut w, c)
+        w.players[1].move_.x = 5.0
+        run(mut w, c, 1000)
+        let me = w.players[0].guid
+        let nan = 0.0f32 / 0.0
+        for aboard in [false, true] {
+            if aboard { w.players[0].move_ = Movement { flags: ON_TRANSPORT, on: 77, off: [1.0, 2.0, 3.0, 0.5], seat: 2, ..w.players[0].move_ } }
+            let at = w.players[0].move_
+            for x in [(CMSG_FORCE_MOVE_ROOT_ACK, MSG_MOVE_ROOT), (CMSG_FORCE_MOVE_UNROOT_ACK, MSG_MOVE_UNROOT), (CMSG_MOVE_KNOCK_BACK_ACK, MSG_MOVE_KNOCK_BACK), (CMSG_MOVE_HOVER_ACK, 0x0F7u16)] {
+                for on in [0u64, 77, 99] {
+                    if x.0 == CMSG_FORCE_MOVE_ROOT_ACK { assert w.set_off(.One(0), 26, me, .None, c) }
+                    if x.0 == CMSG_FORCE_MOVE_UNROOT_ACK { assert w.set_off(.One(0), 26, me, .None, c); w.take_aura(.One(0), 26, me, c) }
+                    w.out.clear()
+                    let b = std.bytes.Bytes.new()
+                    wire.push_packed(mut b, me); b.push_u32_le(w.players[0].orders - 1)
+                    let says = Movement { flags: ON_TRANSPORT | 0x10, on: on, off: [nan, 1.0e30, -5000.0, nan], on_ms: 7, seat: 9, ..at }
+                    says.write(mut b)
+                    b.push_u32_le(1)
+                    w.receive(c, 1, x.0.to_u32(), b.into_vec())
+                    let r = last_of(w, x.1)
+                    assert r.packed()? == me
+                    for m in [Movement.read_with(mut r, 0xFFFF_FFFF)?, w.players[0].move_] {
+                        assert m.flags & ON_TRANSPORT == at.flags & ON_TRANSPORT && m.on == at.on && m.off == at.off && m.seat == at.seat && m.x == at.x
+                    }
+                    if x.0 == CMSG_FORCE_MOVE_ROOT_ACK { w.take_aura(.One(0), 26, me, c) }
+                }
+            }
+        }
+    }
+}
+
+/// Whom the last message of a kind is about.
+fn told_whom(w: World, op: u16) -> u64 { let r = last_of(w, op); r.packed() ?? 0 }
+
+// Unit::SetRooted, Unit::SendMoveRoot
+test "all who see a creature hear that it is held, and once that it is free" {
+    provide { nav.Ways.None } {
+        let c = arena([badge(26, 26, 1, 0), badge(12, content.AURA_MOD_STUN, 1, 0)], [])?
+        let w = begun(c)
+        let g = w.creatures[0].guid
+        let .Some(kind) = c.kinds.get_view(w.creatures[0].kind) else { assert false; return }
+        let from = w.creatures[0].at()
+        assert w.players[0].seen.contains(g) && w.go(0, [from, engine.Vec3 { x: from.x + 20.0, y: from.y, z: from.z }], 2.5)
+        for s in [26u32, 12] { assert w.set_off(.Beast(0), s, g, .None, c) }
+        assert times_sent(w, SMSG_SPLINE_MOVE_ROOT) == 1 && told_whom(w, SMSG_SPLINE_MOVE_ROOT) == g
+        // Who sees it only now is told as well, and that it goes nowhere: clients hang on both at once.
+        let r = wire.Reader.new(w.creatures[0].movement(kind, w.now_ms).into_vec())
+        assert r.u32()? == ROOT
+        w.take_aura(.Beast(0), 26, g, c)
+        assert times_sent(w, SMSG_SPLINE_MOVE_UNROOT) == 0
+        w.take_aura(.Beast(0), 12, g, c)
+        assert times_sent(w, SMSG_SPLINE_MOVE_UNROOT) == 1 && told_whom(w, SMSG_SPLINE_MOVE_UNROOT) == g && !w.creatures[0].magic.held
+        assert times_sent(w, SMSG_SPLINE_MOVE_ROOT) == 1 && times_sent(w, SMSG_FORCE_MOVE_ROOT) == 0
+    }
+}
+
 /// The movement flags that somebody new in sight is told.
 priv fn World.seen_as(w: World) -> u32 { let r = wire.Reader.new(w.players[0].shape(w.now_ms).into_vec()); r.u32() ?? 1 }
 
@@ -146,7 +326,7 @@ test "who dies no longer hovers, and is lifted and held again in the next life" 
                 w.reckon(.One(0), c)
                 assert times_sent(w, SMSG_MOVE_WATER_WALK) == 1 && times_sent(w, SMSG_MOVE_LAND_WALK) == 0
             }
-            w.revive(0, 1.0)
+            w.revive(0, 1.0, c)
             assert times_sent(w, SMSG_MOVE_LAND_WALK) == 1
             for k in kinds {
                 w.out.clear()

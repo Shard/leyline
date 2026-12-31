@@ -37,7 +37,7 @@ priv const GETS_ON: u32 = 0x80_0000
 priv const GETS_OFF: u32 = 0x100_0000
 /// Events of its script: someone got in, someone got out, someone clicked.
 priv const BOARDED: u32 = 27
-priv const DESCENDED: u32 = 28
+pub const DESCENDED: u32 = 28
 pub const CLICKED: u32 = 73
 /// The most one hears of a vehicle's spells: ten places.
 priv const BAR_PLACES: u64 = 10
@@ -113,6 +113,9 @@ pub fn World.click(mut w: World, i: u64, k: u64, seat: Option<u64>, data: conten
         let boards = sp.has_aura(content.AURA_CONTROL_VEHICLE)
         if seat.is_some() && !boards { continue }
         let u: Who = if x.flags & content.BY_CLICKER != 0 { .One(i) } else { .Beast(k) }
+        // A vehicle that the clicked one's spell would call is the clicker's, who gets on it: AzerothCore's original
+        // caster.
+        if u is .Beast(_) && w.calls_ride(i, .Beast(k), sp, data) { done = true; continue }
         let c = Cast.of(x.spell, 0, Targets.unit(if x.flags & content.AT_CLICKER != 0 { me } else { guid }))
         c.triggered = true
         if seat is .Some(n) { c.value = .Some(n.to_i32() + 1) }
@@ -122,6 +125,12 @@ pub fn World.click(mut w: World, i: u64, k: u64, seat: Option<u64>, data: conten
         if !w.lives(.Beast(k)) || w.creatures[k].guid != guid { return }
     }
     w.hear(k, CLICKED, me, if done { 1 } else { 0 }, 0, 0, data)
+}
+
+/// Whether a spell calls a vehicle, and if so has it come to a place with a player on it.
+priv fn World.calls_ride(mut w: World, i: u64, v: Who, sp: content.Spell, data: content.Content) -> bool {
+    for e in sp.effects { if e.kind == content.EFFECT_SUMMON && w.call_vehicle(i, v, sp, e.misc.to_u32(), e.misc_b, .None, data) { return true } }
+    false
 }
 
 /// Puts a unit into a vehicle: a certain seat, or the first that is free. False when there is none.
@@ -151,6 +160,7 @@ pub fn World.take_seat_on(mut w: World, guid: u64, on: Who, want: Option<u64>, d
     }
     let .Some(s) = at else { w.drop_empty(host); return false }
     let .Some(q) = w.rides[n].chairs[s] else { return false }
+    if on is .Beast(k) { w.comes_into_view(k, data) }
     if was is .Some(x) { if on is .Beast(k) { w.give_up_reins(guid, k) }; w.rides[n].riders[x.1] = 0 }
     w.rides[n].riders[s] = guid
     match u {
@@ -231,6 +241,8 @@ pub fn World.takes_reins(mut w: World, i: u64, k: u64, data: content.Content) {
     let p = wire.Packet.new(SMSG_REINS)
     p.packed(guid); p.u8(1)
     w.send(sid, p)
+    // Its driver's client is told that it stays where it is.
+    if data.rides.rooted.contains(w.creatures[k].entry()) { w.creatures[k].mind.rooted = true; w.tells_driver(k, SMSG_FORCE_MOVE_ROOT) }
     if w.creatures[k].wings { let q = wire.Packet.new(SMSG_MAY_FLY); q.packed(guid); q.u32(w.players[i].orders); w.players[i].orders += 1; w.send(sid, q) }
 }
 pub const SMSG_REINS: u16 = 0x159
@@ -437,7 +449,7 @@ pub fn World.drive(mut w: World, i: u64, k: u64, op: u16, m: Movement) {
     if !m.is_sane() || w.creatures[k].mind.walk.is_some() || w.creatures[k].mind.rooted && w.is_held(w.creatures[k].guid) { return }
     let me = w.players[i].guid
     let guid = w.creatures[k].guid
-    let m = Movement { on: 0, flags: m.flags & ~ON_TRANSPORT, time: (w.now_ms & 0xFFFF_FFFF).to_u32(), ..m }
+    let m = w.creatures[k].as_driven(m, w.now_ms)
     w.creatures[k].path = .None
     w.put(k, engine.Vec3 { x: m.x, y: m.y, z: m.z }, m.o)
     let p = wire.Packet.new(op)
@@ -476,6 +488,8 @@ pub fn World.refuel(mut w: World, k: u64) {
     w.show(k, [(at, now)])
 }
 
+/// The tables' seat -1: the first that is free.
+priv const WHICHEVER_SEAT: u32 = 0xFFFF_FFFF
 /// Seats those who come with a vehicle.
 pub fn World.man_vehicle(mut w: World, k: u64, data: content.Content) {
     let c = w.creatures[k]
@@ -486,11 +500,12 @@ pub fn World.man_vehicle(mut w: World, k: u64, data: content.Content) {
     if data.rides.crews.get_view(data.spawns[c.spawn.to_u64()].id) is .Some(v) { if c.spawn != 0 { list = v.to_owned() } }
     if list.is_empty() && data.rides.riders.get_view(c.entry()) is .Some(v) { list = v.to_owned() }
     for x in list {
-        if x.seat > 7 { continue }
+        if x.seat > 7 && x.seat != WHICHEVER_SEAT { continue }
+        let want: Option<u64> = if x.seat == WHICHEVER_SEAT { .None } else { .Some(x.seat.to_u64()) }
         let .Some(m) = w.summon(x.kind, at, guid, if x.stay == 0 { TILL_DISMISSED } else { x.stay }, x.ms, data) else { continue }
         w.creatures[m].stay.bound = x.minion
         let g = w.creatures[m].guid
-        if !w.take_seat(g, k, .Some(x.seat.to_u64()), data) { w.dismiss(m, 0, data); continue }
+        if !w.take_seat(g, k, want, data) { w.dismiss(m, 0, data); continue }
         // Who isn't bound to it doesn't go when it does, nor with those it calls in a fight.
         if !x.minion { w.creatures[k].mind.summons.retain { s => s != g } }
     }
@@ -513,6 +528,8 @@ pub fn World.call_vehicle(mut w: World, i: u64, v: Who, sp: content.Spell, kind:
     let lasts = std.num.max(sp.duration_ms[0], 0).to_u64()
     let .Some(k) = w.summon(kind, content.Place { map: at.0, x: p.x, y: p.y, z: p.z, o: w.players[i].move_.o }, me, if lasts > 0 { TIMED } else { TILL_DISMISSED }, lasts, data) else { return true }
     w.creatures[k].faction = w.players[i].fields[U_FACTIONTEMPLATE]
+    // Its caller is its master, as a Minion's is, for what its spells say of one.
+    w.creatures[k].stay.sided = true
     let ride = PLAIN_RIDE
     if amount > 1 && data.spells.get(amount.to_u32()) is .Some(s) { if s.has_aura(content.AURA_CONTROL_VEHICLE) { ride = s.id } }
     let guid = w.creatures[k].guid

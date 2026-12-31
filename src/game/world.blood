@@ -419,7 +419,7 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
     let .Some(s) = w.session(sid) else { return }
     if w.handle_tips(sid, op, mut r)? { return }
     if w.sessions[s].guid == 0 {
-        if w.handle_mirror(sid, op, mut r)? || w.handle_turning(sid, op, mut r, data)? { return }
+        if w.handle_mirror(sid, op, mut r, data)? || w.handle_turning(sid, op, mut r, data)? { return }
         match op {
             CMSG_CHAR_ENUM => w.list_characters(sid, data)
             CMSG_CHAR_CREATE => w.create_character(sid, data, mut r)?
@@ -481,16 +481,18 @@ pub fn World.handle(mut w: World, data: content.Content, sid: u64, op: u16, mut 
         CMSG_LOOT_MONEY => w.take_money(i)
         CMSG_AUTOSTORE_LOOT_ITEM => w.take_item(i, r.u8()?, data)
         CMSG_LOOT_RELEASE => w.close_loot(i, data)
-        CMSG_REPOP_REQUEST => w.release(i, data)
-        CMSG_RECLAIM_CORPSE => w.reclaim(i)
-        CMSG_SPIRIT_HEALER_ACTIVATE => if w.players[i].c.ghost { w.revive(i, 0.5); w.worn_by_spirit(i, data) }
+        // Nobody lets go of a body between two maps.
+        CMSG_REPOP_REQUEST => if !w.players[i].away { w.release(i, data) }
+        CMSG_RECLAIM_CORPSE => w.reclaim(i, data)
+        CMSG_SPIRIT_HEALER_ACTIVATE => if w.players[i].c.ghost { w.revive(i, 0.5, data); w.worn_by_spirit(i, data) }
         MSG_CORPSE_QUERY => {
             let p = wire.Packet.new(MSG_CORPSE_QUERY)
             let c = w.players[i].c.corpse.clone()
             if c.len() == 5 { p.u8(1); p.u32(c[0]); p.u32(c[1]); p.u32(c[2]); p.u32(c[3]); p.u32(c[0]); p.u32(0) } else { p.u8(0) }
             w.send(sid, p)
         }
-        MSG_MOVE_TELEPORT_ACK | CMSG_FORCE_MOVE_ROOT_ACK | CMSG_FORCE_MOVE_UNROOT_ACK => ()
+        // Of several, only the last counts.
+        MSG_MOVE_TELEPORT_ACK => if r.packed()? == w.players[i].guid && w.players[i].put_asked == .Some(r.u32()?) { w.players[i].put_asked = .None }
         CMSG_MESSAGECHAT => w.chat(i, mut r, data)?
         CMSG_JOIN_CHANNEL => w.join_channel(i, mut r, data)?
         // Coming into a world, the client forgets what talents make of its spells, and asks this then.
@@ -600,10 +602,11 @@ pub fn World.settings_times(mut w: World, sid: u64, mask: u32) {
 
 // ---- The character screen
 
-pub fn World.owned(w: World, sid: u64) -> Vec<u32> {
+pub fn World.owned(w: World, sid: u64) -> Vec<u32> { if w.session(sid) is .Some(s) { w.owned_by(w.sessions[s].account) } else { [] } }
+/// The characters of an account, whether it is here or not.
+pub fn World.owned_by(w: World, account: str) -> Vec<u32> {
     let v: Vec<u32> = []
-    let .Some(s) = w.session(sid) else { return v }
-    for c in w.characters.values_view() { if c.account == w.sessions[s].account { v.push(c.id) } }
+    for c in w.characters.values_view() { if c.account == account { v.push(c.id) } }
     v.sort()
     v
 }
@@ -618,14 +621,16 @@ pub fn World.list_characters(mut w: World, sid: u64, data: content.Content) {
         p.u64(id.to_u64()); p.text(c.name)
         for v in [c.race, c.class, c.gender, c.skin, c.face, c.hair, c.hair_color, c.facial, c.level] { p.u8((v & 255).to_u8()) }
         p.u32(if c.first { 0 } else { c.zone }); p.u32(c.map); p.f32(at.x); p.f32(at.y); p.f32(at.z)
-        p.u32(0)
-        // No declined names, what else marks it, whether it may be made over, then whether the intro is still to come and no pet.
-        p.u32(0x200_0000 | c.marks() | if w.is_banned(c.name) { 0x100_0000 } else { 0 }); p.u32(c.habits.turning() | if c.habits.may_remake { 1 } else { 0 }); p.u8(if c.first { 1 } else { 0 }); p.zeros(12)
+        p.u32(if w.guild_of(id) is .Some(n) { w.guilds[n].id } else { 0 })
+        // No declined names, what else marks it, whether it may be made over, then whether the intro is still to come.
+        p.u32(0x200_0000 | c.marks() | if w.is_banned(c.name) { 0x100_0000 } else { 0 }); p.u32(c.habits.turning() | if c.habits.may_remake { 1 } else { 0 }); p.u8(if c.first { 1 } else { 0 })
+        let beside = c.pet_beside(data)
+        p.u32(beside.0); p.u32(beside.1); p.u32(beside.2)
         for slot in 0..23u32 {
             let it: Option<content.Item> = .None
             if c.item_at(slot) is .Some(i) { it = data.items.lookup(c.items[i].entry) }
             if it is .Some(x) { p.u32(x.display); p.u8(x.slot) } else { p.u32(0); p.u8(0) }
-            p.u32(0)
+            p.u32(if it.is_some() && c.item_at(slot) is .Some(i) { c.items[i].shine(data) } else { 0 })
         }
     }
     w.send(sid, p)
@@ -643,15 +648,42 @@ pub fn proper(name: str) -> Option<str> {
     .Some(b.into_str_lossy())
 }
 
+/// Why whoever is at this connection may not call a character that, in the client's own numbers, or zero
+/// (`normalizePlayerName`, `ObjectMgr::CheckPlayerName`). Names are of plain letters here; AzerothCore takes those of other
+/// alphabets as well.
+pub fn World.unfit(w: World, sid: u64, raw: str, data: content.Content) -> u8 {
+    if raw.is_empty() || raw.contains(" ") { return NAME_MISSING }
+    let long = 0u64
+    let foreign = false
+    for i in 0..raw.len() { let b = raw.byte(i); if b & 0xC0 != 0x80 { long += 1 }; if b > 127 { foreign = true } }
+    if long > 12 { return NAME_TOO_LONG }
+    if long < 2 { return NAME_TOO_SHORT }
+    let .Some(name) = proper(raw) else { return if foreign { NAME_ODD_LETTERS } else { NAME_NOT_LETTERS } }
+    let low = name.ascii_lower_str()
+    for i in 2..low.len() { if low.byte(i) == low.byte(i - 1) && low.byte(i) == low.byte(i - 2) { return NAME_THREE_ALIKE } }
+    // Those who run the realm may use the names that are kept for the game.
+    if low.ends_with("gm") || data.odds.reserved.contains(low) { return if w.session(sid) is .Some(s) && w.level_of_account(w.sessions[s].account) > 0 { 0 } else { NAME_RESERVED } }
+    if data.odds.profane.contains(low) { NAME_PROFANE } else { 0 }
+}
+priv const NAME_MISSING: u8 = 0x59
+priv const NAME_TOO_SHORT: u8 = 0x5A
+priv const NAME_TOO_LONG: u8 = 0x5B
+priv const NAME_ODD_LETTERS: u8 = 0x5C
+priv const NAME_NOT_LETTERS: u8 = 0x5D
+priv const NAME_PROFANE: u8 = 0x5E
+priv const NAME_RESERVED: u8 = 0x5F
+priv const NAME_THREE_ALIKE: u8 = 0x62
+
 pub fn World.create_character(mut w: World, sid: u64, data: content.Content, mut r: wire.Reader) fails { wire.Short } {
     let .Some(s) = w.session(sid) else { return }
     let raw = r.text()?
     let m = Making { name: "", race: r.u8()?.to_u32(), class: r.u8()?.to_u32(), gender: r.u8()?.to_u32(), looks: [r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?] }
     let code: u8 = 0x2F
-    if proper(raw) is .Some(n) { m.name = n } else { code = 0x5C }
+    let bad = w.unfit(sid, raw, data)
+    if bad != 0 { code = bad } else { m.name = proper(raw) ?? "" }
     if m.gender > 1 { code = 0x31 }
     let have = [w.characters.get_view(n) for n in w.owned(sid)]
-    if have.len() >= data.rules.characters.to_u64() { code = 0x35 }
+    if code == 0x2F && have.len() >= data.rules.characters.to_u64() { code = 0x35 }
     if m.class == 6 && data.rules.knight_from > 0 && code == 0x2F {
         if have.any({ x => x is .Some(o) && o.class == 6 }) { code = 0x3C } else if !have.any({ x => x is .Some(o) && o.level >= data.rules.knight_from }) { code = 0x3B }
     }
@@ -775,15 +807,16 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
     w.minds_carried(i, data)
     w.show_self(i, data)
     let _ = w.players[i].take_changed()
-    let p = wire.Packet.new(SMSG_INIT_WORLD_STATES)
-    p.u32(ground.land(map)); p.u32(zone); p.u32(0); p.u16(0)
-    w.send(sid, p)
+    w.send(sid, signs_packet(ground.land(map), zone, 0, []))
     w.tell_battle(i)
     w.wake_deeds(i, data)
     w.report("login", guid, [.Text(w.players[i].c.name.clone()), .Num(w.players[i].c.level.to_f64())])
+    w.mends_skills(i, data)
     w.show_professions(i, data)
     w.wake_magic(i, away_s, data)
     w.wake_spells(i, data)
+    // Who was let up, or died, while they were away.
+    w.in_spirit(i, data)
     w.wear_gear(i, data)
     // A body lies where it fell. All else was told as the auras came.
     if w.players[i].fields[U_HEALTH] == 0 { w.order(i, SMSG_FORCE_MOVE_ROOT) }
@@ -805,12 +838,12 @@ pub fn World.enter(mut w: World, sid: u64, data: content.Content, guid: u64) {
 pub fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) fails { wire.Short } {
     let guid = r.packed()?
     if guid != w.players[i].guid {
-        if w.player(guid) is .Some(k) { if w.players[k].astray.by == w.players[i].guid && w.players[k].astray.by_hand { let m = Movement.read_with(mut r, w.players[k].grants)?; w.steers(i, k, op, m) }; return }
+        if w.player(guid) is .Some(k) { if w.players[k].astray.by == w.players[i].guid && w.players[k].astray.by_hand && !w.players[k].is_between() { let m = Movement.read_with(mut r, w.players[k].grants)?; w.steers(i, k, op, m) }; return }
         if w.driven_by(w.players[i].guid) is .Some(k) && w.creatures[k].guid == guid { let m = Movement.read_with(mut r, if w.creatures[k].wings { CAN_FLY | FLYING } else { 0 })?; w.drive(i, k, op, m) }
         return
     }
     // Whoever sits in a vehicle goes where it goes.
-    if !w.rides.is_empty() && w.seat_of(guid).is_some() || w.players[i].astray.lost { return }
+    if !w.rides.is_empty() && w.seat_of(guid).is_some() || w.players[i].astray.lost || w.players[i].is_between() { return }
     let m = Movement.read_with(mut r, w.players[i].grants)?
     if !m.is_sane() { return }
     if m.flags & ON_TRANSPORT != 0 && !w.may_ride(i, m, data) { return }
@@ -882,10 +915,7 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
                 if !near(x, y, c.x, c.y, SIGHT + 10.0) { continue }
                 if c.phase & phase == 0 { continue }
                 close.push(k.to_u64())
-                if c.mode == .Gone || c.hidden || c.mind.whose != 0 && c.mind.whose != me || !near(x, y, c.x, c.y, SIGHT) { continue }
-                if !ghost && data.kinds.get_view(c.kind) is .Some(kind) && kind.npc_flags & GHOST_ONLY != 0 { continue }
-                // Whoever can't be seen sees only what could see them.
-                if apart != 0 && apart & ~c.magic.auras.senses() != 0 && !w.together(.One(i), .Beast(k.to_u64())) { continue }
+                if !near(x, y, c.x, c.y, SIGHT) || !w.can_be_seen(k.to_u64(), i, ghost, apart, data) { continue }
                 let _ = now.insert(c.guid)
                 if !w.players[i].seen.contains(c.guid) { new.push(c.guid) }
             }
@@ -904,27 +934,16 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
     w.look_at_bones(map, x, y, w.players[i].seen, mut now, mut u)
     w.look_at_traps(phase, map, x, y, w.players[i].seen, mut now, mut u, data)
     w.look_at_areas(phase, map, x, y, w.players[i].seen, mut now, mut u)
-    // What carries someone has to be there before them; and a wheel is only for those who may use it.
-    let no_wheel: Vec<u64> = []
+    // What carries someone has to be there before them.
     let last: Vec<u64> = []
-    for g in new { if w.by_guid.lookup(g) is .Some(k) { if w.creatures[k].on != 0 { last.push(g) }; if w.creatures[k].roles & CLICKABLE != 0 && !w.shows_wheel(i, k, data) { no_wheel.push(g) } } }
+    for g in new { if w.by_guid.lookup(g) is .Some(k) { if w.creatures[k].on != 0 { last.push(g) } } }
     if !w.rides.is_empty() { for g in new { if w.player(g).is_some() && w.seat_of(g).is_some() { last.push(g) } } }
     if last.len() > 0 { new.retain { g => !last.contains(g) }; for g in last { new.push(g) } }
     let lost: Vec<u64> = []
     for g in w.players[i].seen.items_view() { if !now.contains(g) { lost.push(g) } }
     u.gone(lost)
     for g in new {
-        if w.by_guid.lookup(g) is .Some(k) {
-            let c = w.creatures[k]
-            if data.kinds.get_view(c.kind) is .Some(kind) { {
-                let f = c.fields(data)
-                f[U_DYNAMIC_FLAGS] = c.marks(kind, me)
-                if f[U_NPC_FLAGS] & CLICKABLE != 0 && no_wheel.contains(g) { f[U_NPC_FLAGS] &= ~CLICKABLE }
-                let b = c.movement(kind, w.now_ms)
-                c.push_vehicle(mut b)
-                u.create_unit(g, TYPE_UNIT, false, b, f, if c.ride != 0 { DRIVABLE } else { 0 })
-            } }
-        } else if w.player(g) is .Some(k) {
+        if w.by_guid.lookup(g) is .Some(k) { w.creates(k, i, mut u, data) } else if w.player(g) is .Some(k) {
             let b = w.players[k].shape(w.now_ms)
             let ride = w.players[k].carries
             if ride != 0 { b.push_u32_le(ride); b.push_u32_le(w.players[k].move_.o.to_bits()) }
@@ -945,7 +964,50 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
         w.stir(k)
         if w.notices(k, i, data) { if w.ridden_by(me) is .Some(v) { w.provoke(k, .Beast(v), 0.0, data) } else { w.rouse(k, i, 0.0, data) } }
         let event = if w.creatures[k].mode == .Fight { SEEN_FIGHTING } else { SEEN_AT_REST }
-        if w.creatures[k].mind.asks(event) && w.lives(.Beast(k)) { w.hear(k, event, me, 0, 0, 0, data) }
+        if w.creatures[k].mind.asks(event) && w.lives(.Beast(k)) {
+            w.hear(k, event, me, 0, 0, 0, data)
+            // What one drives comes by as much as the driver does.
+            if !w.rides.is_empty() && w.driven_by(me) is .Some(v) && v != k { let g = w.creatures[v].guid; w.hear(k, event, g, 0, 0, 0, data) }
+        }
+    }
+}
+
+/// Whether a creature that is near enough is there for a player to see, who is a ghost or `apart` from the world by an aura.
+priv fn World.can_be_seen(w: World, k: u64, i: u64, ghost: bool, apart: u32, data: content.Content) -> bool {
+    let c = w.creatures[k]
+    if c.mode == .Gone || c.hidden || c.mind.whose != 0 && c.mind.whose != w.players[i].guid { return false }
+    if !ghost && data.kinds.get_view(c.kind) is .Some(kind) && kind.npc_flags & GHOST_ONLY != 0 { return false }
+    // Whoever can't be seen sees only what could see them.
+    apart == 0 || apart & ~c.magic.auras.senses() == 0 || w.together(.One(i), .Beast(k))
+}
+/// A creature as a player's client is told of it first.
+priv fn World.creates(mut w: World, k: u64, i: u64, mut u: Updates, data: content.Content) {
+    let wheel = w.creatures[k].roles & CLICKABLE == 0 || w.shows_wheel(i, k, data)
+    let c = w.creatures[k]
+    let .Some(kind) = data.kinds.get_view(c.kind) else { return }
+    let f = c.fields(data)
+    f[U_DYNAMIC_FLAGS] = c.marks(kind, w.players[i].guid)
+    // A wheel is only for those who may use it.
+    if !wheel { f[U_NPC_FLAGS] &= ~CLICKABLE }
+    let b = c.movement(kind, w.now_ms)
+    c.push_vehicle(mut b)
+    u.create_unit(c.guid, TYPE_UNIT, false, b, f, if c.ride != 0 { DRIVABLE } else { 0 })
+}
+/// Brings a creature that has only just come into view for all who will see it, without waiting for their next look: what
+/// is about to be said of it would be about nobody.
+pub fn World.comes_into_view(mut w: World, k: u64, data: content.Content) {
+    let c = w.creatures[k]
+    let guid = c.guid
+    let to = [i for i in 0..w.players.len() if !w.players[i].away && w.players[i].c.map == c.home.map && w.players[i].phase & c.phase != 0 && !w.players[i].seen.contains(guid)]
+    for i in to {
+        let eye = w.viewpoint(i)
+        if !near(eye.x, eye.y, c.x, c.y, SIGHT) || !w.can_be_seen(k, i, w.players[i].c.ghost, w.players[i].magic.auras.shades(content.AURA_MOD_INVISIBILITY), data) { continue }
+        let u = Updates.new()
+        w.creates(k, i, mut u, data)
+        let _ = w.brings_in_view(i, guid)
+        let sid = w.players[i].sid
+        w.send(sid, u.packet())
+        if !w.creatures[k].magic.auras.list.is_empty() { w.send(sid, aura_update_all(guid, w.creatures[k].magic.auras, w.now_ms)) }
     }
 }
 

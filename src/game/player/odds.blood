@@ -150,6 +150,51 @@ pub fn World.order_again(mut w: World, i: u64) {
     for x in [(ROOT, SMSG_FORCE_MOVE_ROOT), (WALKS_WATER, SMSG_MOVE_WATER_WALK), (FEATHERS, 0x0F2), (HOVERS_UP, 0x0F4), (CAN_FLY, 0x343)] { if now & x.0 != 0 { w.order(i, x.1) } }
 }
 
+/// Whether the client has yet to go where it was put, here or on another map.
+pub fn Player.is_between(p: Player) -> bool { p.away || p.put_asked.is_some() }
+
+/// Walking and strafing, rising and sinking.
+priv const GOES: u32 = 0xC0_000F
+/// How far one may have gone since the server last heard of it.
+priv const STRAYS: f32 = 30.0
+
+/// Tells of a creature that is held where it is, or no longer: everyone who sees it, or whoever drives it, whose client
+/// says so to the others then. Nobody hears of one that only its own script holds, as they do in AzerothCore.
+pub fn World.keeps_put(mut w: World, k: u64, held: bool) {
+    // One that is thrown comes down first.
+    if held == w.creatures[k].magic.held || held && w.creatures[k].is_thrown(w.now_ms) { return }
+    w.creatures[k].magic.held = held
+    w.creatures[k].stay_asked = .None
+    if w.player(w.creatures[k].driver) is .Some(i) {
+        w.creatures[k].stay_asked = .Some(w.players[i].orders)
+        w.tells_driver(k, if held { SMSG_FORCE_MOVE_ROOT } else { SMSG_FORCE_MOVE_UNROOT })
+        return
+    }
+    let guid = w.creatures[k].guid
+    let p = wire.Packet.new(if held { SMSG_SPLINE_MOVE_ROOT } else { SMSG_SPLINE_MOVE_UNROOT })
+    p.packed(guid)
+    w.around(guid, p, false)
+}
+/// The answer of its driver: others hear that it is held, or free, where the server has it.
+priv fn World.vehicle_stays(mut w: World, i: u64, guid: u64, op: u16, mut r: wire.Reader) fails { wire.Short } {
+    let .Some(k) = w.driven_by(w.players[i].guid) else { return }
+    if w.creatures[k].guid != guid || w.creatures[k].stay_asked != .Some(r.u32()?) { return }
+    let m = Movement.read(mut r)?
+    if !m.is_sane() { return }
+    w.creatures[k].stay_asked = .None
+    let p = wire.Packet.new(if op == CMSG_FORCE_MOVE_ROOT_ACK { MSG_MOVE_ROOT } else { MSG_MOVE_UNROOT })
+    p.packed(guid)
+    w.creatures[k].as_driven(m, w.now_ms).write(mut p.body)
+    let me = w.players[i].guid
+    for n in w.watchers_of(guid) { if w.players[n].guid != me { let t = w.players[n].sid; w.send(t, p.clone()) } }
+}
+/// What a driver says of the vehicle, in the server's time. One that is held stays where it is, and only turns.
+pub fn Creature.as_driven(c: Creature, m: Movement, now_ms: u64) -> Movement {
+    let v = Movement { on: 0, flags: m.flags & ~ON_TRANSPORT, time: (now_ms & 0xFFFF_FFFF).to_u32(), ..m }
+    if c.magic.held { v.x = c.x; v.y = c.y; v.z = c.z; v.flags &= ~(GOES | MOVES) }
+    v
+}
+
 /// A client says it has done as told. Others hear of it when it changes how one moves.
 priv fn World.handle_acks(mut w: World, i: u64, op: u16, mut r: wire.Reader) -> bool fails { wire.Short } {
     let what: (u32, u16) = match op {
@@ -159,13 +204,15 @@ priv fn World.handle_acks(mut w: World, i: u64, op: u16, mut r: wire.Reader) -> 
         CMSG_MOVE_SET_CAN_FLY_ACK => (CAN_FLY | FLYING, 0x3ADu16)
         CMSG_MOVE_KNOCK_BACK_ACK => (0u32, MSG_MOVE_KNOCK_BACK)
         CMSG_MOVE_TIME_SKIPPED => (0u32, MSG_MOVE_TIME_SKIPPED)
+        CMSG_FORCE_MOVE_ROOT_ACK => (0u32, MSG_MOVE_ROOT)
+        CMSG_FORCE_MOVE_UNROOT_ACK => (0u32, MSG_MOVE_UNROOT)
         // Speeds: back, swimming, walking, swimming back, turning, flying, flying back and pitching;
         // then weight, height, and who moves what.
         0x0E5 | 0x0E7 | 0x2DB | 0x2DD | 0x2DF | 0x382 | 0x384 | 0x45D | 0x4CF | 0x4D1 | 0x517 | 0x26A | 0x2D1 | 0x340 => return true
         _ => return false
     }
     let guid = r.packed()?
-    if guid != w.players[i].guid { return true }
+    if guid != w.players[i].guid { if what.1 == MSG_MOVE_ROOT || what.1 == MSG_MOVE_UNROOT { w.vehicle_stays(i, guid, op, mut r)? }; return true }
     let p = wire.Packet.new(what.1)
     p.packed(guid)
     let number = r.u32()?
@@ -178,7 +225,29 @@ priv fn World.handle_acks(mut w: World, i: u64, op: u16, mut r: wire.Reader) -> 
     let may = w.players[i].may_move()
     let m = Movement.read_with(mut r, may)?
     if !m.is_sane() || w.players[i].away { return true }
-    if op == CMSG_MOVE_KNOCK_BACK_ACK {
+    if w.players[i].put_asked.is_some() {
+        if op == CMSG_MOVE_KNOCK_BACK_ACK { return true }
+        m = w.players[i].move_
+        m.flags &= ~ROOT
+    }
+    // What carries someone, and where on it they are, is as the server knows it: nothing looks at what an answer says of that.
+    let had = w.players[i].move_
+    if (m.flags | had.flags) & ON_TRANSPORT != 0 {
+        m = Movement { flags: m.flags & ~ON_TRANSPORT | had.flags & ON_TRANSPORT, x: had.x, y: had.y, z: had.z, o: had.o, on: had.on, off: had.off, on_ms: had.on_ms, seat: had.seat, ..m }
+    }
+    if op == CMSG_FORCE_MOVE_ROOT_ACK || op == CMSG_FORCE_MOVE_UNROOT_ACK {
+        // An answer to an order that another has followed since says nothing any more.
+        if w.players[i].stay_asked != .Some(number) { return true }
+        w.players[i].stay_asked = .None
+        // Whoever goes along with something, or strayed too far, is where the server says.
+        let was = w.players[i].move_
+        if was.on != 0 || !near(m.x, m.y, was.x, was.y, STRAYS) { m = was }
+        // Clients hang on someone who is held and goes somewhere all the same.
+        m.flags &= ~(ROOT | if op == CMSG_FORCE_MOVE_ROOT_ACK { GOES } else { 0 })
+        m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+        if was.on == 0 { w.players[i].move_ = m }
+        m.write(mut p.body)
+    } else if op == CMSG_MOVE_KNOCK_BACK_ACK {
         if m.flags & ON_TRANSPORT == 0 { m.time = (w.now_ms & 0xFFFF_FFFF).to_u32(); w.players[i].move_ = m }
         m.write(mut p.body)
         // The angle comes the other way round here.

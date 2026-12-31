@@ -13,6 +13,21 @@ priv fn menagerie(rows: Vec<(u32, Vec<(u64, u32)>)>, move known: Vec<u32>) -> co
     c
 }
 
+/// The kinds of message that speak of an id to a session, whole or packed, each where it first came.
+fn World.first_told(w: World, sid: u64, guid: u64) -> Vec<u16> {
+    let packed = std.bytes.Bytes.new()
+    wire.push_packed(mut packed, guid)
+    let plain_ = std.bytes.Bytes.new()
+    plain_.push_u64_le(guid)
+    let v: Vec<u16> = []
+    for o in w.out {
+        if o.sid != sid && !o.to.contains(sid) || v.contains(o.packet.op) { continue }
+        let b = std.enc.hex_str(o.packet.body.view_of())
+        if b.contains(std.enc.hex_str(packed.view_of())) || b.contains(std.enc.hex_str(plain_.view_of())) { v.push(o.packet.op) }
+    }
+    v
+}
+
 test "a totem helps its owner's party, gives way to the next in its place, and falls in time" {
     provide { nav.Ways.None } {
         let c = menagerie([
@@ -58,6 +73,34 @@ test "whoever plants a sentry totem sees with its eyes, until it is gone" {
     }
 }
 
+// ObjectMgr::CheckPetName
+test "a pet has a name that nothing is wrong with, and only one" {
+    provide { nav.Ways.None } {
+        let c = menagerie([], [])?
+        let _ = c.odds.profane.insert("darn")
+        let _ = c.odds.reserved.insert("thrall")
+        let w = begun(c)
+        w.players[0].c.class = 3
+        w.tame(0, .Beast(w.creatures.find_index({ x => x.kind == 9 }) ?? 99), c)
+        let .Some(k) = w.pet(0) else { assert false; return }
+        let g = w.creatures[k].guid
+        let no: [(str, u8); 8] = [("", 3), ("A", 3), ("Abcdefghijklm", 4), ("Two Words", 6), ("B\u{e4}r", 6), ("Thrall", 8), ("Mygm", 8), ("Darn", 7)]
+        for x in no {
+            w.out.clear()
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(g); b.push_str(x.0); b.push_byte(0); b.push_byte(0)
+            w.receive(c, 1, CMSG_PET_RENAME.to_u32(), b.into_vec())
+            assert last_body(w, 0x178)[0] == x.1 && !w.creatures[k].keep.named
+        }
+        for name in ["Rex", "Max"] {
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(g); b.push_str(name); b.push_byte(0); b.push_byte(0)
+            w.receive(c, 1, CMSG_PET_RENAME.to_u32(), b.into_vec())
+        }
+        assert w.creatures[k].keep.named && w.creatures[k].keep.name == "Rex"
+    }
+}
+
 test "a tamed beast fights for its owner, who gets the credit, and is there on return" {
     provide { nav.Ways.None } {
         let c = menagerie([], [])?
@@ -69,6 +112,7 @@ test "a tamed beast fights for its owner, who gets the credit, and is there on r
         assert w.creatures[wild].mode == .Gone
         let .Some(k) = w.pet(0) else { assert false; return }
         assert w.creatures[k].keep.tamed && w.players[0].c.pets.len() == 1 && times_sent(w, 0x179) > 0
+        assert w.first_told(1, w.creatures[k].guid) == [SMSG_UPDATE_OBJECT, SMSG_PET_SPELLS]
         // Another can't be had as long as this one lives.
         assert w.untamable(0, .Some(.Beast(other)), c) == .Some(3)
         let foe = w.creatures[other].guid
@@ -238,5 +282,89 @@ test "one small companion comes along at a time, out of harm's way, until it is 
         ask.push_u64_le(two)
         w.receive(c, 1, 0x48D, ask.into_vec())
         assert w.kept.is_empty() && w.players[0].fields[10] == 0
+    }
+}
+
+// The AI of a `Guardian` or a `Minion` goes by `AIName` like any creature's (`CreatureAISelector.cpp`).
+test "a companion that a spell calls goes by its kind's lines, on their clock and at a word" {
+    provide { nav.Ways.None } {
+        let made = menagerie([(700, [(28, 1), (40, 3), (71, 28), (80, 0), (74, 1), (86, 1), (110, 9), (113, 41)])], [700])?
+        let c = scripted_on(made, [
+            Row { who: 9, id: 0, event: 1, flags: 1, e: [1000, 1000, 0, 0, 0, 0], action: 22, a: [2, 0, 0, 0, 0, 0] }
+            Row { who: 9, id: 1, event: 38, e: [1, 1, 0, 0, 0, 0], action: 22, a: [3, 0, 0, 0, 0, 0] }
+        ], "", "")?
+        c.spells = arena([(700, [(28, 1), (40, 3), (71, 28), (80, 0), (74, 1), (86, 1), (110, 9), (113, 41)])], [700])?.spells
+        c.kits.summonings.insert(41, content.Summoning { control: 1, sort: 5, slot: 5 })
+        let w = begun(c)
+        assert w.does(c, 700, false) && w.kept.len() == 1
+        let k = w.kept[0].to_u64()
+        assert w.creatures[k].mind.phase == 0
+        w.pass(c, 1500)
+        assert w.creatures[k].mind.phase == 2
+        w.hear(k, 38, 0, 1, 1, 0, c)
+        assert w.creatures[k].mind.phase == 3
+    }
+}
+
+test "a guardian with a bar of its own takes its owner's orders, as a companion does" {
+    provide { nav.Ways.None } {
+        let c = menagerie([
+            (600, [(28, 1), (40, 2), (71, 28), (80, 0), (74, 1), (86, 18), (110, 8), (113, 67)])
+            (601, [(28, 1), (40, 3), (71, 65), (92, 2), (95, 22), (110, 1), (80, 29), (74, 1), (86, 1)])
+        ], [600])?
+        c.kits.summonings.insert(67, content.Summoning { control: 2, sort: 7, slot: 0 })
+        c.rides.bars.insert(8, [601, 0, 0, 0, 0, 0, 0, 0])
+        let w = begun(c)
+        assert w.does(c, 600, false)
+        let .Some(k) = w.follower(0) else { assert false; return }
+        assert w.creatures[k].kind == 8 && w.creatures[k].keep.book.contains(601) && times_sent(w, 0x179) > 0
+        // Told to go away, it goes.
+        let order = std.bytes.Bytes.new()
+        order.push_u64_le(w.creatures[k].guid); order.push_u32_le(0x0700_0003); order.push_u64_le(0)
+        w.receive(c, 1, 0x175, order.into_vec())
+        assert w.follower(0) is .None
+    }
+}
+
+// Unit::SetMinion
+test "there is one pet at a time: a guardian called as one takes its place, and gives it up again" {
+    provide { nav.Ways.None } {
+        let c = menagerie([
+            (600, [(28, 1), (40, 2), (71, 28), (80, 0), (74, 1), (86, 18), (110, 8), (113, 67)])
+            (602, [(28, 1), (40, 2), (71, 28), (80, 0), (74, 1), (86, 18), (110, 8), (113, 68)])
+            (601, [(28, 1), (40, 3), (71, 65), (92, 2), (95, 22), (110, 1), (80, 29), (74, 1), (86, 1)])
+        ], [600, 602])?
+        c.kits.summonings.insert(67, content.Summoning { control: 2, sort: 1, slot: 0 })
+        c.kits.summonings.insert(68, content.Summoning { control: 1, sort: 2, slot: 0 })
+        c.rides.bars.insert(8, [601, 0, 0, 0, 0, 0, 0, 0])
+        let w = begun(c)
+        w.players[0].c.class = 3
+        let wild = w.creatures.find_index({ x => x.kind == 9 }) ?? 99
+        w.tame(0, .Beast(wild), c)
+        let .Some(p) = w.pet(0) else { assert false; return }
+        // One that just helps leaves it alone.
+        assert w.does(c, 602, false) && w.pet(0) is .Some(_)
+        let .Some(helper) = w.creatures.find_index({ x => x.kind == 8 && x.keep.spell == 602 && x.mode != .Gone }) else { assert false; return }
+        for _n in 0..2 {
+            // It goes for the guardian, whose bar the player has from then on; a second one goes for the next.
+            for _m in 0..2 {
+                assert w.does(c, 600, false)
+                let .Some(k) = w.follower(0) else { assert false; return }
+                assert w.creatures[k].kind == 8 && w.pet(0) is .None && w.creatures[p].mode == .Gone
+                assert w.players[0].fields[U_SUMMON] == (w.creatures[k].guid & 0xFFFF_FFFF).to_u32()
+                assert w.kept.count({ x => w.creatures[x.to_u64()].keep.spell == 600 }) == 1 && w.creatures[helper].mode != .Gone
+            }
+            // And the guardian for the pet, when that is called again.
+            assert w.call_pet(0, 0, c)
+            let .Some(k) = w.follower(0) else { assert false; return }
+            p = k
+            assert w.creatures[k].kind == 9 && w.pet(0) == Option.Some(k) && !w.kept.any({ x => w.creatures[x.to_u64()].keep.spell == 600 })
+            assert w.players[0].fields[U_SUMMON] == (w.creatures[k].guid & 0xFFFF_FFFF).to_u32() && w.creatures[helper].mode != .Gone
+        }
+        // Once such a guardian is gone nobody is left to order about, and the pet can be called.
+        assert w.does(c, 600, false)
+        let .Some(k) = w.follower(0) else { assert false; return }
+        w.send_off(k)
+        assert w.follower(0) is .None && w.players[0].fields[U_SUMMON] == 0 && last_of(w, 0x179).left() == 8 && w.call_pet(0, 0, c)
     }
 }

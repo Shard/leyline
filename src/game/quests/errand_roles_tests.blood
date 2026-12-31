@@ -2,7 +2,7 @@
 namespace game
 
 /// A player on one quest, with one creature near whose script is `name`; `more` spells are in the book.
-priv fn tasked(quest: u32, goal: i32, kind: u32, name: str, move spells: Vec<(u32, Vec<(u64, u32)>)>) -> content.Content fails { std.sys.IoError, content.BadContent } {
+fn tasked(quest: u32, goal: i32, kind: u32, name: str, move spells: Vec<(u32, Vec<(u64, u32)>)>) -> content.Content fails { std.sys.IoError, content.BadContent } {
     let c = errand_plain([content.Quest { id: quest, special: if goal == 0 { content.QUEST_EXPLORE } else { 0 }, goals: [(goal, if goal == 0 { 0 } else { 1 }), (0, 0), (0, 0), (0, 0)] }])
     let k = content.Kind.plain(kind, 1)
     c.kinds.insert(kind, k)
@@ -124,5 +124,297 @@ test "someone wound up in a web is freed once in three times, and that counts" {
             freed += w.players[0].c.quests.taken[0].counts[0]
         }
         assert freed > 3 && freed < 20
+    }
+}
+
+// WorldSession::HandleQuestgiverAcceptQuestOpcode
+test "taking a quest casts the spell it begins with" {
+    provide { nav.Ways.None } {
+        let c = tasked(1, 0, 7, "", [(700, [(28, 1), (40, 3), (46, 3), (71, 6), (74, 1), (86, 1), (95, 4)])])?
+        let w = errand_world(c)
+        c.quests.all.insert(2, content.Quest { id: 2, start_spell: 700 })
+        assert !w.has_on(.One(0), 700)
+        assert w.accept(0, 2, c) && w.has_on(.One(0), 700)
+    }
+}
+
+// Spell::CheckItems and Spell::TakeReagents
+test "a chapter that is used to bind the chapters goes into the book with the others" {
+    provide { nav.Ways.None } {
+        let c = tasked(1, 0, 7, "", [(700, [(28, 1), (52, 40), (53, 41), (60, 1), (61, 1), (71, 16), (86, 1), (110, 1)])])?
+        c.put_items("entry\tclass\tsubclass\tInventoryType\tQuality\tdisplayid\tstackable\tBuyCount\tspellcategory_1\tarmor\tdmg_min1\tdmg_max1\tdelay\tMaxDurability\tSellPrice\tRequiredLevel\tContainerSlots\tAllowableClass\tAllowableRace\tBuyPrice\tmaxcount\tblock\tbonding\tFlags\tItemLevel\tRequiredSkill\tRequiredSkillRank\tBagFamily\tTotemCategory\tDisenchantID\tRequiredDisenchantSkill\tlockid\tPageText\tspellid_1\tspelltrigger_1\tspellcharges_1\n40\t12\t0\t0\t0\t0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-1\t-1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-1\t0\t0\t700\t0\t0\n41\t12\t0\t0\t0\t0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-1\t-1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t-1\t0\t0\t700\t0\t0\n")?
+        let w = errand_world(c)
+        assert w.give_item(0, 40, 1, .Made, c) && w.give_item(0, 41, 1, .Made, c)
+        let .Some(h) = w.players[0].c.items.find_index { h => h.entry == 40 } else { assert false; return }
+        let x = w.players[0].c.items[h].clone()
+        let b = wire.Packet.new(0)
+        b.u8(255); b.u8(x.slot.to_u8()); b.u8(1); b.u32(700); b.u64(ITEM_ID | x.id.to_u64()); b.u32(0); b.u8(0); b.u32(0)
+        w.receive(c, 1, 0x0AB, b.body.into_vec())
+        errand_wait(mut w, c, 2000)
+        assert w.players[0].c.count(40) == 0 && w.players[0].c.count(41) == 0 && w.players[0].c.quests.taken[0].explored
+    }
+}
+
+// Creature::IsDamageEnoughForLootingAndReward
+test "one that pays whoever tags it counts for a quest however little is left of it" {
+    provide { nav.Ways.None } {
+        for flagged in [false, true] {
+            let c = tasked(1, 7, 7, "", [])?
+            let k = content.Kind.plain(7, 2)
+            if flagged { k.flags_extra = 0x200000 }
+            c.kinds.insert(7, k)
+            let w = errand_world(c)
+            errand_wait(mut w, c, 1500)
+            w.creatures[0].health = 3
+            w.hurt_creature(0, 0, 3, c)
+            assert errand_count(w, 1, 0) == (if flagged { 1 } else { 0 })
+        }
+    }
+}
+
+// Creature::LoadCreaturesAddon, as the deserter of a quest wears what says that he is being led
+test "one that a player calls up wears what its kind wears" {
+    provide { nav.Ways.None } {
+        let c = tasked(1, 0, 7, "", [(701, [(28, 1), (40, 1), (46, 1), (71, 6), (74, 1), (86, 1), (95, 4)])])?
+        c.kinds.insert(8, content.Kind.plain(8, 1))
+        c.scripts.kind_auras.insert(8, [701u32])
+        let w = errand_world(c)
+        let .Some(k) = w.recruit(8, content.Place { map: 0, x: 2.0, y: 0.0, z: 0.0, o: 0.0 }, 0, GUARD, 0, 0, c) else { assert false; return }
+        assert w.bears(.Beast(k), 701, 0)
+    }
+}
+
+test "a spirit that dies by one's own totem is caught, and one that dies elsewhere isn't" {
+    provide { nav.Ways.None } {
+        for planted in [true, false] {
+            let c = tasked(10458, 21094, 21061, "npc_enraged_spirit", [])?
+            for k in [21094u32, 21097, 21071] { c.kinds.insert(k, content.Kind.plain(k, 1)) }
+            let w = errand_world(c)
+            errand_wait(mut w, c, 1500)
+            if planted {
+                let g = w.players[0].guid
+                let .Some(_) = w.summon(21071, content.Place { map: 0, x: 6.0, y: 0.0, z: 0.0, o: 0.0 }, g, TIMED, 60_000, c) else { assert false; return }
+            }
+            w.creatures[0].owner = w.players[0].guid
+            w.end_life(0, c)
+            errand_wait(mut w, c, 500)
+            assert w.players[0].c.quests.taken[0].counts[0] == if planted { 1u32 } else { 0u32 }
+        }
+    }
+}
+
+test "a race against the Dragonmaw is won by keeping up and lost by falling behind" {
+    provide { nav.Ways.None } {
+        for keeps_up in [true, false] {
+            let c = tasked(11064, 0, 23340, "dragonmaw_race_npc", [])?
+            // A short course: it starts at the seventh point and is over at the thirty-fifth.
+            for n in 0..36u32 { c.routes.push_entry(233401, content.Waypoint { x: 4.0 + n.to_f32() * 8.0, y: 0.0, z: 0.0, delay_ms: 0, runs: false }) }
+            let w = errand_world(c)
+            errand_wait(mut w, c, 1500)
+            let me = w.players[0].guid
+            w.hear(0, QUEST_TAKEN, me, 11064, 0, 0, c)
+            for _n in 0..600 {
+                // Alongside, or a little too far off to the side.
+                w.players[0].move_.x = w.creatures[0].x
+                w.players[0].move_.y = if keeps_up { 5.0 } else { 120.0 }
+                errand_wait(mut w, c, 500)
+                if w.players[0].c.quests.taken[0].explored || w.players[0].c.quests.taken[0].state == .Failed { break }
+            }
+            assert w.players[0].c.quests.taken[0].explored == keeps_up
+            assert (w.players[0].c.quests.taken[0].state == .Failed) == !keeps_up
+        }
+    }
+}
+
+test "Aeranas gives up under a third of his health and is friendly again" {
+    provide { nav.Ways.None } {
+        let c = tasked(9418, 0, 17085, "npc_aeranas", [])?
+        let w = errand_world(c)
+        errand_wait(mut w, c, 10_000)
+        assert w.creatures[0].faction == 16
+        let most = w.creatures[0].max_health
+        w.provoke(0, .One(0), 1.0, c)
+        w.wound(0, most / 2, c)
+        errand_wait(mut w, c, 500)
+        assert w.creatures[0].faction == 16
+        w.wound(0, most / 4, c)
+        errand_wait(mut w, c, 500)
+        assert w.creatures[0].faction == 35 && w.creatures[0].mode != .Fight
+    }
+}
+
+// `npc_deaths_door_fell_cannon_target_bunny::SpellHit`.
+test "a warp-gate falls to the seventh shell of a cannon that is held, and counts for who holds it" {
+    provide { nav.Ways.None } {
+        let c = tasked(10911, 22504, 22495, "npc_deaths_door_fell_cannon_target_bunny", [])?
+        for k in [(22443u32, 6.0f32), (22472, 8.0)] { c.kinds.insert(k.0, content.Kind.plain(k.0, 1)); c.put_spawn(k.0, k.0, content.Place { map: 0, x: k.1, y: 0.0, z: 0.0, o: 0.0 }, 0.0) }
+        c.kinds.insert(22504, content.Kind.plain(22504, 1))
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        let .Some(mark) = w.creatures.find_index({ x => x.kind == 22495 }) else { assert false; return }
+        let .Some(cannon) = w.creatures.find_index({ x => x.kind == 22443 }) else { assert false; return }
+        w.creatures[cannon].keep.sort = CHARMED
+        w.creatures[cannon].stay.by = w.players[0].guid
+        let gun = w.creatures[cannon].guid
+        for _n in 0..6 { w.hear(mark, SPELL_HIT, gun, 0, 0, 39221, c) }
+        assert errand_count(w, 10911, 0) == 0
+        w.hear(mark, SPELL_HIT, gun, 0, 0, 39221, c)
+        assert errand_count(w, 10911, 0) == 1
+    }
+}
+
+// `npc_eris_hevenfireAI::DoAction`.
+test "Eris's quest is done when fifty of her peasants are through" {
+    provide { nav.Ways.None } {
+        let c = tasked(7622, 0, 14494, "npc_eris_hevenfire", [])?
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        let me = w.players[0].guid
+        w.hear(0, QUEST_TAKEN, me, 7622, 0, 0, c)
+        errand_wait(mut w, c, 2000)
+        for _n in 0..49 { w.hear(0, TOLD, 0, 1, 0, 0, c) }
+        assert !w.players[0].c.quests.taken[0].explored
+        w.hear(0, TOLD, 0, 1, 0, 0, c)
+        assert w.players[0].c.quests.taken[0].explored
+    }
+}
+
+// `npc_clintar_spiritAI`: the round is walked to its end, a fight on the way or not.
+test "Clintar's spirit goes its round for whom the dream took, and counts as spoken to at the end" {
+    provide { nav.Ways.None } {
+        let c = tasked(10965, 22916, 22916, "npc_clintar_spirit", [])?
+        let there = content.Place { map: 0, x: 7465.0, y: -3115.0, z: 439.0, o: 0.0 }
+        c.put_spawn(1, 22916, there, 0.0)
+        c.starts.insert(content.pair(1, 1), content.Start { place: there, zone: 1, buttons: [], skills: [], spells: [] })
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        let me = w.players[0].guid
+        w.hear(0, SPELL_HIT, me, 0, 0, 39601, c)
+        errand_wait(mut w, c, 30_000)
+        assert errand_count(w, 10965, 0) == 0
+        w.reset_mind(0, c)
+        errand_wait(mut w, c, 500_000)
+        assert errand_count(w, 10965, 0) == 1
+    }
+}
+
+// `npc_ranshallaAI`: she waits before the altar until it is lit, and the scene there ends her quest.
+test "Ranshalla waits at the altar until it is lit, and the scene that follows is her quest done" {
+    provide { nav.Ways.None } {
+        let c = tasked(4901, 0, 10300, "npc_ranshalla", [])?
+        for p in [(39u32, 6.0f32), (42, 12.0), (44, 18.0)] { c.plots.walks.push_entry(10300, content.Waypoint { x: p.1, y: 0.0, z: 0.0, delay_ms: 0, runs: false }); c.plots.walk_ids.push_entry(10300, p.0) }
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        let me = w.players[0].guid
+        w.hear(0, QUEST_TAKEN, me, 4901, 0, 0, c)
+        errand_wait(mut w, c, 60_000)
+        assert !w.players[0].c.quests.taken[0].explored && w.creatures[0].x < 7.0
+        w.hear(0, TOLD, 0, 2, 0, 0, c)
+        errand_wait(mut w, c, 200_000)
+        assert w.players[0].c.quests.taken[0].explored
+    }
+}
+
+// `go_warmaul_prison`: whoever is let out counts once, however often the cage is used before they are gone.
+test "a prisoner of the Warmaul counts once" {
+    provide { nav.Ways.None } {
+        let c = tasked(9948, 18428, 18428, "", [])?
+        c.quests.all.insert(9948, content.Quest { id: 9948, goals: [(18428, 5), (0, 0), (0, 0), (0, 0)] })
+        let d: [u32; 24] = [0u32; 24]
+        d[2] = 30000
+        let cage = errand_thing(mut c, 182484, 0, d, 3.0)
+        c.plots.thing_parts.insert(182484, "go_warmaul_prison")
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), errand_id(cage))
+        w.receive(c, 1, CMSG_GAMEOBJ_REPORT_USE.to_u32(), errand_id(cage))
+        for _n in 0..5 { errand_wait(mut w, c, 500); w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), errand_id(cage)) }
+        assert errand_count(w, 9948, 0) == 1
+    }
+}
+
+// `npc_enslaved_netherwing_drake`
+test "a freed drake whose fight ends early can be freed again" {
+    provide { nav.Ways.None } {
+        let c = tasked(10854, 22316, 21722, "npc_enslaved_netherwing_drake", [])?
+        c.kinds.insert(22316, content.Kind.plain(22316, 1))
+        c.kinds.insert(21722, content.Kind.plain(21722, 2))
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        let me = w.players[0].guid
+        w.creatures[0].max_health = 100_000
+        w.creatures[0].health = 100_000
+        w.provoke(0, .One(0), 10.0, c)
+        errand_wait(mut w, c, 500)
+        w.hear(0, SPELL_HIT, me, 0, 0, 38762, c)
+        errand_wait(mut w, c, 500)
+        // Whoever it fought gets away at once, as one who vanishes does, or dies.
+        w.creatures[0].mind.evades = true
+        w.players[0].move_.x = 90.0
+        errand_wait(mut w, c, 40_000)
+        w.players[0].move_.x = 0.0
+        errand_wait(mut w, c, 5000)
+        w.hear(0, SPELL_HIT, me, 0, 0, 38762, c)
+        errand_wait(mut w, c, 60_000)
+        assert errand_count(w, 10854, 0) == 1
+    }
+}
+
+// `spell_quest_test_flight_charging`
+test "whoever is charged for a test flight is set upon the platform" {
+    provide { nav.Ways.None } {
+        let held: Vec<(u64, u32)> = [(28, 1), (40, 3), (71, 6), (95, 4), (86, 1)]
+        let port: Vec<(u64, u32)> = [(28, 1), (40, 3), (71, 6), (95, 4), (86, 25)]
+        let c = tasked(1, 0, 7, "", [(36860, move held), (36801, move port)])?
+        c.plots.spell_parts.insert(36860, ["spell_quest_test_flight_charging"])
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        assert !w.has_on(.One(0), 36801)
+        let me = w.players[0].guid
+        assert w.set_off(.One(0), 36860, me, .None, c) && w.has_on(.One(0), 36801)
+    }
+}
+
+test "Drakuru can be met again after he was left alone or got away from" {
+    provide { nav.Ways.None } {
+        for fought in [false, true] {
+            let c = tasked(12713, 9, 28503, "npc_overlord_drakuru_betrayal", [(51966, [(28, 1), (40, 3), (46, 3), (71, 6), (74, 1), (86, 1), (95, 4)])])?
+            c.kinds.insert(9, content.Kind.plain(9, 1))
+            let w = errand_world(c)
+            w.brings_on(.One(0), 51966, c)
+            errand_wait(mut w, c, 3000)
+            assert w.num(0, 0) == 1 && !w.creatures[0].hidden
+            if fought {
+                errand_wait(mut w, c, 27_000)
+                w.provoke(0, .One(0), 10.0, c)
+                errand_wait(mut w, c, 3000)
+                assert w.creatures[0].mode == .Fight
+            }
+            // A hundred yards off.
+            w.players[0].move_.x = 100.0
+            errand_wait(mut w, c, 60_000)
+            assert w.num(0, 0) == 0 && w.creatures[0].hidden
+            w.players[0].move_.x = 0.0
+            w.brings_on(.One(0), 51966, c)
+            errand_wait(mut w, c, 3000)
+            assert w.num(0, 0) == 1 && !w.creatures[0].hidden
+        }
+    }
+}
+
+test "Mr. Floppy gets up where he fell" {
+    provide { nav.Ways.None } {
+        let c = tasked(12027, 0, 26588, "npc_emily", [])?
+        c.kinds.insert(26589, content.Kind.plain(26589, 1))
+        c.put_spawn(2, 26589, content.Place { map: 0, x: 6.0, y: 0.0, z: 0.0, o: 0.0 }, 0.0)
+        let w = errand_world(c)
+        errand_wait(mut w, c, 1500)
+        let .Some(e) = w.creatures.find_index { x => x.kind == 26588 } else { assert false; return }
+        let .Some(f) = w.creatures.find_index { x => x.kind == 26589 } else { assert false; return }
+        w.creatures[f].x = 30.0
+        w.end_life(f, c)
+        assert w.creatures[f].mode == .Dead
+        emily(mut w, e, .Passed(22), c)
+        assert w.creatures[f].mode == .Rest && w.creatures[f].x == 30.0
     }
 }

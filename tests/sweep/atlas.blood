@@ -51,6 +51,8 @@ pub struct Atlas {
     /// Lines that send a kind of creature along a path.
     pub treks: Map<u32, Vec<u32>> = []
     pub spell_credits: Map<u32, Vec<u32>> = []
+    /// Kinds that a quest's reward gives a kill credit for, and the quests.
+    pub paid: Map<u32, Vec<u32>> = []
     pub spell_dones: Map<u32, Vec<u32>> = []
     pub spell_calls: Map<u32, Vec<u32>> = []
     pub spell_things: Map<u32, Vec<u32>> = []
@@ -68,6 +70,10 @@ pub struct Atlas {
     /// Whom and what a spell looks for by itself: kinds of creatures, of things, and whether they are to be dead.
     pub aims: Map<u32, Vec<u32>> = []
     pub aims_things: Map<u32, Vec<u32>> = []
+    /// Spells that only take a target with one of a kind within so many yards of it.
+    pub beside: Map<u32, (u32, u32)> = []
+    /// Kinds whose script only listens while another kind's aura is on them, that kind, and how far the aura goes.
+    pub basks: Map<u32, (u32, u32)> = []
     pub on_dead: Set<u32> = []
     /// Kinds of things that serve as a fire, an altar and the like, by what for.
     pub hearths: Map<u32, Vec<u32>> = []
@@ -88,6 +94,8 @@ pub struct Atlas {
     /// Kinds of creatures whose death counts for another's.
     pub likes: Map<u32, Vec<u32>> = []
     pub clicks: Map<u32, Vec<u32>> = []
+    /// Kinds of creatures that a click takes one into, by the quest that lets one.
+    pub mounts: Map<u32, Vec<u32>> = []
     /// Kinds of vehicles by the spells on their bars.
     pub drivers: Map<u32, Vec<u32>> = []
     /// Triggers by the quest they finish.
@@ -107,6 +115,8 @@ priv fn note(mut m: Map<u32, Vec<u32>>, key: u32, v: u32) {
     if m.index_of_opt(key) is .Some(i) { m.with_value_mut(i) { l => if !l.contains(v) { l.push(v) } } } else { m.insert(key, [v]) }
 }
 
+priv const ENEMY_AURA: u32 = 129
+
 pub fn Atlas.draw(c: content.Content, dir: str) -> Atlas needs { std.sys.Fs } fails { std.sys.IoError, content.BadContent } {
     let a = Atlas {}
     for i in 1..c.spawns.len() { a.spawns.push_entry(c.spawns[i].kind, i.to_u32()) }
@@ -116,8 +126,16 @@ pub fn Atlas.draw(c: content.Content, dir: str) -> Atlas needs { std.sys.Fs } fa
     while r.next() { if r.u32(d.0) == 1 { let _ = a.off.insert(r.u32(d.1)) } }
     let r = content.rows_of(dir, "conditions")?
     let k = (r.col("SourceTypeOrReferenceId")?, r.col("SourceEntry")?, r.col("ConditionTypeOrReference")?, r.col("ConditionValue1")?, r.col("ConditionValue2")?, r.col("NegativeCondition")?)
+    let target = r.col("ConditionTarget")?
     while r.next() {
         let of = r.i64(k.0)
+        // A script's line that asks for an aura on the creature itself.
+        if of == 22 && r.i64(k.2) == 1 && r.i64(target) == 1 && r.i64(k.5) == 0 && r.i64(k.1) > 0 {
+            let aura = r.i64(k.3).to_u32()
+            if c.spells.get(aura) is .Some(sp) { for e in sp.effects { if e.kind == ENEMY_AURA {
+                for (id, _) in c.kinds.entries() { if c.scripts.auras_of(0, id).contains(aura) { a.basks.insert(r.i64(k.1).to_u32(), (id, e.radius.max.to_u32())) } }
+            } } }
+        }
         if of != 13 && of != 17 { continue }
         let (spell, kind, what, which, not) = (r.i64(k.1), r.i64(k.2), r.i64(k.3), r.i64(k.4), r.i64(k.5) != 0)
         if spell <= 0 || which < 0 { continue }
@@ -126,6 +144,7 @@ pub fn Atlas.draw(c: content.Content, dir: str) -> Atlas needs { std.sys.Fs } fa
         if kind == 31 && what == 3 { note(mut a.aims, spell.to_u32(), which.to_u32()) }
         if kind == 31 && what == 5 { note(mut a.aims_things, spell.to_u32(), which.to_u32()) }
         // Near one of them, alive or not.
+        if kind == 29 && r.i64(target) == 1 { a.beside.insert(spell.to_u32(), (what.to_u32(), which.to_u32())) }
         if kind == 29 { note(mut a.aims, spell.to_u32(), what.to_u32()) }
         if kind == 30 { note(mut a.aims_things, spell.to_u32(), what.to_u32()) }
     }
@@ -148,6 +167,7 @@ pub fn Atlas.draw(c: content.Content, dir: str) -> Atlas needs { std.sys.Fs } fa
     for (id, k) in c.kinds.entries() { note(mut a.likes, k.credit.0, id); note(mut a.likes, k.credit.1, id) }
     for (id, l) in c.rides.clicks.entries() { for x in l { note(mut a.clicks, x.spell, id) } }
     for (id, l) in c.rides.bars.entries() { for s in l { note(mut a.drivers, s, id) } }
+    for (key, l) in c.rides.needs.entries() { for n in l { if n.kind == 9 && !n.not { note(mut a.mounts, n.a, (key >> 32).to_u32()) } } }
     for (t, q) in c.places.quests.entries() { note(mut a.places, q, t) }
     for (id, l) in c.quests.starts.entries() { for q in l { note(mut a.givers, q, id) } }
     for (id, l) in c.quests.object_starts.entries() { for q in l { note(mut a.thing_givers, q, id) } }
@@ -190,6 +210,25 @@ priv fn Atlas.read_lines(mut a: Atlas, c: content.Content) {
             _ => ()
         }
     }
+    a.share_lists(c)
+}
+
+/// A list that several call rouses whichever of them calls it: each is roused by its own line that does, and not by
+/// what another's does.
+priv fn Atlas.share_lists(mut a: Atlas, c: content.Content) {
+    let shared: Vec<(u32, u32)> = []
+    for (kind, l) in a.rouses.entries() {
+        for n in l {
+            let o = a.owners[n.to_u64()]
+            if o.sort != 2 || kind_of(o, c) != kind { continue }
+            if a.lists.get_view(o.id) is .Some(callers) && callers.any({ x => kind_of(a.owners[x.to_u64()], c) != kind }) { shared.push((kind, n)) }
+        }
+    }
+    for (kind, n) in shared {
+        let o = a.owners[n.to_u64()]
+        a.rouses.with_value_mut(a.rouses.index_of_opt(kind).unwrap_or(0)) { l => l.retain { x => x != n } }
+        for x in a.lists.lookup(o.id) ?? [] { note(mut a.rouses, kind_of(a.owners[x.to_u64()], c), x) }
+    }
 }
 
 /// The kind of creature a script is of, or zero.
@@ -198,6 +237,10 @@ pub fn kind_of(o: Owner, c: content.Content) -> u32 { match o.sort { 0 => o.id, 
 pub fn thing_of(o: Owner, c: content.Content) -> u32 { match o.sort { 3 => o.id, 4 => if c.things.find(o.id) is .Some(n) { c.things.all[n].kind } else { 0 }, 2 => if c.things.kinds.contains(o.id / 100) { o.id / 100 } else { 0 }, _ => 0 } }
 
 priv fn Atlas.read_spells(mut a: Atlas, c: content.Content) {
+    // What is cast along with a spell, by the table of linked spells.
+    for (id, l) in c.spells.linked.entries() { if id > 0 { for x in l { if x.0 > 0 && x.1 < 2 { note(mut a.parents, x.0.to_u32(), id.to_u32()) } } } }
+    // A script's choice can't be read from the tables: chum in the water draws one of these.
+    for s in 66737..66741u32 { note(mut a.parents, s, 66741) }
     for id in c.spells.all() {
         let .Some(sp) = c.spells.get(id) else { continue }
         for e in sp.effects {
@@ -251,6 +294,7 @@ priv fn Atlas.read_items(mut a: Atlas, c: content.Content) {
         for i in q.sources { let _ = wanted.insert(i.0) }
         let _ = wanted.insert(q.start_item)
         for g in q.gifts { note(mut a.rewards, g.0, id) }
+        if c.spells.get(std.num.max(q.spell_cast, 0).to_u32()) is .Some(sp) { for e in sp.effects { if (e.kind == 90 || e.kind == 134) && e.misc > 0 { note(mut a.paid, e.misc.to_u32(), id) } } }
         for g in q.choices { note(mut a.rewards, g.0, id) }
         note(mut a.rewards, q.start_item, id)
     }
@@ -258,6 +302,8 @@ priv fn Atlas.read_items(mut a: Atlas, c: content.Content) {
         let opens = c.item_u32(it, "startquest")
         if opens != 0 { note(mut a.openers, opens, id) }
         if opens != 0 || it.class == 12 || it.class == 13 { let _ = wanted.insert(id) }
+        // And what using one of those takes along.
+        if it.class == 12 || it.class == 13 { for u in c.uses(it) { if u.trigger == 0 && c.spells.get(u.spell) is .Some(sp) { for r in sp.reagents { if r.0 != 0 && r.1 != 0 { let _ = wanted.insert(r.0) } } } } }
         for u in c.uses(it) { if u.trigger < 2 && c.spells.get(u.spell) is .Some(sp) && sp.effects.any({ e => e.aura == FORCED_REGARD }) { a.guises.push((id, u.spell)) } }
         for u in c.uses(it) { if u.trigger == 0 || u.trigger == 5 { note(mut a.tools, u.spell, id); if !a.tool_of.contains(id) { a.tool_of.insert(id, u.spell) } } }
     }
