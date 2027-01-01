@@ -2,7 +2,8 @@
 ///
 /// Ported from AzerothCore's `instance_shattered_halls.cpp`, `boss_nethekurse.cpp`, `boss_porung.cpp`,
 /// `boss_warbringer_omrogg.cpp` and `boss_warchief_kargath_bladefist.cpp` (GPL-2.0-or-later). Not
-/// ported: that a flame arrow keeps clear of fire that burns, and the timer's survival of a restart.
+/// ported: the timer's survival of a restart. All zealots who were called go when everyone has fled, where there only
+/// those of the first call do.
 namespace game
 
 pub fn ragefire_plan() -> Plan { plan_of("instance_ragefire_chasm", 0, no_act) }
@@ -40,17 +41,18 @@ priv const LEFT_HEAD: u32 = 19523
 priv const RIGHT_HEAD: u32 = 19524
 priv const WAR_PORTAL: u32 = 17611
 priv const EXECUTION: u32 = 10
-/// The mark that the last flame arrow struck.
+/// The mark that the last flame arrow struck, by the end of its id.
 priv const LAST_ARROW: u32 = 11
+priv const BLAZE: u32 = 181915
 priv const EXECUTIONER: u32 = 17301
 /// The three prisoners die one by one unless the executioner is stopped: 55, 65 and 80 minutes.
 priv fn shattered_plays(mut w: World, map: u32, x: Word, data: content.Content) {
     match x {
+        // Whoever gets to the executioner before the first prisoner dies takes more from him: his loot's second mode.
+        .Opened => if w.mate(map, EXECUTIONER, data) is .Some(k) { w.creatures[k].mind.spoils = 3 }
         .Set(EXECUTION, 1) => {
             for i in w.visitors(map) { let g = w.players[i].guid; let _ = w.cast_freely(.One(i), 39288, g, data) }
             w.plan_after(map, 1, 3_300_000); w.plan_after(map, 2, 3_900_000); w.plan_after(map, 3, 4_800_000)
-            // Whoever is there before the first prisoner dies takes more from him: his loot's second mode.
-            if w.mate(map, EXECUTIONER, data) is .Some(k) { w.creatures[k].mind.spoils = 3 }
         }
         .Time(n) => {
             if n == 1 { if w.mate(map, EXECUTIONER, data) is .Some(k) { w.creatures[k].mind.spoils = 1 } }
@@ -121,6 +123,8 @@ priv fn halls_scout(mut w: World, k: u64, on: On, data: content.Content) {
             let _ = w.cast_now(k, 28471, .Me, data)
             w.flag(k, 0x200_0000, true, data)
             let _ = w.talk(k, 0, data)
+            // Until all is over, or nobody is left about, however far off they are.
+            w.wakes(k)
             w.sets_out(k, 176930, data)
         }
         .WayOver => if w.num(k, 0) == 1 {
@@ -135,7 +139,7 @@ priv fn halls_scout(mut w: World, k: u64, on: On, data: content.Content) {
         .Time(5) => { archers_shoot(mut w, k, data); if guard_of_halls(w, k, data) is .Some(p) { let _ = w.talk(p, 3, data) }; w.always(k, 6, 2000, (2000, 9750)) }
         // With nobody left about, all is as before they came.
         .Time(6) => if w.a_visitor(k, 250.0) == 0 { scout_returns(mut w, k, data) } else if !archers_shoot(mut w, k, data) { w.cancel(k, 6) }
-        .Set(2, _) => w.cancel_all(k)
+        .Set(2, _) => { w.cancel_all(k); w.creatures[k].mind.awake = false }
         _ => ()
     }
 }
@@ -145,21 +149,34 @@ priv fn scout_returns(mut w: World, k: u64, data: content.Content) {
     w.set_num(k, 0, 0)
     w.veil(k, false)
     w.respawn(k, data)
-    for n in w.mates_or_gone(w.creatures[k].home.map, 17462, data) { if w.creatures[n].stay.by != 0 { w.dismiss(n, 0, data) } else { w.respawn(n, data) } }
+    let map = w.creatures[k].home.map
+    for n in w.mates(map, ZEALOT, data) { if w.creatures[n].stay.kind != 0 { w.dismiss(n, 0, data) } }
+    for n in w.mates_or_gone(map, ZEALOT, data) { w.respawn(n, data) }
 }
+priv const ZEALOT: u32 = 17462
 priv fn guard_of_halls(w: World, k: u64, data: content.Content) -> Option<u64> { let n = w.near_mate(k, if w.is_hard(k) { 20923 } else { 17461 }, 100.0, data)?; if w.lives(.Beast(n)) { .Some(n) } else { .None } }
 priv fn archers_shoot(mut w: World, k: u64, data: content.Content) -> bool { let any = false; for n in w.mates_near(k, 17427, 100.0, data) { if w.lives(.Beast(n)) { any = true; let _ = w.cast_at(n, 30952, .Nobody, data) } }; any }
-/// The arrow lands by a mark that has someone near it.
+/// The arrow goes for a mark that has someone near it and no fire, whichever of those chance picks, and never the one
+/// that the last arrow took.
 priv fn flame_arrow(mut w: World, _spell: u32, on: Spelled, data: content.Content) {
-    let .Lands(.Some(.Beast(k)), .Beast(n), _, _) = on else { return }
-    // Of all marks that are struck, the first with someone near takes it, but never the one the last arrow took.
-    let (map, mark) = (w.creatures[k].home.map, n.to_u32() + 1)
-    if w.num(k, 7) == w.now_ms.to_i64() || w.fact(map, LAST_ARROW) == mark || w.a_visitor(n, 15.0) == 0 { return }
-    w.set_num(k, 7, w.now_ms.to_i64())
-    w.set_fact(map, LAST_ARROW, mark, data)
-    let to = w.creatures[n].guid
-    let _ = w.cast_freely(.Beast(n), 30953, to, data)
+    match on {
+        .Gathers(.Beast(k)) => {
+            let map = w.creatures[k].home.map
+            let last = w.fact(map, LAST_ARROW)
+            let some: Vec<u64> = []
+            for g in w.held {
+                let .Some(n) = w.by_guid.lookup(g) else { continue }
+                if arrow_mark(g) != last && w.nearest_visitor(n, 15.0) != 0 && w.things_near(map, w.creatures[n].at(), 6.0, BLAZE, data).is_empty() { some.push(g) }
+            }
+            let one = w.any_of(some, 1)
+            if one.len() > 0 { w.note_fact(map, LAST_ARROW, arrow_mark(one[0])) }
+            w.held = one
+        }
+        .Lands(_, .Beast(n), _, _) => { let to = w.creatures[n].guid; let _ = w.cast_freely(.Beast(n), 30953, to, data) }
+        _ => ()
+    }
 }
+priv fn arrow_mark(guid: u64) -> u32 { (guid & 0xFF_FFFF).to_u32() }
 
 /// Two heads that do not agree.
 priv fn World.heads_talk(mut w: World, k: u64, groups: Vec<(u32, u32)>, data: content.Content) {
