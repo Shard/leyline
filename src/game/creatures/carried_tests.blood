@@ -1,0 +1,159 @@
+/// Units that carry each other for mods: where they are, when it ends, and who can't carry whom.
+namespace game
+
+priv fn of_mod(off: [f32; 4]) -> Load { Load { by: "m", off: off } }
+/// What the mod heard end since the last time.
+priv fn ended(mut w: World) -> Vec<str> {
+    let v: Vec<str> = []
+    for n in std.mem.take(mut w.news) {
+        if n.name != "carry_over" { continue }
+        let t = n.to.clone()
+        for f in n.facts { match f { .Num(x) => t.push(" ${x.to_u64()}"), .Text(s) => t.push(" $s"), .Nobody => t.push(" -"), .Table(_) => t.push(" {}") } }
+        v.push(t)
+    }
+    v
+}
+priv fn friends() -> (World, content.Content) needs { nav.Ways } fails { content.BadContent } {
+    let c = guild_town()?
+    let w = townsfolk(c, ["anna", "berta", "carl"])
+    w.listened = true
+    (w, c)
+}
+priv fn close(a: engine.Vec3, x: f32, y: f32, z: f32) -> bool { ground.apart(a, engine.Vec3 { x: x, y: y, z: z }) < 0.02 }
+
+test "whoever is carried goes along, says nothing of where they are, and gets off when they like" {
+    provide { nav.Ways.None } {
+        let (w, c) = friends()?
+        let (a, b) = (w.players[0].guid, w.players[1].guid)
+        assert w.picks_up(.One(0), .One(1), of_mod([1.0, 0.5, 1.5, 3.0]), c) == ""
+        // Everyone is told: that one is seats, and that the other sits on them.
+        assert times_sent(w, 0x4A7) == 3 && times_sent(w, SMSG_MONSTER_MOVE_TRANSPORT) == 3
+        assert w.players[1].move_.on == a && w.players[1].move_.seat == 0 && w.holder_of(b) == a && w.riders_of(a) == [b] && w.holder_of(a) == 0
+        w.receive(c, 1, 0x0EE, steps_to(a.to_u8(), 20.0))
+        w.players[0].move_.o = 1.5707964
+        w.pass(c, 50)
+        assert close(w.players[1].at(), 19.5, 1.0, 1.5) && std.f32.abs(w.players[1].move_.o - 4.5707964) < 0.001
+        // What their own client says of it is passed over.
+        w.receive(c, 2, 0x0EE, steps_to(b.to_u8(), 300.0))
+        w.pass(c, 2000)
+        assert close(w.players[1].at(), 19.5, 1.0, 1.5) && w.players[1].move_.on == a
+        // Whoever comes later hears of the carrier first.
+        let all: Vec<u64> = [b, a]
+        w.riders_last(mut all)
+        assert all == [a, b] && w.seats_shown(a) == 311
+        assert ended(mut w).is_empty()
+        w.out.clear()
+        w.receive(c, 2, 0x476, [])
+        assert w.players[1].move_.on == 0 && w.players[1].move_.z == 0.0 && ground.apart(w.players[1].at(), w.players[0].at()) < 2.0
+        assert ended(mut w) == ["m $b $a left"] && w.loads.is_empty() && w.bearers.is_empty() && w.seats_shown(a) == 0
+        assert times_sent(w, SMSG_FORCE_MOVE_UNROOT) == 1 && times_sent(w, 0x4A7) == 3
+        w.receive(c, 2, 0x0EE, steps_to(b.to_u8(), 300.0))
+        assert w.players[1].move_.x == 300.0
+    }
+}
+
+test "a carry ends with either of the two, and nobody stays up for it" {
+    provide { nav.Ways.None } {
+        for how in ["time", "rider dies", "carrier dies", "rider leaves", "carrier leaves", "rider teleports", "carrier teleports", "another map", "another phase", "its mod goes"] {
+            let (w, c) = friends()?
+            let (a, b) = (w.players[0].guid, w.players[1].guid)
+            w.players[0].move_.z = 30.0
+            assert w.picks_up(.One(0), .One(1), Load { may_leave: false, until_ms: if how == "time" { w.now_ms + 1000 } else { 0 }, ..of_mod([0.0, 0.0, 1.0, 0.0]) }, c) == ""
+            w.pass(c, 500)
+            // They are at a place of the server's until then, whatever they wish.
+            w.receive(c, 2, 0x476, [])
+            assert w.is_carried(b) && w.players[1].move_.z == 31.0 && ended(mut w).is_empty()
+            // What is saved meanwhile is on the ground.
+            for x in w.keep() { if x.id == 2 { assert x.place[2] == 0 } }
+            let why = match how {
+                "time" => { w.pass(c, 600); "time" }
+                "rider dies" => { w.hurt_player(1, 1_000_000); w.pass(c, 50); assert !w.players[1].is_alive() && w.players[1].move_.z == 0.0; "death" }
+                "carrier dies" => { w.hurt_player(0, 1_000_000); w.pass(c, 50); "death" }
+                "rider leaves" => { w.leave(2); let x = w.characters.get_cloned(2) ?? { assert false; return }; assert x.place[2] == 0; "gone" }
+                "carrier leaves" => { w.leave(1); let m = w.players[w.player(b) ?? { assert false; return }].move_; assert m.z == 0.0 && m.on == 0; "gone" }
+                "rider teleports" => { w.move_to(1, content.Place { map: 0, x: 90.0, y: 0.0, z: 5.0, o: 0.0 }, c); assert w.players[1].move_.x == 90.0 && w.players[1].move_.on == 0; "elsewhere" }
+                "carrier teleports" => { w.move_to(0, content.Place { map: 0, x: 90.0, y: 0.0, z: 5.0, o: 0.0 }, c); assert w.players[1].move_.x < 10.0 && w.players[1].move_.z == 0.0; "elsewhere" }
+                "another map" => { w.move_to(1, content.Place { map: 1, x: 90.0, y: 0.0, z: 5.0, o: 0.0 }, c); assert w.players[1].away && w.players[1].move_.on == 0; "elsewhere" }
+                "another phase" => { w.rephase(.One(0), 2); w.pass(c, 50); "elsewhere" }
+                _ => { assert w.namers() == ["m"]; w.disown("m", c); "" }
+            }
+            assert w.loads.is_empty() && w.bearers.is_empty()
+            assert ended(mut w) == if why.is_empty() { [] } else { ["m $b $a $why"] }
+        }
+    }
+}
+
+test "nobody is carried by whom they carry, and no more than four are on top of each other" {
+    provide { nav.Ways.None } {
+        let (w, c) = friends()?
+
+        assert w.picks_up(.One(0), .One(0), of_mod([0.0, 0.0, 1.0, 0.0]), c) != ""
+        assert w.picks_up(.One(0), .One(1), of_mod([0.0, 0.0, 1.0, 0.0]), c) == "" && w.picks_up(.One(1), .One(2), of_mod([0.0, 0.0, 1.0, 0.0]), c) == ""
+        assert w.picks_up(.One(1), .One(0), of_mod([0.0, 0.0, 1.0, 0.0]), c) != "" && w.picks_up(.One(2), .One(0), of_mod([0.0, 0.0, 1.0, 0.0]), c) != ""
+        // A seat is no way round that either.
+        c.rides.seats.insert(50, content.Seat { id: 50, flags: 0x200_0000, flags_b: 0x20, at: [0.0, 1.0, 0.5], turn: 0.0 })
+        c.rides.all.insert(30, content.Ride { id: 30, flags: 0, seats: [50, 0, 0, 0, 0, 0, 0, 0], power: 0 })
+        let g = w.players[0].guid
+        w.players[2].carries = 30
+        assert !w.take_seat_on(g, .One(2), .None, c)
+        assert w.picks_up(.One(2), .Beast(0), of_mod([0.0, 0.0, 1.0, 0.0]), c) == "" && w.picks_up(.Beast(0), .Beast(1), of_mod([0.0, 0.0, 1.0, 0.0]), c) == ""
+        w.players[0].move_.x = 7.0
+        w.pass(c, 50)
+        // All at once, whichever of them was first.
+        assert close(w.creatures[1].at(), 7.0, 0.0, 4.0) && w.creatures[1].on == w.creatures[0].guid
+        newcomer(mut w, c, 4, "dora")
+        assert w.picks_up(.Beast(1), .One(3), of_mod([0.0, 0.0, 1.0, 0.0]), c) != "" && w.picks_up(.One(3), .One(0), of_mod([0.0, 0.0, 1.0, 0.0]), c) != ""
+        // The one in the middle goes, and takes those on top along.
+        w.lets_down(w.players[1].guid, "stopped")
+        w.players[1].move_.x = 30.0
+        w.pass(c, 50)
+        assert close(w.creatures[1].at(), 30.0, w.players[1].move_.y, 3.0) && w.loads.len() == 3
+    }
+}
+
+test "a creature is carried and stays where it is put, and carries a player" {
+    provide { nav.Ways.None } {
+        let (w, c) = friends()?
+        let (a, k) = (w.players[0].guid, w.creatures[0].guid)
+        assert w.picks_up(.One(0), .Beast(0), Load { until_ms: 0, ..of_mod([0.5, 0.0, 1.0, 0.0]) }, c) == ""
+        w.players[0].move_.x = 60.0
+        // Nothing ends it for a creature but its mod, and it goes nowhere by itself.
+        w.pass(c, 400_000)
+        assert close(w.creatures[0].at(), 60.5, 0.0, 1.0) && w.creatures[0].seat == 255 && !w.go(0, [w.creatures[0].at(), engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }], 5.0)
+        w.lets_down(k, "stopped", .Some(engine.Vec3 { x: 63.0, y: 2.0, z: 0.0 }))
+        w.pass(c, 5000)
+        assert close(w.creatures[0].at(), 63.0, 2.0, 0.0) && w.creatures[0].on == 0 && w.creatures[0].home.x == 63.0
+        assert ended(mut w) == ["m ${fact_word(k)} $a stopped"]
+        // The other way round, for as long as a player is carried when nobody says how long.
+        assert w.picks_up(.Beast(0), .One(0), of_mod([0.0, 0.0, 1.0, 0.0]), c) == ""
+        assert w.go(0, [w.creatures[0].at(), engine.Vec3 { x: 83.0, y: 2.0, z: 0.0 }], 5.0)
+        w.pass(c, 2000)
+        assert std.f32.abs(w.players[0].move_.x - 73.0) < 0.5 && w.players[0].move_.z == 1.0
+        w.pass(c, AT_MOST_MS)
+        assert ended(mut w) == ["m $a ${fact_word(k)} time"] && w.players[0].move_.on == 0
+        // One that is gone carries nobody.
+        assert w.picks_up(.Beast(0), .One(0), of_mod([0.0, 0.0, 1.0, 0.0]), c) == ""
+        w.dismiss(0, 0, c)
+        w.pass(c, 50)
+        assert ended(mut w) == ["m $a ${fact_word(k)} gone"] && w.players[0].move_.z == 0.0
+    }
+}
+priv fn fact_word(g: u64) -> str { match fact_of(g) { .Text(s) => s.clone(), _ => "" } }
+
+test "a carrier who mounts keeps whom they carry, and one who jumps off in the air falls" {
+    provide { nav.Ways.None } {
+        let c = shared_yard()
+        let w = realm_of_two(c)
+        let (a, b) = (w.players[0].guid, w.players[1].guid)
+        assert w.picks_up(.One(0), .One(1), of_mod([0.0, 0.0, 1.0, 0.0]), c) == "" && w.players[1].move_.seat == 0
+        // The mount has seats of its own, and this is none of them.
+        w.saddles(0, 900, c)
+        assert w.is_carried(b) && w.players[1].move_.seat == 255 && w.seats_shown(a) == 0
+        w.saddles(0, 0, c)
+        assert w.is_carried(b) && w.players[1].move_.seat == 0 && w.seats_shown(a) == 311
+        w.players[0].move_.z = 40.0
+        w.pass(c, 50)
+        w.hops_off(b)
+        assert !w.is_carried(b) && w.players[1].move_.z == 40.0 && w.players[1].fall_z == 40.0
+    }
+}

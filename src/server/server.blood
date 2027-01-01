@@ -19,7 +19,7 @@ priv const AGENT_DOOR: u64 = 1 << 43
 /// The most that one request may move a held clock.
 priv const ADVANCE_MOST: u64 = 3_600_000
 
-priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, threads: u64, name: str, motd: str, notices: str, notice_minutes: u64, commands: bool, owners: Vec<str>, pvp: bool, mods: str, seasons: bool, grasp: bool, fronts: bool, field_min: u64, field_ready: u64, finder_min: u64, finder_again: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32, rates: game.Rates, loot: f32, last_level: u32, rules: content.Rules }
+priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, threads: u64, name: str, motd: str, notices: str, notice_minutes: u64, commands: bool, owners: Vec<str>, pvp: bool, mods: str, mod_files: bool, mod_speed: u64, seasons: bool, grasp: bool, fronts: bool, field_min: u64, field_ready: u64, finder_min: u64, finder_again: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32, rates: game.Rates, loot: f32, last_level: u32, rules: content.Rules, sight: game.Distances, wrong: Vec<str> }
 
 priv fn setting(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? other.clone() }
 priv fn number(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -37,8 +37,21 @@ priv fn rate(name: str) -> f32 needs { std.sys.Env } {
     if n >= 0.0 && n <= 1000.0 { n } else { 1.0 }
 }
 
+/// Megabytes a second as bytes: ten when nothing or nonsense is said.
+priv fn speed(said: str) -> u64 { let n = std.num.parse_f64(said) ?? 10.0; if n >= 0.01 && n <= 10_000.0 { (n * 1_000_000.0).to_u64() } else { 10_000_000 } }
+
+/// How far one sees somewhere, in yards. Anything else than that is `wrong`, and with that the server doesn't start.
+priv fn yards(name: str, said: str, other: f32, mut wrong: Vec<str>) -> f32 {
+    if said.is_empty() { return other }
+    let n = (std.num.parse_f64(said) ?? 0.0).to_f32()
+    if n >= game.LEAST_SIGHT && n <= game.HORIZON { return n }
+    wrong.push("$name is \"$said\", but it has to be a number of yards from ${game.LEAST_SIGHT.to_u32()} to ${game.HORIZON.to_u32()}")
+    other
+}
+
 priv fn Settings.read() -> Settings needs { std.sys.Env } {
     let listen = setting("LEYLINE_LISTEN", "127.0.0.1")
+    let wrong: Vec<str> = []
     Settings {
         // Tables from `tools/content`; the AzerothCore data directory; accounts and characters.
         content: setting("LEYLINE_CONTENT", "out/content"), data: setting("LEYLINE_DATA", "data"), state: setting("LEYLINE_STATE", "state")
@@ -56,10 +69,17 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
         pvp: setting("LEYLINE_PVP", "") == "1"
         // A folder of mods, each a folder of .lua files. Changes are picked up as they are saved.
         mods: setting("LEYLINE_MODS", "mods.d")
+        // Whether clients that can may fetch the mods' files for them, and how many bytes a second all of them get together.
+        mod_files: setting("LEYLINE_MOD_FILES", "1") != "0", mod_speed: speed(setting("LEYLINE_MOD_FILES_SPEED", ""))
         // How much is gained, against AzerothCore's own numbers, and the last level.
         rates: game.Rates {
             kills: rate("LEYLINE_RATE_XP_KILL"), quests: rate("LEYLINE_RATE_XP_QUEST"), finds: rate("LEYLINE_RATE_XP_EXPLORE"), honor: rate("LEYLINE_RATE_HONOR")
             fame: rate("LEYLINE_RATE_REPUTATION"), money: rate("LEYLINE_RATE_MONEY"), skill: std.num.clamp(number("LEYLINE_RATE_SKILL") ?? 1, 1, 100).to_u32()
+        }
+        // How far one sees: in the open world, in dungeons, and on battlegrounds and in arenas.
+        sight: game.Distances {
+            world: yards("LEYLINE_SIGHT", setting("LEYLINE_SIGHT", ""), game.SIGHT, mut wrong), dungeon: yards("LEYLINE_SIGHT_DUNGEON", setting("LEYLINE_SIGHT_DUNGEON", ""), game.SIGHT_IN_DUNGEON, mut wrong)
+            field: yards("LEYLINE_SIGHT_FIELD", setting("LEYLINE_SIGHT_FIELD", ""), game.SIGHT_ON_FIELD, mut wrong)
         }
         loot: rate("LEYLINE_RATE_LOOT"), last_level: std.num.clamp(number("LEYLINE_MAX_LEVEL") ?? 80, 1, 80).to_u32()
         // Holidays and other events of the calendar.
@@ -98,6 +118,7 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
             mail_s: std.num.min(number("LEYLINE_MAIL_DELAY") ?? 3600, 2_592_000).to_u32()
             arena_days: std.num.min(number("LEYLINE_ARENA_DAYS") ?? 7, 365).to_u32()
         }
+        wrong: wrong
     }
 }
 
@@ -123,6 +144,8 @@ priv struct Host {
     next_sid: u64
     /// What goes to the thread that writes to players, in order; see `carrier.blood`.
     loads: Vec<Load> = []
+    /// The same for the thread that hands out mods' files; see `porter.blood`.
+    bids: Vec<Bid> = []
     started_ns: u64
     save_at_ms: u64
     /// Whether something is being written; see `books.blood`.
@@ -511,7 +534,16 @@ priv fn Host.event(mut h: Host, mut poll: std.sys.Poller, ev: std.sys.PollEvent)
     let fd = (ev.token.raw - 1).to_i32()
     let .Some(c) = h.conns.remove(fd) else { return }
     let open = !ev.error
-    if open && (ev.readable || ev.hangup) { open = fill(fd, mut c); if !c.closing { h.hear(fd, mut c) } }
+    if open && (ev.readable || ev.hangup) {
+        open = fill(fd, mut c)
+        if open && h.set.mod_files && c.talk is .Login(l) && l.account.is_empty() && wants_files(c.inbox) {
+            if c.inbox.len() <= KEY_BYTES { h.conns.insert(fd, c); return }
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            h.bids.push(.Caller { fd: fd, said: move c.inbox })
+            return
+        }
+        if !c.closing { h.hear(fd, mut c) }
+    }
     if open { open = flush(mut poll, fd, mut c) }
     if open { h.conns.insert(fd, c) } else { h.hang_up(mut poll, fd, move c) }
 }
@@ -562,6 +594,20 @@ priv fn listen(address: str, port: u16) -> i32 needs { std.sys.Net } fails { std
 
 /// What servers before this one kept in files of their own: a list, or nothing.
 priv fn old_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "[]" } }
+
+/// Gives keys to mods' files to those who ask, and tells clients of a new list. Every number comes from `porter.blood`.
+priv fn Host.tend_files(mut h: Host, stocks: std.sync.Channel<Stock>) needs { std.sys.Random, std.sys.Stdio } {
+    while stocks.try_recv() is .Ok(s) {
+        let other = h.mods.put_list(s.hash, s.size)
+        for x in s.said { h.note(x) }
+        if other && s.files > 0 { say("mods: clients can fetch ${s.files} files, ${(s.bytes + 999) / 1000} KB, of ${std.text.join(s.mods.clone(), ", ")}") }
+    }
+    for guid in h.mods.wanting(h.world.now_ms) {
+        let .Ok(key) = try std.sys.Random.bytes(KEY_BYTES) else { continue }
+        h.mods.give_key(mut h.world, guid, std.enc.hex_str(key))
+        h.bids.push(.Key { key: move key, guid: guid })
+    }
+}
 
 /// Takes in what was kept. The first time with a new file, that is what the old ones hold.
 priv fn Host.restore(mut h: Host, mut old: Map<str, Vec<str>>, new: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -659,6 +705,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     h.world.guildhall.signatures = set.signatures
     h.world.keeps_seasons = set.seasons
     h.world.rates = set.rates
+    h.world.sight = set.sight
     h.world.last_level = set.last_level
     h.world.battle.on = set.grasp
     h.world.strife.on = set.fronts
@@ -678,7 +725,13 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     defer { std.sync.Channel.release(move loads) }
     let reports: std.sync.Channel<Report> = std.sync.Channel.new(0)
     defer { std.sync.Channel.release(move reports) }
+    let bids: std.sync.Channel<Bid> = std.sync.Channel.new(0)
+    defer { std.sync.Channel.release(move bids) }
+    let stocks: std.sync.Channel<Stock> = std.sync.Channel.new(0)
+    defer { std.sync.Channel.release(move stocks) }
     scope {
+    let porter = fork { if set.mod_files { hand_out(set.mods, set.mod_speed, bids, stocks) } }
+    defer { std.sync.Channel.close(bids); std.tasks.Task.join_ok(move porter) }
     let carrier = fork { carry_all(loads, reports, set.threads) }
     defer { std.sync.Channel.close(loads); std.tasks.Task.join_ok(move carrier) }
     let keeper = fork { keep_books(file, set.keeps, pages, words) }
@@ -768,10 +821,12 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
         h.door.retell(mut h.world, h.data)
         h.door.drain(mut h.world, h.data)
         for x in h.mods.said() { if x.wrong { h.note_again(x.text) } else { say(x.text) } }
+        h.tend_files(stocks)
         let goes = h.run_errands(orders)
         // With nobody in the world there may be no next step soon.
         h.deliver(mut poll, steps || set.held || h.world.sessions.is_empty() || goes is .Ends(_))
         Host.ship(mut h, loads)
+        for x in move std.mem.take(mut h.bids) { let _ = bids.try_send(move x) }
         while reports.try_recv() is .Ok(x) { if x is .Lost(sid) { Host.lose(mut h, mut poll, sid) } }
         if goes is .Ends(code) { h.save_now(pages, words); say(if code == 0 { "leyline: stopped by a command" } else { "leyline: to start again, by a command" }); return code }
         // What a player would miss, such as a new character or what they did before they left, waits a second at most.
@@ -850,6 +905,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Cloc
     let set = Settings.read()
     let what = if args.len() > 0 { args[0].clone() } else { "" }
     let code = 0u8
+    if (what == "serve" || what == "check") && !set.wrong.is_empty() { for x in set.wrong { say("leyline: $x") }; return 1 }
     try {
         if what == "check" { provide { nav.Detour, nav.Ways.Mesh } { check(set)? }; 0 } else if what == "serve" { provide { nav.Detour, nav.Ways.Mesh, script.Lua, script.Heap, Exec, std.tasks.PoolTasks } { code = serve(set)? }; code } else if what == "test" {
             let good = false

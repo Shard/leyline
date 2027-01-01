@@ -113,41 +113,51 @@ pub fn World.dress_thing(w: World, mut u: Updates, t: content.Thing, k: content.
     u.values(guid, [(G_DISPLAYID, a.0), (G_FACTION, a.1), (G_BYTES_1, thing_bytes(t, k, w.thing_state(t)) & 0xFF_FFFF | a.3 << 24)])
 }
 
+/// The same for one of the tables' that somebody finds as they look around. `who` is what they are to quests, once that
+/// was asked.
+pub fn World.create_found(w: World, i: u64, t: content.Thing, mut who: Option<Seeker>, mut u: Updates, data: content.Content) {
+    let .Some(k) = data.things.kinds.get_view(t.kind) else { return }
+    let glow: u32 = 0
+    if thing_matters(k, data) {
+        if who.is_none() { who = .Some(w.seeker(i, data)) }
+        if who is .Some(s) { glow = shine(k, w.players[i].c.quests, s, data) }
+    }
+    w.create_thing(mut u, t, k, glow, 0)
+}
+
 /// The things in view of a place, for `World.look`: adds what is new to `u`.
-pub fn World.look_at_things(w: World, i: u64, data: content.Content, map: u32, x: f32, y: f32, reach: f32, seen: Set<u64>, mut now: Sights, mut u: Updates) {
-    let cx = (content.cell_index(x - reach), content.cell_index(x + reach))
-    let cy = (content.cell_index(y - reach), content.cell_index(y + reach))
+pub fn World.look_at_things(w: World, i: u64, data: content.Content, v: View, seen: Set<u64>, mut now: Sights, mut u: Updates) {
+    let (map, x, y) = (v.map, v.x, v.y)
+    let wide = v.most() + content.LINGERS
+    let cx = (content.cell_index(x - wide), content.cell_index(x + wide))
+    let cy = (content.cell_index(y - wide), content.cell_index(y + wide))
     let who: Option<Seeker> = .None
     let rigor = w.rigor_of(map)
     let phase = w.players[i].phase
     // Where one stands comes first, so that whoever takes the first of its kind gets a near one.
     let here = (content.cell_index(x), content.cell_index(y))
     let cells: Vec<(u32, u32)> = [here]
-    for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 { if (a, b) != here { cells.push((a, b)) } } }
+    for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 { if (a, b) != here && content.is_cell_within(a, b, x, y, wide) { cells.push((a, b)) } } }
     for at in cells {
         let .Some(list) = data.things.cells.get_view(content.cell_of(ground.land(map), at.0, at.1)) else { continue }
         for n in list {
+            // Most of those in cells at the rim are too far off.
+            if !near(x, y, data.things.all[n.to_u64()].place.x, data.things.all[n.to_u64()].place.y, wide) { continue }
             let t = housed(data.things.all[n.to_u64()], map)
             if t.modes.to_u32() >> rigor & 1 == 0 || t.phase & phase == 0 { continue }
-            if !near(x, y, t.place.x, t.place.y, reaches_to(reach, map, t.place.x, t.place.y)) { continue }
-            if !w.is_chosen(map, content.member_key(content.POOL_THING, n.to_u64()), data) { continue }
             let guid = thing_guid(t)
+            if !v.sees(t.place.x, t.place.y, guid, seen) { continue }
+            if !w.is_chosen(map, content.member_key(content.POOL_THING, n.to_u64()), data) { continue }
             if !w.is_out(t) { continue }
             if now.see(seen, guid) { continue }
-            if data.things.kinds.get_view(t.kind) is .Some(k) {
-                let shine_: u32 = 0
-                if thing_matters(k, data) {
-                    if who.is_none() { who = .Some(w.seeker(i, data)) }
-                    if who is .Some(s) { shine_ = shine(k, w.players[i].c.quests, s, data) }
-                }
-                w.create_thing(mut u, t, k, shine_, 0)
-            }
+            w.create_found(i, t, mut who, mut u, data)
         }
     }
+    w.look_at_beacons(i, data, v, rigor, seen, mut who, mut now, mut u)
     for p in w.placed {
         let t = p.thing
         let guid = thing_guid(t)
-        if t.place.map != map || t.phase & phase == 0 || !near(x, y, t.place.x, t.place.y, reaches_to(reach, map, t.place.x, t.place.y)) || !w.is_out(t) { continue }
+        if t.place.map != map || t.phase & phase == 0 || !v.sees_from(v.reach_of_thing(p.from, t.place.x, t.place.y), t.place.x, t.place.y, guid, seen) || !w.is_out(t) { continue }
         if !now.see(seen, guid) && data.things.kinds.get_view(t.kind) is .Some(k) {
             // A chest that comes back may hold what a quest wants, as any does.
             let glow = if t.respawn_s > 0 && thing_matters(k, data) && !w.mine_is_shut(i, t.kind) { shine(k, w.players[i].c.quests, w.seeker(i, data), data) } else { 0 }
@@ -163,26 +173,29 @@ priv fn World.is_beside(w: World, k: content.ThingKind, at: content.Place, x: f3
 }
 
 /// Lifts and trams near a place, by where they are now, and what stands aboard something.
-pub fn World.look_at_movers(w: World, data: content.Content, map: u32, x: f32, y: f32, reach: f32, seen: Set<u64>, mut now: Sights, mut u: Updates) {
+pub fn World.look_at_movers(w: World, data: content.Content, v: View, seen: Set<u64>, mut now: Sights, mut u: Updates) {
+    let map = v.map
     if w.has_aboard(map, data) { for a in w.things_aboard(map, data) {
         let t = a.thing
-        if !near(x, y, t.place.x, t.place.y, reach) { continue }
+        let .Some(k) = data.things.kinds.get_view(t.kind) else { continue }
         let guid = thing_guid(t)
-        if !now.see(seen, guid) && data.things.kinds.get_view(t.kind) is .Some(k) { u.create_thing(t, k, w.thing_looks(t), w.thing_flags(t, k), 0, w.now_ms, 0, a.on, a.off) }
+        if !v.sees_from(v.reach_of_thing(k.seen_from(), t.place.x, t.place.y), t.place.x, t.place.y, guid, seen) { continue }
+        if !now.see(seen, guid) { u.create_thing(t, k, w.thing_looks(t), w.thing_flags(t, k), 0, w.now_ms, 0, a.on, a.off) }
     } }
     let .Some(list) = data.things.movers.get_view(ground.land(map)) else { return }
     for n in list {
         let t = housed(data.things.all[n.to_u64()], map)
         let .Some(f) = data.ferries.get_view(t.kind) else { continue }
         let .Some(k) = data.things.kinds.get_view(t.kind) else { continue }
-        let close = near(x, y, t.place.x, t.place.y, reach + f.reach)
+        let wide = v.most() + content.LINGERS + f.reach
         // The Mechanar's lift, for one, is shaped round a point 250 yards from its platform.
-        if !close && !w.is_beside(k, t.place, x, y, reach + f.reach) { continue }
+        if !near(v.x, v.y, t.place.x, t.place.y, wide) && !w.is_beside(k, t.place, v.x, v.y, wide) { continue }
         let state = w.thing_state(t)
         let way = w.lift_way(t, k, f, state != 1)
         let p = mover_place(t, f, way)
-        if !near(x, y, p.x, p.y, reach) && !w.is_beside(k, p, x, y, reach) { continue }
         let guid = thing_guid(t)
+        let far = v.reach_to(p.x, p.y) + if seen.contains(guid) { content.LINGERS } else { 0.0 }
+        if !v.sees(p.x, p.y, guid, seen) && !w.is_beside(k, p, v.x, v.y, far) { continue }
         if now.see(seen, guid) { continue }
         u.create_thing(t, k, state, k.flags, 0, way, 0)
         if k.waits() { u.values(guid, [(G_DYNAMIC, lift_told(k, f, way, state != 1))]) }
@@ -246,7 +259,8 @@ priv const GROUP_RULES: u64 = 15
 
 /// A chest that was emptied is gone until it fills again.
 pub fn World.emptied_thing(mut w: World, i: u64, guid: u64, data: content.Content) {
-    if w.thing_near(i, guid, data) is .Some(t) { w.use_up_thing(t, data) }
+    // What somebody put there doesn't come back, but for what is meant to, as the supplies in Alterac's mines.
+    if w.thing_near(i, guid, data) is .Some(t) { if t.respawn_s == 0 && w.placed_at(guid).is_some() { w.lift_one(guid) } else { w.use_up_thing(t, data) } }
 }
 pub fn World.use_up_thing(mut w: World, t: content.Thing, data: content.Content) {
     let guid = thing_guid(t)
@@ -424,11 +438,11 @@ pub const TYPE_CORPSE: u8 = 7
 pub const LIES: u16 = 0x150
 
 /// The body a player's spirit left, for `World.look`. Those of players not in the world aren't shown.
-pub fn World.look_at_corpses(w: World, me: u64, phase: u32, map: u32, x: f32, y: f32, reach: f32, seen: Set<u64>, mut now: Sights, mut u: Updates, data: content.Content) {
+pub fn World.look_at_corpses(w: World, me: u64, phase: u32, v: View, seen: Set<u64>, mut now: Sights, mut u: Updates, data: content.Content) {
     for q in w.players {
         let c = q.c.corpse
-        if c.len() != 5 || q.phase & phase == 0 && q.guid != me || c[0] != map || !near(x, y, std.f32.from_bits(c[1]), std.f32.from_bits(c[2]), reach) { continue }
         let guid = CORPSE_ID | q.guid
+        if c.len() != 5 || q.phase & phase == 0 && q.guid != me || c[0] != v.map || !v.sees(std.f32.from_bits(c[1]), std.f32.from_bits(c[2]), guid, seen) { continue }
         if now.see(seen, guid) { continue }
         let f = body_fields(q, data)
         if w.player(q.guid) is .Some(n) && w.has_insignia(n) { f[C_FLAGS] |= HAS_INSIGNIA }

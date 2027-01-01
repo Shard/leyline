@@ -1,0 +1,215 @@
+/// Hits that a mod has someone strike, who is thrown by a mod, and the rules for falls and for casts on foot.
+namespace game
+
+/// Anna, who strikes for exactly ten points and never hard, beside a creature of five thousand that has no armor.
+priv fn strikers(c: content.Content) -> World needs { nav.Ways } {
+    let w = foes_met(c, 1, false)
+    for i in 0..2u64 { w.players[i].stats.min = 10.0; w.players[i].stats.max = 10.0; w.players[i].stats.off_min = 5.0; w.players[i].stats.off_max = 5.0; w.players[i].stats.crit = [-100.0; 3] }
+    w.out.clear()
+    w
+}
+
+test "a mod has a player hit a creature: as with their weapon, from afar, and it never misses" {
+    provide { nav.Ways.None } {
+        let c = foes_yard()?
+        let w = strikers(c)
+        let k = Who.Beast(0)
+        // One that turns all aside that can be.
+        now_at(mut w, 0, -20.0, 0.0)
+        w.players[0].move_.o = 3.14
+        w.players[0].swing_ms = w.now_ms + 700
+        let ready = w.players[0].swing_ms
+        for n in 1..41u32 { w.strikes_for(.One(0), k, ModHit {}, c); assert 5000 - w.creatures[0].health == n * 10 }
+        assert w.players[0].swing_ms == ready && w.players[0].attacking == 0
+        assert times_sent(w, SMSG_ATTACKERSTATEUPDATE) >= 40
+        // It fights back, and knows whose doing it was.
+        assert w.creatures[0].mode == .Fight && w.creatures[0].foes[0].guid == w.players[0].guid && w.creatures[0].foes[0].threat >= 400.0 && w.creatures[0].owner == w.players[0].guid
+        w.strikes_for(.One(0), k, ModHit { told: AsTold { times: 2.5 } }, c)
+        assert 5000 - w.creatures[0].health == 425
+        w.strikes_for(.One(0), k, ModHit { told: AsTold { amount: .Some(100), times: 0.5 } }, c)
+        assert 5000 - w.creatures[0].health == 475
+        // Nobody has a second weapon here.
+        w.strikes_for(.One(0), k, ModHit { off: true }, c)
+        assert 5000 - w.creatures[0].health == 475
+        w.players[0].stats.off_ms = 2000
+        w.strikes_for(.One(0), k, ModHit { off: true }, c)
+        assert 5000 - w.creatures[0].health == 480
+        // Armor takes its part, and a critical hit does twice as much.
+        w.creatures[0].armor = 1000
+        let had = w.creatures[0].health
+        w.strikes_for(.One(0), k, ModHit { told: AsTold { amount: .Some(1000) } }, c)
+        let plain = had - w.creatures[0].health
+        assert plain > 100 && plain < 500
+        w.players[0].stats.crit = [100.0; 3]
+        had = w.creatures[0].health
+        w.strikes_for(.One(0), k, ModHit { told: AsTold { amount: .Some(1000) } }, c)
+        assert had - w.creatures[0].health == plain * 2
+    }
+}
+
+test "a hit can look like a spell, stun and throw, and it earns the kill" {
+    provide { nav.Ways.None } {
+        let c = foes_yard()?
+        let w = strikers(c)
+        w.strikes_for(.One(0), .Beast(0), ModHit { spell: ITS_ROCK, stun_ms: 2000, speed: 10.0, up: 5.0 }, c)
+        assert times_sent(w, SMSG_ATTACKERSTATEUPDATE) == 0 && times_sent(w, SMSG_SPELLNONMELEEDAMAGELOG) > 0 && w.creatures[0].health == 4990
+        assert w.creatures[0].magic.flags == STUNNED && w.creatures[0].is_thrown(w.now_ms)
+        // Away from Anna, who stands at nought: half a second up and down again.
+        w.pass(c, 600)
+        assert std.f32.abs(w.creatures[0].x - 8.18) < 0.1 && w.creatures[0].z == 0.0
+        w.pass(c, 1500)
+        assert w.creatures[0].magic.flags == 0
+        let had = w.players[0].c.xp
+        w.strikes_for(.One(0), .Beast(0), ModHit { told: AsTold { amount: .Some(1_000_000) }, stun_ms: 2000, speed: 10.0, up: 5.0 }, c)
+        assert !w.lives(.Beast(0)) && w.players[0].c.xp > had && w.creatures[0].path.is_none()
+        // The dead neither strike nor are struck.
+        w.strikes_for(.One(0), .Beast(0), ModHit {}, c)
+        w.strikes_for(.Beast(0), .One(0), ModHit {}, c)
+        assert hurts_of(w, 0) == 0
+    }
+}
+
+test "a stun, a throw or an interruption does nothing to one that is immune to it, and the hit lands" {
+    provide { nav.Ways.None } {
+        for n in 0..8u64 {
+            let c = foes_yard()?
+            let k = c.kinds.get_cloned(7) ?? content.Kind.plain(7, 2)
+            match n {
+                1 => k.immune = 1u64 << content.MECHANIC_STUN
+                2 => k.shuts = content.state_bit(content.AURA_MOD_STUN)
+                3 => k.type_flags |= BOSS_MOB
+                4 => k.shuts = content.effect_bit(content.EFFECT_KNOCK_BACK)
+                5 => k.immune = 1u64 << content.MECHANIC_INTERRUPT
+                6 => k.shuts = content.effect_bit(content.EFFECT_INTERRUPT_CAST)
+                _ => ()
+            }
+            c.kinds.insert(7, k)
+            let w = strikers(c)
+            if n == 7 { w.creatures[0].mind.unbroken = true }
+            let v = Who.Beast(0)
+            assert (n, w.withstands(v, .Stun, c), w.withstands(v, .Throw, c), w.withstands(v, .Interrupt, c)) == (n, n == 1 || n == 2, n == 3 || n == 4, n >= 5)
+            assert beast_casts(mut w, c, ITS_BOLT, .Some(0))
+            w.interrupts(0, 1000, c)
+            assert (w.creatures[0].magic.cast.is_some(), w.is_cowed(w.creatures[0].guid)) == (n >= 5, n < 5)
+            let had = w.creatures[0].health
+            w.strikes_for(.One(0), v, ModHit { stun_ms: 2000, speed: 10.0, up: 5.0 }, c)
+            assert w.creatures[0].health < had
+            assert (n, w.creatures[0].magic.flags == STUNNED, w.creatures[0].is_thrown(w.now_ms)) == (n, n != 1 && n != 2, n != 3 && n != 4)
+        }
+    }
+}
+
+test "who may not be attacked isn't struck, and a creature's hit from a mod comes at once" {
+    provide { nav.Ways.None } {
+        let c = foes_yard()?
+        let w = strikers(c)
+        w.strikes_for(.One(0), .One(1), ModHit {}, c)
+        w.strikes_for(.One(0), .One(0), ModHit {}, c)
+        assert hurts_of(w, 0) + hurts_of(w, 1) == 0
+        w.creatures[0].mode = .Home
+        w.strikes_for(.One(0), .Beast(0), ModHit {}, c)
+        w.creatures[0].mode = .Rest
+        w.players[0].c.map = 1
+        w.strikes_for(.One(0), .Beast(0), ModHit {}, c)
+        w.players[0].c.map = 0
+        w.creatures[0].faction = 1
+        w.strikes_for(.One(0), .Beast(0), ModHit {}, c)
+        w.creatures[0].faction = 2
+        assert w.creatures[0].health == 5000
+        // Also at one who is warned: whoever calls for it knows of it.
+        w.foresees(w.players[1].guid, Foresight { by: "m" })
+        w.creatures[0].swing_ms = w.now_ms + 5000
+        let ready = w.creatures[0].swing_ms
+        w.strikes_for(.Beast(0), .One(1), ModHit { told: AsTold { times: 3.0 }, speed: 10.0, up: 5.0 }, c)
+        // Her own armor is worth two of the thirty.
+        assert hurts_of(w, 1) == 28 && w.blows.is_empty() && w.creatures[0].swing_ms == ready && w.creatures[0].mode == .Fight
+        assert last_told(w, 0x0EF).is_some()
+    }
+}
+
+test "what is too much for anyone's sums is cut, and nothing stands still for it" {
+    provide { nav.Ways.None } {
+        let c = foes_yard()?
+        let w = strikers(c)
+        w.players[0].stats.crit = [100.0; 3]
+        w.creatures[0].health = 1_000_000_000; w.creatures[0].max_health = 1_000_000_000
+        for a in [0u32, 1, 100_000_000] { for t in [0.0f32, 0.001, 1000.0] { w.strikes_for(.One(0), .Beast(0), ModHit { told: AsTold { amount: .Some(a), times: t } }, c) } }
+        assert w.lives(.Beast(0)) && 1_000_000_000 - w.creatures[0].health > 200_000_000
+        w.players[0].stats.min = 1.0e9; w.players[0].stats.max = 2.0e9
+        w.strikes_for(.One(0), .Beast(0), ModHit { told: AsTold { times: 1000.0 } }, c)
+        w.pass(c, 200)
+    }
+}
+
+test "a mod throws any creature as far as its bow goes, and no further than sixty yards" {
+    provide { nav.Ways.None } {
+        let c = foes_yard()?
+        // Bosses too.
+        let k = content.Kind.plain(7, 2)
+        k.type_flags = 4; k.kind = 5
+        c.kinds.insert(7, k)
+        let w = foes_met(c, 0, false)
+        assert beast_casts(mut w, c, ITS_BOLT, .Some(0))
+        w.tosses(.Beast(0), 1.5707964, 10.0, 10.0, c)
+        assert w.creatures[0].magic.cast.is_none() && w.creatures[0].is_thrown(w.now_ms)
+        w.pass(c, 1100)
+        let at = w.creatures[0].at()
+        assert std.f32.abs(at.x - 3.0) < 0.01 && std.f32.abs(at.y - 10.37) < 0.1 && at.z == 0.0
+        // No further than sixty yards, however hard.
+        w.tosses(.Beast(0), 1.5707964, 100.0, 100.0, c)
+        let far = if w.creatures[0].path is .Some(p) { p.end().y - at.y } else { 0.0 }
+        assert far > 59.0 && far < 61.0
+        // One without either doesn't fly, nor does one whose way is taken already.
+        for x in [(0.0f32, 10.0f32), (10.0, 0.0)] { w.creatures[0].path = .None; w.tosses(.Beast(0), 0.0, x.0, x.1, c); assert w.creatures[0].path.is_none() }
+    }
+}
+
+test "no fall hurts whom a mod spares that" {
+    provide { nav.Ways.None } {
+        let c = foes_yard()?
+        let w = foes_met(c, 1, false)
+        w.holds_to(w.players[0].guid, RULE_NO_FALLS, true, "m")
+        for i in 0..2u64 {
+            w.players[i].move_.flags = FALLING
+            w.players[i].fall_z = 40.0
+            w.players[i].move_.z = 0.0
+            w.players[i].move_.flags = 0
+            w.fall(i, MSG_MOVE_FALL_LAND)
+        }
+        assert hurts_of(w, 0) == 0 && hurts_of(w, 1) > 0
+        w.holds_to(w.players[0].guid, RULE_NO_FALLS, false, "m")
+        w.players[0].fall_z = 40.0
+        w.fall(0, MSG_MOVE_FALL_LAND)
+        assert hurts_of(w, 0) > 0
+    }
+}
+
+test "whom a mod lets cast on foot neither breaks off nor is refused, and still sits down to eat" {
+    provide { nav.Ways.None } {
+        let c = arena([
+            burns(1000, [(28, 2), (31, 0x1)])
+            // A channel whose own aura walking ends, and bread.
+            burns(1001, [(5, 0x4), (31, 0x1), (33, 0x8), (32, 0x8), (40, 1), (71, 6), (95, 4), (86, 1)])
+            burns(1002, [(32, 0x4_0008), (71, 6), (95, 4), (86, 1)])
+        ], [1000, 1001, 1002])?
+        for free in [false, true] {
+            let w = foes_met(c, 0, false)
+            if free { w.holds_to(w.players[0].guid, RULE_CASTS_MOVING, true, "m") }
+            for spell in [1000u32, 1001] {
+                assert w.does(c, spell, spell == 1000)
+                w.players[0].move_.flags = FORWARD
+                w.moves(0, c)
+                assert w.players[0].magic.cast.is_some() == free && (spell == 1000 || w.players[0].magic.auras.has_spell(1001) == free)
+                if free { w.break_cast(.One(0), INTERRUPTED, c) }
+                w.pass(c, 2000)
+                w.players[0].move_.flags = FORWARD
+                assert w.does(c, spell, spell == 1000) == free
+                w.players[0].magic.cast = .None
+                w.players[0].move_.flags = 0
+                w.pass(c, 2000)
+            }
+            w.players[0].move_.flags = FORWARD
+            assert !w.does(c, 1002, false)
+        }
+    }
+}

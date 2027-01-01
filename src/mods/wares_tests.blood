@@ -1,0 +1,90 @@
+namespace mods
+
+priv fn ware(name: str, size: u64) -> Ware { Ware { name: name.clone(), size: size, hash: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name))) } }
+
+test "a name that leads elsewhere, or that not every system has, is never sent" {
+    for good in ["spin/tables.json", "spin/Creature/Wolf/Wolf Skin-2 (old).blp", "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p", "it's/a+b,c=d;e&f$$g#h@i!/~x"] { assert is_plain(good) }
+    let bad = ["", "/", "/etc/passwd", "spin/", "spin//a", "../a", "spin/../../a", "spin/..", "spin/./a", "spin/.hidden", ".git/a", "C:/a", "spin/c:a", "spin\\a", "spin/a\\..\\b", "spin/a ", "spin/ a", "spin/a.", "spin/a\n", "spin/a\0b", "spin/\u{1}", "spin/é.blp", "spin/a\u{202e}b", "spin/\u{ff0e}\u{ff0e}/a", "spin/a\u{7f}", "spin/a?", "spin/a*", "spin/a|b", "spin/<a>", "spin/\"a\"", "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q"]
+    for b in bad { assert !is_plain(b) }
+    assert is_plain("a/${std.text.repeat("x", 198)}") && !is_plain("a/${std.text.repeat("x", 199)}")
+}
+
+test "the list is the same whatever order the files were found in, and has no two names that are one on some system" {
+    let some: Vec<Ware> = [ware("spin/b.m2", 7), ware("Dash/a.blp", 5), ware("spin/A.m2", 0)]
+    let (text, all, said) = list_of(some)
+    assert said.is_empty() && [w.name.clone() for w in all] == ["Dash/a.blp", "spin/A.m2", "spin/b.m2"]
+    assert text == "${all[0].hash} 5 Dash/a.blp\n${all[1].hash} 0 spin/A.m2\n${all[2].hash} 7 spin/b.m2\n"
+    assert list_of([some[2].clone(), some[0].clone(), some[1].clone()]).0 == text
+    assert list_of([]).0.is_empty()
+    let (_, all, said) = list_of([ware("spin/A.m2", 1), ware("spin/a.m2", 1), ware("Spin/c.m2", 1), ware("x/Tile", 1), ware("x/tile/a", 1), ware("x/tile b", 1), ware("x/../y", 1), ware("x/big", LARGEST_WARE + 1)])
+    assert [w.name.clone() for w in all] == ["spin/A.m2", "x/Tile", "x/tile b"] && said.len() == 5
+}
+
+test "too many files, or too large ones together, are none" {
+    let many = [ware("m/$n", 1) for n in 0..MOST_WARES]
+    assert list_of(many).1.len() == MOST_WARES
+    many.push(ware("m/more", 1))
+    let (text, all, said) = list_of(many)
+    assert text.is_empty() && all.is_empty() && said.len() == 1
+    let large = [ware("m/$n", LARGEST_WARE) for n in 0..MOST_IN_ALL / LARGEST_WARE]
+    assert list_of(large).1.len() == 8
+    large.push(ware("m/more", 1))
+    assert list_of(large).1.is_empty() && list_of(large).2.len() == 1
+}
+
+priv fn says(mut w: game.World, text: str) { w.report_addon(7, game.MODS_PREFIX, text) }
+
+test "only a client that knows files is offered them, and it alone gets keys, one a second" {
+    provide { script.Lua, nav.Ways.None } {
+        let c = content.Content.blank()
+        let w = with_ann(c)
+        let h = Host.new()
+        // Turned off, nobody hears of anything, and a key is no use.
+        says(mut w, "hello 3"); says(mut w, "w")
+        h.hear(mut w, c)
+        assert told(mut w).is_empty() && h.wanting(5000).is_empty()
+        // Its hello was heard although there is no mod at all. What it is told is the whole list, and once.
+        let _ = h.put_list("ab12", 70)
+        h.hear(mut w, c)
+        assert told(mut w) == ["Fab12\u{1}70"]
+        let _ = h.put_list("ab12", 70)
+        h.hear(mut w, c)
+        assert told(mut w).is_empty()
+        let _ = h.put_list("cd34", 0)
+        h.hear(mut w, c)
+        assert told(mut w) == ["Fcd34\u{1}0"]
+        says(mut w, "hello 3")
+        h.hear(mut w, c)
+        assert told(mut w) == ["Fcd34\u{1}0"]
+        // Keys, and whoever asks a hundred times.
+        for _i in 0..100 { says(mut w, "w") }
+        h.hear(mut w, c)
+        assert h.wanting(5000) == [7] && h.wanting(5001).is_empty()
+        for _i in 0..100 { says(mut w, "w") }
+        h.hear(mut w, c)
+        assert h.wanting(5999).is_empty() && h.wanting(6001) == [7] && h.wanting(9000).is_empty()
+        h.give_key(mut w, 7, "k1")
+        h.give_key(mut w, 8, "k2")
+        assert told(mut w) == ["Kk1"]
+        // The addon for Blizzard's client, and one that was never there.
+        for old in ["hello 2", "hello 1", "hello", "hello x"] {
+            says(mut w, old); says(mut w, "w")
+            h.hear(mut w, c)
+            let _ = h.put_list(old, 1)
+            h.hear(mut w, c)
+            assert told(mut w).is_empty() && h.wanting(20_000).is_empty()
+        }
+        assert !w.listened && w.news.is_empty()
+        // Who leaves and comes back may have another client by then.
+        says(mut w, "hello 3")
+        h.hear(mut w, c)
+        let _ = told(mut w)
+        w.leave(1)
+        h.hear(mut w, c)
+        w.connect(1, "A")
+        w.receive(c, 1, 0x3D, [7, 0, 0, 0, 0, 0, 0, 0])
+        let _ = h.put_list("ef56", 1)
+        h.hear(mut w, c)
+        assert w.player(7) is .Some(_) && told(mut w).is_empty()
+    }
+}

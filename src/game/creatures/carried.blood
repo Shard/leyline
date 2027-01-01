@@ -1,0 +1,323 @@
+/// One unit that carries another for a mod: `world.carry`. Any player or creature carries any other, and needs no vehicle
+/// for it.
+///
+/// Whoever is carried has a place beside their carrier, turned as that one turns. Clients keep them there by themselves, as
+/// riders of a vehicle; the server works out once a step where that is, so that spells, foes and what is saved find them
+/// where everyone sees them. They don't walk meanwhile, and do all else. Each carry has an end that no mod can put off: a
+/// time, a death, a teleport, another map or phase, or either of the two leaving the world. Its mod then hears `carry_over`.
+///
+/// Seats of vehicles are in `vehicles.blood`, and mounts that seat others in `shared_mounts.blood`.
+namespace game
+
+/// One who is carried.
+@derive(keep.Keep)
+pub struct Load {
+    /// The mod whose wish it is.
+    pub by: str
+    pub carrier: u64 = 0
+    /// Ahead of the carrier, to their left and up, in yards, and the turn.
+    pub off: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// When it ends at the latest, or 0.
+    pub until_ms: u64 = 0
+    /// What they hold as an emote meanwhile, or 0.
+    pub emote: u32 = 0
+    /// Whether a player may get off by themselves.
+    pub may_leave: bool = true
+    pub seat: u8 = NO_SEAT
+}
+
+/// A seat that is none: clients show their riders no way to leave.
+priv const NO_SEAT: u8 = 255
+/// A vehicle of Vehicle.dbc that is nothing but five seats, which one may leave. Whoever carries someone who may get off and is
+/// no vehicle already is this one to clients, so that those show the button for it.
+const PLAIN_SEATS: u32 = 311
+priv const SEATS_IN_IT: u8 = 5
+/// How long a player is carried, led or steered when a mod doesn't say.
+pub const AT_MOST_MS: u64 = 300_000
+/// So near they have to be to each other.
+const TAKEN_UP_FROM: f32 = 100.0
+/// So many may carry each other in a row, a ship or a vehicle below them included: clients look no further.
+const IN_A_ROW: u64 = 4
+/// From this high up whoever jumps off falls.
+priv const FALLS_FROM: f32 = 3.0
+/// Nobody is longer on the way down than this.
+priv const DOWN_MS: u32 = 1500
+
+/// Units one after another, the same way in every run.
+pub fn in_order(keys: [u64]) -> Vec<u64> { let v = keys.to_vec(); v.sort(); v }
+
+// ---- Who carries whom
+
+pub fn World.is_carried(w: World, guid: u64) -> bool { !w.loads.is_empty() && w.loads.contains(guid) }
+/// Whoever carries them or has them in a seat, or 0.
+pub fn World.holder_of(w: World, guid: u64) -> u64 {
+    if !w.loads.is_empty() { if w.loads.get_view(guid) is .Some(l) { return l.carrier } }
+    if !w.rides.is_empty() && w.seat_of(guid) is .Some(x) { w.rides[x.0].guid } else { 0 }
+}
+/// Those somebody carries or has in their seats.
+pub fn World.riders_of(w: World, guid: u64) -> Vec<u64> {
+    let v: Vec<u64> = if w.loads.is_empty() { [] } else { w.bearers.get_cloned(guid) ?? [] }
+    if !w.rides.is_empty() && w.carriage(guid) is .Some(n) { for g in w.rides[n].riders { if g != 0 { v.push(g) } } }
+    v
+}
+/// How many there are below someone.
+priv fn World.depth_of(w: World, guid: u64) -> u64 {
+    let n = 0u64
+    let at = guid
+    while n < 16 {
+        let next = w.holder_of(at)
+        if next == 0 { break }
+        at = next
+        n += 1
+    }
+    let aboard = if w.who(at) is .Some(u) { match u { .One(i) => is_ship(w.players[i].move_.on), .Beast(k) => is_ship(w.creatures[k].on) } } else { false }
+    if aboard { n + 1 } else { n }
+}
+/// How many there are in a row on top of someone.
+priv fn World.height_of(w: World, guid: u64, left: u64 = 16) -> u64 {
+    if left == 0 { return 0 }
+    let most = 0u64
+    for g in w.riders_of(guid) { most = std.num.max(most, 1 + w.height_of(g, left - 1)) }
+    most
+}
+/// Whether `guid` is `under`, or is carried by them in however many steps.
+priv fn World.rests_on(w: World, guid: u64, under: u64) -> bool {
+    let at = guid
+    for _n in 0..16u64 { if at == under { return true }; if at == 0 { return false }; at = w.holder_of(at) }
+    false
+}
+/// Whether someone may take a seat of that one. Getting in is getting off whoever carries them.
+pub fn World.may_sit_with(mut w: World, guid: u64, host: u64) -> bool {
+    if w.rests_on(host, guid) { return false }
+    if w.loads.get_view(guid) is .Some(l) { if !l.may_leave && guid <= 0xFFFF_FFFF { return false } } else { return true }
+    w.lets_down(guid, "left", .None, false)
+    true
+}
+/// What clients are to take a carrier for who is no vehicle by themselves.
+pub fn World.seats_shown(w: World, guid: u64) -> u32 {
+    let .Some(all) = w.bearers.get_view(guid) else { return 0 }
+    for g in all { if w.loads.get_view(g) is .Some(l) && l.seat != NO_SEAT { return PLAIN_SEATS } }
+    0
+}
+priv fn World.own_seats(w: World, u: Who) -> u32 { match u { .One(i) => w.players[i].carries, .Beast(k) => w.creatures[k].ride } }
+
+// ---- Up
+
+/// Has someone carry another from now on. Gives an empty text, also when one of them is dead or on their way elsewhere, or
+/// what stands in the way.
+pub fn World.picks_up(mut w: World, carrier: Who, rider: Who, move x: Load, data: content.Content) -> str {
+    let host = w.guid_of(carrier)
+    let guid = w.guid_of(rider)
+    if host == guid { return "nobody carries themselves" }
+    if !w.lives(carrier) || !w.lives(rider) { return "" }
+    for u in [carrier, rider] { if u is .One(i) { if w.players[i].is_between() { return "" }; if w.players[i].ride.is_some() { return "one of them is on a flight" } } }
+    let (a, b) = (w.place_of(carrier), w.place_of(rider))
+    if a.0 != b.0 || !w.same_phase(carrier, rider) { return "they aren't on the same map, or in the same phase" }
+    if ground.apart(a.1, b.1) > TAKEN_UP_FROM { return "they are more than ${TAKEN_UP_FROM.to_u32()} yards from each other" }
+    if w.rests_on(host, guid) { return "nobody can be carried by someone they carry" }
+    if w.depth_of(host) + 1 + w.height_of(guid) > IN_A_ROW { return "no more than $IN_A_ROW can be on top of each other" }
+    x.carrier = host
+    if x.until_ms == 0 && rider is .One(_) { x.until_ms = w.now_ms + AT_MOST_MS }
+    w.ends_trip(guid, "stopped")
+    let same = if w.loads.get_view(guid) is .Some(l) { l.carrier == host && l.by == x.by } else { false }
+    if same { if w.loads.remove(guid) is .Some(l) { if l.emote != 0 && l.emote != x.emote { w.holds_pose(rider, 0, 0) } }; w.leaves_bearer(host, guid) } else {
+        w.lets_down(guid, "stopped", .None, false)
+        w.unseat(guid, false)
+        match rider {
+            .One(i) => {
+                w.shed_kind(rider, content.AURA_MOUNTED, data)
+                w.break_cast(rider, INTERRUPTED, data)
+                w.stops_short(i)
+                w.players[i].move_.flags = ON_TRANSPORT | ROOT
+                w.order(i, SMSG_FORCE_MOVE_ROOT)
+            }
+            .Beast(k) => { w.halt(k); if w.creatures[k].mind.order is .Point(_, _, _) { w.creatures[k].mind.order = .None } }
+        }
+        w.wear(rider, BY_MOVING | BY_TURNING, 0, data)
+    }
+    // What came off with that may have been the last of one of them, or what lets the carrier carry.
+    if !w.lives(carrier) || !w.lives(rider) { if rider is .One(i) { if !w.players[i].held { w.order(i, SMSG_FORCE_MOVE_UNROOT) } }; return "" }
+    if x.emote != 0 { w.holds_pose(rider, x.emote, if x.until_ms == 0 { 86_400_000 } else { x.until_ms - std.num.min(w.now_ms, x.until_ms) }) }
+    x.seat = NO_SEAT
+    w.loads.insert(guid, move x)
+    let all = w.bearers.get_cloned(host) ?? []
+    all.push(guid)
+    w.bearers.insert(host, all)
+    w.sits_down(guid, host)
+    ""
+}
+/// Gives whoever is carried their place, and tells everyone of it.
+priv fn World.sits_down(mut w: World, guid: u64, host: u64) {
+    let .Some(c) = w.who(host) else { return }
+    let .Some(r) = w.who(guid) else { return }
+    let shown = w.seats_shown(host)
+    let .Some(l) = w.loads.get_view(guid) else { return }
+    let off = l.off
+    let leaves = l.may_leave && guid <= 0xFFFF_FFFF
+    let seat = NO_SEAT
+    if leaves && w.own_seats(c) == 0 {
+        let taken: Vec<u8> = []
+        for g in w.bearers.get_cloned(host) ?? [] { if g != guid && w.loads.get_view(g) is .Some(o) { taken.push(o.seat) } }
+        for s in 0..SEATS_IN_IT { if !taken.contains(s) { seat = s; break } }
+    }
+    w.loads.with_value_mut(w.loads.index_of_opt(guid) ?? return) { o => o.seat = seat }
+    w.shows_seats(host, shown)
+    match r {
+        .One(i) => { w.players[i].move_.on = host; w.players[i].move_.off = off; w.players[i].move_.on_ms = 0; w.players[i].move_.seat = seat; w.players[i].move_.flags |= ON_TRANSPORT | ROOT }
+        .Beast(k) => { w.creatures[k].on = host; w.creatures[k].off = off; w.creatures[k].seat = seat }
+    }
+    w.goes_with(guid)
+    w.next_path += 1
+    let p = get_on_packet(guid, host, seat, off, w.next_path)
+    w.around(guid, p, true)
+}
+/// Tells whoever sees a carrier that they are seats now, or no more.
+priv fn World.shows_seats(mut w: World, host: u64, was: u32) { let now = w.seats_shown(host); if now != was { w.around(host, seats_packet(host, now), true) } }
+/// Someone who carries others got on a mount that has seats, or off one: everybody gets a place that goes with that.
+pub fn World.sits_anew(mut w: World, host: u64) {
+    if w.loads.is_empty() { return }
+    let all = w.bearers.get_cloned(host) ?? []
+    for g in all { w.loads.with_value_mut(w.loads.index_of_opt(g) ?? continue) { l => l.seat = NO_SEAT } }
+    for g in all { w.sits_down(g, host) }
+}
+
+// ---- Along
+
+/// Whoever is carried is where their carrier is.
+priv fn World.goes_with(mut w: World, guid: u64) {
+    let .Some(l) = w.loads.get_view(guid) else { return }
+    let off = l.off
+    let .Some(c) = w.who(l.carrier) else { return }
+    let (map, p) = w.place_of(c)
+    let o = match c { .One(i) => w.players[i].move_.o, .Beast(k) => w.creatures[k].o }
+    let at = quarter_turn((off[0], off[1], off[2]), content.Place { map: map, x: p.x, y: p.y, z: p.z, o: o })
+    let .Some(r) = w.who(guid) else { return }
+    match r {
+        .One(i) => {
+            w.players[i].move_.x = at.x; w.players[i].move_.y = at.y; w.players[i].move_.z = at.z; w.players[i].move_.o = o + off[3]
+            w.players[i].move_.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+            w.players[i].fall_z = at.z
+        }
+        .Beast(k) => {
+            if w.creatures[k].mode == .Home { w.creatures[k].mode = .Rest }
+            w.creatures[k].left = at
+            // It is at home wherever it is taken.
+            w.creatures[k].home = content.Place { map: map, x: at.x, y: at.y, z: at.z, o: o + off[3] }
+            w.put(k, at, o + off[3])
+        }
+    }
+}
+/// Once a step: all go along, whoever carries before whom they carry, and what is over ends.
+pub fn World.tend_loads(mut w: World) {
+    if w.loads.is_empty() { return }
+    let all: Vec<(u64, u64)> = []
+    for g in w.loads.keys_view() { all.push((w.depth_of(g), g)) }
+    all.sort()
+    for x in all {
+        let why = w.load_ends(x.1)
+        if why.is_empty() { w.goes_with(x.1) } else { w.lets_down(x.1, why) }
+    }
+}
+/// Why it is over now, or an empty text.
+priv fn World.load_ends(w: World, guid: u64) -> str {
+    let .Some(l) = w.loads.get_view(guid) else { return "" }
+    let (.Some(r), .Some(c)) = (w.who(guid), w.who(l.carrier)) else { return "gone" }
+    if !w.lives(r) || !w.lives(c) { return "death" }
+    if l.until_ms != 0 && l.until_ms <= w.now_ms { return "time" }
+    if w.place_of(r).0 != w.place_of(c).0 || !w.same_phase(r, c) { return "elsewhere" }
+    for u in [r, c] { if u is .One(i) { if w.players[i].is_between() || w.players[i].ride.is_some() { return "elsewhere" } } }
+    // Something else took them.
+    let on = match r { .One(i) => w.players[i].move_.on, .Beast(k) => w.creatures[k].on }
+    if on != l.carrier { "elsewhere" } else { "" }
+}
+/// Puts riders after whoever carries them, for a client that is told of all of them at once.
+pub fn World.riders_last(w: World, mut new: Vec<u64>) {
+    let low: Vec<u64> = []
+    let high: Vec<(u64, u64)> = []
+    for g in new { if w.loads.contains(g) { high.push((w.depth_of(g), g)) } else { low.push(g) } }
+    if high.is_empty() { return }
+    high.sort()
+    for x in high { low.push(x.1) }
+    new = low
+}
+
+// ---- Down
+
+/// It is over for one who is carried: they stand beside their carrier, or about `at`, on the ground. With `lands` off
+/// somebody else puts them somewhere.
+pub fn World.lets_down(mut w: World, guid: u64, why: str, at: Option<engine.Vec3> = .None, lands: bool = true) {
+    let host = if w.loads.get_view(guid) is .Some(l) { l.carrier } else { return }
+    let shown = w.seats_shown(host)
+    let .Some(l) = w.loads.remove(guid) else { return }
+    w.leaves_bearer(host, guid)
+    let c = w.who(host)
+    if w.who(guid) is .Some(r) {
+        if l.emote != 0 { w.holds_pose(r, 0, 0) }
+        let still = match r { .One(i) => w.players[i].move_.on == host, .Beast(k) => w.creatures[k].on == host }
+        let from = w.place_of(r)
+        let o = match r { .One(i) => w.players[i].move_.o, .Beast(k) => w.creatures[k].o }
+        let to = if still && lands { w.place_down(r, c, at, why == "left") } else { from.1 }
+        match r {
+            .One(i) => {
+                if still {
+                    let m = Movement.at(content.Place { map: 0, x: to.x, y: to.y, z: to.z, o: o })
+                    m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+                    w.players[i].move_ = m
+                    w.players[i].fall_z = to.z
+                }
+                if !w.players[i].held && w.players[i].is_alive() && !w.players[i].away { w.order(i, SMSG_FORCE_MOVE_UNROOT) }
+            }
+            .Beast(k) => {
+                if still { w.creatures[k].on = 0 }
+                w.creatures[k].home = content.Place { map: from.0, x: to.x, y: to.y, z: to.z, o: o }
+                w.creatures[k].left = to
+                w.put(k, to, o)
+            }
+        }
+        if still && lands { w.next_path += 1; let p = get_off_packet(guid, from.1, to, o, w.next_path, DOWN_MS); w.around(guid, p, true) }
+    }
+    if c.is_some() { w.shows_seats(host, shown) }
+    if !why.is_empty() { w.tells_mod(l.by, "carry_over", [fact_of(guid), fact_of(host), .Text(why.clone())]) }
+}
+/// Where one who is let down comes to stand.
+priv fn World.place_down(w: World, r: Who, c: Option<Who>, at: Option<engine.Vec3>, jumps: bool) -> engine.Vec3 {
+    let (map, mine) = w.place_of(r)
+    let .Some(u) = c else { return w.ground_under(map, mine) }
+    if w.place_of(u).0 != map { return w.ground_under(map, mine) }
+    let from = w.place_of(u).1
+    let o = match u { .One(i) => w.players[i].move_.o, .Beast(k) => w.creatures[k].o }
+    let aside = std.num.clamp(w.reach_of(u), 1.5, 8.0)
+    let (x, y) = (std.f32.sin(o) * aside, std.f32.cos(o) * aside)
+    let spots: Vec<engine.Vec3> = if at is .Some(p) { [p] } else { [] }
+    // To their right, to their left, and where they stand.
+    spots.push(engine.Vec3 { x: from.x + x, y: from.y - y, z: from.z }); spots.push(engine.Vec3 { x: from.x - x, y: from.y + y, z: from.z })
+    let to = from
+    for p in spots { if w.sees_across(map, eyes(from), eyes(p)) { to = p; break } }
+    // There is no ground on a ship but its deck.
+    let on = match u { .One(i) => w.players[i].move_.on, .Beast(k) => w.creatures[k].on }
+    if on != 0 && !is_creature(on) && on > 0xFFFF_FFFF { return to }
+    let low = w.ground_under(map, to)
+    if jumps && to.z - low.z > FALLS_FROM { to } else { low }
+}
+/// The ground below a place, or the water's surface.
+pub fn World.ground_under(w: World, map: u32, p: engine.Vec3) -> engine.Vec3 {
+    let .Some(z) = w.ground.floor(map, p) else { return p }
+    if w.ground.liquid(map, p) is .Some(l) && l - 1.0 > z { return engine.Vec3 { z: std.num.max(std.num.min(p.z, l - 1.0), z), ..p } }
+    engine.Vec3 { z: z, ..p }
+}
+priv fn World.leaves_bearer(mut w: World, host: u64, guid: u64) {
+    let all = w.bearers.get_cloned(host) ?? []
+    all.retain { g => g != guid }
+    if all.is_empty() { let _ = w.bearers.remove(host) } else { w.bearers.insert(host, all) }
+}
+/// It is over for someone and all whom they carry.
+pub fn World.parts_loads(mut w: World, guid: u64, why: str, lands: bool) {
+    if w.loads.is_empty() { return }
+    for g in w.bearers.get_cloned(guid) ?? [] { w.lets_down(g, why) }
+    w.lets_down(guid, why, .None, lands)
+}
+/// A player wants to get off.
+pub fn World.hops_off(mut w: World, guid: u64) {
+    if w.loads.get_view(guid) is .Some(l) { if !l.may_leave { return } } else { return }
+    w.lets_down(guid, "left")
+}

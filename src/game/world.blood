@@ -5,11 +5,12 @@
 /// `ChatHandler.cpp` and `MiscHandler.cpp` (GPL-2.0-or-later).
 namespace game
 
-/// How far a player sees on the continents, in yards.
-pub const SIGHT: f32 = 90.0
 /// How much further than one sees the ground is asked for: those in sight walk there before it is loaded
 /// otherwise, and a fight then goes by how soon a file came.
 priv const AHEAD: f32 = 60.0
+/// How near to somebody creatures look whether they attack, and their scripts hear of who comes by, however far that
+/// one sees.
+priv const NOTICED: f32 = 100.0
 priv const CMSG_UI_TIME: u16 = 0x4F6
 priv const SMSG_UI_TIME: u16 = 0x4F7
 priv const LOOK_MS: u64 = 400
@@ -52,6 +53,24 @@ pub struct World {
     pub posed: Map<u64, Posed> = []
     /// The animations that mods have someone play; see `plays.blood`.
     pub playing: Map<u64, Play> = []
+    /// Who is carried for a mod, and those each carrier has; see `carried.blood`.
+    pub loads: Map<u64, Load> = []
+    pub bearers: Map<u64, Vec<u64>> = []
+    /// Whom mods sent somewhere; see `led.blood`.
+    pub trips: Map<u64, Trip> = []
+    /// Who is steered by a player for a mod; see `steered.blood`.
+    pub steered: Map<u64, Steered> = []
+    /// Players whom a mod has warned of blows, those blows, and creatures whose casts are to be announced or that were
+    /// interrupted; see `foreseen.blood`.
+    pub foreseen: Map<u64, Foresight> = []
+    pub blows: Vec<Coming> = []
+    pub next_blow: u32 = 0
+    pub looming: Vec<u64> = []
+    pub cowed: Vec<(u64, u64)> = []
+    /// The one that is landing now.
+    pub landing: Option<Befalling> = .None
+    /// Whose auras do their work just now, or 0.
+    pub ticking: u64 = 0
     pub words: Map<u32, str> = []
     pub next_named: u32 = 0
     /// What mods had made of the tables when the world last looked, and which place in them each of their own spawns has; see `own.blood`.
@@ -111,6 +130,8 @@ pub struct World {
     pub quest_rate: f32
     /// What the realm's own settings make of all that, and the last level there is.
     pub rates: Rates = Rates { kills: 1.0, quests: 1.0, finds: 1.0, honor: 1.0, fame: 1.0, money: 1.0, skill: 1 }
+    /// How far one sees; see `distant.blood`.
+    pub sight: Distances = Distances {}
     pub last_level: u32 = 80
     pub scarce: Vec<Scarce>
     /// The last letter's number, and when old letters are looked for again.
@@ -258,6 +279,8 @@ pub struct World {
     pub onslaught: Onslaught = Onslaught {}
     pub skies: Map<u32, Sky> = []
     pub skies_ms: u64 = 0
+    /// The copies in which a fight has it rain, and how hard.
+    pub downpours: Map<u32, f32> = []
     /// How many players somebody reported in battlegrounds, and until when that counts.
     pub blamed: Map<u64, (u64, u32)> = []
     /// When places that rest for a while may do again what they do.
@@ -383,6 +406,8 @@ pub fn World.leave(mut w: World, sid: u64) {
     w.parts_from(guid)
     w.lift_placed(guid, 0)
     w.unseat(guid, true)
+    w.ends_trip(guid, "gone")
+    w.parts_loads(guid, "gone", true)
     w.comes_to(i)
     w.lets_all_go(guid)
     w.stop_waiting(guid)
@@ -416,7 +441,15 @@ pub fn World.leave(mut w: World, sid: u64) {
 
 /// The characters as they are now, those in the world included.
 pub fn World.keep(mut w: World) -> Vec<Character> {
-    for i in 0..w.players.len() { w.note_pet(i); let c = w.players[i].save(w.now_ms); w.characters.insert(c.id, c) }
+    for i in 0..w.players.len() {
+        w.note_pet(i)
+        let up = w.players[i].move_.z
+        // Nobody is carried any more when they come back.
+        if w.is_carried(w.players[i].guid) { w.players[i].move_.z = w.ground_under(w.players[i].c.map, w.players[i].at()).z }
+        let c = w.players[i].save(w.now_ms)
+        w.players[i].move_.z = up
+        w.characters.insert(c.id, c)
+    }
     w.unsaved = false
     w.characters.values()
 }
@@ -856,11 +889,13 @@ pub fn World.moved(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: cont
         if w.driven_by(w.players[i].guid) is .Some(k) && w.creatures[k].guid == guid { let m = Movement.read_with(mut r, w.creatures[k].may_be())?; w.drive(i, k, op, m) }
         return
     }
-    // Whoever sits in a vehicle goes where it goes.
-    if !w.rides.is_empty() && w.seat_of(guid).is_some() || w.players[i].astray.lost || w.players[i].is_between() { return }
+    // Whoever sits in a vehicle or is carried goes where that goes.
+    if !w.rides.is_empty() && w.seat_of(guid).is_some() || w.is_carried(guid) || w.players[i].astray.lost || w.players[i].is_between() { return }
     let m = Movement.read_with(mut r, w.players[i].grants)?
     if !m.is_sane() { return }
     if m.flags & ON_TRANSPORT != 0 && !w.may_ride(i, m, data) { return }
+    // Whoever steers somebody else by hand stands meanwhile.
+    if w.players[i].fields[U_FLAGS] & TIED != 0 && m.flags & MOVES != 0 { return }
     // Everyone else is told in the server's time.
     let now = w.now_ms.to_i64()
     let at = if w.players[i].clock is .Some(d) { m.time.to_i64() + d } else { now }
@@ -909,58 +944,62 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
     let eye = w.viewpoint(i)
     let x = eye.x
     let y = eye.y
-    w.ground.ask(map, x, y, SIGHT + AHEAD)
+    let v = w.view_from(map, x, y)
+    w.ground.ask(map, x, y, v.most() + AHEAD)
     w.open_pools(map, data)
     let ghost = w.players[i].c.ghost
-    let reach = w.sight_from(map, x, y)
-    let far = w.sight_of_players(map, reach)
     let apart = w.players[i].magic.auras.shades(content.AURA_MOD_INVISIBILITY)
     let phase = w.players[i].phase
     let u = Updates.new()
     let now = Sights {}
     let new: Vec<u64> = []
+    let about: Vec<u64> = []
     let close: Vec<u64> = []
-    let cx = (content.cell_index(x - reach), content.cell_index(x + reach))
-    let cy = (content.cell_index(y - reach), content.cell_index(y + reach))
+    let rim = std.num.max(v.edge(), NOTICED)
+    let wide = std.num.max(v.most() + content.LINGERS, NOTICED)
+    let cx = (content.cell_index(x - wide), content.cell_index(x + wide))
+    let cy = (content.cell_index(y - wide), content.cell_index(y + wide))
     for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
+        if !content.is_cell_within(a, b, x, y, wide) { continue }
         let cell = content.cell_of(map, a, b)
         w.wake(data, cell)
         if w.grid.get_view(cell) is .Some(list) {
             for k in list {
                 let c = w.creatures[k.to_u64()]
-                if !near(x, y, c.x, c.y, reach + 10.0) { continue }
+                if !near(x, y, c.x, c.y, rim) { continue }
                 if c.phase & phase == 0 { continue }
-                close.push(k.to_u64())
-                if !c.is_in_sight(x, y, reach) || !w.can_be_seen(k.to_u64(), i, ghost, apart, data) { continue }
+                if near(x, y, c.x, c.y, NOTICED) { close.push(k.to_u64()) } else { about.push(k.to_u64()) }
+                if !v.sees_from(v.reach_of(c), c.x, c.y, c.guid, w.players[i].seen) || !w.can_be_seen(k.to_u64(), i, ghost, apart, data) { continue }
                 if !now.see(w.players[i].seen, c.guid) { new.push(c.guid) }
             }
         }
     } }
     // Whoever looks elsewhere is noticed where they stand all the same.
-    if w.players[i].fields[P_FARSIGHT] != 0 { for v in w.nearby(map, w.players[i].at(), SIGHT) { if v is .Beast(k) { if !close.contains(k) { close.push(k) } } } }
+    if w.players[i].fields[P_FARSIGHT] != 0 { for b in w.nearby(map, w.players[i].at(), NOTICED) { if b is .Beast(k) { if !close.contains(k) { close.push(k) } } } }
     for q in w.players {
-        if q.guid != me && !q.away && q.c.map == map && q.phase & phase != 0 && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, reaches_to(far, map, q.move_.x, q.move_.y)) && !w.is_hidden_from(q, i) { if !now.see(w.players[i].seen, q.guid) { new.push(q.guid) } }
+        if q.guid != me && !q.away && q.c.map == map && q.phase & phase != 0 && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, wide) && (v.sees(q.move_.x, q.move_.y, q.guid, w.players[i].seen) || v.sees(q.move_.x, q.move_.y, me, q.seen)) && !w.is_hidden_from(q, i) { if !now.see(w.players[i].seen, q.guid) { new.push(q.guid) } }
     }
-    w.look_afar(i, map, x, y, ghost, apart, mut now, mut new, data)
-    w.look_at_things(i, data, map, x, y, reach, w.players[i].seen, mut now, mut u)
-    w.look_at_movers(data, map, x, y, reach, w.players[i].seen, mut now, mut u)
-    w.look_at_flags(data, map, x, y, reach, w.players[i].seen, mut now, mut u)
+    w.look_afar(i, v, ghost, apart, mut now, mut new, data)
+    w.look_at_things(i, data, v, w.players[i].seen, mut now, mut u)
+    w.look_at_movers(data, v, w.players[i].seen, mut now, mut u)
+    w.look_at_flags(data, v, w.players[i].seen, mut now, mut u)
     w.look_at_props(data, map, w.players[i].seen, mut now, mut u)
-    w.look_at_corpses(me, phase, map, x, y, reach, w.players[i].seen, mut now, mut u, data)
-    w.look_at_bones(map, x, y, reach, w.players[i].seen, mut now, mut u)
-    w.look_at_traps(phase, map, x, y, reach, w.players[i].seen, mut now, mut u, data)
-    w.look_at_areas(phase, map, x, y, reach, w.players[i].seen, mut now, mut u)
+    w.look_at_corpses(me, phase, v, w.players[i].seen, mut now, mut u, data)
+    w.look_at_bones(v, w.players[i].seen, mut now, mut u)
+    w.look_at_traps(phase, v, w.players[i].seen, mut now, mut u, data)
+    w.look_at_areas(phase, v, w.players[i].seen, mut now, mut u)
     // What carries someone has to be there before them.
     let last: Vec<u64> = []
     for g in new { if w.by_guid.lookup(g) is .Some(k) { if w.creatures[k].on != 0 { last.push(g) } } }
     if !w.rides.is_empty() { for g in new { if w.player(g).is_some() && w.seat_of(g).is_some() { last.push(g) } } }
     if last.len() > 0 { new.retain { g => !last.contains(g) }; for g in last { new.push(g) } }
+    if !w.loads.is_empty() { w.riders_last(mut new) }
     let lost = now.lost(w.players[i].seen)
     u.gone(lost)
     for g in new {
         if w.by_guid.lookup(g) is .Some(k) { w.creates(k, i, mut u, data) } else if w.player(g) is .Some(k) {
             let b = w.players[k].shape(w.now_ms)
-            let ride = w.players[k].carries
+            let ride = if w.players[k].carries != 0 || w.loads.is_empty() { w.players[k].carries } else { w.seats_shown(g) }
             if ride != 0 { b.push_u32_le(ride); b.push_u32_le(w.players[k].move_.o.to_bits()) }
             u.create_unit(g, TYPE_PLAYER, false, b, w.players[k].fields, if ride != 0 { DRIVABLE } else { 0 })
             if w.group_of(me) is .Some(n) && w.groups[n].has(g) { u.values(g, quests_in(w.players[k].fields)) }
@@ -976,6 +1015,7 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
         w.send(sid, aura_update_all(g, a, w.now_ms))
     }
     w.haunt(i, data)
+    for k in about { w.stir(k) }
     for k in close {
         w.stir(k)
         if w.notices(k, i, data) { if w.ridden_by(me) is .Some(v) { w.provoke(k, .Beast(v), 0.0, data) } else { w.rouse(k, i, 0.0, data) } }
@@ -1006,8 +1046,9 @@ priv fn World.creates(mut w: World, k: u64, i: u64, mut u: Updates, data: conten
     // A wheel is only for those who may use it.
     if !wheel { f[U_NPC_FLAGS] &= ~CLICKABLE }
     let b = c.movement(kind, w.now_ms)
-    c.push_vehicle(mut b)
-    u.create_unit(c.guid, TYPE_UNIT, false, b, f, if c.ride != 0 { DRIVABLE } else { 0 })
+    let ride = if c.ride != 0 || w.loads.is_empty() { c.ride } else { w.seats_shown(c.guid) }
+    c.push_vehicle(mut b, ride)
+    u.create_unit(c.guid, TYPE_UNIT, false, b, f, if ride != 0 { DRIVABLE } else { 0 })
 }
 /// Brings a creature that has only just come into view for all who will see it, without waiting for their next look: what
 /// is about to be said of it would be about nobody.
@@ -1017,7 +1058,8 @@ pub fn World.comes_into_view(mut w: World, k: u64, data: content.Content) {
     let to = [i for i in 0..w.players.len() if !w.players[i].away && w.players[i].c.map == c.home.map && w.players[i].phase & c.phase != 0 && !w.players[i].seen.contains(guid)]
     for i in to {
         let eye = w.viewpoint(i)
-        if !c.is_in_sight(eye.x, eye.y, w.sight_from(c.home.map, eye.x, eye.y)) || !w.can_be_seen(k, i, w.players[i].c.ghost, w.players[i].magic.auras.shades(content.AURA_MOD_INVISIBILITY), data) { continue }
+        let v = w.view_from(c.home.map, eye.x, eye.y)
+        if !near(v.x, v.y, c.x, c.y, v.reach_of(c)) || !w.can_be_seen(k, i, w.players[i].c.ghost, w.players[i].magic.auras.shades(content.AURA_MOD_INVISIBILITY), data) { continue }
         let u = Updates.new()
         w.creates(k, i, mut u, data)
         let _ = w.brings_in_view(i, guid)
@@ -1070,7 +1112,7 @@ pub fn World.chat(mut w: World, i: u64, mut r: wire.Reader, data: content.Conten
     if kind == 7 {
         let to = r.text()?
         let text = r.text()?
-        if language == ADDON && to == w.players[i].c.name && (try std.text.split_once(text, "\t")) is .Ok(p) { w.report("addon", guid, [.Text(p.before.clone()), .Text(p.after.clone())]) }
+        if language == ADDON && to == w.players[i].c.name && (try std.text.split_once(text, "\t")) is .Ok(p) { w.report_addon(guid, p.before, p.after) }
         if !text.is_empty() && text.len() <= 255 { w.whisper(i, language, to, text, data) }
         return
     }
@@ -1188,6 +1230,7 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
     w.tend_kept(data)
     w.tend_flights(data)
     w.tend_more_blows(data)
+    w.tend_blows(data)
     w.tend_areas(data)
     if w.rests.len() > 0 { let now = w.now_ms; w.rests.retain { x => x.2 > now } }
     w.tend_things(data)
@@ -1199,6 +1242,9 @@ pub fn World.step(mut w: World, data: content.Content, to_ms: u64) needs { nav.W
     w.tend_boats(data)
     w.tend_piers(data)
     w.tend_notices()
+    w.tend_steered(data)
+    w.tend_trips(data)
+    w.tend_loads()
     w.tend_plays()
     w.tend_posed()
     w.tend_rides(data)

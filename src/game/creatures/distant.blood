@@ -1,54 +1,111 @@
 /// How far one sees, and who is seen from further off than that: giants and dragons, fires on the horizon, and those
-/// that scripts need over a distance.
+/// that scripts need over a distance; and of things doors, flags, buildings, and whatever is large.
 ///
 /// After AzerothCore's `WorldObject::GetSightRange`, `WorldObject::SetVisibilityDistanceOverride`,
-/// `Map::AddWorldObjectToFarVisibleMap` and `Player::UpdateVisibilityForPlayer` (GPL-2.0-or-later). How far a creature
-/// is seen is in its kind's addon row, or in its spawn's. Not ported: doors, flags, buildings and large things, which
-/// are seen from further off as well, and the 170 yards that one sees in any dungeon there.
+/// `Map::AddWorldObjectToFarVisibleMap`, `Map::AddWorldObjectToZoneWideVisibleMap` and
+/// `Player::UpdateVisibilityForPlayer` (GPL-2.0-or-later). How far a creature is seen is in its kind's addon row, or in
+/// its spawn's; how far a thing is, `ThingKind.seen_from` says. How far one sees on each sort of map is a setting, as
+/// there (`World::_maxVisibleDistance..`, `Map::InitVisibilityDistance`). Not ported: that doors and buildings are seen
+/// from afar only by those in the same zone, and that one sees no more than 150 yards in four dungeons.
 ///
 /// Those seen from afar are kept by squares of 533 yards besides the cells that everyone is in, so that whoever looks
-/// around goes through no more than a few short lists for them.
+/// around goes through no more than a few short lists for them. Creatures walk about, so each is in the square where it
+/// is, and a look asks for all squares around. Things of the tables stay where they are: each is in every square that it
+/// may be seen from, and a look asks for one.
 namespace game
 
-/// Everyone in Wintergrasp sees everyone else there from this far, and what stands there.
-priv const SIGHT_IN_GRASP: f32 = 175.0
-/// Players on a battleground see each other from this far.
-priv const SIGHT_ON_FIELD: f32 = 250.0
-/// The furthest that anybody is seen from.
+/// How far one sees in yards, unless whoever runs the realm wants it otherwise: in the open world, in dungeons, and on
+/// battlegrounds and in arenas.
+pub const SIGHT: f32 = 100.0
+pub const SIGHT_IN_DUNGEON: f32 = 170.0
+pub const SIGHT_ON_FIELD: f32 = 250.0
+@derive(Copy, keep.Keep)
+pub struct Distances { pub world: f32 = SIGHT, pub dungeon: f32 = SIGHT_IN_DUNGEON, pub field: f32 = SIGHT_ON_FIELD }
+/// The least that will do, for creatures see players from as far as 45 yards, and the most: the furthest that anybody
+/// is seen from.
+pub const LEAST_SIGHT: f32 = 50.0
 pub const HORIZON: f32 = 533.0
+/// Everyone in Wintergrasp sees everyone else there from this far at least, and what stands there.
+priv const SIGHT_IN_GRASP: f32 = 175.0
+/// Until an arena's gates open nobody is to learn who waits behind the other.
+priv const SIGHT_BEFORE: f32 = 30.0
+/// Creatures that are seen from no further than this are small. All others that have a distance of their own are seen
+/// from there, and from further off where everybody is.
+priv const SEEN_LATE: f32 = 50.0
 
 pub fn is_in_grasp(map: u32, x: f32, y: f32) -> bool { map == content.WINTERGRASP_MAP && x > 3733.3333 && x < 5866.6667 && y > 1600.0 && y < 4800.0 }
 
-/// How far somebody sees who looks from a place.
-pub fn World.sight_from(w: World, map: u32, x: f32, y: f32) -> f32 {
-    if is_in_grasp(map, x, y) { return SIGHT_IN_GRASP }
-    if map > 0xFFFF && w.copy_at(map) is .Some(n) { std.num.max(w.copies[n].sight, SIGHT) } else { SIGHT }
+/// How far one sees at least on some maps, whatever is set for their sort: Acherus and the land below it, and dungeons
+/// that are one great hall or lie under the open sky.
+priv fn least_on(land: u32) -> f32 {
+    match land {
+        531 => 300.0
+        603 | 615 | 616 | 631 | 668 | 724 => 200.0
+        429 | 550 | 578 => 175.0
+        609 => 125.0
+        _ => 0.0
+    }
 }
-/// The same for what stands at another place, and for players, who see each other from further off on a field.
-pub fn reaches_to(reach: f32, map: u32, x: f32, y: f32) -> f32 { if reach == SIGHT_IN_GRASP && !is_in_grasp(map, x, y) { SIGHT } else { reach } }
-pub fn World.sight_of_players(w: World, map: u32, reach: f32) -> f32 { if w.match_on(map).is_some() { SIGHT_ON_FIELD } else { reach } }
-
-/// A dungeon's people see this far from now on.
+/// How far one sees on a map, Wintergrasp aside.
+pub fn World.sight_on(w: World, map: u32) -> f32 {
+    let least = least_on(ground.land(map))
+    if map <= 0xFFFF { return std.num.max(w.sight.world, least) }
+    if w.match_on(map) is .Some(n) { return if w.war.matches[n].size > 0 && w.war.matches[n].phase == .Ready { SIGHT_BEFORE } else { w.sight.field } }
+    std.num.max(w.sight.dungeon, if w.copy_at(map) is .Some(n) { std.num.max(w.copies[n].sight, least) } else { least })
+}
+/// A dungeon's people see this far at least from now on.
 pub fn World.sees_far(mut w: World, map: u32, yards: f32) { if w.copy_at(map) is .Some(n) { w.copies[n].sight = yards } }
 
-/// Whether a creature is near enough to be seen from a place by somebody who sees that far.
-pub fn Creature.is_in_sight(c: Creature, x: f32, y: f32, reach: f32) -> bool { near(x, y, c.x, c.y, if c.seen_from > 0.0 { c.seen_from } else { reaches_to(reach, c.home.map, c.x, c.y) }) }
+/// From where somebody looks, and how far they see.
+@derive(Copy)
+pub struct View {
+    pub map: u32
+    pub x: f32
+    pub y: f32
+    pub reach: f32
+    /// How far they see what is in Wintergrasp too, for those who are there, or zero.
+    pub grasp: f32 = 0.0
+}
+pub fn World.view_from(w: World, map: u32, x: f32, y: f32) -> View {
+    let reach = w.sight_on(map)
+    View { map: map, x: x, y: y, reach: reach, grasp: if is_in_grasp(map, x, y) { std.num.max(reach, SIGHT_IN_GRASP) } else { 0.0 } }
+}
+/// How far off they see anything at all.
+pub fn View.most(v: View) -> f32 { std.num.max(v.reach, v.grasp) }
+/// How far around creatures go about their business for them: those that are about to come into view as well.
+pub fn View.edge(v: View) -> f32 { v.most() + 10.0 }
+/// How far off they see what stands at a place.
+pub fn View.reach_to(v: View, x: f32, y: f32) -> f32 { if v.grasp > 0.0 && is_in_grasp(v.map, x, y) { v.grasp } else { v.reach } }
+/// Whether they see what stands at a place and is seen from as far as `from`. What they have in `seen` already stays
+/// there for a little longer: who stands right at the edge would come and go with every step otherwise. AzerothCore has
+/// one go a yard or more, by how many are on, before it looks again.
+pub fn View.sees_from(v: View, from: f32, x: f32, y: f32, guid: u64, seen: Set<u64>) -> bool {
+    near(v.x, v.y, x, y, from) || near(v.x, v.y, x, y, from + content.LINGERS) && seen.contains(guid)
+}
+/// The same for what is seen from as far as anybody is.
+pub fn View.sees(v: View, x: f32, y: f32, guid: u64, seen: Set<u64>) -> bool { v.sees_from(v.reach_to(x, y), x, y, guid, seen) }
+/// How far off they see a creature.
+pub fn View.reach_of(v: View, c: Creature) -> f32 {
+    if c.seen_from > 0.0 && c.seen_from <= SEEN_LATE { c.seen_from } else { std.num.max(c.seen_from, v.reach_to(c.x, c.y)) }
+}
 
 /// Keeps a creature where others find it: among those in the cell where it is, and with the far-seen.
 pub fn World.enters_cell(mut w: World, k: u64, cell: u64) {
     w.grid.push_entry(cell, k.to_u32())
-    if w.creatures[k].seen_from > SIGHT { w.distant.push_entry(content.square_of(cell), k.to_u32()) }
+    if w.creatures[k].seen_from > SEEN_LATE { w.distant.push_entry(content.square_of(cell), k.to_u32()) }
 }
 pub fn World.leaves_cell(mut w: World, k: u64, cell: u64) {
     if w.grid.index_of_opt(cell) is .Some(i) { w.grid.with_value_mut(i) { v => v.retain { e => e.to_u64() != k } } }
-    if w.creatures[k].seen_from > SIGHT && w.distant.index_of_opt(content.square_of(cell)) is .Some(i) { w.distant.with_value_mut(i) { v => v.retain { e => e.to_u64() != k } } }
+    if w.creatures[k].seen_from > SEEN_LATE && w.distant.index_of_opt(content.square_of(cell)) is .Some(i) { w.distant.with_value_mut(i) { v => v.retain { e => e.to_u64() != k } } }
 }
 
 /// Who is seen from afar, for `World.look`, besides those that are near.
-pub fn World.look_afar(mut w: World, i: u64, map: u32, x: f32, y: f32, ghost: bool, apart: u32, mut now: Sights, mut new: Vec<u64>, data: content.Content) {
+pub fn World.look_afar(mut w: World, i: u64, v: View, ghost: bool, apart: u32, mut now: Sights, mut new: Vec<u64>, data: content.Content) {
+    let (map, x, y) = (v.map, v.x, v.y)
     let cell = content.cell(map, x, y)
-    let low = (content.cell_index(x - HORIZON), content.cell_index(y - HORIZON))
-    let high = (content.cell_index(x + HORIZON), content.cell_index(y + HORIZON))
+    let far = HORIZON + content.LINGERS
+    let low = (content.cell_index(x - far), content.cell_index(y - far))
+    let high = (content.cell_index(x + far), content.cell_index(y + far))
     let squares: Vec<u64> = []
     for a in low.0 >> 3..(high.0 >> 3) + 1 { for b in low.1 >> 3..(high.1 >> 3) + 1 { squares.push(content.square_of(content.cell_of(map, a << 3, b << 3))) } }
     // Spawns are woken with their cells, and these before anyone gets to theirs.
@@ -66,11 +123,35 @@ pub fn World.look_afar(mut w: World, i: u64, map: u32, x: f32, y: f32, ghost: bo
         let .Some(list) = w.distant.get_view(s) else { continue }
         for k in list {
             let c = w.creatures[k.to_u64()]
-            if c.phase & phase == 0 || !near(x, y, c.x, c.y, c.seen_from) || now.has(c.guid) || !w.can_be_seen(k.to_u64(), i, ghost, apart, data) { continue }
+            if c.phase & phase == 0 || !v.sees_from(c.seen_from, c.x, c.y, c.guid, w.players[i].seen) || near(x, y, c.x, c.y, v.edge()) && now.has(c.guid) || !w.can_be_seen(k.to_u64(), i, ghost, apart, data) { continue }
             if !now.see(w.players[i].seen, c.guid) { new.push(c.guid) }
             seen.push(k.to_u64())
         }
     }
     // Whoever is seen goes about its business.
     for k in seen { w.stir(k) }
+}
+
+/// How far off somebody sees a thing. `from` is its kind's `seen_from`. In Wintergrasp those who are there see only
+/// buildings from further off than all else.
+pub fn View.reach_of_thing(v: View, from: f32, x: f32, y: f32) -> f32 {
+    let reach = v.reach_to(x, y)
+    if from <= HORIZON && v.grasp > 0.0 && is_in_grasp(v.map, x, y) { reach } else { std.num.max(reach, from) }
+}
+
+/// The things of the tables that are seen from afar, for `World.look_at_things`, which has found those that are near.
+/// When a door opens or a tower falls, all hear of it who have it in view, however far off (`World.around`).
+pub fn World.look_at_beacons(w: World, i: u64, data: content.Content, v: View, rigor: u32, seen: Set<u64>, mut who: Option<Seeker>, mut now: Sights, mut u: Updates) {
+    let map = v.map
+    let .Some(list) = data.things.distant.get_view(content.square_of(content.cell(ground.land(map), v.x, v.y))) else { return }
+    let phase = w.players[i].phase
+    for b in list {
+        let far = v.reach_of_thing(b.from, b.x, b.y)
+        if b.phase & phase == 0 || !near(v.x, v.y, b.x, b.y, far + content.LINGERS) { continue }
+        let t = housed(data.things.all[b.thing.to_u64()], map)
+        // Those that anything would be seen from there are found already.
+        if !v.sees_from(far, b.x, b.y, thing_guid(t), seen) || v.sees(b.x, b.y, thing_guid(t), seen) { continue }
+        if t.modes.to_u32() >> rigor & 1 == 0 || !w.is_chosen(map, content.member_key(content.POOL_THING, b.thing.to_u64()), data) || !w.is_out(t) { continue }
+        if !now.see(seen, thing_guid(t)) { w.create_found(i, t, mut who, mut u, data) }
+    }
 }

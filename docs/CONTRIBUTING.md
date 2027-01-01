@@ -62,7 +62,7 @@ These only work on Linux:
 
 | | |
 |---|---|
-| `server` | Main program: network, files and clock. The world has one thread. Writing to players (`carrier.blood`) and saving (`books.blood`) have one each |
+| `server` | Main program: network, files and clock. The world has one thread. Writing to players (`carrier.blood`), saving (`books.blood`) and handing out mods' files (`porter.blood`) have one each |
 | `game` | The game rules. No network, files or clock in here, so the same input always gives the same result |
 | `content` | Loads the game's tables into memory |
 | `tables` | Makes those tables from AzerothCore's SQL. Not part of the server |

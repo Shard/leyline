@@ -143,6 +143,7 @@ pub fn World.take_seat_on(mut w: World, guid: u64, on: Who, want: Option<u64>, d
     let .Some(u) = w.who(guid) else { return false }
     let ride = match on { .One(i) => w.players[i].carries, .Beast(k) => w.creatures[k].ride }
     let host = w.guid_of(on)
+    if !w.loads.is_empty() && ride != 0 && !w.may_sit_with(guid, host) { return false }
     if ride == 0 || guid == host || !w.lives(u) || !w.lives(on) || w.place_of(u).0 != w.place_of(on).0 { return false }
     // Nobody sits in what they carry.
     if w.carriage(guid) is .Some(m) { if w.rides[m].riders.any({ g => g == host }) { return false } }
@@ -193,17 +194,14 @@ pub fn World.take_seat_on(mut w: World, guid: u64, on: Who, want: Option<u64>, d
         }
         .Beast(c) => {
             w.halt(c)
+            if !w.creatures[c].is_put() && !w.creatures[c].is_seated() { w.tells_put(c, true) }
             w.creatures[c].on = host
             w.creatures[c].seat = s.to_u8()
             w.creatures[c].off = [q.at[0], q.at[1], q.at[2], q.turn]
         }
     }
     w.next_path += 1
-    let p = wire.Packet.new(SMSG_MONSTER_MOVE_TRANSPORT)
-    p.packed(guid); p.packed(host); p.u8(s.to_u8()); p.u8(0)
-    for v in q.at { p.f32(v) }
-    p.u32(w.next_path); p.u8(4); p.f32(q.turn); p.u32(GETS_ON); p.u32(1); p.u32(1)
-    for v in q.at { p.f32(v) }
+    let p = get_on_packet(guid, host, s.to_u8(), [q.at[0], q.at[1], q.at[2], q.turn], w.next_path)
     w.around(guid, p, true)
     let k = match on {
         .One(h) => { w.carries_along(h); w.shows_free_seat(h, data); if was.is_none() { w.wear(u, BY_MOVING | BY_TURNING, 0, data) }; return true }
@@ -392,6 +390,7 @@ pub fn World.unseat(mut w: World, guid: u64, lands: bool) {
     } else if w.by_guid.lookup(guid) is .Some(c) {
         let from = w.creatures[c].at()
         w.creatures[c].on = 0
+        if !w.creatures[c].is_put() { w.tells_put(c, false) }
         if to is .Some(t) { w.put(c, t.0, t.1); if lands { w.around(guid, get_off_packet(guid, from, t.0, t.1, id), false) } }
     }
     w.drop_empty(host)
@@ -400,11 +399,21 @@ pub fn World.unseat(mut w: World, guid: u64, lands: bool) {
 }
 priv fn World.drop_empty(mut w: World, host: u64) { w.rides.retain { c => c.guid != host || c.riders.any({ g => g != 0 }) } }
 
-priv fn get_off_packet(guid: u64, from: engine.Vec3, to: engine.Vec3, o: f32, id: u32) -> wire.Packet {
+/// Puts someone at a place on another unit, with a turn: a seat of a vehicle, or 255 for none.
+pub fn get_on_packet(guid: u64, host: u64, seat: u8, off: [f32; 4], id: u32) -> wire.Packet {
+    let p = wire.Packet.new(SMSG_MONSTER_MOVE_TRANSPORT)
+    p.packed(guid); p.packed(host); p.u8(seat); p.u8(0)
+    for n in 0..3u64 { p.f32(off[n]) }
+    p.u32(id); p.u8(4); p.f32(off[3]); p.u32(GETS_ON); p.u32(1); p.u32(1)
+    for n in 0..3u64 { p.f32(off[n]) }
+    p
+}
+/// And off again, to a place in the world, which takes them `most_ms` at the longest.
+pub fn get_off_packet(guid: u64, from: engine.Vec3, to: engine.Vec3, o: f32, id: u32, most_ms: u32 = 0xFFFF_FFFF) -> wire.Packet {
     let p = wire.Packet.new(SMSG_MONSTER_MOVE)
     p.packed(guid); p.u8(0)
     for v in [from.x, from.y, from.z] { p.f32(v) }
-    p.u32(id); p.u8(4); p.f32(o); p.u32(GETS_OFF); p.u32(std.num.max((ground.apart(from, to) / 7.0 * 1000.0).to_u32(), 1)); p.u32(1)
+    p.u32(id); p.u8(4); p.f32(o); p.u32(GETS_OFF); p.u32(std.num.clamp((ground.apart(from, to) / 7.0 * 1000.0).to_u32(), 1, most_ms)); p.u32(1)
     for v in [to.x, to.y, to.z] { p.f32(v) }
     p
 }
@@ -490,7 +499,7 @@ pub fn World.carry_in(mut w: World, n: u64, place: content.Place) {
 /// A driver's client says where the vehicle went.
 pub fn World.drive(mut w: World, i: u64, k: u64, op: u16, m: Movement) {
     // While its script leads it, nobody else does.
-    if !m.is_sane() || w.creatures[k].mind.walk.is_some() || w.creatures[k].mind.rooted && w.is_held(w.creatures[k].guid) { return }
+    if !m.is_sane() || w.is_carried(w.creatures[k].guid) || w.creatures[k].mind.walk.is_some() || w.creatures[k].mind.rooted && w.is_held(w.creatures[k].guid) { return }
     let me = w.players[i].guid
     let guid = w.creatures[k].guid
     let m = w.creatures[k].as_driven(m, w.now_ms)
@@ -665,7 +674,7 @@ pub fn World.handle_vehicles(mut w: World, i: u64, op: u16, mut r: wire.Reader, 
             }
             w.step_down(me, data)
         }
-        CMSG_REQUEST_VEHICLE_EXIT => if w.seat_of(me) is .Some(x) { if w.rides[x.0].chairs[x.1] is .Some(s) { if s.is_open() { w.step_down(me, data) } } }
+        CMSG_REQUEST_VEHICLE_EXIT => if w.is_carried(me) { w.hops_off(me) } else if w.seat_of(me) is .Some(x) { if w.rides[x.0].chairs[x.1] is .Some(s) { if s.is_open() { w.step_down(me, data) } } }
         CMSG_REQUEST_VEHICLE_PREV_SEAT => w.change_seat(i, .None, false, data)
         CMSG_REQUEST_VEHICLE_NEXT_SEAT => w.change_seat(i, .None, true, data)
         CMSG_REQUEST_VEHICLE_SWITCH_SEAT => {
