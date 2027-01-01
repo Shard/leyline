@@ -4,9 +4,9 @@
 /// Ported from AzerothCore's `RandomMovementGenerator.cpp`, `WaypointMovementGenerator.cpp`,
 /// `ChaseMovementGenerator` in `TargetedMovementGenerator.cpp`, `Creature.cpp`, `Unit.cpp`,
 /// `CreatureAI.cpp`, `KillRewarder.cpp` and `LootHandler.cpp` (GPL-2.0-or-later).
-/// Not ported: formations, swimming and flying. Who fights whom is in `foes.blood`, what scripts
-/// make creatures do in `minds.blood` and `orders.blood`. Until buildings are here, a way much longer than the crow's flight stands
-/// for a wall between a creature and its prey.
+/// Who fights whom is in `foes.blood`, what scripts make creatures do in `minds.blood` and `orders.blood`, what has them
+/// fly or swim in `aloft.blood`, and how those of a company keep together in `plans.blood`. Not ported: the points that a
+/// few rounds have between their stops (`waypoint_data_addon`).
 namespace game
 
 priv const NEAR_MS: u64 = 1500
@@ -74,6 +74,7 @@ pub fn World.show_state(mut w: World, k: u64, data: content.Content) {
 /// Notes where a creature is, and in which cell.
 pub fn World.put(mut w: World, k: u64, at: engine.Vec3, o: f32) {
     w.creatures[k].x = at.x; w.creatures[k].y = at.y; w.creatures[k].z = at.z; w.creatures[k].o = o
+    if w.creatures[k].path.is_none() { w.creatures[k].buoy_ms = std.num.min(w.creatures[k].buoy_ms, if w.creatures[k].driver != 0 { w.now_ms + 500 } else { w.now_ms }) }
     if w.creatures[k].ride != 0 { w.carry(k) }
     let old = w.creatures[k].cell
     let new = content.cell(w.creatures[k].home.map, at.x, at.y)
@@ -88,7 +89,8 @@ pub fn World.put(mut w: World, k: u64, at: engine.Vec3, o: f32) {
 pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32, eyes_on: u64 = 0, back: bool = false, form: u32 = 0) -> bool {
     let deck = w.deck_of(k)
     if points.len() < 2 || w.creatures[k].is_thrown(w.now_ms) || w.creatures[k].on != 0 && deck.is_none() || w.creatures[k].driver != 0 && w.creatures[k].mind.walk.is_none() || w.creatures[k].magic.auras.has(content.AURA_MOD_ROOT) { return false }
-    let as = if form & FALLS == 0 && w.creatures[k].is_borne() { form & ~BENDS | AIRBORNE } else { form }
+    // One that takes off is in the air as soon as it sets out.
+    let as = if form & FALLS == 0 && (w.creatures[k].is_borne() || deck.is_none() && w.would_fly_at(k, points[points.len() - 1])) { form & ~BENDS | AIRBORNE } else { form }
     // The client is told each way in one piece, and a piece has a longest length, unless it is a curve.
     if as & (AIRBORNE | BENDS) == 0 {
         let far: f32 = 0.0
@@ -106,6 +108,7 @@ pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32,
     let guid = w.creatures[k].guid
     w.around(guid, p.packet(guid, if deck.is_some() { w.creatures[k].on } else { 0 }), false)
     w.creatures[k].path = .Some(p)
+    w.creatures[k].buoy_ms = w.now_ms
     true
 }
 
@@ -123,7 +126,7 @@ pub fn World.follow(mut w: World, k: u64) -> bool {
     let n = passed.to_u32()
     if n > w.creatures[k].passed { w.creatures[k].stops_due += n - w.creatures[k].passed; w.creatures[k].passed = n }
     if w.deck_of(k) is .Some(d) { w.creatures[k].off = [a.0.x, a.0.y, a.0.z, a.1]; w.put(k, off_deck(a.0, d), d.o + a.1) } else { w.put(k, a.0, a.1) }
-    if a.2 { w.creatures[k].path = .None }
+    if a.2 { w.creatures[k].path = .None; w.creatures[k].buoy_ms = w.now_ms }
     !a.2
 }
 
@@ -174,8 +177,9 @@ pub fn World.live(mut w: World, data: content.Content) needs { nav.Ways } {
         if c.near_ms + NEAR_MS < w.now_ms && c.mode != .Fight && c.mode != .Home && !c.stay.is_timed() && !called && !w.is_in_story(k) && !(c.mind.awake && w.players.any({ p => p.c.map == c.home.map && !p.away })) { w.creatures[k].active = false; continue }
         still.push(k32)
         // Those that belong to someone have their own turn.
-        if c.keep.sort != 0 && c.mode != .Gone { continue }
-        if c.magic.cast.is_some() || c.magic.auras.list.len() > 0 { w.tend_magic(.Beast(k), data) }
+        if w.creatures[k].keep.sort != 0 && w.creatures[k].mode != .Gone { continue }
+        if w.now_ms >= w.creatures[k].buoy_ms || w.creatures[k].wings != w.creatures[k].held_up { w.floats(k, data) }
+        if w.creatures[k].magic.cast.is_some() || w.creatures[k].magic.auras.list.len() > 0 { w.tend_magic(.Beast(k), data) }
         if !w.creatures[k].mind.begun { w.begin_mind(k, data) }
         if w.creatures[k].driver != 0 && w.creatures[k].mode == .Rest {
             w.tend_reins(k); w.held_turn(k, data); if w.is_led_away(k) { let _ = w.follow(k); let _ = w.march(k, data) }
@@ -191,7 +195,7 @@ pub fn World.live(mut w: World, data: content.Content) needs { nav.Ways } {
             .Rest => { w.think(k, data); if w.creatures[k].mode == .Rest { w.stroll(k, data) } }
             .Fight => { w.think(k, data); if w.creatures[k].mode == .Fight { w.fight(k, data) } }
             .Home => w.go_home(k, data)
-            .Dead => { w.think(k, data); if w.creatures[k].mode == .Dead && w.now_ms >= w.creatures[k].gone_ms { if w.creatures[k].stay.kind != 0 { w.dismiss(k, 0, data) } else { w.creatures[k].mode = .Gone; w.free_owned(k, data); w.hear(k, CORPSE_GONE, 0, 0, 0, 0, data) } } }
+            .Dead => { let _ = w.follow(k); w.think(k, data); if w.creatures[k].mode == .Dead && w.now_ms >= w.creatures[k].gone_ms { if w.creatures[k].stay.kind != 0 { w.dismiss(k, 0, data) } else { w.creatures[k].mode = .Gone; w.free_owned(k, data); w.hear(k, CORPSE_GONE, 0, 0, 0, 0, data) } } }
             .Gone => if w.creatures[k].stay.kind != 0 { w.forget(k); still.truncate(still.len() - 1); continue } else if w.now_ms >= w.creatures[k].back_ms && w.stays_dead(k, data) { w.creatures[k].back_ms = w.now_ms + 60_000 } else if w.now_ms >= w.creatures[k].back_ms {
                 let map = w.creatures[k].home.map
                 if w.redraw(map, content.member_key(content.POOL_SPAWN, w.creatures[k].spawn.to_u64()), data) { w.respawn(k, data) } else { w.creatures[k].back_ms = NEVER_MS }
@@ -286,19 +290,26 @@ pub fn World.stroll(mut w: World, k: u64, data: content.Content) needs { nav.Way
         let .Some(z) = w.ground.floor(map, engine.Vec3 { x: x, y: y, z: w.creatures[k].z }) else { return }
         let from = w.creatures[k].at()
         let to = engine.Vec3 { x: x, y: y, z: z }
+        let pace = w.pace(k, w.creatures[k].gait.dashes, data)
+        // Those that fly or swim go straight to anywhere they see, up to half as far up as about.
+        let free = w.rises_to(k, to, home.z)
+        if free.is_some() { let up = (w.rng.next() % 1000).to_f32() / 2000.0; free = w.rises_to(k, to, home.z + up * roams) }
+        if free is .Some(h) { to.z = h }
         if ground.apart(from, to) < 1.0 { return }
-        let way = w.ground.route(map, from, to)
+        if free.is_some() && !w.sees_across(map, eyes(from), eyes(to)) { return }
+        let way: Vec<engine.Vec3> = if free.is_some() { [from, to] } else { w.way_of(k, from, to) }
         if way.len() < 2 { return }
         let long: f32 = 0.0
         for i in 1..way.len() {
             let a = way[i - 1]
             let b = way[i]
             let rise = std.f32.abs(a.z - b.z)
+            if free.is_some() { continue }
             if rise > 2.0 || rise > 0.01 && flat(a.x, a.y, b.x, b.y) / rise < 2.15 { return }
             long += ground.apart(a, b)
         }
         if long > ground.apart(from, to) * 2.0 { return }
-        let _ = w.go(k, move way, 2.5 * kind.walk)
+        let _ = w.go(k, move way, pace)
         w.creatures[k].strolls += 1
         let n = w.creatures[k].strolls
         // The pause counts from arrival.
@@ -326,7 +337,7 @@ pub fn World.stroll(mut w: World, k: u64, data: content.Content) needs { nav.Way
         let from = w.creatures[k].at()
         let next = ((i + 1) % r.len()).to_u32()
         if ground.apart(from, to) < 0.5 { w.creatures[k].step = next; w.creatures[k].strolls = 1; w.creatures[k].next_ms = w.now_ms + 100; return }
-        let pace = if r[i].runs { 7.0 * kind.run } else { 2.5 * kind.walk }
+        let pace = if w.creatures[k].is_afloat() { w.pace(k, false, data) } else if r[i].runs { 7.0 * kind.run } else { 2.5 * kind.walk }
         let form = lifts_of(r[i])
         // Some rounds are bent: it goes past as many points as lie before the next stop, and looks no further.
         let bend = bend_from(r, i, true)
@@ -404,7 +415,7 @@ pub fn World.notices(mut w: World, k: u64, i: u64, data: content.Content) -> boo
     if kind.flags_extra & (CIVILIAN | TRIGGER) != 0 || kind.detection < 1.0 || !w.players[i].is_alive() || w.players[i].is_master() || w.players[i].ride.is_some() || w.players[i].magic.auras.has(LEFT_ALONE) { return false }
     let a = c.at()
     let b = w.players[i].at()
-    if std.f32.abs(a.z - b.z) > 3.0 + c.reach * c.size || ground.apart(a, b) > w.sight_of(k, kind.detection + w.wariness(k, i), w.players[i].c.level) || !w.makes_out(k, i) { return false }
+    if !c.flies() && std.f32.abs(a.z - b.z) > 3.0 + c.reach * c.size || w.is_beyond(k, .One(i)) || ground.apart(a, b) > w.sight_of(k, kind.detection + w.wariness(k, i), w.players[i].c.level) || !w.makes_out(k, i) { return false }
     w.hates(.Beast(k), .One(i), data) && w.sees_across(c.home.map, eyes(a), eyes(b))
 }
 
@@ -427,11 +438,11 @@ pub fn World.reel(mut w: World, k: u64, data: content.Content) needs { nav.Ways 
     let me = w.creatures[k].at()
     let map = w.creatures[k].home.map
     let to = engine.Vec3 { x: me.x + std.f32.cos(angle) * far, y: me.y + std.f32.sin(angle) * far, z: me.z }
-    if !is_ship(w.creatures[k].on) { let .Some(z) = w.ground.floor(map, to) else { return }; to.z = z }
+    if !is_ship(w.creatures[k].on) { if w.ground.floor(map, to).is_none() { return }; to.z = w.height_for(k, to) }
     let way = w.way_of(k, me, to)
     if way.len() < 2 { return }
     let .Some(kind) = data.kinds.get_view(w.creatures[k].kind) else { return }
-    let _ = w.go(k, move way, if runs { 7.0 * kind.run } else { 2.5 * kind.walk })
+    let _ = w.go(k, move way, if w.creatures[k].is_afloat() { w.pace(k, runs, data) } else if runs { 7.0 * kind.run } else { 2.5 * kind.walk })
 }
 
 /// Gives up and goes back to where it came from.
@@ -559,9 +570,9 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
         // Where the way ends short of them it goes as far as that, and waits; a ship's deck is all one.
         let whole = true
         let way: Vec<engine.Vec3> = []
-        if is_ship(w.creatures[k].on) { way = [me, it] } else { let p = w.ground.plan(map, me, it); whole = p.whole; way = p.points }
-        // One that flies needs no floor under it.
-        if w.creatures[k].wings && !whole && way.len() < 2 { way = [me, it]; whole = true }
+        let p = w.way_to(k, me, it)
+        whole = p.whole
+        way = p.points
         let near = !whole && way.len() > 1 && ground.apart(way[way.len() - 1], me) < 1.0
         if whole { cut(mut way, if off > reach { off - 1.0 } else { std.num.min(reach - 1.5, 2.5) }) }
         if way.len() < 2 {
@@ -571,7 +582,7 @@ pub fn World.fight(mut w: World, k: u64, data: content.Content) needs { nav.Ways
         }
         if near { w.creatures[k].lost_ms = 0; w.halt(k); w.creatures[k].o = facing(me.x, me.y, it.x, it.y); return }
         w.creatures[k].lost_ms = 0
-        let run = w.pace(k, true, data)
+        let run = w.pace(k, !w.creatures[k].gait.stalks, data)
         let _ = w.go(k, move way, run)
         return
     }
@@ -741,6 +752,7 @@ pub fn World.fell(mut w: World, k: u64, data: content.Content) {
     w.break_cast(.Beast(k), INTERRUPTED, data)
     // Some last beyond death, and its last words may hang on them.
     w.die_auras(.Beast(k), data)
+    w.drops(k)
     // Corpses of the rare and the elite last longer.
     let lasts: u64 = if w.creatures[k].lies_s != 0 { w.creatures[k].lies_s.to_u64() * 1000 } else { match kind.rank { 0 => 60000, 3 => 3_600_000, _ => 300_000 } }
     w.creatures[k].mode = .Dead
