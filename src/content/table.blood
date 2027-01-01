@@ -79,6 +79,71 @@ pub fn Rows.i64(r: Rows, col: u64) -> i64 {
 pub fn Rows.u32(r: Rows, col: u64) -> u32 { (r.i64(col) & 0xFFFF_FFFF).to_u32() }
 pub fn Rows.f32(r: Rows, col: u64) -> f32 { (std.num.parse_f64(r.raw(col)) ?? 0.0).to_f32() }
 
+/// The rows of a wide table in little room, to be read one at a time. Most cells hold what is usual in their column: that
+/// is kept once, and of each row only the cells that hold something else.
+pub struct Shelf { priv cols: Map<str, u64>, priv usual: Vec<str>, priv cells: Vec<u8> }
+
+/// How many rows say what is usual, and what comes after a row's last cell.
+priv const SAMPLE: u64 = 256
+priv const ROW_ENDS: u8 = 255
+
+/// A shelf for the rows that are still to come, which `add` puts there.
+pub fn Shelf.new(mut r: Rows) -> Shelf requires r.cols.len() < 255 {
+    let s = Shelf { cols: r.cols.clone(), usual: [], cells: [] }
+    let from = r.next_at
+    let seen: Vec<Map<str, u64>> = [Map.new() for _n in 0..r.cols.len()]
+    for _n in 0..SAMPLE { if !r.next() { break }; for k in 0..seen.len() { let v = r.cell(k).to_owned(); let n = seen[k].lookup(v) ?? 0; seen[k].insert(v, n + 1) } }
+    for m in seen {
+        let best = ("", 0u64)
+        m.for_each { v, n => if n > best.1 { best = (v.clone(), n) } }
+        s.usual.push(best.0)
+    }
+    r.next_at = from
+    s
+}
+priv fn Rows.cell(r: Rows, col: u64) -> view str { if col + 1 >= r.cuts.len() { "" } else { r.text[r.cuts[col]..r.cuts[col + 1] - 1] } }
+
+/// Takes the current row, and says where it is.
+pub fn Shelf.add(mut s: Shelf, r: Rows) -> u64 {
+    let at = s.cells.len()
+    for k in 0..s.usual.len() {
+        let v = r.cell(k)
+        if v == s.usual[k] { continue }
+        s.cells.push(k.to_u8()); s.cells.push((v.len() & 255).to_u8()); s.cells.push((v.len() >> 8).to_u8())
+        for n in 0..v.len() { s.cells.push(v.byte(n)) }
+    }
+    s.cells.push(ROW_ENDS)
+    at
+}
+/// The row at `at` by itself, moved to.
+pub fn Shelf.row(s: Shelf, at: u64) -> Rows {
+    let b = std.bytes.Bytes.new()
+    let i = at
+    for k in 0..s.usual.len() {
+        if k > 0 { b.push_byte('\t') }
+        if s.cells[i].to_u64() != k { b.push_str(s.usual[k]); continue }
+        let end = i + 3 + std.bytes.load_u16_le(s.cells, i + 1).to_u64()
+        b.push_bytes(s.cells[i + 3..end])
+        i = end
+    }
+    let r = Rows { text: b.into_str_lossy(), next_at: 0, cols: s.cols.clone(), cuts: [] }
+    let _ = r.next()
+    r
+}
+/// A whole number in one cell of a row, without the rest; zero when there is no such column.
+pub fn Shelf.i64(s: Shelf, at: u64, name: str) -> i64 {
+    let .Some(col) = s.cols.lookup_str(name) else { return 0 }
+    let i = at
+    while s.cells[i].to_u64() < col { i += 3 + std.bytes.load_u16_le(s.cells, i + 1).to_u64() }
+    if s.cells[i].to_u64() == col { whole_in(s.cells[i + 3..i + 3 + std.bytes.load_u16_le(s.cells, i + 1).to_u64()]) } else { whole_in(std.bytes.of_str(s.usual[col])) }
+}
+priv fn whole_in(t: [u8]) -> i64 {
+    let neg = t.len() > 0 && t[0] == '-'
+    let v: i64 = 0
+    for n in if neg { 1u64 } else { 0 }..t.len() { if t[n] < '0' || t[n] > '9' || v >= 1_000_000_000_000 { break }; v = v * 10 + (t[n] - '0').to_i64() }
+    if neg { 0 - v } else { v }
+}
+
 /// A client table (`.dbc`): fixed-size records of four-byte cells, then a block of text.
 pub struct Dbc { priv data: Vec<u8>, pub rows: u64, priv size: u64 }
 
