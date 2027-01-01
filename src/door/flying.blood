@@ -2,8 +2,8 @@
 /// lands, hovers, swims on in water, or falls once they can't fly any more.
 ///
 /// Ported from wrath-mcp's `WbManager.cpp` and `WbSwim.h` (MIT), by its `PROTOCOL.md` ("Flying", "Arcs"). What a player
-/// steers and flies, a beast or an eye, is in `walk.blood`. Not covered: being knocked about in the air, and the height a
-/// fall has when the deck it was to land on has moved on.
+/// steers and flies, a beast or an eye, is in `walk.blood`. Not covered: the height a fall has when the deck it was to land
+/// on has moved on.
 namespace door
 
 priv const RISING: u32 = 0x40_0000
@@ -45,7 +45,7 @@ fn Door.tell_flight(mut d: Door, k: u64, w: game.World) {
     d.emit(k, "WB_FLIGHT_STATE", 0xFF0C, wall_ms(w), { j => j.field_bool("canFly", a.able); j.field_bool("airborne", a.aloft) })
 }
 /// The server put it elsewhere, where it stands.
-fn Door.comes_to_stand(mut d: Door, k: u64, w: game.World) { d.agents[k].wings.aloft = false; d.agents[k].wings.falls = false; d.note_flight(k, w) }
+fn Door.comes_to_stand(mut d: Door, k: u64, w: game.World) { d.agents[k].wings.aloft = false; d.agents[k].wings.falls = false; d.agents[k].knock = .None; d.note_flight(k, w) }
 
 /// The server says that it can fly, or no longer: the client does as told and answers from where it is by then, which is
 /// where a fall begins. The answer doesn't say that it can fly, as nothing it sends from the ground does.
@@ -60,7 +60,7 @@ fn Door.wings_told(mut d: Door, k: u64, able: bool, count: u32, w: game.World) {
         if c.jump || c.sinks {
             let t = std.num.min(w.now_ms - c.began_ms, c.took_ms)
             let p = c.point(t)
-            m.x = p.x; m.y = p.y; m.z = p.z; m.flags |= FALLING; m.fall_ms = t.to_u32(); m.jump = [-c.up, std.f32.sin(a.o), std.f32.cos(a.o), c.speed]
+            m.x = p.x; m.y = p.y; m.z = p.z; m.flags |= FALLING; m.fall_ms = t.to_u32(); m.jump = [-c.up, std.f32.sin(a.heads()), std.f32.cos(a.heads()), c.speed]
         }
     } else if a.active && a.mover == 0 {
         m.x = a.at.x; m.y = a.at.y; m.z = a.z; m.o = a.o; m.fall_ms = 0
@@ -255,6 +255,7 @@ priv fn sink_ms(down: f32, gently: bool) -> u64 {
 /// Where it is so long after it left.
 fn Arc.point(a: Arc, t_ms: u64) -> engine.Vec3 {
     let s = t_ms.to_f32() / 1000.0
+    if a.thrown { return a.thrown_to(t_ms) }
     if a.sinks { return engine.Vec3 { z: a.from.z - sunk(s, a.gently), ..a.from } }
     let p = between(a.from, a.to, t_ms.to_f32() / std.num.max(a.took_ms, 1).to_f32())
     p.z = a.from.z + a.up * s - GRAVITY * s * s / 2.0
@@ -278,11 +279,12 @@ priv fn Door.far_below(d: Door, k: u64, w: game.World, map: u32, p: engine.Vec3,
     found
 }
 
-/// Begins the fall of who can't fly any more, and takes one that began as far as it is by now. True while there is one:
-/// nothing else moves them then.
+/// Begins the fall of who can't fly any more or was knocked back, and takes one that began as far as it is by now. True
+/// while there is one: nothing else moves them then.
 fn Door.step_fall(mut d: Door, k: u64, mut w: game.World, data: content.Content) -> bool {
     let .Some(i) = w.player_of(d.agents[k].sid) else { return false }
     if d.agents[k].wings.falls { d.start_fall(k, i, w, data) }
+    if std.mem.replace(mut d.agents[k].knock, .None) is .Some(x) { d.is_knocked(k, i, x, mut w, data) }
     let .Some(a) = d.agents[k].walk.arc else { return false }
     if !a.sinks { return false }
     // A seat or a flight master's beast caught them.
@@ -292,7 +294,7 @@ fn Door.step_fall(mut d: Door, k: u64, mut w: game.World, data: content.Content)
     if t < a.took_ms {
         if w.now_ms < d.agents[k].walk.beat_ms + BEAT_MS { return true }
         d.agents[k].walk.beat_ms = w.now_ms
-        d.send_move(k, mut w, data, 0x0EE, FALLING, a.point(t), o, .Some((t.to_u32(), 0.0, 0.0)))
+        d.send_move(k, mut w, data, 0x0EE, FALLING, a.point(t), o, .Some((t.to_u32(), a.up, a.speed)))
         return true
     }
     if a.endless { d.agents[k].walk.arc = .None; return false }
@@ -301,7 +303,8 @@ fn Door.step_fall(mut d: Door, k: u64, mut w: game.World, data: content.Content)
     d.send_move(k, mut w, data, if wet { 0x0CA } else { 0x0C9 }, if wet { SWIMMING } else { 0 }, to, o, .Some((a.took_ms.to_u32(), 0.0, 0.0)))
     d.agents[k].walk.arc = .None
     let op = if wet { "MSG_MOVE_START_SWIM" } else { "MSG_MOVE_FALL_LAND" }
-    d.emit(k, "WB_SELF_MOVE", 0xFF09, wall_ms(w), { j => j.field_str("opcode", op); j.field_str("cause", "fall"); place(mut j, "pos", to.x, to.y, to.z, .Some(o)); number(mut j, "fromZ", a.from.z) })
+    d.emit(k, "WB_SELF_MOVE", 0xFF09, wall_ms(w), { j => j.field_str("opcode", op); j.field_str("cause", if a.thrown { "knockback" } else { "fall" }); place(mut j, "pos", to.x, to.y, to.z, .Some(o)); number(mut j, "fromZ", a.from.z) })
+    d.lands_in(k, i, a.from, to, mut w, data)
     true
 }
 
