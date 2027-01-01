@@ -1,9 +1,9 @@
 # Benchmarks
 
-Leyline against AzerothCore, measured on 31 December 2026, with 120 players:
+Leyline against AzerothCore, measured on 1 January 2027, with 120 players:
 
-- **Against AzerothCore's default settings with ships off:** 10 to 12 times less CPU when players are walking or fighting, and 3 times less memory.
-- **Against AzerothCore tuned to use the least CPU** (ships off, and slowed to Leyline's update rate): 6 to 7 times less CPU when players are walking or fighting, and 3 times less when they stand still.
+- **Against AzerothCore's default settings with ships off:** 22 to 23 times less CPU when players are walking or fighting, and 4 times less memory.
+- **Against AzerothCore tuned to use the least CPU** (ships off, and slowed to Leyline's update rate): 11 to 15 times less CPU when players are walking or fighting, and 3 to 4 times less when they stand still.
 
 In every table, 100% CPU is one full core.
 
@@ -11,11 +11,11 @@ In every table, 100% CPU is one full core.
 
 | | AzerothCore | AzerothCore, ships off | Leyline |
 |---|---:|---:|---:|
-| Empty server | 76% | 6% | 0% |
-| 120 players standing around | 88% | 36% | 2% |
-| 120 players walking | 125% | 101% | 8% |
-| 120 players killing mobs | 114% | 86% | 8% |
-| 120 players hitting a raid dummy | 114% | 77% | 8% |
+| Empty server | 68% | 5% | 0% |
+| 120 players standing around | 85% | 31% | 1% |
+| 120 players walking | 123% | 89% | 4% |
+| 120 players killing mobs | 113% | 72% | 3% |
+| 120 players hitting a raid dummy | 112% | 68% | 3% |
 | Memory | 2.0 GB | 1.0 GB | 0.3 GB |
 
 **Why ships matter:** AzerothCore's 20 boats and zeppelins load the map along their whole route, and the creatures there keep running with no players around. That is most of what an empty server costs. "Ships off" is `IsContinentTransport.Enabled = 0` in its config, which removes them from the game.
@@ -29,17 +29,17 @@ By default AzerothCore runs its main loop up to 1,000 times a second. Leyline up
 | | AzerothCore, ships off | Leyline |
 |---|---:|---:|
 | Empty server | 1% | 0% |
-| 120 players standing around | 7% | 2% |
-| 120 players walking | 67% | 9% |
-| 120 players killing mobs | 44% | 8% |
-| 120 players hitting a raid dummy | 46% | 8% |
+| 120 players standing around | 5% | 2% |
+| 120 players walking | 56% | 4% |
+| 120 players killing mobs | 36% | 3% |
+| 120 players hitting a raid dummy | 40% | 3% |
 | Memory | 1.0 GB | 0.3 GB |
 
 ## How it was tested
 
 - Both servers ran on the same machine at the same time: a Ryzen 7 5800X with 8 cores.
 - The same script played both, sending the same kinds of requests at the same rate. Each test ran for 45 seconds, three times. The tables show the averages.
-- Both servers did about the same amount of work. In the first raid dummy test with ships off, players landed 12,647 hits on AzerothCore and 12,597 on Leyline.
+- Both servers did about the same amount of work. In the first raid dummy test with ships off, players landed 12,659 hits on AzerothCore and 12,584 on Leyline.
 - The "ships on" and "ships off" tests were separate runs. Leyline's numbers are from the "ships off" run.
 
 ## Caveats
