@@ -1,0 +1,124 @@
+/// Players who steer others for a mod, and when they stop.
+namespace game
+
+/// What the mod heard of those who were steered, since the last time.
+priv fn freed(mut w: World) -> Vec<str> {
+    let v: Vec<str> = []
+    for n in std.mem.take(mut w.news) {
+        if n.name != "control_over" { continue }
+        let t = n.to.clone()
+        for f in n.facts { match f { .Num(x) => t.push(" ${x.to_u64()}"), .Text(s) => t.push(if s.len() == 16 { " it" } else { " $s" }), .Nobody => t.push(" -") } }
+        v.push(t)
+    }
+    v
+}
+/// A step that one player's client says somebody took.
+priv fn steps_as(guid: u64, x: f32) -> Vec<u8> {
+    let p = wire.Packet.new(0)
+    p.packed(guid)
+    Movement.at(led_to(x, 0.0)).write(mut p.body)
+    p.body.into_vec()
+}
+
+test "a player steers another by hand, who can do nothing meanwhile, and both are themselves again" {
+    provide { nav.Ways.None } {
+        let (w, c) = friends()?
+        let (a, b) = (w.players[0].guid, w.players[1].guid)
+        let side = w.players[1].fields[U_FACTIONTEMPLATE]
+        assert w.hands_over(0, .One(1), 2000, "m", c) == ""
+        w.pass(c, 50)
+        assert w.players[1].astray.by == a && w.players[0].fields[U_CHARM] == b.to_u32() && w.players[0].fields[P_FARSIGHT] == b.to_u32()
+        // One goes where the other's client says, and not where their own does. Nobody else has a say in it.
+        w.receive(c, 1, 0x0EE, steps_as(b, 30.0))
+        w.receive(c, 2, 0x0EE, steps_as(b, 70.0))
+        w.receive(c, 3, 0x0EE, steps_as(b, 90.0))
+        assert w.players[1].move_.x == 30.0 && w.players[0].move_.x < 5.0
+        assert freed(mut w).is_empty() && w.hands_over(0, .Beast(0), 0, "m", c) != "" && w.hands_over(1, .Beast(0), 0, "m", c) != ""
+        // Nor does their own body go anywhere.
+        assert w.sends(.One(0), led_to(9.0, 0.0), false, "m", c).contains("steer") && w.trips.is_empty()
+        let walks = wire.Packet.new(0)
+        walks.packed(a)
+        Movement { flags: FORWARD, ..Movement.at(led_to(50.0, 0.0)) }.write(mut walks.body)
+        w.receive(c, 1, 0x0B5, walks.body.into_vec())
+        assert w.players[0].move_.x < 5.0
+        // Two seconds are over, and the one who was going stands, for everyone.
+        w.players[1].move_.flags |= FORWARD
+        w.out.clear()
+        w.pass(c, 2000)
+        assert w.players[1].move_.flags & FORWARD == 0 && times_sent(w, MSG_MOVE_STOP) >= 2
+        for o in w.out { if o.packet.op == MSG_MOVE_STOP { let r = wire.Reader.new(o.packet.body.view_of().to_vec()); assert r.packed()? == b && r.u32()? & FORWARD == 0 } }
+        assert freed(mut w) == ["m $b $a time"] && w.players[1].astray.by == 0 && w.players[1].fields[U_FACTIONTEMPLATE] == side && w.players[0].fields[P_FARSIGHT] == 0 && w.players[0].fields[U_CHARM] == 0
+        w.pass(c, 50)
+        w.receive(c, 1, 0x0EE, steps_as(b, 30.5))
+        w.receive(c, 2, 0x0EE, steps_as(b, 33.0))
+        assert w.players[1].move_.x == 33.0
+        // Whoever goes somewhere or is carried is taken from that, and who is carried while they are steered stays where they are.
+        assert w.sends(.One(1), led_to(80.0, 0.0), false, "m", c) == "" && w.hands_over(0, .One(1), 0, "m", c) == "" && arrived(mut w) == ["m $b stopped"]
+        assert w.picks_up(.One(2), .One(1), of_mod([0.0, 0.0, 1.0, 0.0]), c) == ""
+        w.pass(c, 50)
+        w.receive(c, 1, 0x0EE, steps_as(b, 70.0))
+        assert w.players[1].move_.x == w.players[2].move_.x && w.hands_over(2, .One(1), 0, "n", c) != "" && freed(mut w) == ["m $b $a stopped"]
+        // Who is steered lets go of whom they steer.
+        w.lets_down(b, "stopped")
+        assert w.hands_over(0, .One(1), 0, "m", c) == "" && w.hands_over(2, .One(0), 0, "m", c) == ""
+        assert freed(mut w) == ["m $b $a stopped"] && w.players[1].astray.by == 0 && w.players[0].astray.by == w.players[2].guid && w.steered.len() == 1
+    }
+}
+
+test "a creature is steered, and goes about its own again" {
+    provide { nav.Ways.None } {
+        let (w, c) = friends()?
+        let (a, k) = (w.players[0].guid, w.creatures[0].guid)
+        let side = w.creatures[0].faction
+        assert w.hands_over(0, .Beast(0), 0, "m", c) == "" && w.creatures[0].driver == a && w.is_held(k)
+        w.receive(c, 1, 0x0EE, steps_as(k, 20.0))
+        assert w.creatures[0].x == 20.0
+        // The same again only lasts longer.
+        w.pass(c, 200_000)
+        assert w.hands_over(0, .Beast(0), 250_000, "m", c) == "" && freed(mut w).is_empty()
+        w.pass(c, 200_000)
+        assert freed(mut w).is_empty()
+        w.pass(c, 50_000)
+        assert freed(mut w) == ["m it $a time"] && w.creatures[0].driver == 0 && !w.is_held(k) && w.creatures[0].faction == side && w.creatures[0].mode == .Rest && w.holds.is_empty()
+        // Whoever steers may let go by themselves.
+        assert w.hands_over(0, .Beast(0), 0, "m", c) == ""
+        let p = wire.Packet.new(0)
+        p.u64(k); p.u32(7 << 24 | 3); p.u64(0)
+        w.receive(c, 1, 0x175, p.body.into_vec())
+        w.pass(c, 50)
+        assert freed(mut w) == ["m it $a left"]
+    }
+}
+
+test "steering ends with either of the two" {
+    provide { nav.Ways.None } {
+        for beast in [false, true] {
+            for how in ["steered dies", "steerer dies", "steered leaves", "steerer leaves", "steered teleports", "steerer teleports", "another map", "another phase", "stopped", "its mod goes"] {
+                if beast && how == "steered leaves" { continue }
+                let (w, c) = friends()?
+                let (a, b) = (w.players[0].guid, w.players[1].guid)
+                let u: Who = if beast { .Beast(0) } else { .One(1) }
+                let g = w.guid_of(u)
+                assert w.hands_over(0, u, 0, "m", c) == ""
+                w.pass(c, 100)
+                let why = match how {
+                    "steered dies" => { w.slain_by(u, .None, c); "death" }
+                    "steerer dies" => { w.hurt_player(0, 1_000_000); "death" }
+                    "steered leaves" => { w.leave(2); "gone" }
+                    "steerer leaves" => { w.leave(1); "gone" }
+                    "steered teleports" => { match u { .One(i) => w.move_to(i, led_to(70.0, 0.0), c), .Beast(k) => w.set_down(k, engine.Vec3 { x: 70.0, y: 0.0, z: 0.0 }, 0.0) }; "elsewhere" }
+                    "steerer teleports" => { w.move_to(0, led_to(70.0, 0.0), c); "elsewhere" }
+                    "another map" => { w.move_to(0, content.Place { map: 1, ..led_to(70.0, 0.0) }, c); "elsewhere" }
+                    "another phase" => { w.rephase(u, 2); "elsewhere" }
+                    "stopped" => { w.gives_back(g, "stopped", c); "stopped" }
+                    _ => { assert w.namers() == ["m"]; w.disown("m", c); "" }
+                }
+                w.pass(c, 50)
+                let name = if beast { "it" } else { "$b" }
+                assert freed(mut w) == if why.is_empty() { [] } else { ["m $name $a $why"] }
+                assert w.steered.is_empty() && w.holds.is_empty() && !w.players.any({ p => p.astray.by != 0 }) && w.creatures[0].driver == 0
+                if w.player(a) is .Some(i) { assert w.players[i].fields[U_CHARM] == 0 && w.players[i].fields[P_FARSIGHT] == 0 }
+            }
+        }
+    }
+}
