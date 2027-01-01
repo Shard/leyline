@@ -23,6 +23,8 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_ADDRESS` | same as `LEYLINE_LISTEN` | Address that clients are told to connect to. Set this to your public address if you listen on `0.0.0.0` |
 | `LEYLINE_LOGIN_PORT` | `3725` | Login port |
 | `LEYLINE_WORLD_PORT` | `8086` | World port |
+| `LEYLINE_MOD_FILES` | on | `0` sends no files of mods to players. Otherwise those with wrathblood [can fetch](MODDING.md#files-for-the-client) what is in the mods' `client` folders |
+| `LEYLINE_MOD_FILES_SPEED` | `10` | Megabytes a second that all of them together get |
 | `LEYLINE_SENDERS` | `1` | Threads that send to players, up to 64. On a Mac more than one made no difference; on Linux nobody has measured it yet |
 
 ## Realm

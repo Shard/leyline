@@ -1,0 +1,209 @@
+namespace server
+
+/// Writes a file, with its folders.
+priv fn lay(root: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$name"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? root)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+priv fn long_text() -> str { let t = ""; for i in 0..20_000 { t.push("line $i\n") }; t }
+/// What a client says first, and what it asks for.
+priv fn asks(key: [u8], files: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x35); b.push_bytes(key)
+    for n in files { b.push_byte(0x36); b.push_u32_le(n) }
+    b
+}
+/// The bytes in the pieces that came, and whether the server called it off. Nothing when they are no pieces.
+priv fn unpieced(b: std.bytes.Bytes) -> Option<(std.bytes.Bytes, bool)> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < b.len() {
+        if b.byte(at) == 0x34 { return if at + 1 == b.len() { .Some((move out, true)) } else { .None } }
+        if b.byte(at) != 0x31 || at + 3 > b.len() { return .None }
+        let n = std.bytes.load_u16_le(b, at + 1).to_u64()
+        if n == 0 || at + 3 + n > b.len() { return .None }
+        out.push_bytes(b.view_range(at + 3, at + 3 + n))
+        at += 3 + n
+    }
+    .Some((move out, false))
+}
+priv fn key_of(n: u8) -> Vec<u8> { Vec.filled<u8>(16, n) }
+/// Reads until so many bytes are there or the other end hangs up.
+priv fn take_some(fd: i32, want: u64) -> std.bytes.Bytes needs { std.sys.Net } {
+    let all = std.bytes.Bytes.new()
+    let f = std.os.from_raw(fd)
+    while all.len() < want && (try std.sys.Net.recv_upto(f, mut all, 65536)) is .Ok(n) && n > 0 { continue }
+    let _ = std.os.into_raw(move f)
+    all
+}
+priv fn let_go(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// A folder of mods with files for clients, and much that is nobody's business.
+priv fn lay_out(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    lay(root, "secret.txt", "nobody's business")?
+    lay(root, "mods.d/spin/client/tables.json", "{}")?
+    lay(root, "mods.d/spin/client/Creature/Wolf/Wolf.m2", long_text())?
+    lay(root, "mods.d/spin/client/Empty.txt", "")?
+    lay(root, "mods.d/spin/client/.DS_Store", "x")?
+    lay(root, "mods.d/spin/main.lua", "-- the server's own")?
+    lay(root, "mods.d/old/client.lua", "-- goes another way")?
+    lay(root, "mods.d/.git/client/a", "x")?
+    // Links, to a file, to a folder, and in place of a folder client.
+    std.sys.Fs.symlink("$root/secret.txt", "$root/mods.d/spin/client/link.txt")?
+    std.sys.Fs.symlink(root, "$root/mods.d/spin/client/all")?
+    std.sys.Fs.make_dir_all("$root/mods.d/sly")?
+    std.sys.Fs.symlink(root, "$root/mods.d/sly/client")?
+}
+/// A client that says this, and its end of the line.
+priv fn comes(bids: std.sync.Channel<Bid>, port: u16, listener: std.os.Fd, move said: std.bytes.Bytes) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let (server, client) = ends(port, listener)?
+    let _ = bids.try_send(.Caller { fd: server, said: move said })
+    client
+}
+
+test "the list has what is in the folders client and no more, and whoever has a key gets it all" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("ley-porter")?
+        defer { t.close() ?? () }
+        let root = std.sys.Fs.resolve(t.path())?
+        lay_out(root)?
+        let bids: std.sync.Channel<Bid> = std.sync.Channel.new(0)
+        defer { std.sync.Channel.release(move bids) }
+        let stocks: std.sync.Channel<Stock> = std.sync.Channel.new(0)
+        defer { std.sync.Channel.release(move stocks) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let porter = fork { hand_out("$root/mods.d", 1_000_000_000, bids, stocks) }
+            defer { std.sync.Channel.close(bids); std.tasks.Task.join_ok(move porter) }
+            let .Ok(first) = stocks.recv_timeout(10_000_000_000) else { assert false; return }
+            assert first.files == 3 && first.mods == ["spin"] && first.said.is_empty() && first.bytes == 2 + long_text().len()
+            let _ = bids.try_send(.Key { key: key_of(1), guid: 7 })
+            let client = comes(bids, port, listener, asks(key_of(1), [0]))?
+            let size = first.size
+            let got = take_some(client, size + 3)
+            let .Some((list, over)) = unpieced(got) else { assert false; return }
+            assert !over && std.enc.hex_str(std.crypto.sha256(list.view_of())) == first.hash
+            let names = [l.split(" ")[2].clone() for l in (list.to_str() ?? "").lines()]
+            assert names == ["spin/Creature/Wolf/Wolf.m2", "spin/Empty.txt", "spin/tables.json"]
+            // On the same line, all at once: each file, in the order asked for.
+            let f = std.os.from_raw(client)
+            let more = asks(key_of(1), [3, 2, 1])
+            let sent = try std.sys.Net.send(f, more.view_range(17, more.len()))
+            let _ = std.os.into_raw(move f)
+            assert sent is .Ok(_)
+            let want = "{}${long_text()}"
+            let pieces = 1 + (long_text().len() + PIECE_BYTES - 1) / PIECE_BYTES
+            let .Some((files, over)) = unpieced(take_some(client, want.len() + 3 * pieces)) else { assert false; return }
+            assert !over && files.view_of() == std.bytes.of_str(want)
+            let_go(client)
+        }
+    }
+}
+
+test "without a key that is good nothing is sent, and one is good once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("ley-porter")?
+        defer { t.close() ?? () }
+        let root = std.sys.Fs.resolve(t.path())?
+        lay_out(root)?
+        let bids: std.sync.Channel<Bid> = std.sync.Channel.new(0)
+        defer { std.sync.Channel.release(move bids) }
+        let stocks: std.sync.Channel<Stock> = std.sync.Channel.new(0)
+        defer { std.sync.Channel.release(move stocks) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let porter = fork { hand_out("$root/mods.d", 1_000_000_000, bids, stocks) }
+            defer { std.sync.Channel.close(bids); std.tasks.Task.join_ok(move porter) }
+            let .Ok(first) = stocks.recv_timeout(10_000_000_000) else { assert false; return }
+            let _ = bids.try_send(.Key { key: key_of(1), guid: 7 })
+            // A newer one takes its place.
+            let _ = bids.try_send(.Key { key: key_of(2), guid: 7 })
+            let tries: Vec<std.bytes.Bytes> = [asks(key_of(1), [0]), asks(key_of(9), [0]), asks([], []), asks(key_of(2)[0..15], []), std.bytes.Bytes.new()]
+            for b in move tries {
+                assert heard(comes(bids, port, listener, move b)?).is_empty()
+            }
+            let client = comes(bids, port, listener, asks(key_of(2), [3]))?
+            assert take_some(client, 5).len() == 5
+            assert heard(comes(bids, port, listener, asks(key_of(2), [3]))?).is_empty()
+            // Whoever comes again ends his own first line.
+            let _ = bids.try_send(.Key { key: key_of(3), guid: 7 })
+            let again = comes(bids, port, listener, asks(key_of(3), [3]))?
+            assert heard(client).view_of() == [0x34u8] && take_some(again, 5).len() == 5
+            let_go(again)
+        }
+    }
+}
+
+test "whatever a client asks for, it gets files of the list or is let go" {
+    let c = Caller { fd: -1, guid: 1, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stirred_ns: 0 }
+    // In pieces of any size.
+    let all = asks(key_of(1), [3, 0, 1])
+    for i in 17..all.len() { c.inbox.push_byte(all.byte(i)); assert Caller.hear(mut c, 3) }
+    assert c.asks == [3, 0, 1] && c.inbox.is_empty()
+    for bad in [[0x36u8, 4, 0, 0, 0], [0x36, 255, 255, 255, 255], [0x36, 0, 0, 0, 128], [0x35, 0, 0, 0, 0], [0x32, 0, 0, 0, 0], [0, 0, 0, 0, 0]] {
+        let c = Caller { fd: -1, guid: 1, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stirred_ns: 0 }
+        c.inbox.push_bytes(bad)
+        assert !Caller.hear(mut c, 3)
+    }
+    // No more than the list and every file once.
+    c.inbox.push_bytes(asks(key_of(1), [1]).view_range(17, 22))
+    assert Caller.hear(mut c, 3)
+    c.inbox.push_bytes(asks(key_of(1), [1]).view_range(17, 22))
+    assert !Caller.hear(mut c, 3)
+    let rng = 5u64
+    for _round in 0..2000 {
+        let c = Caller { fd: -1, guid: 1, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), stirred_ns: 0 }
+        for _i in 0..40 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1)
+            let b = (rng >> 56).to_u8()
+            c.inbox.push_byte(if b & 3 == 0 { 0x36 } else if b & 3 == 1 { 0 } else { b })
+            if !Caller.hear(mut c, 3) { break }
+            assert c.asks.len() <= 4 && !c.asks.any({ n => n > 3 }) && c.inbox.len() < 5
+        }
+    }
+}
+
+test "what changed is a new list, and nobody gets a file that is another by now" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("ley-porter")?
+        defer { t.close() ?? () }
+        let root = std.sys.Fs.resolve(t.path())?
+        lay_out(root)?
+        let bids: std.sync.Channel<Bid> = std.sync.Channel.new(0)
+        defer { std.sync.Channel.release(move bids) }
+        let stocks: std.sync.Channel<Stock> = std.sync.Channel.new(0)
+        defer { std.sync.Channel.release(move stocks) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let porter = fork { hand_out("$root/mods.d", 1_000_000_000, bids, stocks) }
+            defer { std.sync.Channel.close(bids); std.tasks.Task.join_ok(move porter) }
+            let .Ok(first) = stocks.recv_timeout(10_000_000_000) else { assert false; return }
+            // The list isn't made anew yet, and the file is a link now, or longer, or gone.
+            for k in 0..3u64 {
+                let path = "$root/mods.d/spin/client/tables.json"
+                std.sys.Fs.remove(path)?
+                if k == 0 { std.sys.Fs.symlink("$root/secret.txt", path)? } else if k == 1 { lay(root, "mods.d/spin/client/tables.json", "{ }")? }
+                let _ = bids.try_send(.Key { key: key_of(1), guid: 7 })
+                assert heard(comes(bids, port, listener, asks(key_of(1), [3]))?).view_of() == [0x34u8]
+                if k < 2 { let _ = std.sys.Fs.remove(path) ?? (); lay(root, "mods.d/spin/client/tables.json", "{}")? }
+            }
+            // Nor through a folder on the way that is a link by now, although the file is the same.
+            std.sys.Fs.rename("$root/mods.d/spin/client/Creature", "$root/away")?
+            std.sys.Fs.symlink("$root/away", "$root/mods.d/spin/client/Creature")?
+            let _ = bids.try_send(.Key { key: key_of(1), guid: 7 })
+            assert heard(comes(bids, port, listener, asks(key_of(1), [1]))?).view_of() == [0x34u8]
+            let .Ok(next) = stocks.recv_timeout(10_000_000_000) else { assert false; return }
+            assert next.files == 1 && next.hash != first.hash
+            lay(root, "mods.d/spin/client/a|b.blp", "x")?
+            // That can't be sent, so the list stays the same and is told once more, with the reason.
+            assert stocks.recv_timeout(6_000_000_000) is .Ok(x) && x.files == 1 && x.hash == next.hash && x.said.len() == 1
+        }
+    }
+}

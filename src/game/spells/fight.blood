@@ -58,8 +58,15 @@ priv fn swing_taken(n: u32, school: u32, ca: Auras, v: Actor, va: Auras) -> u32 
     whole((n.to_f32() + extra.to_f32()) * unlessened(times, ca, school))
 }
 
+/// What a mod says of a blow that it has someone strike: nobody misses it or turns it aside, and it does so many times the
+/// harm of their weapon, or so much before armor.
+@derive(Copy)
+pub struct AsTold { pub times: f32 = 1.0, pub amount: Option<u32> = .None }
+/// More than this would be too much for the sums that come after.
+priv const MOST_HARM: f32 = 100_000_000.0
+
 /// Rolls one swing, with `off` the other hand's. Shields that soak damage come after it.
-pub fn swing(c: Actor, ca: Auras, v: Actor, va: Auras, off: bool, mut rng: engine.Rng) -> Blow {
+pub fn swing(c: Actor, ca: Auras, v: Actor, va: Auras, off: bool, mut rng: engine.Rng, told: Option<AsTold> = .None) -> Blow {
     let w = if off { c.off } else { c.main }
     let none = Hurt { school: w.school, damage: 0, resisted: 0, absorbed: 0 }
     let b = Blow { outcome: .Hit, hurts: [none, none], blocked: 0 }
@@ -80,11 +87,13 @@ pub fn swing(c: Actor, ca: Auras, v: Actor, va: Auras, off: bool, mut rng: engin
         let school = b.hurts[n].school
         let raw = if most > least { least + (rng.next() % ((most - least).to_u64() + 1)).to_u32() } else { least }
         if raw > 0 { raw = swing_done(raw, school, w, ca, c, v, va) }
+        if told is .Some(t) { raw = whole(std.num.clamp((if t.amount is .Some(a) { if n == 0 { a } else { 0 } } else { raw }).to_f32() * t.times, 0.0, MOST_HARM)) }
         if raw > 0 { raw = swing_taken(raw, school, ca, v, va) }
         b.hurts[n].damage = if school & 1 != 0 { past_armor_plain(raw, c, ca, v) } else { raw }
         lost += raw - std.num.min(b.hurts[n].damage, raw)
     }
-    b.outcome = outcome(w, off, c, ca, v, va, (rng.next() % 10001).to_i64())
+    let roll = (rng.next() % 10001).to_i64()
+    b.outcome = if told.is_none() { outcome(w, off, c, ca, v, va, roll) } else if !c.dull && roll < hundredths(std.num.max(blow_crits(w, c, ca, v, va), 0.0)) { .Crit } else { .Hit }
     // Who sits is struck where it hurts.
     if v.is_player && v.sitting && !(b.outcome is .Miss) { b.outcome = .Crit }
     match b.outcome {
@@ -154,12 +163,17 @@ priv fn outcome(w: Weapon, off: bool, c: Actor, ca: Auras, v: Actor, va: Auras, 
         let gap = top - std.num.min(defense, guard)
         if gap >= 15 { sum += gap * 200 - 1500; if roll < sum { return .Crush } }
     }
+    if c.dull { return .Hit }
+    sum += hundredths(std.num.max(blow_crits(w, c, ca, v, va), 0.0))
+    if roll < sum { .Crit } else { .Hit }
+}
+/// How often a swing strikes where it hurts, in percent.
+priv fn blow_crits(w: Weapon, c: Actor, ca: Auras, v: Actor, va: Auras) -> f32 {
+    let top = (c.level_to(v) * 5).to_i64()
+    let defense = v.defense_to(c).to_i64()
     let crit = c.crit_with(w, ca) + va.total(content.AURA_MOD_ATTACKER_MELEE_CRIT_CHANCE).to_f32()
     if va.has(content.AURA_MOD_CRIT_CHANCE_FOR_CASTER) { crit += va.sum(content.AURA_MOD_CRIT_CHANCE_FOR_CASTER, { x, _ => x.caster == c.guid }).to_f32() }
-    crit = crit - v.tough[0] + (top - defense).to_f32() * 0.04 + va.total(content.AURA_MOD_ATTACKER_SPELL_AND_WEAPON_CRIT_CHANCE).to_f32()
-    if c.dull { return .Hit }
-    sum += hundredths(std.num.max(crit, 0.0))
-    if roll < sum { .Crit } else { .Hit }
+    crit - v.tough[0] + (top - defense).to_f32() * 0.04 + va.total(content.AURA_MOD_ATTACKER_SPELL_AND_WEAPON_CRIT_CHANCE).to_f32()
 }
 
 /// What everyone near sees of a swing; `left` is the victim's health before it, and `off` when it is the other hand's.
@@ -187,14 +201,15 @@ pub fn swing_packet(from: u64, to: u64, b: Blow, left: u32, off: bool) -> wire.P
 }
 
 /// Swings a weapon of `u` at `v`: dice and the auras of both, and what shields of `v` soak up.
-pub fn World.swung(mut w: World, u: Who, v: Who, off: bool, data: content.Content) -> Blow {
+pub fn World.swung(mut w: World, u: Who, v: Who, off: bool, data: content.Content, told: Option<AsTold> = .None) -> Blow {
     let c = w.actor(u, data)
     let t = w.actor(v, data)
     let ca = w.lift_auras(u)
     let va = w.lift_auras(v)
-    let b = swing(c, ca, t, va, off, mut w.rng)
+    let b = swing(c, ca, t, va, off, mut w.rng, told)
     w.put_auras(u, ca)
     w.put_auras(v, va)
+    if w.landing.is_some() { for n in 0..2u64 { let off = w.fended(c.guid, t.guid, b.hurts[n].damage); if off > 0 { b.hurts[n].damage -= off; b.blocked += off; if !(b.outcome is .Crit) { b.outcome = .Block } } } }
     for n in 0..2u64 {
         let h = b.hurts[n]
         if h.damage == 0 { continue }

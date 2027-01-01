@@ -1,0 +1,111 @@
+/// The files that mods have for clients, all that lies in `mods.d/*/client/`: which of them may be sent, the list of them,
+/// and who is told that there is one. Only wrathblood can take them, and says so with "hello 3"; no other client hears a
+/// word of it. Reading and sending the files is up to `server/porter.blood`, and docs/MODDING.md has the whole talk.
+///
+/// | To a client, as an addon message with the prefix LEY | |
+/// |---|---|
+/// | `F` hash `\1` size | The list of files now: its SHA-256 and its length. An empty one has 0 |
+/// | `K` key | What opens the login server's store, once and within a minute |
+///
+/// | From a client | |
+/// |---|---|
+/// | `w` | It wants a key |
+///
+/// The list is a text with a line for each file, `hash size mod/path`, in the order of their names in small letters.
+namespace mods
+
+/// One file: its name with the mod's before it, as in `spin/Creature/Wolf/Wolf.m2`.
+@derive(Eq, Show)
+pub struct Ware { pub name: str, pub size: u64, pub hash: str }
+
+/// Nobody takes more than this, and wrathblood has the same limits.
+pub const MOST_WARES: u64 = 4096
+pub const LARGEST_WARE: u64 = 64 << 20
+pub const MOST_IN_ALL: u64 = 512 << 20
+priv const LONGEST_NAME: u64 = 200
+priv const MOST_PARTS: u64 = 16
+
+/// The first version of a client that knows all this.
+priv const KNOWS_FILES: u32 = 3
+/// Nobody gets keys faster than this.
+priv const BETWEEN_KEYS_MS: u64 = 1000
+
+/// Whether a name is one that every system can have, and that leads nowhere else.
+pub fn is_plain(name: str) -> bool {
+    if name.is_empty() || name.len() > LONGEST_NAME { return false }
+    for i in 0..name.len() { let b = name.byte(i); if b < ' ' || b > '~' || b is '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' { return false } }
+    let parts = name.split("/")
+    parts.len() <= MOST_PARTS && !parts.any({ p => p.is_empty() || p.starts_with(".") || p.starts_with(" ") || p.ends_with(".") || p.ends_with(" ") })
+}
+
+/// The list of these files, the files in its order, and what is said of those that can't be in it.
+pub fn list_of(files: [Ware]) -> (str, Vec<Ware>, Vec<str>) {
+    let found = files.to_vec()
+    let said: Vec<str> = []
+    let all: Vec<Ware> = []
+    let out = std.bytes.Bytes.new()
+    found.sort_by({ (a: Ware, b: Ware) -> Ordering => let by = std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name)); if by is .Equal { a.name.cmp(b.name) } else { by } })
+    // A file and a folder of one name can't be together everywhere, nor can names that differ only in their capitals.
+    let taken: Set<str> = Set.new()
+    let mods: Map<str, str> = Map.new()
+    let sum: u64 = 0
+    for w in move found {
+        let low = std.text.ascii_lower_str(w.name)
+        let mod = w.name.split("/")[0].clone()
+        let why = if !is_plain(w.name) { "its name has more than the letters, digits and signs that every system knows, or is too long" }
+            else if w.size > LARGEST_WARE { "it has more than ${LARGEST_WARE >> 20} MB" }
+            else if (mods.get_cloned(std.text.ascii_lower_str(mod)) ?? mod) != mod || clashes(taken, low) { "another has the same name but for its capitals" }
+            else { "" }
+        if !why.is_empty() { said.push("mods: clients don't get ${w.name}: $why"); continue }
+        if all.len() == MOST_WARES { return ("", [], ["mods: there are more than $MOST_WARES files for clients, so they get none"]) }
+        sum += w.size
+        if sum > MOST_IN_ALL { return ("", [], ["mods: the files for clients are more than ${MOST_IN_ALL >> 20} MB together, so they get none"]) }
+        mods.insert(std.text.ascii_lower_str(mod), mod)
+        let _ = taken.insert(low)
+        out.push_str(w.hash); out.push_byte(' '); out.push_u64(w.size); out.push_byte(' '); out.push_str(w.name); out.push_byte('\n')
+        all.push(move w)
+    }
+    (out.to_str() ?? "", all, said)
+}
+/// Whether a file is there already, or one where this name has a folder.
+priv fn clashes(taken: Set<str>, low: str) -> bool {
+    if taken.contains(low) { return true }
+    for i in 0..low.len() { if low.byte(i) == '/' && taken.contains(low[0..i].clone()) { return true } }
+    false
+}
+
+/// What clients are offered, and who of them wants a key. Without a hash there is no offer: the owner has turned it off.
+pub struct Offer { hash: str = "", size: u64 = 0, fresh: bool = false, wants: Vec<u64> = [], given: Map<u64, u64> = [] }
+
+/// From now on this is the list. Gives whether it is another.
+pub fn Host.put_list(mut h: Host, hash: str, size: u64) -> bool {
+    let other = h.offer.hash != hash
+    if other { h.offer.fresh = true }
+    h.offer.hash = hash.clone()
+    h.offer.size = size
+    other
+}
+
+/// Tells the clients that can take files which there are: all of them, or one that just said it is there.
+fn Host.tell_offer(mut h: Host, mut w: game.World, new: Option<u64>) {
+    if new is .None { if !h.offer.fresh { return }; h.offer.fresh = false }
+    if h.offer.hash.is_empty() { return }
+    for i in 0..w.players.len() {
+        let guid = w.players[i].guid
+        if new is .Some(g) && g != guid || (h.clients.lookup(guid) ?? 0) < KNOWS_FILES { continue }
+        w.tell_addon(i, game.MODS_PREFIX, "F${h.offer.hash}\u{1}${h.offer.size}")
+    }
+}
+
+fn Host.hear_want(mut h: Host, guid: u64) { if !h.offer.hash.is_empty() && (h.clients.lookup(guid) ?? 0) >= KNOWS_FILES && !h.offer.wants.contains(guid) { h.offer.wants.push(guid) } }
+
+/// Who is to get a key now, by `give_key`. Whoever asks too often waits.
+pub fn Host.wanting(mut h: Host, now_ms: u64) -> Vec<u64> {
+    if h.offer.wants.is_empty() { return [] }
+    h.offer.given.retain { _g, at => at + BETWEEN_KEYS_MS > now_ms }
+    let now = [g for g in h.offer.wants if !h.offer.given.contains(g)]
+    h.offer.wants.retain { g => !now.contains(g) }
+    for g in now { h.offer.given.insert(g, now_ms) }
+    now
+}
+pub fn Host.give_key(_h: Host, mut w: game.World, guid: u64, key: str) { if w.player(guid) is .Some(i) { w.tell_addon(i, game.MODS_PREFIX, "K$key") } }
