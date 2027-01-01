@@ -2,7 +2,8 @@
 ///
 /// Ported from AzerothCore's `Vehicle.cpp`, `VehicleHandler.cpp`, `Unit.cpp` and `Player.cpp`
 /// (GPL-2.0-or-later). Mounts that seat others are in `shared_mounts.blood`. Not ported: vehicles'
-/// immunities, spells that aim at passengers, and what single quests do on top.
+/// immunities, spells that aim at passengers, and what single quests do on top. What they take of their drivers'
+/// gear is `spell_gen_vehicle_scaling` of `spell_generic.cpp`.
 ///
 /// A seat is held by the aura that boarding leaves on the vehicle; when that goes, so does its rider.
 namespace game
@@ -335,7 +336,7 @@ pub fn World.unseat(mut w: World, guid: u64, lands: bool) {
     // The aura that held the seat.
     if k is .Some(c) {
         let gone = w.creatures[c].magic.auras.take { a => a.caster == guid && a.parts.any({ p => p.kind == content.AURA_CONTROL_VEHICLE }) }
-        for a in gone { if a.slot != NO_SLOT { w.around(host, aura_gone(host, a.slot), true) }; w.got_off.push((guid, a.spell)) }
+        for a in gone { if a.slot != NO_SLOT { w.around(host, aura_gone(host, a.slot), true) }; w.got_off.push((guid, a.spell, host)) }
     }
     let to: Option<(engine.Vec3, f32)> = .None
     if k is .Some(c) {
@@ -398,12 +399,20 @@ pub fn World.step_down(mut w: World, guid: u64, data: content.Content) {
 }
 priv fn World.hears_down(mut w: World, data: content.Content) { if !w.got_down.is_empty() { for x in std.mem.take(mut w.got_down) { if w.by_guid.lookup(x.0) is .Some(k) { w.hear(k, DESCENDED, x.1, 0, 0, 0, data) } } } }
 
+/// What a ride brought upon the vehicle beside the seat goes with whoever got out of it (`HandleAuraLinked`).
+priv fn World.loses_linked(mut w: World, x: (u64, u32, u64), data: content.Content) {
+    if w.seat_of(x.0) is .Some(s) && w.rides[s.0].guid == x.2 { return }
+    let .Some(v) = w.who(x.2) else { return }
+    let .Some(sp) = data.spells.get(x.1) else { return }
+    for e in sp.effects { if e.aura == BRINGS_ANOTHER { w.take_aura(v, e.trigger, x.0, data) } }
+}
+
 /// Has whoever no longer meets what a vehicle asks get out, one at a time: most are for one stretch of land.
 /// Where the ground isn't loaded nobody can tell which that is, so there they stay.
 pub fn World.tend_rides(mut w: World, data: content.Content) {
     w.hears_down(data)
     // Some of the spells that hold a seat do something to the rider too, like keeping them from harm.
-    if !w.got_off.is_empty() { for x in std.mem.take(mut w.got_off) { if w.seat_of(x.0).is_none() && w.who(x.0) is .Some(u) { w.take_aura(u, x.1, 0, data) } } }
+    if !w.got_off.is_empty() { for x in std.mem.take(mut w.got_off) { if w.seat_of(x.0).is_none() && w.who(x.0) is .Some(u) { w.take_aura(u, x.1, 0, data) }; w.loses_linked(x, data) } }
     for n in 0..w.rides.len() {
         if n >= w.rides.len() || w.now_ms < w.rides[n].ask_ms { continue }
         w.rides[n].ask_ms = w.now_ms + 1000
@@ -667,4 +676,54 @@ priv fn World.seat_elsewhere(mut w: World, i: u64, guid: u64, seat: u64, data: c
     let .Some(h) = w.by_guid.lookup(host) else { return }
     let tied = w.creatures[k].on == host || w.creatures[h].on == guid
     if tied && w.rides[x.0].chairs[x.1] is .Some(s) { if s.switches() { w.click(i, k, .Some(seat), data) } }
+}
+
+// ---- Gear Scaling
+
+/// `spell_gen_vehicle_scaling`: what a vehicle takes of its driver's gear.
+pub fn is_gear_scaling(spell: u32) -> bool { spell is 65266 | 65635 | 65636 | 66666 | 66667 | 66668 }
+/// The one of them that goes by the items' middle level; the others by their sum.
+priv const BY_MIDDLE_LEVEL: u32 = 66668
+/// The amounts of such an aura as `CalculateAmount` has them, or nothing when who casts it doesn't drive.
+pub fn World.geared(w: World, k: u64, sp: content.Spell, plan: AuraPlan, data: content.Content) -> Option<AuraPlan> {
+    if w.creatures[k].driver != plan.caster { return .None }
+    let .Some(i) = w.player(plan.caster) else { return .None }
+    let x = plan
+    if sp.id == BY_MIDDLE_LEVEL {
+        // Below 205 the spell's own stand.
+        let middle = w.item_levels(i, data) / WORN_COUNTED
+        if middle >= 205.0 { for n in 0..3u64 { if sp.effects[n].is_aura() { x.amounts[n] = (middle - 205.0).to_i32() } } }
+    } else {
+        let more = std.num.max((w.item_levels(i, data) - 2500.0) / 5.0 / 100.0, 0.1).to_i32()
+        for n in 0..3u64 { if sp.effects[n].is_aura() { x.amounts[n] = more } }
+    }
+    .Some(x)
+}
+/// All places but the shirt, the off hand, the ranged weapon and the tabard.
+priv const WORN_COUNTED: f32 = 15.0
+/// `Player::GetTotalItemLevel`: lesser kinds count for less than they are.
+priv fn World.item_levels(w: World, i: u64, data: content.Content) -> f32 {
+    let sum = 0.0f32
+    for h in w.players[i].c.items {
+        if h.slot >= 16 || h.slot == 3 { continue }
+        let .Some(it) = data.items.lookup(h.entry) else { continue }
+        let level = it.item_level.to_f32()
+        let counts = match it.quality { 0 | 1 | 2 => level - 26.0, 3 => level - 13.0, 7 => w.players[i].c.level.to_f32() * 2.33, _ => level }
+        sum += std.num.max(counts, 0.0)
+    }
+    sum
+}
+/// The health that such an aura adds to a vehicle, and takes back.
+pub fn World.plates(mut w: World, k: u64, x: Aura, on: bool) {
+    let more = 0
+    for p in x.parts { if p.kind == AURA_MORE_HEALTH_PERCENT { more += p.amount } }
+    if more <= 0 { return }
+    let times = (100 + more).to_u64()
+    let c = w.creatures[k]
+    let full = if on { c.max_health.to_u64() * times / 100 } else { c.max_health.to_u64() * 100 / times }
+    let now = if on { c.health.to_u64() * times / 100 } else { c.health.to_u64() * 100 / times }
+    w.creatures[k].max_health = std.num.max(full, 1).to_u32()
+    w.creatures[k].health = std.num.min(now.to_u32(), w.creatures[k].max_health)
+    let v = w.creatures[k]
+    w.show(k, [(U_HEALTH, v.health), (U_MAXHEALTH, v.max_health)])
 }
