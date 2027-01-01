@@ -13,6 +13,12 @@ LEYLINE_MODULE_SECRET=change-me-to-32-or-more-random-characters
 
 Limits and other options are in [SETTINGS.md](SETTINGS.md#agent-api). The actions and events are described in wrath-mcp's [protocol](https://github.com/Shard/wrath-mcp/blob/master/module/PROTOCOL.md).
 
+Not done yet: being knocked back. An agent stays where it is.
+
+One small difference for flying: a flight can land when the point is up to half a yard under a building's floor. The module refuses it.
+
+On boats, zeppelins, lifts and the tram, Leyline differs from the module in two ways. Who stands on a tower or a pier next to a ship isn't aboard, while the module counts everyone inside the box around the ship. And a walk on the deck of a moving ship goes along with it.
+
 ## Extras
 
 Leyline adds a few things that AzerothCore can't do. They all need the secret.

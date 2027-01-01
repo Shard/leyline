@@ -1,0 +1,97 @@
+/// Lifts, trams and ships, as a client rides them: no map of the ground knows them, so one walks straight on and off,
+/// says with each step what one stands on, and is told where it all goes.
+///
+/// Ported from wrath-mcp's `WbManager.cpp` and `WbCar.h` (MIT).
+namespace door
+
+/// The way on or off is no longer than this, nor higher.
+priv const GANGWAY: f32 = 30.0
+
+fn is_vessel(guid: u64) -> bool { guid >> 48 == game.SHIP_ID >> 48 || guid >> 48 == game.FERRY_ID >> 48 }
+priv fn knot(mut j: std.json.Writer, v: game.Vessel) { id(mut j, "guid", v.guid); j.field_u64("entry", v.entry.to_u64()); place(mut j, "pos", v.at.x, v.at.y, v.at.z, .Some(v.at.o)) }
+
+/// What a player rides now.
+fn ridden(w: game.World, i: u64, data: content.Content) -> Option<game.Vessel> {
+    let on = w.players[i].move_.on
+    if !is_vessel(on) { return .None }
+    for v in w.vessels(w.players[i].c.map, data, { g => g == on }) { return .Some(v) }
+    .None
+}
+/// What one would stand on there, of what the client was told of and is near.
+fn Door.vessel_at(d: Door, k: u64, w: game.World, map: u32, p: engine.Vec3, data: content.Content) -> Option<game.Vessel> {
+    if d.agents[k].cars.is_empty() { return .None }
+    for v in w.vessels(map, data, { g => d.agents[k].cars.contains(g) }) { if w.stands_on(v, p) { return .Some(v) } }
+    .None
+}
+/// Those near enough to matter.
+fn Door.vessels_near(d: Door, k: u64, i: u64, w: game.World, data: content.Content) -> Vec<game.Vessel> {
+    let m = w.players[i].move_
+    let all = w.vessels(w.players[i].c.map, data, { g => g == m.on || d.agents[k].seen.known.contains(g) })
+    [v for v in all if v.guid == m.on || v.apart(m.x, m.y) <= w.sight_on(w.players[i].c.map)]
+}
+
+/// The straight way onto one of them, or off it, when that is what a walk is.
+fn Door.gangway(mut d: Door, k: u64, i: u64, from: engine.Vec3, want: engine.Vec3, w: game.World, data: content.Content) -> Option<Way> {
+    d.agents[k].cars = [v.guid for v in d.vessels_near(k, i, w, data)]
+    if d.agents[k].cars.is_empty() || flat(from, want) > GANGWAY || std.f32.abs(from.z - want.z) > GANGWAY { return .None }
+    let map = w.players[i].c.map
+    let end = want
+    // Asked for by its own place, which is often high over its deck, or at any height: where one can step onto it.
+    let onto: Option<game.Vessel> = .None
+    for v in w.vessels(map, data, { g => d.agents[k].cars.contains(g) }) {
+        if !v.holds(want) { continue }
+        if !w.ground.sight.has_look(v.look) { onto = .Some(v); break }
+        let level = engine.Vec3 { x: want.x, y: want.y, z: from.z }
+        let low = if v.box is .Some(b) { std.num.max(want.z - b.0.z, game.UNDERFOOT) } else { game.UNDERFOOT }
+        // A tram's car has its own place on its roof.
+        let itself = ground.apart(want, engine.Vec3 { x: v.at.x, y: v.at.y, z: v.at.z }) < 1.0
+        let h: Option<f32> = .None
+        for t in if itself { [(level, game.UNDERFOOT), (want, game.UNDERFOOT), (want, low)] } else { [(want, game.UNDERFOOT), (level, game.UNDERFOOT), (want, low)] } { if h.is_none() { h = w.deck(v, t.0, t.1) } }
+        if h is .Some(z) { end.z = z; onto = .Some(v); break }
+    }
+    let there = onto.is_some()
+    if !there && !is_vessel(w.players[i].move_.on) && d.vessel_at(k, w, map, from, data).is_none() { return .None }
+    // Whoever steps off comes down to what is there.
+    if !there { if deep(w.ground, map, want) is .Some(level) { end.z = level - HOLD } else if w.ground.floor(map, want) is .Some(h) { end.z = h } }
+    // Who walks about on one goes along with it.
+    d.agents[k].host = if onto is .Some(v) && v.guid == w.players[i].move_.on { .Some((v.guid, v.at)) } else { .None }
+    .Some(Way { points: [from, end], rise: 1, dive: 0xFFFF_FFFF, whole: true, goal: end })
+}
+
+priv fn along(p: engine.Vec3, was: content.Place, now: content.Place) -> engine.Vec3 { game.off_deck(game.on_deck(p, was), now) }
+/// Takes a walk about a deck along with it.
+fn Door.carry_walk(mut d: Door, k: u64, w: game.World, map: u32, data: content.Content) {
+    let .Some(h) = d.agents[k].host else { return }
+    for v in w.vessels(map, data, { g => g == h.0 }) {
+        for n in 0..d.agents[k].walk.points.len() { d.agents[k].walk.points[n] = along(d.agents[k].walk.points[n], h.1, v.at) }
+        d.agents[k].walk.at = along(d.agents[k].walk.at, h.1, v.at)
+        d.agents[k].walk.z = d.agents[k].walk.at.z
+        d.agents[k].walk.want = along(d.agents[k].walk.want, h.1, v.at)
+        d.agents[k].host = .Some((h.0, v.at))
+    }
+}
+
+/// Once a second: where those nearby are, whether they lie at a platform, and where the one that carries this player brought it.
+fn Door.tell_vessels(mut d: Door, k: u64, i: u64, mut w: game.World, data: content.Content) {
+    if w.now_ms < d.agents[k].cars_ms { return }
+    d.agents[k].cars_ms = w.now_ms + TOLD_MS
+    let all = d.vessels_near(k, i, w, data)
+    let had = std.mem.replace(mut d.agents[k].cars, [v.guid for v in all])
+    for v in all {
+        w.ground.sight.ask_look(v.look)
+        d.emit(k, "WB_TRANSPORT_PROGRESS", 0xFF06, wall_ms(w), { j =>
+            knot(mut j, v); j.field_u64("progressMs", v.way_ms)
+            if v.period_ms != 0 { j.field_u64("periodMs", v.period_ms) }
+            if v.docked is .Some(x) { j.field_bool("docked", x) }
+        })
+    }
+    if had.any({ g => !all.any({ v => v.guid == g }) }) {
+        for v in w.vessels(w.players[i].c.map, data, { g => had.contains(g) && !all.any({ v => v.guid == g }) }) {
+            d.emit(k, "WB_TRANSPORT_PROGRESS", 0xFF06, wall_ms(w), { j => knot(mut j, v); j.field_u64("progressMs", v.way_ms); j.field_bool("inRange", false) })
+        }
+    }
+    if d.agents[k].walk.active { return }
+    let .Some(v) = ridden(w, i, data) else { return }
+    let m = w.players[i].move_
+    d.emit(k, "WB_RIDE_PROGRESS", 0xFF05, wall_ms(w), { j => id(mut j, "transportGuid", v.guid); j.field_u64("transportEntry", v.entry.to_u64()); place(mut j, "pos", m.x, m.y, m.z, .Some(m.o)) })
+}

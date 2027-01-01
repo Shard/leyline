@@ -80,6 +80,9 @@ test "every layout is one it knows" {
 
 priv fn ask(path: str, body: str) -> str { "POST $path HTTP/1.1\r\nAuthorization: Bearer 0123456789012345678901234567890123\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
 
+/// All that a line is to be told, as text.
+priv fn written(d: Door, peer: u64) -> str { (d.out.get_cloned(peer) ?? std.bytes.Bytes.new()).into_str_lossy() }
+
 test "bad requests are answered and leave nothing behind" {
     // A world without content has no races to make a character of: the door says so and goes on.
     let w = game.World.new(1, 1_000_000, "hello")
@@ -88,14 +91,35 @@ test "bad requests are answered and leave nothing behind" {
     d.open(7)
     let b = bytes(ask("/session", "{\"token\":\"tttttttttttttttttttttttttttttttt\",\"character\":\"Abc\",\"race\":1,\"class\":1}"))
     provide { nav.Ways.None } { d.hear(7, mut b, mut w, data, [1u8; 32]) }
-    assert d.out.len() == 1 && d.out[0].1.clone().into_str_lossy().contains("char_create_failed_code_49")
+    assert written(d, 7).contains("char_create_failed_code_49")
     assert w.sessions.is_empty() && d.agents.is_empty()
     for body in ["", "[]", "{", "{\"token\":5}", "{\"token\":\"x\",\"action\":\"raw\",\"opcode\":\"CMSG_EMOTE\",\"payload\":\"0g\"}", "{\"token\":\"x\",\"action\":\"move_to\",\"x\":1e999,\"y\":null,\"z\":\"\"}"] {
         let b = bytes(ask("/action", body))
         provide { nav.Ways.None } { d.hear(7, mut b, mut w, data, [1u8; 32]) }
     }
-    assert d.out.len() == 7
-    for i in 1..7u64 { assert d.out[i].1.clone().into_str_lossy().starts_with("HTTP/1.1 40") }
+    assert written(d, 7).split("HTTP/1.1 40").len() == 7
+}
+
+test "what many hear is worded once, except for who takes it for something else" {
+    let w = game.World.new(1, 1_000_000, "")
+    let d = Door.new("0123456789012345678901234567890123", true, Lore.new(mut Map.new()))
+    for sid in 1..5u64 { d.agents.push(Agent { sid: sid, token: "$sid", account: "", name: "", guid: sid, race: 1, class: 1, gm: false, seq: sid * 9, ears: [sid], seen: Seen {}, walk: Walk {} }); d.seats.insert(sid, sid - 1) }
+    // The third was never shown it, and so knows no more than its entry.
+    for k in [0u64, 1, 3] { d.agents[k].seen.known.insert(77, 3) }
+    let p = wire.Packet.new(0x0A9)
+    p.u32(1); p.u8(0); p.packed(77); p.u8(1); p.u32(1 << 3 | 1 << 24); p.u32(6); p.u32(50)
+    w.out.push(game.Out { sid: 1, to: [1, 2, 3, 4, 9], packet: p })
+    let deed = wire.Packet.new(0x468)
+    deed.packed(2); deed.u32(6); deed.u32(0)
+    w.out.push(game.Out { sid: 1, to: [1, 2], packet: deed })
+    d.drain(mut w, content.Content.blank())
+    assert d.out.len() == 4 && w.out.len() == 1 && w.out[0].to == [9]
+    for n in [(0u64, "9"), (1, "18"), (3, "36")] { assert written(d, n.0 + 1).contains("{\"seq\":${n.1},\"opcode\":\"SMSG_UPDATE_OBJECT\",") && written(d, n.0 + 1).contains("\"guid\":\"77\",\"fields\":{\"entry\":6,\"health\":50}}]}}") }
+    assert written(d, 3).contains("{\"seq\":27,") && written(d, 3).ends_with("\"fields\":{\"entry\":6}}]}}")
+    assert written(d, 1).contains("\"self\":false") && written(d, 2).contains("\"self\":true")
+    let b = std.bytes.Bytes.new()
+    event(mut b, 3, std.bytes.of_str("{\"a\":1}"))
+    assert b.into_vec() == frame(1, std.bytes.of_str("{\"seq\":3,\"a\":1}")).into_vec()
 }
 
 /// Land with one race to be of, and a wagon that a player may drive.
@@ -148,16 +172,44 @@ test "an agent answers whoever puts it elsewhere or holds it, or what it drives"
     }
 }
 
+test "who asked is written to at once, and others with the world's next step" {
+    provide { nav.Ways.None } {
+        let c = country()?
+        let w = game.World.new(1, 1_000_000, "")
+        w.ground = ground.Ground.level()
+        let d = Door.new("0123456789012345678901234567890123", false, Lore.new(mut Map.new()))
+        d.open(7)
+        let b = bytes(ask("/session", "{\"token\":\"tttttttttttttttttttttttttttttttt\",\"character\":\"Abc\",\"race\":1,\"class\":1}"))
+        d.hear(7, mut b, mut w, c, [1u8; 32])
+        d.open(9)
+        d.agents[0].ears = [9]
+        d.soon.clear(); d.out = Map.new()
+        let p = wire.Packet.new(0x1CB)
+        p.text("hello")
+        w.send(d.agents[0].sid, move p)
+        d.drain(mut w, c)
+        assert d.soon.is_empty() && !written(d, 9).is_empty()
+        let b = bytes(ask("/action", "{\"token\":\"tttttttttttttttttttttttttttttttt\",\"action\":\"attack_stop\"}"))
+        d.hear(7, mut b, mut w, c, [1u8; 32])
+        assert d.soon == [7, 9] && written(d, 7).contains("\"action\":\"attack_stop\"")
+        // Its number may be given to another connection.
+        d.shut(9)
+        assert written(d, 9).is_empty()
+    }
+}
+
 priv fn put_floats(mut b: std.bytes.Bytes, v: [f32]) { for x in v { b.push_u32_le(x.to_bits()) } }
 priv fn put_words(mut b: std.bytes.Bytes, v: [u32]) { for x in v { b.push_u32_le(x) } }
 /// A model of one upright square, 4 wide and 3 high, that a walk along x runs into.
-priv fn slab() -> std.bytes.Bytes {
+priv fn slab() -> std.bytes.Bytes { square([-0.1, -2.0, 0.0, 0.1, 2.0, 3.0], [0.0, -2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0, 0.0, -2.0, 3.0]) }
+/// One that lies flat, 6 by 6, to stand on.
+priv fn plate() -> std.bytes.Bytes { square([-3.0, -3.0, -0.1, 3.0, 3.0, 0.1], [-3.0, -3.0, 0.0, 3.0, -3.0, 0.0, 3.0, 3.0, 0.0, -3.0, 3.0, 0.0]) }
+priv fn square(box: [f32; 6], corners: [f32; 12]) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_str("VMAP_4.8WMOD"); put_words(mut b, [8, 1])
     b.push_str("GMOD"); b.push_u32_le(1)
-    let box: [f32; 6] = [-0.1, -2.0, 0.0, 0.1, 2.0, 3.0]
     put_floats(mut b, box); put_words(mut b, [0, 1])
-    b.push_str("VERT"); put_words(mut b, [0, 4]); put_floats(mut b, [0.0, -2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 3.0, 0.0, -2.0, 3.0])
+    b.push_str("VERT"); put_words(mut b, [0, 4]); put_floats(mut b, corners)
     b.push_str("TRIM"); put_words(mut b, [0, 2, 0, 1, 2, 0, 2, 3])
     b.push_str("MBIH"); put_floats(mut b, box); put_words(mut b, [3, 3 << 30, 2, 0, 2, 0, 1])
     b.push_str("LIQU"); b.push_u32_le(0)
@@ -282,4 +334,59 @@ test "a gate out in the world stops spells until it is shot to pieces, and only 
     c.things.kinds.insert(5, content.ThingKind { airy: true, ..gate })
     w.note_barriers(571, c)
     assert w.casts_across(571, here, there)
+}
+
+priv fn pass(mut d: Door, mut w: game.World, c: content.Content, ms: u64) needs { nav.Ways } {
+    let end = w.now_ms + ms
+    while w.now_ms < end { w.step(c, w.now_ms + 50); d.tick(mut w, c) }
+}
+/// What listeners were sent since the last time.
+priv fn heard(mut d: Door) -> str { let s = ""; for (_p, b) in std.mem.take(mut d.out).entries() { s.push(b.clone().into_str_lossy()) }; s }
+
+test "an agent walks onto a lift, goes up with it, is told where it is, and walks off" {
+    provide { nav.Ways.None } {
+        let c = country()?
+        // It waits four seconds at the bottom, goes 20 yards up in two, and waits there for ten.
+        c.things.kinds.insert(5, content.ThingKind { entry: 5, kind: content.LIFT, display: 9, name: "Lift", icon: "", caption: "", note: "", size: 1.0, data: [0u32; 24], faction: 0, flags: 0, money: (0, 0) })
+        c.things.all.push(content.Thing { id: 1, kind: 5, place: content.Place { map: 0, x: 10.0, y: 0.0, z: 0.0, o: 0.0 }, turn: 0, respawn_s: 0, progress: 0, state: 1, moves: true, roll: [0.0, 1.0] })
+        c.things.movers.insert(0, [0])
+        c.ferries.insert(5, content.Ferry.new([(0, 0.0, 0.0, 0.0), (4000, 0.0, 0.0, 0.0), (6000, 0.0, 0.0, 20.0), (16000, 0.0, 0.0, 20.0), (18000, 0.0, 0.0, 0.0)]))
+        let w = game.World.new(1, 1_000_000, "")
+        w.ground = ground.Ground.level()
+        let looks = bytes("VMAP_4.8")
+        looks.push_u32_le(9); looks.push_byte(0); looks.push_u32_le(8); looks.push_str("Lift.wmo"); put_floats(mut looks, [-9.0, -9.0, -0.5, 9.0, 9.0, 12.0])
+        assert w.ground.sight.put_looks(looks)
+        w.ground.sight.ask_look(9)
+        assert w.ground.sight.put("Lift.wmo.vmo", plate())
+        w.ground.sight.wanted = []
+        let d = Door.new("0123456789012345678901234567890123", true, Lore.new(mut Map.new()))
+        d.open(7)
+        let b = bytes(ask("/session", "{\"token\":\"tttttttttttttttttttttttttttttttt\",\"character\":\"Abc\",\"race\":1,\"class\":1}"))
+        d.hear(7, mut b, mut w, c, [1u8; 32])
+        d.agents[0].ears.push(8)
+        // At the bottom, with the whole wait ahead. Beside it one stands on the ground, though its box is far wider than it is.
+        let id = game.thing_guid(c.things.all[0])
+        pass(mut d, mut w, c, 18_000 - w.now_ms % 18_000 + 100)
+        assert d.agents[0].seen.known.contains(id)
+        assert heard(mut d).contains("\"opcode\":\"WB_TRANSPORT_PROGRESS\"")
+        let b = bytes(ask("/action", "{\"token\":\"tttttttttttttttttttttttttttttttt\",\"action\":\"move_to\",\"x\":11,\"y\":0,\"z\":8}"))
+        d.hear(7, mut b, mut w, c, [1u8; 32])
+        pass(mut d, mut w, c, 2500)
+        let on = heard(mut d)
+        assert on.contains("\"status\":\"arrived\"") && on.contains("\"onTransport\":{\"guid\":\"$id\",\"entry\":5}") && on.contains("\"docked\":true")
+        assert w.players[0].move_.on == id && w.players[0].move_.z == 0.0 && w.players[0].move_.flags & game.ON_TRANSPORT != 0
+        // Up, without another word from the client.
+        pass(mut d, mut w, c, 5000)
+        let up = heard(mut d)
+        assert w.players[0].move_.z == 20.0 && up.contains("\"opcode\":\"WB_RIDE_PROGRESS\"") && up.contains("\"docked\":false")
+        // What it does up there is done aboard. Off the edge it comes down to the ground.
+        let b = bytes(ask("/action", "{\"token\":\"tttttttttttttttttttttttttttttttt\",\"action\":\"stop\"}"))
+        d.hear(7, mut b, mut w, c, [1u8; 32])
+        assert w.players[0].move_.on == id && w.players[0].move_.z == 20.0
+        let b = bytes(ask("/action", "{\"token\":\"tttttttttttttttttttttttttttttttt\",\"action\":\"move_to\",\"x\":15,\"y\":0,\"z\":20}"))
+        d.hear(7, mut b, mut w, c, [1u8; 32])
+        pass(mut d, mut w, c, 5000)
+        let off = heard(mut d)
+        assert off.contains("\"status\":\"arrived\"") && off.contains("\"meshZ\":0") && !off.contains("onTransport") && w.players[0].move_.on == 0 && w.players[0].move_.x == 15.0
+    }
 }

@@ -14,6 +14,9 @@ pub const FERRY_ID: u64 = 0xF120_0000_0000_0000
 priv const SAILS: u16 = 0x252
 priv const MAX_OFFSET: f32 = 75.0
 priv const BOATS_MS: u64 = 250
+/// Feet may be this far under a deck, or over it, and still stand on it.
+priv const STEP_UP: f32 = 1.5
+pub const UNDERFOOT: f32 = 3.0
 /// Riders cross to another map this much before their ship does: a client whose clock runs ahead
 /// would see it sail off without them.
 priv const LEAD_MS: u64 = 750
@@ -128,6 +131,61 @@ priv fn World.carrier(w: World, map: u32, guid: u64, data: content.Content) -> O
     let .Some(list) = data.things.movers.get_view(ground.land(map)) else { return .None }
     for n in list { let t = housed(data.things.all[n.to_u64()], map); if thing_guid(t) == guid { return w.lift_place(t, data) } }
     .None
+}
+
+/// Something that carries whoever stands on it, as it is now. `box` is what it fills, when its shape is known.
+@derive(Copy)
+pub struct Vessel { pub guid: u64, pub entry: u32, pub at: content.Place, pub way_ms: u64, pub period_ms: u64, pub docked: Option<bool>, pub look: u32, pub size: f32, pub box: Option<(engine.Vec3, engine.Vec3)> }
+
+priv fn World.vessel_of(w: World, guid: u64, entry: u32, at: content.Place, way_ms: u64, period_ms: u64, docked: Option<bool>, data: content.Content) -> Vessel {
+    let box: Option<(engine.Vec3, engine.Vec3)> = .None
+    let look = (0u32, 1.0f32)
+    if data.things.kinds.get_view(entry) is .Some(k) { look = (k.display, k.size) }
+    if data.things.kinds.get_view(entry) is .Some(k) && w.ground.sight.look_box(k.display, (at.x, at.y, at.z), at.o, k.size) is .Some(b) {
+        box = .Some((engine.Vec3 { x: b.0.0, y: b.0.1, z: b.0.2 }, engine.Vec3 { x: b.1.0, y: b.1.1, z: b.1.2 }))
+    }
+    Vessel { guid: guid, entry: entry, at: at, way_ms: way_ms, period_ms: period_ms, docked: docked, look: look.0, size: look.1, box: box }
+}
+/// All on a map that `knows` picks: ships, lifts and the cars of trams.
+pub fn World.vessels(w: World, map: u32, data: content.Content, knows: (u64) -> bool) -> Vec<Vessel> {
+    let out: Vec<Vessel> = []
+    for s in w.airships { if s.at.map == map && knows(s.guid) { out.push(w.vessel_of(s.guid, s.kind, s.at, s.way_ms, 0, .None, data)) } }
+    for b in data.boats {
+        let guid = SHIP_ID | b.id.to_u64()
+        if !knows(guid) { continue }
+        let at = berth_told(b, w.now_ms)
+        if at.map == map { out.push(w.vessel_of(guid, b.entry, at, w.now_ms % b.period_ms, 0, .None, data)) }
+    }
+    let .Some(list) = data.things.movers.get_view(ground.land(map)) else { return out }
+    for n in list {
+        let t = housed(data.things.all[n.to_u64()], map)
+        let guid = thing_guid(t)
+        if !knows(guid) { continue }
+        let .Some(k) = data.things.kinds.get_view(t.kind) else { continue }
+        let .Some(f) = data.ferries.get_view(t.kind) else { continue }
+        let way = w.lift_way(t, k, f, w.thing_state(t) != 1)
+        out.push(w.vessel_of(guid, t.kind, mover_place(t, f, way), way % std.num.max(f.period_ms, 1), f.period_ms, f.docked(way), data))
+    }
+    out
+}
+/// How far off it is, seen from above. Some lifts are shaped round a point that is far from where they are.
+pub fn Vessel.apart(v: Vessel, x: f32, y: f32) -> f32 {
+    let d = if v.box is .Some(b) { (std.num.max(b.0.x - x, std.num.max(x - b.1.x, 0.0)), std.num.max(b.0.y - y, std.num.max(y - b.1.y, 0.0))) } else { (v.at.x - x, v.at.y - y) }
+    std.f32.sqrt(d.0 * d.0 + d.1 * d.1)
+}
+/// Its deck below a point, no farther down than this.
+pub fn World.deck(w: World, v: Vessel, p: engine.Vec3, down: f32) -> Option<f32> {
+    let top = p.z + STEP_UP
+    let .Some(far) = w.ground.sight.blocks(v.look, (v.at.x, v.at.y, v.at.z), v.at.o, v.size, (p.x, p.y, top), (p.x, p.y, p.z - down)) else { return .None }
+    .Some(top - far)
+}
+/// Whether one who stands there stands on it: the box about a ship at its tower has a good part of the tower in it. Where
+/// its shape wasn't loaded the box has to do.
+pub fn World.stands_on(w: World, v: Vessel, p: engine.Vec3) -> bool { v.holds(p) && (!w.ground.sight.has_look(v.look) || w.deck(v, p, UNDERFOOT).is_some()) }
+/// Whether a point is in its box, or not far outside.
+pub fn Vessel.holds(v: Vessel, p: engine.Vec3) -> bool {
+    let .Some(b) = v.box else { return near(p.x, p.y, v.at.x, v.at.y, 12.0) && std.f32.abs(v.at.z - p.z) <= 20.0 }
+    p.x >= b.0.x - 0.5 && p.x <= b.1.x + 0.5 && p.y >= b.0.y - 0.5 && p.y <= b.1.y + 0.5 && p.z >= b.0.z - 2.0 && p.z <= b.1.z + 2.0
 }
 
 /// Whether a player may say they stand there: aboard something that is on their map, and not far off its deck.

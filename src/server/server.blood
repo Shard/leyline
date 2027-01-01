@@ -496,16 +496,19 @@ priv fn Host.drop_later(mut h: Host, fd: i32) {
     if h.conns.index_of_opt(fd) is .Some(i) { h.conns.with_value_mut(i) { c => c.closing = true } }
 }
 
-/// Hands the world's packets to their sockets.
-priv fn Host.deliver(mut h: Host, mut poll: std.sys.Poller) needs { script.Lua, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+/// Hands the world's packets to their sockets: those for agents who didn't ask for anything only when `all` is to go out.
+priv fn Host.deliver(mut h: Host, mut poll: std.sys.Poller, all: bool) needs { script.Lua, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
     // What is for agents goes to the door first: from here on only sockets are served, and it would be lost.
     h.door.drain(mut h.world, h.data)
     let out = std.mem.take(mut h.world.out)
     let touched: Set<i32> = Set.new()
-    for x in move std.mem.take(mut h.door.out) {
-        let fd = x.0.to_i32()
+    let soon = std.mem.take(mut h.door.soon)
+    if all { soon = h.door.out.keys_view().to_vec() }
+    for peer in soon {
+        let .Some(b) = h.door.out.remove(peer) else { continue }
+        let fd = peer.to_i32()
         let .Some(i) = h.conns.index_of_opt(fd) else { continue }
-        h.conns.with_value_mut(i) { c => c.outbox.push_bytes(x.1) }
+        h.conns.with_value_mut(i) { c => c.outbox.push_bytes(b.view_of()) }
         let _ = touched.insert(fd)
     }
     for fd in std.mem.take(mut h.door.ending) { h.drop_later(fd.to_i32()); let _ = touched.insert(fd.to_i32()) }
@@ -551,9 +554,9 @@ priv fn Host.move_on(mut h: Host, to_ms: u64) needs { script.Lua, nav.Ways, nav.
 priv fn Host.advance(mut h: Host, mut poll: std.sys.Poller, x: door.Wish) needs { script.Lua, nav.Ways, nav.Detour, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let begun = h.world.epoch_s * 1000
     let goal = std.num.min(if x.until_ms > begun { x.until_ms - begun } else { 0 }, h.world.now_ms + ADVANCE_MOST)
-    while h.world.now_ms < goal && !h.door.stirred(x) { h.move_on(std.num.min(h.world.now_ms + STEP_MS, goal)); let a = std.sys.Clock.now(); h.deliver(mut poll); h.spent[2] += std.sys.Clock.now() - a }
+    while h.world.now_ms < goal && !h.door.stirred(x) { h.move_on(std.num.min(h.world.now_ms + STEP_MS, goal)); let a = std.sys.Clock.now(); h.deliver(mut poll, true); h.spent[2] += std.sys.Clock.now() - a }
     h.door.granted(x, h.world)
-    h.deliver(mut poll)
+    h.deliver(mut poll, true)
 }
 
 /// The names that agents are told, from the client's own tables.
@@ -746,7 +749,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
             let ev = ready[i]
             if ev.token.raw == STOP && (try std.sys.Signals.try_recv(stop)) is .Ok(sig) && sig is .Some(.Hup) {
                 // What is to be kept is kept first: should the new build fail, nothing is lost.
-                h.deliver(mut poll)
+                h.deliver(mut poll, true)
                 Host.regain(mut h, loads, reports)
                 h.save_now(pages, words)
                 h.swap(doors)
@@ -771,18 +774,20 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
         }
         // Walks that wait for their ground get it now, whatever the clock does.
         if h.door.waits() { loader.load(mut h.world.ground, h.set.data); h.door.resume(mut h.world, h.data) }
+        let steps = !set.held && t >= next
         if set.held {
             // No time passes, but what was done shows, and one who just came sees the place.
             if h.door.is_new() { let same = h.world.now_ms; h.move_on(same); h.move_on(same) } else { h.world.tell_changes(); h.mods.hear(mut h.world, h.data) }
-            for x in move std.mem.take(mut h.door.wishes) { h.deliver(mut poll); h.advance(mut poll, x) }
+            for x in move std.mem.take(mut h.door.wishes) { h.deliver(mut poll, true); h.advance(mut poll, x) }
         } else {
-            if t >= next { h.move_on(t); next = t + STEP_MS } else { h.mods.hear(mut h.world, h.data) }
+            if steps { h.move_on(t); next = t + STEP_MS } else { h.mods.hear(mut h.world, h.data) }
         }
         h.door.retell(mut h.world, h.data)
         h.door.drain(mut h.world, h.data)
         for x in h.mods.said() { if x.wrong { h.note_again(x.text) } else { say(x.text) } }
         let goes = h.run_errands(orders)
-        h.deliver(mut poll)
+        // With nobody in the world there may be no next step soon.
+        h.deliver(mut poll, steps || set.held || h.world.sessions.is_empty() || goes is .Ends(_))
         Host.ship(mut h, loads)
         while reports.try_recv() is .Ok(x) { if x is .Lost(sid) { Host.lose(mut h, mut poll, sid) } }
         if goes is .Ends(code) { h.save_now(pages, words); say(if code == 0 { "leyline: stopped by a command" } else { "leyline: to start again, by a command" }); return code }
