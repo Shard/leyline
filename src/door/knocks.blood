@@ -1,0 +1,153 @@
+/// Being knocked back as a client is: it answers from where it is, flies the bow it was thrown in, and comes down on the
+/// ground, on a deck or in water, off an edge and down if there is one.
+///
+/// Ported from wrath-mcp's `WbManager.cpp` (MIT), by its `PROTOCOL.md` ("Knockbacks", "Arcs"). As there, who hovers is not
+/// thrown, and nobody is who rides a ship, a vehicle or a flight master's beast. Not as there: who runs into a wall comes
+/// down in front of it on the way too, not only at the end.
+namespace door
+
+/// The bow is looked along in steps this long.
+priv const BIT_MS: u64 = 50
+/// Ground is looked for from this much over the feet, and walls that high.
+priv const OVER: f32 = 1.0
+
+/// What the server said: the number it wants back, which way, how fast over the ground and how fast upwards.
+@derive(Copy, keep.Keep)
+pub struct Knock { count: u32, way: f32, speed: f32, up: f32 }
+
+fn knock_of(mut r: wire.Reader) -> Knock fails { wire.Short } {
+    let count = r.u32()?
+    let cos = r.f32()?
+    let sin = r.f32()?
+    let speed = r.f32()?
+    let down = r.f32()?
+    Knock { count: count, way: std.f32.atan2(sin, cos), speed: speed, up: 0.0 - down }
+}
+
+/// Where its body is by now, which may be further along than the server has heard, and which way it looks.
+priv fn Door.is_by_now(d: Door, k: u64, i: u64, w: game.World) -> (engine.Vec3, f32) {
+    let a = d.agents[k].walk
+    if a.mover == 0 && a.arc is .Some(c) {
+        let p = c.point(std.num.min(w.now_ms - c.began_ms, c.took_ms))
+        // Over a ledge it is down before the walk goes on.
+        if !c.jump && !c.sinks { p.z = std.num.max(p.z, c.to.z) }
+        return (p, a.o)
+    }
+    if a.mover == 0 && a.active { return (engine.Vec3 { x: a.at.x, y: a.at.y, z: a.z }, a.o) }
+    (w.players[i].at(), w.players[i].move_.o)
+}
+
+/// Answers a knock and sets off in its bow. It ends a walk without another word, as the answer says where that came to.
+fn Door.is_knocked(mut d: Door, k: u64, i: u64, x: Knock, mut w: game.World, data: content.Content) {
+    let me = w.players[i].guid
+    if steered(w, i).is_some() || w.players[i].ride.is_some() || w.players[i].move_.flags & game.ON_TRANSPORT != 0 || w.ridden_by(me).is_some() { return }
+    let b = d.is_by_now(k, i, w)
+    d.end_walk(k, "knocked_back", w)
+    let m = game.Movement.at(content.Place { map: 0, x: b.0.x, y: b.0.y, z: b.0.z, o: b.1 })
+    m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+    // Who hovers only says again where.
+    let hovers = d.agents[k].wings.aloft
+    if hovers { d.goes_up(k, mut m) } else { m.flags = FALLING; m.jump = [-x.up, std.f32.sin(x.way), std.f32.cos(x.way), x.speed] }
+    let p = wire.Packet.new(0x0F0)
+    p.packed(d.agents[k].guid); p.u32(x.count)
+    m.write(mut p.body)
+    if !hovers {
+        d.agents[k].cars = [v.guid for v in d.vessels_near(k, i, w, data)]
+        d.agents[k].walk.o = b.1; d.agents[k].walk.beat_ms = w.now_ms
+        d.agents[k].walk.arc = .Some(d.thrown(k, i, x, b.0, w, data))
+    }
+    w.receive(data, d.agents[k].sid, 0x0F0, p.body.view_of().to_vec())
+}
+
+/// How far someone has come down who left at `up` yards a second (`Movement::computeFallElevation`).
+priv fn lower(s: f32, up: f32, gently: bool) -> f32 {
+    let most = if gently { GENTLE } else { TERMINAL }
+    let first = std.num.min(-up, most)
+    let quick = (most - first) / GRAVITY
+    if s <= quick { s * (first + s * GRAVITY / 2.0) } else { first * quick + GRAVITY * quick * quick / 2.0 + most * (s - quick) }
+}
+/// Where someone thrown is so long after they left: in the bow until a wall took their speed, and straight down from there.
+fn Arc.thrown_to(a: Arc, t_ms: u64) -> engine.Vec3 {
+    let s = std.num.min(t_ms, a.met_ms).to_f32() / 1000.0
+    let p = engine.Vec3 { x: a.from.x + std.f32.cos(a.way) * a.speed * s, y: a.from.y + std.f32.sin(a.way) * a.speed * s, z: a.from.z - lower(s, a.up, a.gently) }
+    if t_ms > a.met_ms { p.z -= sunk((t_ms - a.met_ms).to_f32() / 1000.0, a.gently) }
+    p
+}
+
+/// The bow from a point to where it ends.
+priv fn Door.thrown(d: Door, k: u64, i: u64, x: Knock, from: engine.Vec3, w: game.World, data: content.Content) -> Arc {
+    let map = w.players[i].c.map
+    let phase = w.players[i].phase
+    let tall = w.tall(i, data)
+    let a = Arc {
+        from: from, to: from, began_ms: w.now_ms, took_ms: LONGEST_MS, up: x.up, speed: x.speed, jump: false
+        sinks: true, gently: w.players[i].magic.auras.has(FALLS_GENTLY), endless: true, thrown: true, way: x.way
+    }
+    let ships = if d.agents[k].cars.is_empty() { [] } else { w.vessels(map, data, { g => d.agents[k].cars.contains(g) }) }
+    // Doors along the first hundred yards; nobody is thrown farther.
+    let leaves = doors_near(w, data, map, from.x, from.y, 100.0)
+    let last = from
+    for n in 1..LONGEST_MS / BIT_MS + 1 {
+        let t = n * BIT_MS
+        let p = a.thrown_to(t)
+        let top = std.num.max(last.z, p.z) + OVER
+        // Under a mountain nobody meets its slopes.
+        let roofed = w.ground.height(map, last.x, last.y) is .Some(h) && h > last.z + OVER
+        // Ground that is lower than that was met on the way down, however fast.
+        let hill = !roofed && w.ground.height(map, p.x, p.y) is .Some(h) && h > top
+        if x.speed > 0.001 && (hill || !w.sees_in(phase, map, above(last), above(p)) || leaves.any({ l => l.blocks(w, last, p).is_some() })
+            || ships.any({ v => w.ground.sight.blocks(v.look, (v.at.x, v.at.y, v.at.z), v.at.o, v.size, (last.x, last.y, last.z + 1.0), (p.x, p.y, p.z + 1.0)).is_some() })) {
+            a.met_ms = t - BIT_MS
+            if surface(w, map, last, last.z + OVER, tall, ships) is .Some(s) {
+                a.endless = false; a.wet = s.1
+                a.took_ms = a.met_ms + sink_ms(std.num.max(last.z - s.0, 0.0), a.gently)
+                a.to = engine.Vec3 { z: if s.1 { s.0 - tall * COVERS - DEEPER } else { std.num.min(s.0, last.z) }, ..last }
+            }
+            return a
+        }
+        if surface(w, map, p, top, tall, ships) is .Some(s) && s.0 >= p.z {
+            // Somewhere between the two it met it.
+            let down = last.z - p.z
+            let f = if down > 0.001 { std.num.clamp((last.z - s.0) / down, 0.0, 1.0) } else { 1.0 }
+            a.endless = false; a.wet = s.1
+            a.took_ms = t - BIT_MS + (f * BIT_MS.to_f32()).to_u64()
+            a.to = engine.Vec3 { z: if s.1 { s.0 - tall * COVERS - DEEPER } else { s.0 }, ..a.thrown_to(a.took_ms) }
+            return a
+        }
+        last = p
+    }
+    a
+}
+
+/// What is under a point and not over `top`: a deck, the ground, or water deep enough to swim in, which the second says.
+priv fn surface(w: game.World, map: u32, p: engine.Vec3, top: f32, tall: f32, ships: [game.Vessel]) -> Option<(f32, bool)> {
+    // Both look from a little over the height they are given.
+    let found: Option<(f32, bool)> = .None
+    if w.ground.floor(map, engine.Vec3 { x: p.x, y: p.y, z: top - 2.0 }) is .Some(h) && h <= top {
+        found = .Some((h, false))
+        if pool_at(w, map, engine.Vec3 { x: p.x, y: p.y, z: h }) is .Some(l) && l.level <= top && l.level - h > tall * COVERS + DEEPER { found = .Some((l.level, true)) }
+    }
+    for v in ships {
+        if v.box is .Some(b) && (p.x < b.0.x || p.x > b.1.x || p.y < b.0.y || p.y > b.1.y) { continue }
+        if w.deck(v, engine.Vec3 { x: p.x, y: p.y, z: top - 1.5 }, 50.0) is .Some(h) && (found is .None || found is .Some(f) && f.0 < h) { found = .Some((h, false)) }
+    }
+    found
+}
+
+/// Tells the world of the places it came down in, which nobody looks for in the air.
+fn Door.lands_in(mut d: Door, k: u64, i: u64, from: engine.Vec3, to: engine.Vec3, mut w: game.World, data: content.Content) {
+    let sid = d.agents[k].sid
+    let map = w.players[i].c.map
+    let o = d.agents[k].walk.o
+    for t in near_line(data, map, to, to) {
+        let .Some(g) = data.places.triggers.get_view(t) else { continue }
+        if !g.holds(ground.land(map), to.x, to.y, to.z, 0.0) || g.holds(ground.land(map), from.x, from.y, from.z, 0.0) { continue }
+        d.emit(k, "WB_AREATRIGGER", 0xFF04, wall_ms(w), { j => j.field_u64("triggerId", t.to_u64()); j.field_u64("moveId", 0); place(mut j, "pos", to.x, to.y, to.z, .Some(o)) })
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(t)
+        w.receive(data, sid, 0x0B4, b.into_vec())
+        d.drain(mut w, data)
+        // It may have taken them away.
+        if !(w.player_of(sid) is .Some(n) && w.players[n].c.map == map && !w.players[n].away) { return }
+    }
+}
