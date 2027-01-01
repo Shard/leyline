@@ -3,7 +3,7 @@
 ///
 /// Statuses, limits and what a ledge is follow wrath-mcp's `WbManager.cpp` (MIT) and its
 /// `PROTOCOL.md`. Doors are in `doors.blood`.
-/// Not covered: flying, ships and vehicles.
+/// Lifts, trams and ships are in `rides.blood`. Not covered: flying.
 namespace door
 
 priv const FORWARD: u32 = 1
@@ -118,12 +118,23 @@ priv fn Door.takes(mut d: Door, k: u64, i: u64, w: game.World) -> bool {
 }
 priv fn pace_of(w: game.World, i: u64, data: content.Content) -> f32 { if steered(w, i) is .Some(c) { w.pace(c, true, data) } else { w.players[i].speeds()[1] } }
 
+priv fn turned_by(o: f32, by: f32) -> f32 { let a = o - by; if a < 0.0 { a + 6.2831855 } else if a >= 6.2831855 { a - 6.2831855 } else { a } }
+
 /// Sends one movement message as this player's client.
 priv fn Door.send_move(mut d: Door, k: u64, mut w: game.World, data: content.Content, op: u32, flags: u32, at: engine.Vec3, o: f32, air: Option<(u32, f32, f32)>) {
     let p = wire.Packet.new(op.to_u16())
     p.packed(if d.agents[k].walk.mover != 0 { d.agents[k].walk.mover } else { d.agents[k].guid })
     let m = game.Movement.at(content.Place { map: 0, x: at.x, y: at.y, z: at.z, o: o })
     m.flags = flags; m.time = (w.now_ms & 0xFFFF_FFFF).to_u32()
+    if d.agents[k].walk.mover == 0 && w.player_of(d.agents[k].sid) is .Some(i) {
+        let on = if d.agents[k].walk.active || d.agents[k].walk.arc.is_some() { d.vessel_at(k, w, w.players[i].c.map, at, data) } else { ridden(w, i, data) }
+        if on is .Some(v) {
+            let off = game.on_deck(at, v.at)
+            m.flags = flags & ~SWIMMING | game.ON_TRANSPORT
+            d.agents[k].rides = v.entry
+            m.on = v.guid; m.off = [off.x, off.y, off.z, turned_by(o, v.at.o)]; m.on_ms = v.way_ms.to_u32(); m.seat = 0xFF
+        }
+    }
     if air is .Some(a) { m.fall_ms = a.0; m.jump = [-a.1, std.f32.sin(o), std.f32.cos(o), a.2] }
     m.write(mut p.body)
     w.receive(data, d.agents[k].sid, op, p.body.view_of().to_vec())
@@ -150,6 +161,10 @@ priv fn Door.finish(mut d: Door, k: u64, status: str, w: game.World, more: (mut 
     place(mut j, "pos", spot.x, spot.y, spot.z, .Some(o))
     number(mut j, "pathLength", a.length); j.field_u64("etaMs", a.eta_ms)
     if !gone && a.mover == 0 { j.field_bool("swimming", a.swims) }
+    if !gone && a.mover == 0 && w.player_of(d.agents[k].sid) is .Some(i) && is_vessel(w.players[i].move_.on) {
+        let on = w.players[i].move_.on
+        j.key("onTransport"); j.begin_object(); id(mut j, "guid", on); j.field_u64("entry", d.agents[k].rides.to_u64()); j.end_object()
+    }
     d.agents[k].walk.mover = 0
     d.agents[k].walk.flies = false
     more(mut j)
@@ -225,45 +240,53 @@ pub fn Door.move_to(mut d: Door, k: u64, i: u64, f: Fact, mut w: game.World, dat
         r.field_str("action", "move_to"); r.field_u64("moveId", d.next_move); r.field_bool("flight", true); number(mut r, "pathLength", far); r.field_u64("etaMs", ms)
         return done(move r)
     }
-    if !w.ground.has_mesh(map) && !w.ground.has_mesh(ground.land(map)) { return d.refuse(k, i, "no_mesh", w, { _j => () }) }
+    // What moves has taken them along since they last stirred.
+    if mover == 0 && is_vessel(w.players[i].move_.on) { w.sail(i, data); from = w.players[i].at() }
+    d.agents[k].host = .None
+    let across: Option<Way> = if mover == 0 { d.gangway(k, i, from, want, w, data) } else { .None }
+    if across.is_none() && !w.ground.has_mesh(map) && !w.ground.has_mesh(ground.land(map)) { return d.refuse(k, i, "no_mesh", w, { _j => () }) }
 
     let unit = !f.text("guid").is_empty()
     let swims = mover == 0 && w.players[i].move_.flags & SWIMMING != 0
-    let here: Option<f32> = if mover == 0 { deep(w.ground, map, from) } else { .None }
+    let here: Option<f32> = if mover == 0 && !(across.is_some() && d.vessel_at(k, w, map, from, data).is_some()) { deep(w.ground, map, from) } else { .None }
     let way = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
-    match lead(mut w, map, from, want, unit, false, [], mut way) {
-        1 => return d.refuse(k, i, "start_off_mesh", w, { _j => () })
-        2 => {
-            let p = want
-            if w.ground.floor(map, want) is .Some(h) && h < want.z + LIFT { p.z = h }
-            let near = w.ground.nearest(map, .Some(from), p, NEAREST)
-            return d.refuse(k, i, "target_off_mesh", w, { j => if near is .Some(q) { point(mut j, "nearest", q) } else { j.field_null("nearest") } })
-        }
-        _ => ()
-    }
+    let on_foot = across.is_none()
+    if across is .Some(a) { way = a }
     let run = pace_of(w, i, data)
-    // A way over a ledge is tried again round what is steep, and then without the ground under the
-    // ledges of the way before.
-    if ledge(w, map, way, force) is .Some(_) {
-        let bars: Vec<f32> = []
-        for _round in 0..3u64 {
-            let other = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
-            if lead(mut w, map, from, want, unit, true, bars, mut other) != 0 || !other.arrives() { break }
-            let had = bars.len()
-            for n in ledges(w, map, other, force) { let a = other.points[n - 1]; let b = other.points[n]; for v in [a.x, a.y, a.z, b.x, b.y, b.z] { bars.push(v) } }
-            if bars.len() == had { way = move other; break }
+    if on_foot {
+        match lead(mut w, map, from, want, unit, false, [], mut way) {
+            1 => return d.refuse(k, i, "start_off_mesh", w, { _j => () })
+            2 => {
+                let p = want
+                if w.ground.floor(map, want) is .Some(h) && h < want.z + LIFT { p.z = h }
+                let near = w.ground.nearest(map, .Some(from), p, NEAREST)
+                return d.refuse(k, i, "target_off_mesh", w, { j => if near is .Some(q) { point(mut j, "nearest", q) } else { j.field_null("nearest") } })
+            }
+            _ => ()
         }
-    }
-    if !way.arrives() { over_edge(mut w, map, want, run, mut way) }
-    if !way.arrives() { let last = way.points[way.points.len() - 1]; return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", last) }) }
-    if ledge(w, map, way, force) is .Some(n) {
-        let a = way.points[n - 1]
-        let up = way.points[n].z - a.z
-        return d.refuse(k, i, if up > 0.0 { "path_incomplete" } else { "drop" }, w, { j => point(mut j, "reachedPos", a); number(mut j, "dz", up); point(mut j, "target", want) })
+        // A way over a ledge is tried again round what is steep, and then without the ground under the
+        // ledges of the way before.
+        if ledge(w, map, way, force) is .Some(_) {
+            let bars: Vec<f32> = []
+            for _round in 0..3u64 {
+                let other = Way { points: [], rise: 0, dive: 0xFFFF_FFFF, whole: false, goal: want }
+                if lead(mut w, map, from, want, unit, true, bars, mut other) != 0 || !other.arrives() { break }
+                let had = bars.len()
+                for n in ledges(w, map, other, force) { let a = other.points[n - 1]; let b = other.points[n]; for v in [a.x, a.y, a.z, b.x, b.y, b.z] { bars.push(v) } }
+                if bars.len() == had { way = move other; break }
+            }
+        }
+        if !way.arrives() { over_edge(mut w, map, want, run, mut way) }
+        if !way.arrives() { let last = way.points[way.points.len() - 1]; return d.refuse(k, i, "path_incomplete", w, { j => point(mut j, "reachedPos", last) }) }
+        if ledge(w, map, way, force) is .Some(n) {
+            let a = way.points[n - 1]
+            let up = way.points[n].z - a.z
+            return d.refuse(k, i, if up > 0.0 { "path_incomplete" } else { "drop" }, w, { j => point(mut j, "reachedPos", a); number(mut j, "dz", up); point(mut j, "target", want) })
+        }
     }
     // A ghost goes through doors.
     let leaves: Vec<Leaf> = []
-    if !w.players[i].c.ghost {
+    if on_foot && !w.players[i].c.ghost {
         let mid = between(from, way.goal, 0.5)
         leaves = doors_near(w, data, map, mid.x, mid.y, flat(from, way.goal) / 2.0 + DOORS_NEAR)
         if past_doors(mut w, map, mut way.points, leaves, way.rise, mut way.dive) is .Some(s) {
@@ -501,6 +524,7 @@ pub fn Door.step_walk(mut d: Door, k: u64, mut w: game.World, data: content.Cont
     if held_by(w, i, d.agents[k].walk.rooted) is .Some(h) { d.halt(k, mut w, data, h); return }
     if !w.players[i].is_alive() && !w.players[i].c.ghost || w.players[i].ride.is_some() { d.halt(k, mut w, data, "interrupted"); return }
     let map = w.players[i].c.map
+    d.carry_walk(k, w, map, data)
     let run = pace_of(w, i, data)
     let now = w.now_ms
     let left_ms = std.num.min(now - d.agents[k].walk.last_ms, 250)
@@ -558,7 +582,7 @@ pub fn Door.step_walk(mut d: Door, k: u64, mut w: game.World, data: content.Cont
         if step < far { d.agents[k].walk.at = between(at, to, step / far); s = 0.0 } else { d.agents[k].walk.at = to; s -= far / speed; d.agents[k].walk.leg = n + 1 }
         // How high the body is: held in deep water, else on the ground.
         let p = d.agents[k].walk.at
-        let level: Option<f32> = if d.agents[k].walk.mover == 0 { deep(w.ground, map, p) } else { .None }
+        let level: Option<f32> = if d.agents[k].walk.mover == 0 && d.vessel_at(k, w, map, p, data).is_none() { deep(w.ground, map, p) } else { .None }
         let wet = level.is_some()
         if line { d.agents[k].walk.z = p.z } else if level is .Some(l) { d.agents[k].walk.z = l - HOLD } else {
             // What is built counts too: the bare ground may lie just under a floor, and from inside the
