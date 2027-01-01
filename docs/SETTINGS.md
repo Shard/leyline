@@ -62,6 +62,20 @@ These multiply AzerothCore's default values. `2` means twice as much, `0.5` half
 | `LEYLINE_RATE_SKILL` | `1` | Points a skill rises at a time |
 | `LEYLINE_MAX_LEVEL` | `80` | Highest level players can reach |
 
+### Sight
+
+How far players see each other and creatures, in yards, from 50 to 533. The defaults are AzerothCore's. A server with a number that is out of range says so and doesn't start.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_SIGHT` | `100` | In the open world. Wintergrasp always has 175 or more, and the death knights' first lands 125 or more |
+| `LEYLINE_SIGHT_DUNGEON` | `170` | In dungeons and raids. Some always have more, as in AzerothCore, such as 200 in Ulduar and Icecrown Citadel and 300 in the Temple of Ahn'Qiraj |
+| `LEYLINE_SIGHT_FIELD` | `250` | On battlegrounds and in arenas. Until an arena's gates open it is 30 |
+
+With 1,000 players spread over one zone, `LEYLINE_SIGHT=533` takes three and a half times as much CPU as `100` and sends over twenty times as much; `250` takes half as much CPU again and sends nearly six times as much.
+
+Creatures attack from as near as ever. Doors, flags, buildings and large things are seen from further off than this, up to 533 yards and more.
+
 ### Game masters
 
 Each account has a level. It decides which commands it may use, and nobody can touch an account above their own.
