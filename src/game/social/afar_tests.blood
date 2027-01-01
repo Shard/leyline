@@ -1,0 +1,135 @@
+/// What those of a party hear of a member whom they don't see.
+namespace game
+
+/// Two in a party, with what a hunter's beast and a few auras need; the second is out of the first one's view.
+priv fn far_apart(c: content.Content) -> World needs { nav.Ways } {
+    let w = three(c)
+    invites(mut w, c, 1, "Other")
+    accepts(mut w, c, 2)
+    w.players[1].move_.x = 3000.0
+    w.pass(c, 3000)
+    w.out.clear()
+    w
+}
+priv fn aura_rows() -> Vec<(u32, Vec<(u64, u32)>)> {
+    [(700, [(28, 1), (40, 3), (71, 6), (80, 4), (86, 1), (95, 22), (110, 1)]), (701, [(28, 1), (40, 3), (71, 6), (80, 4), (86, 1), (95, 22), (110, 1)])]
+}
+
+priv fn parts_hex(m: u32) -> str { let b = std.bytes.Bytes.new(); for k in 0..4u32 { b.push_byte((m >> (24 - k * 8) & 0xFF).to_u8()) }; std.enc.hex_str(b.view_of()) }
+
+/// What the last message about someone said to a session: its parts, then each of them that has to do with these tests.
+priv fn heard_afar(mut w: World, sid: u64, op: u16, whose: u64) -> str fails { wire.Short } {
+    let out = ""
+    for o in w.out {
+        if o.packet.op != op || !(o.sid == sid && o.to.is_empty() || o.to.contains(sid)) { continue }
+        let r = wire.Reader.new(o.packet.body.clone().into_vec())
+        if op == 0x2F2 { assert r.u8()? == 0 }
+        if r.packed()? != whose { continue }
+        let m = r.u32()?
+        out = parts_hex(m)
+        for b in 0..20u32 {
+            if m >> b & 1 == 0 { continue }
+            match b {
+                0 => { let v = r.u16()?; out = "$out status=$v" }
+                3 | 15 => { let v = r.u8()?; out = "$out kind=$v" }
+                1 | 2 | 13 | 14 | 19 => { let v = r.u32()?; if b == 13 || b == 19 { out = "$out $b=$v" } }
+                8 => { let _ = r.u32()? }
+                9 | 18 => {
+                    let on = r.u64()?
+                    out = "$out auras"
+                    for k in 0..64u32 { if on >> k & 1 != 0 { let s = r.u32()?; let f = r.u8()?; if s != 0 || on != 0xFFFF_FFFF_FFFF_FFFF { out = "$out $k:$s:$f" } } }
+                }
+                10 => { let v = r.u64()?; let has = v != 0; out = "$out pet=$has" }
+                11 => { let v = r.text()?; out = "$out name=$v" }
+                _ => { let v = r.u16()?; if b == 12 { out = "$out looks=$v" } }
+            }
+        }
+        assert r.left() == 0
+    }
+    w.out.clear()
+    out
+}
+
+// MEMBER_STATUS_* and UpdateAuraForGroup.
+test "a party hears that somebody out of view is away or busy, and which auras come and go" {
+    provide { nav.Ways.None } {
+        let c = arena(aura_rows(), [])?
+        let w = far_apart(c)
+        assert !w.players[0].seen.contains(2)
+        // Nothing happens, and nobody is told of it.
+        w.pass(c, 3000)
+        assert times_sent(w, 0x7E) == 0
+        w.players[1].set(P_FLAGS, AWAY)
+        w.pass(c, 1600)
+        assert heard_afar(mut w, 1, 0x7E, 2)? == "00000001 status=65"
+        w.players[1].set(P_FLAGS, NOT_NOW)
+        w.players[1].set(U_BYTES_2, FLAGGED | FOR_ALL)
+        w.pass(c, 1600)
+        assert heard_afar(mut w, 1, 0x7E, 2)? == "00000001 status=147"
+        w.apply_own(1, 700, c)
+        w.apply_own(1, 701, c)
+        w.pass(c, 1600)
+        assert heard_afar(mut w, 1, 0x7E, 2)? == "00000200 auras 0:700:25 1:701:25"
+        w.take_aura(.One(1), 700, 0, c)
+        w.pass(c, 1600)
+        assert heard_afar(mut w, 1, 0x7E, 2)? == "00000200 auras 0:0:0"
+        // Whoever sees them has all that from themselves.
+        w.players[1].move_.x = 0.0
+        w.pass(c, 3000)
+        w.out.clear()
+        w.take_aura(.One(1), 701, 0, c)
+        w.pass(c, 1600)
+        assert w.players[0].seen.contains(2) && times_sent(w, 0x7E) == 0
+        // And hears everything again when they have gone.
+        w.players[1].move_.x = 3000.0
+        w.pass(c, 3000)
+        assert heard_afar(mut w, 1, 0x7E, 2)?.contains("0007ffff status=147")
+    }
+}
+
+test "a party hears of the companion of somebody out of view, and that it has gone" {
+    provide { nav.Ways.None } {
+        let c = menagerie(aura_rows(), [])?
+        let w = far_apart(c)
+        w.players[1].c.class = 3
+        w.tame(1, .Beast(w.creatures.find_index({ x => x.kind == 9 }) ?? 99), c)
+        let .Some(k) = w.pet(1) else { assert false; return }
+        w.creatures[k].keep.name = "Rex"
+        w.creatures[k].shown = 903
+        let all = w.creatures[k].health
+        w.pass(c, 1600)
+        assert heard_afar(mut w, 1, 0x7E, 2)? == "0003fc00 pet=true name=Rex looks=903 13=$all kind=2"
+        w.creatures[k].health = all - 1
+        w.pass(c, 100)
+        w.creatures[k].health = all - 1
+        w.pass(c, 1500)
+        let left = w.creatures[k].health
+        assert heard_afar(mut w, 1, 0x7E, 2)? == "00002000 13=$left"
+        w.put_pet_by(1, false)
+        w.pass(c, 1600)
+        assert heard_afar(mut w, 1, 0x7E, 2)? == "0003fc00 pet=false name= looks=0 13=0 kind=0"
+    }
+}
+
+test "a client that asks how a member is hears everything, and hears of each change from there" {
+    provide { nav.Ways.None } {
+        let c = menagerie(aura_rows(), [])?
+        let w = far_apart(c)
+        w.apply_own(1, 701, c)
+        let ask = std.bytes.Bytes.new()
+        ask.push_u64_le(2)
+        w.receive(c, 1, 0x27F, ask.view_of().to_vec())
+        assert heard_afar(mut w, 1, 0x2F2, 2)? == "00041bff status=1 kind=1 auras 0:701:25 name= looks=0 auras"
+        // That was in time for everyone, so this is all that is new.
+        w.players[1].set(P_FLAGS, AWAY)
+        w.pass(c, 1600)
+        assert heard_afar(mut w, 1, 0x7E, 2)? == "00000001 status=65"
+        w.players[1].c.class = 3
+        w.tame(1, .Beast(w.creatures.find_index({ x => x.kind == 9 }) ?? 99), c)
+        w.receive(c, 1, 0x27F, ask.view_of().to_vec())
+        assert heard_afar(mut w, 1, 0x2F2, 2)?.contains("0007ffff status=65 kind=1 auras 0:701:25 pet=true")
+        // A stranger is told of as if they were away.
+        w.receive(c, 3, 0x27F, ask.view_of().to_vec())
+        assert heard_afar(mut w, 3, 0x2F2, 2)? == "00000001 status=0"
+    }
+}

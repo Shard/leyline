@@ -45,8 +45,12 @@ pub struct Copy {
     pub memory: Memory = Memory {}
     /// What it is saved as, or zero.
     pub lock: u32 = 0
+    /// The bosses that are dead, a bit each as clients know a dungeon's encounters.
+    pub beaten: u32 = 0
     /// A number no other copy had, by which visits are counted.
     pub mark: u64 = 0
+    /// How far one sees in it, or zero for as far as elsewhere.
+    pub sight: f32 = 0.0
 }
 /// A copy someone was in, by its mark, and until when it counts.
 @derive(Copy, std.Json, keep.Keep)
@@ -93,12 +97,14 @@ pub fn World.made_for(mut w: World, map: u32, s: content.Spawn, i: u32, data: co
     }
     .Some(c)
 }
-/// A spawn's creature as it is on a map, or none when it isn't there at that map's rigor.
+/// A spawn's creature as it is on a map, or none when it isn't there at that map's rigor. Where one of several kinds
+/// may stand, each is as likely, anew every time (`Creature::GetRandomId`).
 pub fn World.spawned(mut w: World, n: u32, map: u32, rigor: u32, data: content.Content) -> Option<Creature> {
     let s = data.spawns[n.to_u64()]
     if s.modes.to_u32() >> rigor & 1 == 0 { return .None }
+    if data.others.get_view(s.id) is .Some(l) { let x = w.rng.next() % (l.len() + 1); if x > 0 { s = content.Spawn { kind: l[x - 1], ..s } } }
     if map <= 0xFFFF {
-        let c = Creature.new(n, data, mut w.rng, w.now_ms) ?? return .None
+        let c = Creature.of(s, n, data, mut w.rng, w.now_ms) ?? return .None
         // Those of a battle are whoever's it is now.
         if w.battle.on && w.grasp_side(n, data) is .Some(f) { c.faction = f }
         return .Some(c)
@@ -110,14 +116,24 @@ pub fn World.spawned(mut w: World, n: u32, map: u32, rigor: u32, data: content.C
     .Some(c)
 }
 
+/// Who stands at a spawn on a map, dead or gone too, whichever of the spawn's kinds it is now.
+pub fn World.at_spawn(w: World, n: u64, map: u32, data: content.Content) -> Option<u64> {
+    let s = data.spawns[n]
+    let id = if map > 0xFFFF { copied_id(map, s.nth) } else { s.id }
+    let k = w.by_guid.lookup(creature_guid(s.kind, id, data))
+    if k is .None && data.others.get_view(s.id) is .Some(l) { for kind in l { if w.by_guid.lookup(creature_guid(kind, id, data)) is .Some(x) { return .Some(x) } } }
+    k
+}
+
 /// Gives a creature a place in the list, one that was given up when there is any.
 pub fn World.seat_creature(mut w: World, move c: Creature) -> u64 {
     let k = w.creatures.len()
     let old: Option<u32> = (try w.vacant.pop()).ok()
     if old is .Some(n) { k = n.to_u64() }
     w.by_guid.insert(c.guid, k)
-    w.grid.push_entry(c.cell, k.to_u32())
+    let cell = c.cell
     if old.is_some() { w.creatures[k] = c } else { w.creatures.push(c) }
+    w.enters_cell(k, cell)
     k
 }
 
@@ -167,7 +183,8 @@ pub fn World.way_in(mut w: World, i: u64, to: content.Place, data: content.Conte
     let me = w.players[i].guid
     let n = if w.copy_of(me, base, r.mode) is .Some(n) { n } else {
         let .Some(map) = w.free_number(base) else { w.turn_away(i, base, TOO_MANY_COPIES, 0); return .None }
-        w.copies.push(Copy { map: map, rigor: r.mode, bound: [], gone_ms: 0, lock: w.kept_for(me, base, r.mode) ?? 0, mark: (w.clock_s() << 11) | (map >> 16).to_u64() })
+        let lock = w.kept_for(me, base, r.mode) ?? 0
+        w.copies.push(Copy { map: map, rigor: r.mode, bound: [], gone_ms: 0, lock: lock, beaten: if w.saved_at(lock) is .Some(s) { w.saved[s].beaten } else { 0 }, mark: (w.clock_s() << 11) | (map >> 16).to_u64() })
         w.copies.len() - 1
     }
     w.bind(n, me)
@@ -269,7 +286,8 @@ pub fn World.may_enter(mut w: World, i: u64, base: u32, data: content.Content) -
         let inside = [q.guid for q in w.players if q.c.map == map]
         let strange = inside.any { x => if g is .Some(n) { !w.groups[n].has(x) } else { true } }
         if inside.len() >= std.num.max(r.most, 1).to_u64() { w.turn_away(i, base, HALL_FULL, 0); return false }
-        if (h.raid || base == HALLS_OF_REFLECTION) && w.copies[n].memory.states.contains(UNDER_WAY) { w.turn_away(i, base, FIGHT_IS_ON, 0); return false }
+        // There a wave of the dead that is out is a fight as well, while anyone is left in there.
+        if (h.raid || base == HALLS_OF_REFLECTION) && w.copies[n].memory.states.contains(UNDER_WAY) || base == HALLS_OF_REFLECTION && !inside.is_empty() && wave_out(w.copies[n].memory.facts) { w.turn_away(i, base, FIGHT_IS_ON, 0); return false }
         if strange { w.turn_away(i, base, HALL_FULL, 0); return false }
     }
     // Where commands are allowed someone is trying things out.
@@ -279,14 +297,21 @@ pub fn World.may_enter(mut w: World, i: u64, base: u32, data: content.Content) -
         let mark = if w.copy_of(me, base, r.mode) is .Some(n) { w.copies[n].mark } else { 0 }
         if w.players[i].c.visits.len() >= VISITS_AN_HOUR && !w.players[i].c.visits.any({ v => v.mark == mark }) { w.turn_away(i, base, TOO_MANY_VISITS, 0); return false }
     }
-    if w.players[i].c.level < r.level { w.tell_at_door(i, "You must be at least level ${r.level} to enter."); return false }
+    if w.door_lack(i, r, data) is .Some(why) { w.tell_at_door(i, why); return false }
+    true
+}
+
+/// What someone lacks of the level and the rest that a dungeon asks for (`Player::Satisfy`), in words.
+pub fn World.door_lack(w: World, i: u64, r: content.Rigor, data: content.Content) -> Option<str> {
+    let me = w.players[i].guid
+    if w.players[i].c.level < r.level { return .Some("You must be at least level ${r.level} to enter.") }
     for n in r.needs {
         let .Some(k) = if n.leader { w.player(leader_of(w, me)) } else { Option.Some(i) } else { continue }
         if n.team != 0 && n.team != team_of(w.players[k], data) { continue }
         let ok = if n.is_item { w.players[k].c.items.any({ x => x.entry == n.id }) } else { w.players[k].c.quests.was_done(n.id) }
-        if !ok { w.tell_at_door(i, if n.note.is_empty() { "You do not meet the requirements to enter this instance." } else { n.note }); return false }
+        if !ok { return .Some(if n.note.is_empty() { "You do not meet the requirements to enter this instance." } else { n.note.clone() }) }
     }
-    true
+    .None
 }
 
 /// A player's client has loaded a map: what being in a dungeon does to them.
@@ -363,6 +388,7 @@ pub fn World.raze(mut w: World, n: u64) {
         let _ = w.grid.remove(x)
     }
     w.woken.retain { x => x >> 48 != slot }
+    for x in [x for x in w.distant.keys_view() if x >> 48 == slot] { let _ = w.distant.remove(x) }
     let _ = w.lots.remove(c.map)
     let all = gone.items()
     all.sort()

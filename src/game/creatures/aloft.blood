@@ -1,0 +1,204 @@
+/// What holds a creature up: the ground, the air, or water. By that clients show it walk, fly, hover or swim, and by
+/// that it finds its ways.
+///
+/// Ported from AzerothCore's `Creature.cpp` (`UpdateMovementFlags`, `CanSwim`, `CanEnterWater`, `setDeathState`),
+/// `Object.cpp` (`UpdateAllowedPositionZ`, `GetMinHeightInWater`), `Unit.cpp` (`SetHover`, `GetCollisionHeight`,
+/// `isInAccessiblePlaceFor`), `MotionMaster.cpp` (`MoveFall`) and `PathGenerator.cpp` (`BuildPolyPath`),
+/// GPL-2.0-or-later. There every step of a creature is looked at; here where it sets out and arrives, and twice a
+/// second between if it flies or there is water about. Those in water go straight to others in it if nothing is in
+/// their way, where AzerothCore has them come up to the surface first. Not ported: how tall someone is who rides.
+namespace game
+
+/// So much above what it stands on, and it stands there no more.
+priv const UNEVEN_GROUND: f32 = 0.05
+/// Farther from the ground than this, its ways are none of a flier's business.
+priv const HIGH_UP: f32 = 7.0
+/// How much of its height is under water when it swims at the top; it has to do with what bodies weigh.
+priv const SUNK: f32 = 0.59224
+/// Water is for swimming when it comes up to three quarters of one's height.
+priv const TO_SWIM: f32 = 0.75
+priv const BUOY_MS: u64 = 500
+const SWIM_SPEED: f32 = 4.722222
+/// What each of these is told with, when it begins and when it ends.
+priv const BUOYS: [(u32, u16, u16); 4] = [(CAN_FLY, 0x422, 0x423), (WEIGHTLESS, 0x4D3, 0x4D4), (HOVER, 0x307, 0x308), (SWIMMING, 0x30B, 0x30C)]
+priv const CANT_SWIM: u32 = 0x4000
+/// Possessed, a player's, renamed once, in someone's fight, or a swimmer.
+priv const SWIMS_WELL: u32 = 0x8 | 0x10 | 0x800 | 0x8000 | 0x100_0000
+
+/// Whether it may leave the ground at all.
+pub fn Creature.flies(c: Creature) -> bool { c.gait.flight != 0 || c.wings }
+/// What its driver's client may say of how it moves: one that flies weighs nothing while it does, and its driver sees it so.
+pub fn Creature.may_be(c: Creature) -> u32 { if c.flies() { CAN_FLY | FLYING | WEIGHTLESS } else { 0 } }
+/// Held up in the air, by what it is or by its script.
+pub fn Creature.is_borne(c: Creature) -> bool { c.wings || c.aloft & (WEIGHTLESS | CAN_FLY) != 0 }
+pub fn Creature.is_afloat(c: Creature) -> bool { c.aloft & SWIMMING != 0 && !c.is_borne() }
+/// Whether it swims where it can't stand, and whether it goes into water at all.
+pub fn Creature.can_swim(c: Creature) -> bool { !c.flies() || c.keep.sort == PET || c.flags & CANT_SWIM == 0 && c.flags & SWIMS_WELL != 0 }
+priv fn Creature.enters_water(c: Creature) -> bool { c.can_swim() || c.gait.swims }
+/// How tall it is, and how high over the ground it hovers.
+priv fn Creature.height(c: Creature) -> f32 { c.tall * c.size }
+pub fn Creature.lift(c: Creature) -> f32 { if c.aloft & HOVER != 0 { c.gait.hover } else { 0.0 } }
+
+/// Tells those who see it what now holds it up.
+priv fn World.sets_aloft(mut w: World, k: u64, now: u32) {
+    let was = w.creatures[k].aloft
+    if was == now { return }
+    w.creatures[k].aloft = now
+    let guid = w.creatures[k].guid
+    for b in BUOYS {
+        if (was ^ now) & b.0 == 0 { continue }
+        let p = wire.Packet.new(if now & b.0 != 0 { b.1 } else { b.2 })
+        p.packed(guid)
+        w.around(guid, p, false)
+    }
+}
+/// A script lifts it up, or lets go of it.
+pub fn World.bears_up(mut w: World, k: u64, on: bool) {
+    w.creatures[k].wings = on
+    let had = w.creatures[k].aloft
+    w.sets_aloft(k, if on { had & ~HOVER | WEIGHTLESS } else { had & ~(WEIGHTLESS | CAN_FLY) })
+    w.creatures[k].buoy_ms = w.now_ms
+}
+
+/// A script has it swim, or not.
+pub fn World.seems_to_swim(mut w: World, k: u64, on: bool) { let had = w.creatures[k].aloft; w.sets_aloft(k, if on { had | SWIMMING } else { had & ~SWIMMING }) }
+
+/// Looks at where it is and what it can, and has it fly, hover, swim or stand accordingly.
+pub fn World.floats(mut w: World, k: u64, data: content.Content) {
+    w.creatures[k].buoy_ms = NEVER_MS
+    w.creatures[k].held_up = w.creatures[k].wings
+    let c = w.creatures[k]
+    if c.mode == .Gone || c.is_spirit() { return }
+    if c.path is .Some(p) && p.form & FALLS != 0 { return }
+    let map = c.home.map
+    let at = c.at()
+    let had = c.aloft
+    let held = if c.wings { WEIGHTLESS } else { 0 }
+    let gait = c.gait
+    // What carries it, or its script alone, says how it is there.
+    if gait.led || c.on != 0 { w.sets_aloft(k, had & ~(WEIGHTLESS | CAN_FLY) | held); return }
+    if !w.ground.is_known(map, at.x, at.y) { w.ground.ask(map, at.x, at.y, 0.0); w.creatures[k].buoy_ms = w.now_ms + BUOY_MS; w.sets_aloft(k, had | held); return }
+    let hovers = gait.ground == 2 || c.magic.auras.has(HOVERS)
+    let dead = c.mode == .Dead
+    // Where there is no ground at all it can only be in the air. Under the ground it mustn't fall.
+    let floor = w.ground.floor(map, at) ?? -100_000.0
+    let up = at.z > floor + UNEVEN_GROUND + (if hovers { gait.hover } else { 0.0 }) || at.z < floor - UNEVEN_GROUND
+    let now = held
+    if held == 0 && !dead { if gait.flight != 0 && up { now = if gait.flight == 2 { CAN_FLY | WEIGHTLESS } else { WEIGHTLESS } } else if hovers { now = HOVER } }
+    let s = stand_at(w.ground, map, at, data)
+    let tall = c.height()
+    if s.liquid != 0 && c.can_swim() && (s.deep > tall || s.deep > -0.1 && at.z - floor > TO_SWIM * tall) { now |= SWIMMING }
+    let driven = w.player(c.driver).is_some()
+    let end = w.way_end(k) ?? at
+    let again = driven && c.flies() || c.path.is_some() && (gait.flight != 0 || s.liquid != 0 || w.ground.liquid(map, end).is_some())
+    // Those that hover are as high as they do so, wherever they are put down.
+    if now & ~had & HOVER != 0 && at.z - floor < gait.hover { w.raises(k, gait.hover) }
+    if had & ~now & HOVER != 0 && !dead { w.raises(k, std.num.max(floor, at.z - gait.hover) - at.z) }
+    // Whoever drives it tells everyone themselves.
+    if driven { w.creatures[k].aloft = now } else { w.sets_aloft(k, now) }
+    if again { w.creatures[k].buoy_ms = w.now_ms + BUOY_MS }
+}
+priv fn World.raises(mut w: World, k: u64, by: f32) { if w.creatures[k].path.is_some() { return }; let at = w.creatures[k].at(); at.z += by; w.put(k, at, w.creatures[k].o) }
+
+/// One that dies in the air or over the ground falls down.
+pub fn World.drops(mut w: World, k: u64) {
+    let c = w.creatures[k]
+    let borne = c.is_borne() || c.aloft & HOVER != 0
+    let had = c.aloft
+    let map = c.home.map
+    let at = c.at()
+    let wet = w.ground.liquid(map, at) is .Some(l) && l > at.z + c.height()
+    w.creatures[k].wings = false
+    w.creatures[k].held_up = false
+    w.sets_aloft(k, had & SWIMMING)
+    if borne && !wet { w.falls(k) }
+}
+/// Down to what is beneath it.
+pub fn World.falls(mut w: World, k: u64) {
+    let at = w.creatures[k].at()
+    let .Some(z) = w.ground.floor(w.creatures[k].home.map, at) else { return }
+    if w.creatures[k].on != 0 || std.f32.abs(at.z - z) < 0.1 { return }
+    let _ = w.go(k, [at, engine.Vec3 { x: at.x, y: at.y, z: z + w.creatures[k].lift() }], 7.0, 0, false, FALLS)
+}
+
+// ---- Where it can be, and how it gets there
+
+/// How high it may be at a place: over the ground if it flies, between ground and surface in deep water, else on the
+/// ground, or as high over it as it hovers.
+pub fn World.height_for(w: World, k: u64, p: engine.Vec3) -> f32 {
+    let c = w.creatures[k]
+    let map = c.home.map
+    let .Some(z) = w.ground.floor(map, p) else { return p.z }
+    if c.flies() { return std.num.max(p.z, z + c.lift()) }
+    if c.can_swim() && w.deep_water(map, p, z) is .Some(l) { return std.num.clamp(p.z, z, std.num.max(l - SUNK * c.height(), z)) }
+    z + c.lift()
+}
+/// Where one that flies goes at random, or one that is in deep water: as high as `high`, but over the ground, and in
+/// water well under its surface. Nothing for a point on the ground, or when it has yet to go into the water.
+pub fn World.rises_to(w: World, k: u64, p: engine.Vec3, high: f32) -> Option<f32> {
+    let c = w.creatures[k]
+    let map = c.home.map
+    let over = w.deep_water(map, p, p.z)
+    if c.flies() { return .Some(std.num.max(std.num.max(over ?? p.z, p.z + c.lift()), high)) }
+    let .Some(l) = over else { return .None }
+    if c.enters_water() && w.is_in_water(map, c.at()) { .Some(w.height_for(k, engine.Vec3 { x: p.x, y: p.y, z: std.num.max(std.num.min(l - 2.0, high), p.z) })) } else { .None }
+}
+/// How high water stands over ground at height `z` that one can't stand in.
+priv fn World.deep_water(w: World, map: u32, p: engine.Vec3, z: f32) -> Option<f32> { let .Some(l) = w.ground.liquid(map, p) else { return .None }; if l > z + 2.0 { .Some(l) } else { .None } }
+/// Whether a point is in water or at its surface.
+priv fn World.is_in_water(w: World, map: u32, p: engine.Vec3) -> bool {
+    let .Some(z) = w.ground.floor(map, p) else { return false }
+    if w.deep_water(map, p, z) is .Some(l) { p.z < l + 0.1 } else { false }
+}
+/// Whether it would be in the air at a place.
+pub fn World.would_fly_at(w: World, k: u64, p: engine.Vec3) -> bool {
+    let c = w.creatures[k]
+    if c.gait.flight == 0 || !w.ground.is_known(c.home.map, p.x, p.y) { return false }
+    p.z > (w.ground.floor(c.home.map, p) ?? -100_000.0) + 0.1 + if c.gait.ground == 2 { c.gait.hover } else { 0.0 }
+}
+/// Whether whom it would fight is where it can't go: out of the water for a fish, in it for some that fly.
+pub fn World.is_beyond(w: World, k: u64, v: Who) -> bool {
+    let c = w.creatures[k]
+    if c.gait.ground != 0 && c.can_swim() { return false }
+    let wet = match v { .One(i) => w.players[i].stand.known && w.players[i].stand.wet, .Beast(n) => w.creatures[n].aloft & SWIMMING != 0 }
+    if wet { !c.enters_water() } else { c.gait.ground == 0 && !c.flies() }
+}
+
+/// A creature's way from one point to another: over the ground, through the air or through water.
+pub fn World.way_to(mut w: World, k: u64, from: engine.Vec3, to: engine.Vec3) -> ground.Plan needs { nav.Ways } {
+    let c = w.creatures[k]
+    if is_ship(c.on) { return ground.Plan { points: [from, to], whole: true } }
+    let map = c.home.map
+    let lift = c.lift()
+    if c.flies() {
+        let a = from.z - (w.ground.floor(map, from) ?? -100_000.0)
+        let b = to.z - (w.ground.floor(map, to) ?? -100_000.0)
+        if a > HIGH_UP || b > HIGH_UP { return ground.Plan { points: [from, to], whole: true } }
+        let p = w.ground.plan(map, from, to)
+        if !p.whole || p.points.len() < 2 { return ground.Plan { points: [from, to], whole: true } }
+        // Round what is in the way, and from as high over the ground as it is to as high as it goes.
+        let n = p.points.len() - 1
+        for i in 1..n { p.points[i].z += std.num.max(a + (b - a) * i.to_f32() / n.to_f32(), 0.0) }
+        p.points[n] = to
+        return p
+    }
+    let swims = c.can_swim()
+    let dry = c.gait.ground == 0
+    let wet = w.is_in_water(map, to)
+    let begins = w.is_in_water(map, from)
+    if dry && !wet { return ground.Plan { points: [], whole: false } }
+    if swims && wet && begins && w.ground.sees(map, from, to) {
+        let n = std.num.min((ground.apart(from, to) / 4.0).to_u64() + 1, 64)
+        let v: Vec<engine.Vec3> = [from]
+        for i in 1..n + 1 { let f = i.to_f32() / n.to_f32(); let q = engine.Vec3 { x: from.x + (to.x - from.x) * f, y: from.y + (to.y - from.y) * f, z: from.z + (to.z - from.z) * f }; q.z = w.height_for(k, q); v.push(q) }
+        return ground.Plan { points: move v, whole: true }
+    }
+    let p = w.ground.plan(map, from, to)
+    for i in 1..p.points.len() {
+        let q = p.points[i]
+        // The mesh lies on top of the water; whoever swims has most of themselves below.
+        if swims && (wet || begins || w.ground.water(map, q.x, q.y).is_some()) && w.is_in_water(map, q) { q.z = w.height_for(k, if i + 1 == p.points.len() && p.whole { to } else { q }) } else { q.z += lift }
+        p.points[i] = q
+    }
+    p
+}

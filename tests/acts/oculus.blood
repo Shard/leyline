@@ -1,0 +1,234 @@
+/// The Oculus played through by five: the first boss on foot, a drake for each of them, the ten constructs, and the
+/// three bosses after them, the last one in the air.
+namespace acts
+
+priv const DRAKOS: u32 = 27654
+priv const VAROS: u32 = 27447
+priv const UROM: u32 = 27655
+priv const EREGOS: u32 = 27656
+/// Who gives an essence, the essence, its spell, and the drake it calls.
+priv const DRAKES: [(u32, u32, u32, u32); 3] = [(27657, 37815, 49345, 27692), (27659, 37859, 49461, 27755), (27658, 37860, 49462, 27756)]
+
+pub fn flies_oculus(mut t: Told, c: content.Content, data: str) needs { nav.Ways, nav.Detour, std.sys.Stdio, std.sys.Fs } { for rigor in [0u32, 1] { through_oculus(mut t, c, data, rigor) } }
+
+/// Uses something from the bags, at nobody.
+pub fn uses_up(mut w: game.World, c: content.Content, sid: u64, item: u32, spell: u32) {
+    let i = at(w, sid)
+    for h in w.players[i].c.items {
+        if h.entry != item { continue }
+        let b = wire.Packet.new(0)
+        if h.slot < 256 { b.u8(255); b.u8(h.slot.to_u8()) } else { b.u8((h.slot >> 8).to_u8()); b.u8((h.slot & 255).to_u8()) }
+        b.u8(1); b.u32(spell); b.u64(game.ITEM_ID | h.id.to_u64()); b.u32(0); b.u8(0); b.u32(0)
+        w.receive(c, sid, 0x0AB, b.body.into_vec())
+        return
+    }
+}
+/// What one of them drives casts something from its bar at someone, or at nobody.
+pub fn bids(mut w: game.World, c: content.Content, sid: u64, spell: u32, at_whom: u64) {
+    let .Some(k) = w.driven_by(w.players[at(w, sid)].guid) else { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(w.creatures[k].guid); b.push_byte(1); b.push_u32_le(spell); b.push_byte(0); b.push_u32_le(if at_whom == 0 { 0 } else { 2 })
+    if at_whom != 0 { wire.push_packed(mut b, at_whom) }
+    w.receive(c, sid, 0x1F0, b.into_vec())
+}
+/// One of them asks a giver for an essence and picks a line.
+priv fn asks_for(mut w: game.World, c: content.Content, sid: u64, k: u64, line: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(w.creatures[k].guid); b.push_u32_le(w.players[at(w, sid)].menu); b.push_u32_le(line)
+    w.receive(c, sid, 0x17C, b.into_vec())
+}
+priv fn drake_of(w: game.World, sid: u64) -> u32 { if w.driven_by(w.players[at(w, sid)].guid) is .Some(k) { w.creatures[k].entry() } else { 0 } }
+/// Each of them calls the drake of the essence they carry, and is on its back a few seconds later.
+priv fn calls_drakes(mut t: Told, mut w: game.World, mut b: Band, c: content.Content, data: str, when: str) needs { nav.Ways, nav.Detour, std.sys.Stdio, std.sys.Fs } {
+    for sid in 1u64..6 { let d = DRAKES[(sid - 1) % 3]; uses_up(mut w, c, sid, d.1, d.2); b.waits(mut w, c, data, 300) }
+    b.waits(mut w, c, data, 5000)
+    for sid in 1u64..6 { let d = DRAKES[(sid - 1) % 3]; ask(mut t, drake_of(w, sid) == d.3, "$when $sid rides ${d.3}: ${drake_of(w, sid)}") }
+}
+/// One of them flies there as fast as their drake goes, and tells where they are every tenth of a second.
+priv fn flies_there(mut w: game.World, mut b: Band, c: content.Content, data: str, sids: [u64], to: engine.Vec3) needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for _n in 0..600 {
+        let going = false
+        for sid in sids {
+            let .Some(k) = w.driven_by(w.players[at(w, sid)].guid) else { continue }
+            let p = w.creatures[k].at()
+            let to = engine.Vec3 { x: to.x + (sid.to_f32() - 3.0) * 3.0, y: to.y, z: to.z }
+            let d = ground.apart(p, to)
+            if d < 0.1 { continue }
+            going = true
+            let s = std.num.min(w.creatures[k].soars * 0.1 / d, 1.0)
+            hands.walk(mut w, c, sid, w.creatures[k].guid, engine.Vec3 { x: p.x + (to.x - p.x) * s, y: p.y + (to.y - p.y) * s, z: p.z + (to.z - p.z) * s }, game.facing(p.x, p.y, to.x, to.y), true)
+        }
+        if !going { return }
+        b.waits(mut w, c, data, 100)
+    }
+}
+/// The second of them throws a lance until one hits; how much that did.
+priv fn lances(mut w: game.World, mut b: Band, c: content.Content, data: str, foe: u64) -> u32 needs { nav.Ways, nav.Detour, std.sys.Fs } {
+    for _n in 0..5 {
+        let had = if w.by_guid.lookup(foe) is .Some(k) { w.creatures[k].health } else { 0 }
+        bids(mut w, c, 2, 49840, foe)
+        b.waits(mut w, c, data, 1500)
+        let left = if w.by_guid.lookup(foe) is .Some(k) { w.creatures[k].health } else { 0 }
+        if left < had { return had - left }
+    }
+    0
+}
+/// What a drake's rider does next in the fight with Eregos, and for how long it keeps them.
+priv fn drives_fight(mut w: game.World, c: content.Content, sid: u64, boss: u64) -> u64 {
+    let .Some(k) = w.driven_by(w.players[at(w, sid)].guid) else { return 1000 }
+    let .Some(e) = w.by_guid.lookup(boss) else { return 1000 }
+    let me = w.creatures[k].guid
+    let part = w.part_left(k)
+    // Another drake that is worse off than any.
+    let worst = (0u64, 60u32)
+    for s in 1u64..6 { if s != sid && w.driven_by(w.players[at(w, s)].guid) is .Some(n) { if w.part_left(n) < worst.1 { worst = (w.creatures[n].guid, w.part_left(n)) } } }
+    match w.creatures[k].entry() {
+        27692 => if worst.0 != 0 && part > 55 { bids(mut w, c, sid, 50344, worst.0); 10_100 } else if w.stacks_on(.Beast(e), 50328) < 3 || w.now_ms % 9000 < 1500 { bids(mut w, c, sid, 50328, boss); 1500 } else if part > 80 { bids(mut w, c, sid, 50341, boss); 1500 } else { bids(mut w, c, sid, 50328, boss); 1500 }
+        27755 => {
+            let mine = 0u32
+            for x in w.creatures[e].magic.auras.list { if x.spell == 49836 && x.caster == me { mine = x.stacks.to_u32() } }
+            if mine >= 5 { bids(mut w, c, sid, 49840, boss); 1500 } else if (if c.spells.get(49838) is .Some(sp) { w.creatures[k].magic.waits.left(sp, w.now_ms) == 0 } else { false }) { bids(mut w, c, sid, 49838, 0); 1500 } else if !w.has_on(.Beast(e), 49592) { bids(mut w, c, sid, 49592, boss); 10_100 } else { bids(mut w, c, sid, 49840, boss); 1500 }
+        }
+        _ => if w.stacks_on(.Beast(k), 50241) >= 5 && !w.has_on(.Beast(k), 50240) { bids(mut w, c, sid, 50240, 0); 200 } else { bids(mut w, c, sid, 50232, boss); 1500 }
+    }
+}
+/// Whoever is after any of them falls.
+priv fn fights_none(mut w: game.World, c: content.Content, map: u32) { for k in 0..w.creatures.len() { if w.creatures[k].home.map == map && w.creatures[k].mode == .Fight { let h = w.creatures[k].health; let me = w.players[at(w, 1)].guid; w.lose_health(k, h, me, c) } } }
+priv fn shocks_on(w: game.World, k: u64) -> u32 { w.stacks_on(.Beast(k), 49836) }
+
+priv fn through_oculus(mut t: Told, c: content.Content, data: str, rigor: u32) needs { nav.Ways, nav.Detour, std.sys.Stdio, std.sys.Fs } {
+    let wrong = t.wrong
+    let w = game.World.new(31 + t.seed, 1_700_000_000, "")
+    let b = band_of(mut w, c, data, [1, 5, 8, 8, 3])
+    if rigor != 0 { let x = std.bytes.Bytes.new(); x.push_u32_le(1); w.receive(c, 1, 0x329, x.into_vec()) }
+    b.goes(mut w, c, data, 578, 1045.0, 1005.0, 361.2)
+    let map = w.players[at(w, 1)].c.map
+    ask(mut t, map > 0xFFFF && w.rigor_of(map) == rigor, "they are in the Oculus at $rigor")
+    // Drakos, and three cages open.
+    let .Some(k) = w.mate(map, DRAKOS, c) else { ask(mut t, false, "Drakos is there"); return }
+    takes_on(mut w, c, k)
+    b.waits(mut w, c, data, 20_000)
+    ask(mut t, w.encounter(map, 0) == 1, "Drakos fights")
+    wounds(mut w, c, k, 0)
+    b.waits(mut w, c, data, 30_000)
+    ask(mut t, w.encounter(map, 0) == 3 && is_open(w, c, map, 193995), "Drakos is dead, and the cages are open")
+    // Each of five asks for an essence and calls a drake.
+    for sid in 1u64..6 {
+        let d = DRAKES[(sid - 1) % 3]
+        let .Some(g) = w.mate(map, d.0, c) else { ask(mut t, false, "${d.0} is there"); return }
+        let p = w.creatures[g].at()
+        b.sends(mut w, c, data, sid, 578, p.x + 2.0, p.y + sid.to_f32() * 0.5, p.z + 0.2)
+        b.waits(mut w, c, data, 500)
+        w.receive(c, sid, 0x17B, hands.guid_body(w.creatures[g].guid))
+        if d.0 == 27658 { asks_for(mut w, c, sid, g, 0); asks_for(mut w, c, sid, g, 0) } else { asks_for(mut w, c, sid, g, 1) }
+        ask(mut t, w.players[at(w, sid)].c.count(d.1) == 1, "$sid has the essence ${d.1}")
+    }
+    b.goes(mut w, c, data, 578, 965.0, 1045.0, 360.2)
+    calls_drakes(mut t, mut w, mut b, c, data, "at first")
+    let .Some(amber) = w.driven_by(w.players[at(w, 2)].guid) else { return }
+    let .Some(ruby) = w.driven_by(w.players[at(w, 3)].guid) else { return }
+    ask(mut t, w.creatures[amber].soars > 22.0 && w.creatures[amber].soars < 23.0 && w.has_on(.Beast(amber), 50024) && !w.has_on(.Beast(amber), 50248), "the drake soars: ${w.creatures[amber].soars}")
+    ask(mut t, w.has_on(.Beast(ruby), 50248) && w.players[at(w, 3)].fields[59] & 2 != 0 && bears(w, 3, 53797), "the ruby one may dodge, and its rider is out of reach")
+    // A guardian in the air sees them, and comes at a drake, not at its rider.
+    let .Some(g) = w.mate(map, 27638, c) else { ask(mut t, false, "a guardian is there"); return }
+    let p = w.creatures[g].at()
+    flies_there(mut w, mut b, c, data, [2, 3], engine.Vec3 { x: p.x + 8.0, y: p.y, z: p.z + 9.0 })
+    b.waits(mut w, c, data, 4000)
+    let foe = w.creatures[g].guid
+    let struck = w.creatures[g].target
+    ask(mut t, w.creatures[g].mode == .Fight && (struck == w.creatures[amber].guid || struck == w.creatures[ruby].guid) && (w.creatures[amber].health < 75_000 || w.creatures[ruby].health < 75_000), "the guardian strikes at a drake: $struck")
+    // The amber drake's lance alone, and with the five shocks that stopping time left. Any may miss.
+    let bare = lances(mut w, mut b, c, data, foe)
+    ask(mut t, bare > 4000 && bare < 16_000, "a lance alone: $bare")
+    bids(mut w, c, 2, 49838, 0); b.waits(mut w, c, data, 1500)
+    if w.has_on(.Beast(g), 49838) {
+        ask(mut t, shocks_on(w, g) == 5, "time stops for it: ${shocks_on(w, g)} shocks")
+        let full = lances(mut w, mut b, c, data, foe)
+        ask(mut t, full > 30_000 && full < 90_000 && shocks_on(w, g) == 0, "a lance with five shocks: $full")
+    }
+    // The ruby one is struck, and then it dodges: each blow that goes past costs a charge.
+    w.forget_threat(g)
+    w.sets_on(g, w.creatures[ruby].guid, 1_000_000.0, c)
+    b.waits(mut w, c, data, 15_000)
+    let had = w.stacks_on(.Beast(ruby), 50241)
+    ask(mut t, had > 0 && w.creatures[ruby].magic.states & 1 << 21 != 0, "its blows are charges for the ruby one: $had, states ${w.creatures[ruby].magic.states}")
+    bids(mut w, c, 3, 50240, 0)
+    ask(mut t, w.has_on(.Beast(ruby), 50240), "it dodges")
+    let dodged = false
+    for _n in 0..50 {
+        let was = (w.stacks_on(.Beast(ruby), 50241), w.creatures[ruby].health)
+        b.waits(mut w, c, data, 200)
+        if w.stacks_on(.Beast(ruby), 50241) + 1 == was.0 && w.creatures[ruby].health >= was.1 { dodged = true }
+    }
+    ask(mut t, dodged, "a blow goes past it, and costs a charge")
+    let hp = w.creatures[g].health
+    for _n in 0..4 { if w.creatures[g].health == hp { bids(mut w, c, 3, 50232, foe); b.waits(mut w, c, data, 1500) } }
+    ask(mut t, w.creatures[g].health < hp, "and burns it")
+    // They fly to where the constructs are, whom a dragon's spells can't be aimed at.
+    flies_there(mut w, mut b, c, data, [1, 2, 3, 4, 5], engine.Vec3 { x: 1284.0, y: 1070.0, z: 455.0 })
+    let .Some(k) = w.mate(map, 27641, c) else { ask(mut t, false, "a construct is there"); return }
+    let p = w.creatures[k].at()
+    flies_there(mut w, mut b, c, data, [2], engine.Vec3 { x: p.x, y: p.y + 6.0, z: p.z + 2.0 })
+    bids(mut w, c, 2, 49840, w.creatures[k].guid); b.waits(mut w, c, data, 2000)
+    ask(mut t, w.creatures[k].health == w.creatures[k].max_health, "a lance isn't for constructs")
+    // They get off; each drake goes its way, and nothing of it stays with them.
+    for sid in 1u64..6 { let .Some(n) = w.driven_by(w.players[at(w, sid)].guid) else { continue }; let q = w.creatures[n].guid; w.receive(c, sid, 0x476, []); b.waits(mut w, c, data, 300); ask(mut t, w.who(q).is_some() && w.players[at(w, sid)].fields[59] & 2 == 0 && !bears(w, sid, 53797) && w.ridden_by(w.players[at(w, sid)].guid).is_none(), "$sid is off, and can be struck again"); b.waits(mut w, c, data, 3000); ask(mut t, w.who(q).is_none(), "the drake of $sid is gone") }
+    b.rises(mut w, c, data)
+    let .Some(v) = w.mate(map, VAROS, c) else { ask(mut t, false, "Varos is there"); return }
+    ask(mut t, w.creatures[v].flags & 2 != 0, "nobody can strike Varos yet")
+    for g in [w.creatures[k].guid for k in w.mates(map, 27641, c)] { if w.by_guid.lookup(g) is .Some(n) { beside(mut w, c, n, 2.0); b.waits(mut w, c, data, 500); wounds(mut w, c, n, 0) } }
+    b.waits(mut w, c, data, 500)
+    let .Some(v) = w.mate(map, VAROS, c) else { return }
+    ask(mut t, w.creatures[v].flags & 2 == 0 && !w.has_on(.Beast(v), 50053), "ten constructs are down, and Varos can be struck")
+    bout(mut t, mut w, c, data, map, v, 1, [(90, 20), (40, 25)], [], "Varos")
+    ask(mut t, w.mate(map, 28012, c).is_some(), "the image of Belgaristrasz comes")
+    // Urom leaves his beasts to them three times, and fights the fourth time.
+    for n in 0..3 {
+        let .Some(u) = w.mate(map, UROM, c) else { ask(mut t, false, "Urom is there"); return }
+        takes_on(mut w, c, u)
+        b.waits(mut w, c, data, 4000)
+        let .Some(u) = w.mate(map, UROM, c) else { ask(mut t, false, "Urom is there still"); return }
+        let gone = ground.apart(w.creatures[u].at(), w.players[at(w, 1)].at())
+        let n_left = [27650u32, 27653, 27651, 27647, 27648, 27649, 27645, 27642, 27644]
+        let down = strikes_down(mut w, c, map, n_left)
+        ask(mut t, w.encounter(map, 2) == 0 && gone > 40.0 && down == 4, "Urom goes $n: $gone yards, $down beasts")
+        b.waits(mut w, c, data, 1500)
+    }
+    let .Some(u) = w.mate(map, UROM, c) else { return }
+    bout(mut t, mut w, c, data, map, u, 2, [(90, 25), (40, 25)], [], "Urom")
+    // New drakes know one more thing now.
+    b.goes(mut w, c, data, 578, 1100.0, 1046.0, 512.5)
+    // Nobody calls a drake from a fight.
+    fights_none(mut w, c, map)
+    b.waits(mut w, c, data, 1500)
+    calls_drakes(mut t, mut w, mut b, c, data, "again")
+    for sid in 1u64..6 {
+        let .Some(k) = w.driven_by(w.players[at(w, sid)].guid) else { return }
+        let more = match w.creatures[k].entry() { 27692 => 50344u32, 27755 => 49592, _ => 50253 }
+        ask(mut t, w.bar_of(k, c)[5] == more, "the drake of $sid knows $more")
+    }
+    // Up to Eregos.
+    let .Some(e) = w.mate(map, EREGOS, c) else { ask(mut t, false, "Eregos is there"); return }
+    let p = w.creatures[e].at()
+    flies_there(mut w, mut b, c, data, [1, 2, 3, 4, 5], engine.Vec3 { x: p.x, y: p.y - 40.0, z: p.z })
+    b.waits(mut w, c, data, 1000)
+    let boss = w.creatures[e].guid
+    for _n in 0..4 { if w.creatures[e].mode != .Fight { bids(mut w, c, 1, 50328, boss); b.waits(mut w, c, data, 2500) } }
+    ask(mut t, w.encounter(map, 3) == 1 && w.creatures[e].mode == .Fight, "Eregos fights")
+    // They fight him down with nothing but what is on their drakes' bars.
+    let next = [0u64; 6]
+    let began = w.now_ms
+    while w.now_ms < began + 600_000 && w.encounter(map, 3) == 1 {
+        for sid in 1u64..6 { if w.now_ms >= next[sid] { let ms = drives_fight(mut w, c, sid, boss); next[sid] = w.now_ms + ms } }
+        b.waits(mut w, c, data, 250)
+    }
+    let took = (w.now_ms - began) / 1000
+    ask(mut t, w.encounter(map, 3) == 3, "Eregos is dead after $took seconds")
+    b.saw(mut t, 27692, [50328u32, 50341, 50344], "an emerald drake")
+    b.saw(mut t, 27755, [49838u32, 49840, 49592], "an amber drake")
+    b.saw(mut t, 27756, [50232u32, 50240, 50241], "a ruby drake")
+    if rigor != 0 { b.saw(mut t, 27656, [51162u32], "Eregos") }
+    b.waits(mut w, c, data, 1000)
+    ask(mut t, is_there(w, c, map, if rigor != 0 { 193603 } else { 191349 }) && is_there(w, c, map, 191351), "his cache is there, in a light")
+    if t.wrong == wrong { std.sys.Stdio.write_out("acts: five took the Oculus at rigor $rigor, and fought Eregos down from their drakes in $took seconds\n") ?? () }
+}

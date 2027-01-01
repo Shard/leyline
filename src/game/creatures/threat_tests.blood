@@ -1,0 +1,132 @@
+/// What clients hear of a creature's threat, by the bytes that AzerothCore's `ThreatManager.cpp` writes.
+namespace game
+
+/// A creature that lasts, and three warriors within its reach.
+priv fn strong_foe() -> (World, content.Content) needs { nav.Ways } {
+    let c = plain(3.0)
+    if c.kinds.get_cloned(7) is .Some(k) { k.health = 1000.0; c.kinds.insert(7, k) }
+    let w = three(c)
+    run(mut w, c, 500)
+    w.creatures[0].mind.react = DEFENSIVE
+    w.creatures[0].mind.swings = false
+    w.out.clear()
+    (w, c)
+}
+/// All that was said of threat since the last time, and to how many: a word for the message, whom it turned to, and each
+/// foe with its hundredths. Every one of them has to be of that creature.
+priv fn hates_told(mut w: World) -> str {
+    let all: Vec<str> = []
+    for o in w.out {
+        if o.packet.op < SMSG_HIGHEST_THREAT_UPDATE || o.packet.op > SMSG_THREAT_CLEAR { continue }
+        let s = read_hates(o.packet, w.creatures[0].guid) ?? "cut short"
+        all.push("$s to ${o.count()}")
+    }
+    w.out.clear()
+    std.text.join(all, ", ")
+}
+priv fn read_hates(p: wire.Packet, of: u64) -> str fails { wire.Short } {
+    let r = wire.Reader.new(p.body.view_of().to_vec())
+    if r.packed()? != of { return "another's" }
+    let s = match p.op { SMSG_HIGHEST_THREAT_UPDATE => "top", SMSG_THREAT_UPDATE => "list", SMSG_THREAT_REMOVE => "off", _ => "over" }
+    if p.op == SMSG_HIGHEST_THREAT_UPDATE || p.op == SMSG_THREAT_REMOVE { s = "$s ${r.packed()?}" }
+    if p.op == SMSG_HIGHEST_THREAT_UPDATE || p.op == SMSG_THREAT_UPDATE { for _n in 0..r.u32()? { s = "$s ${r.packed()?}=${r.u32()?}" } }
+    if r.left() == 0 { s } else { "$s and more" }
+}
+
+test "threat is told at once when a creature turns to someone, and then once a second while it changes" {
+    provide { nav.Ways.None } {
+        let (w, c) = strong_foe()
+        assert hates_told(mut w) == ""
+        w.hurt_creature_as(0, 0, 5, 12.5, c)
+        run(mut w, c, 100)
+        assert hates_told(mut w) == "top 1 1=1250 to 3"
+        // Both within the same second.
+        w.hurt_creature_as(0, 0, 5, 10.0, c)
+        w.hurt_creature_as(0, 1, 5, 4.0, c)
+        run(mut w, c, 500)
+        assert hates_told(mut w) == ""
+        run(mut w, c, 500)
+        assert hates_told(mut w) == "list 1=2250 2=400 to 3"
+        run(mut w, c, 3000)
+        assert hates_told(mut w) == ""
+    }
+}
+
+test "whoever takes a creature over is named at once, and whoever leaves is off its list" {
+    provide { nav.Ways.None } {
+        let (w, c) = strong_foe()
+        w.hurt_creature_as(0, 0, 5, 10.0, c)
+        w.hurt_creature_as(0, 1, 5, 5.0, c)
+        run(mut w, c, 100)
+        assert hates_told(mut w) == "top 1 1=1000 2=500 to 3"
+        // A little more than the first isn't enough.
+        w.hurt_creature_as(0, 1, 5, 5.5, c)
+        run(mut w, c, 1000)
+        assert hates_told(mut w) == "list 1=1000 2=1050 to 3"
+        w.hurt_creature_as(0, 1, 5, 5.0, c)
+        run(mut w, c, 100)
+        assert hates_told(mut w) == "top 2 1=1000 2=1550 to 3"
+        w.leave(2)
+        run(mut w, c, 100)
+        assert hates_told(mut w) == "off 2 to 2, top 1 1=1000 to 2"
+        w.give_up(0, c)
+        run(mut w, c, 100)
+        assert hates_told(mut w) == "over to 2"
+        run(mut w, c, 3000)
+        assert hates_told(mut w) == ""
+    }
+}
+
+test "one whom nothing can touch is off the list meanwhile, and all of it goes when the creature dies" {
+    provide { nav.Ways.None } {
+        let (w, c) = strong_foe()
+        w.hurt_creature_as(0, 0, 5, 10.0, c)
+        w.hurt_creature_as(0, 1, 5, 5.0, c)
+        run(mut w, c, 100)
+        let _ = hates_told(mut w)
+        let was = w.players[1].fields[U_FLAGS]
+        w.players[1].fields[U_FLAGS] = was | UNPICKABLE
+        run(mut w, c, 1100)
+        assert hates_told(mut w) == "off 2 to 3"
+        w.players[1].fields[U_FLAGS] = was
+        run(mut w, c, 1100)
+        assert hates_told(mut w) == "list 1=1000 2=500 to 3"
+        let health = w.creatures[0].health
+        w.hurt_creature_as(0, 0, health, 1.0, c)
+        run(mut w, c, 100)
+        assert w.creatures[0].mode == .Dead && hates_told(mut w) == "over to 3"
+    }
+}
+
+test "whoever comes to see a creature nobody saw is told whom it hates" {
+    provide { nav.Ways.None } {
+        let (w, c) = strong_foe()
+        w.hurt_creature_as(0, 0, 5, 10.0, c)
+        let g = w.creatures[0].guid
+        let _ = w.unsee(g)
+        w.tells_threat(0, c)
+        assert hates_told(mut w) == ""
+        for i in 0..3u64 { let _ = w.brings_in_view(i, g) }
+        w.tells_threat(0, c)
+        assert hates_told(mut w) == "top 1 1=1000 to 3"
+    }
+}
+
+// ThreatManager::CanHaveThreatList
+test "a player's guardian, and one that comes with a vehicle, tell of no threat" {
+    provide { nav.Ways.None } {
+        for n in 0..4u32 {
+            let (w, c) = strong_foe()
+            if n == 1 { w.creatures[0].stay.guards = true }
+            if n == 2 { w.creatures[0].stay.bound = true; w.creatures[0].on = 77 }
+            if n == 3 { if c.kinds.get_cloned(7) is .Some(k) { k.flags_extra = 0x80; c.kinds.insert(7, k) } }
+            w.hurt_creature_as(0, 0, 5, 10.0, c)
+            w.tells_threat(0, c)
+            assert (hates_told(mut w) == "") == (n > 0)
+        }
+    }
+}
+
+test "a crowd's list is told less often than a raid's" {
+    assert beat(1) == 1000 && beat(100) == 1000 && beat(250) == 2500 && beat(2000) == 20_000
+}

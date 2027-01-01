@@ -4,6 +4,9 @@
 // query suspends the handler, which runs as a coroutine: `fire` returns, the host answers, and
 // `answer` resumes it. So no Blood frame ever sits below Lua's longjmp.
 #include <math.h>
+#ifdef __linux__
+#include <malloc.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -717,6 +720,15 @@ static void add_host(lua_State* L, const uint8_t* names, int query) {
     else { lua_pushlstring(L, name, n); lua_pushcclosure(L, l_command, 1); }
     lua_rawset(L, -3); lua_settop(L, 2);
   }
+}
+
+// One heap for all threads. glibc gives each thread its own, and what one thread makes and another frees leaves holes
+// that are hardly used again. Large blocks stay out of it: glibc would take them in once it has seen a few.
+void ley_script_one_heap(void) {
+#ifdef __GLIBC__
+  mallopt(M_ARENA_MAX, 1);
+  mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
 }
 
 uint64_t ley_script_new(const uint8_t* commands, size_t cn, const uint8_t* queries, size_t qn, uint64_t max_steps, uint64_t max_memory) {

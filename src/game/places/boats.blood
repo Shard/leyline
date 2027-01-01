@@ -4,7 +4,8 @@
 /// far into its round it is, and takes those aboard along when a ship goes to another map.
 ///
 /// Ported from AzerothCore's `Transport.cpp`, `Map.cpp`, `MovementHandler.cpp` and `Player.cpp`
-/// (GPL-2.0-or-later). Their crews are in `crews.blood`. Not ported: lifts that wait for a button.
+/// (GPL-2.0-or-later). Their crews are in `crews.blood`. A lift that waits for a button, or for a script, is at one
+/// end of its way while it is shut and at the other, in the middle of its round, while it is open.
 namespace game
 
 pub const SHIP_ID: u64 = 0x1FC0_0000_0000_0000
@@ -31,6 +32,88 @@ pub fn mover_place(t: content.Thing, f: content.Ferry, now_ms: u64) -> content.P
     content.Place { x: p.x, y: p.y, z: p.z, ..t.place }
 }
 
+// ---- Lifts that wait
+
+/// How far along its round one was when it was last set going, and when that was.
+@derive(Copy, keep.Keep)
+pub struct Lift { pub from_ms: u64, pub since_ms: u64 }
+
+/// How far along its round a lift is. One that doesn't wait goes by the clock.
+pub fn World.lift_way(w: World, t: content.Thing, k: content.ThingKind, f: content.Ferry, open: bool) -> u64 {
+    if !k.waits() { return w.now_ms }
+    let half = k.data[0].to_u64()
+    let .Some(l) = w.lifts.lookup(thing_guid(t)) else { return if open { half } else { 0 } }
+    let at = l.from_ms + (w.now_ms - std.num.min(l.since_ms, w.now_ms))
+    if open { std.num.min(at, half) } else if at >= f.period_ms { 0 } else { at }
+}
+/// It was opened or shut just now, and sets out for its other end. One that wasn't there yet is at once.
+pub fn World.sets_off(mut w: World, t: content.Thing, k: content.ThingKind, open: bool, data: content.Content) {
+    let .Some(f) = data.ferries.get_view(t.kind) else { return }
+    let at = w.lift_way(t, k, f, !open)
+    let half = k.data[0].to_u64()
+    w.lifts.insert(thing_guid(t), Lift { from_ms: if open { std.num.min(at, half) } else if at < half { f.period_ms } else { at }, since_ms: w.now_ms })
+    let u = Updates.new()
+    u.values(thing_guid(t), [(G_DYNAMIC, lift_told(k, f, w.lift_way(t, k, f, open), open)), (G_BYTES_1, thing_bytes(t, k, if open { 0 } else { 1 }))])
+    w.around(thing_guid(t), u.packet(), false)
+}
+/// What a client is told of it: how far along this half of its round it is, of 65535.
+pub fn lift_told(k: content.ThingKind, f: content.Ferry, at: u64, open: bool) -> u32 {
+    let half = k.data[0].to_u64()
+    let (gone, whole) = if open { (at, half) } else if at >= half { (at - half, f.period_ms - std.num.min(half, f.period_ms)) } else { (1u64, 1u64) }
+    (std.num.min(gone, whole) * 65_535 / std.num.max(whole, 1)).to_u32() << 16
+}
+/// Whether one that waits has come to the end of its way.
+pub fn World.lift_rests(w: World, t: content.Thing, data: content.Content) -> bool {
+    let .Some(k) = data.things.kinds.get_view(t.kind) else { return true }
+    let .Some(f) = data.ferries.get_view(t.kind) else { return true }
+    let open = w.thing_state(t) != 1
+    let at = w.lift_way(t, k, f, open)
+    if open { at == k.data[0].to_u64() } else { at == 0 }
+}
+/// Where a lift, waiting or not, or a tram's car is now; nothing when no table says how it moves.
+pub fn World.lift_place(w: World, t: content.Thing, data: content.Content) -> Option<content.Place> {
+    let .Some(k) = data.things.kinds.get_view(t.kind) else { return .None }
+    let .Some(f) = data.ferries.get_view(t.kind) else { return .None }
+    .Some(mover_place(t, f, w.lift_way(t, k, f, w.thing_state(t) != 1)))
+}
+
+// ---- Things aboard
+
+/// A thing that stands aboard what moves: what that is, its place there, and `thing.place`, where that is now.
+pub struct Fixed { pub thing: content.Thing, pub on: u64, pub off: engine.Vec3 }
+
+/// Whether there may be any on a map.
+pub fn World.has_aboard(w: World, map: u32, data: content.Content) -> bool { !w.airships.is_empty() || data.things.aboard.contains(ground.land(map)) }
+/// All of them on a map: the buttons of trams, and the portals of gunships.
+pub fn World.things_aboard(w: World, map: u32, data: content.Content) -> Vec<Fixed> {
+    let out: Vec<Fixed> = []
+    for s in w.airships {
+        if s.at.map != map { continue }
+        for n in s.gear {
+            let t = data.things.all[n.to_u64()]
+            let p = off_deck(engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }, s.at)
+            out.push(Fixed { thing: content.Thing { place: content.Place { map: map, x: p.x, y: p.y, z: p.z, o: s.at.o + t.place.o }, ..t }, on: s.guid, off: engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z } })
+        }
+    }
+    let .Some(list) = data.things.aboard.get_view(ground.land(map)) else { return out }
+    let .Some(cars) = data.things.movers.get_view(ground.land(map)) else { return out }
+    for n in list {
+        let t = housed(data.things.all[n.to_u64()], map)
+        let .Some(i) = content.ABOARD.find_index({ x => x.0 == t.kind }) else { continue }
+        let x = content.ABOARD[i]
+        for m in cars {
+            let c = housed(data.things.all[m.to_u64()], map)
+            if c.kind != x.1 { continue }
+            let .Some(now) = w.lift_place(c, data) else { continue }
+            // It was put down where the car stands at first.
+            let off = on_deck(engine.Vec3 { x: t.place.x, y: t.place.y, z: t.place.z }, c.place)
+            let p = off_deck(off, now)
+            out.push(Fixed { thing: content.Thing { place: content.Place { x: p.x, y: p.y, z: p.z, ..t.place }, ..t }, on: thing_guid(c), off: off })
+        }
+    }
+    out
+}
+
 /// What carries a player, as it is now.
 priv fn World.carrier(w: World, map: u32, guid: u64, data: content.Content) -> Option<content.Place> {
     if guid >> 48 == SHIP_ID >> 48 {
@@ -43,7 +126,7 @@ priv fn World.carrier(w: World, map: u32, guid: u64, data: content.Content) -> O
     if guid >> 48 != FERRY_ID >> 48 { return .None }
     if w.prop_of(guid) is .Some(x) { return w.ship_place(x.0, x.1, data) }
     let .Some(list) = data.things.movers.get_view(ground.land(map)) else { return .None }
-    for n in list { let t = housed(data.things.all[n.to_u64()], map); if thing_guid(t) == guid { return if data.ferries.get_view(t.kind) is .Some(f) { .Some(mover_place(t, f, w.now_ms)) } else { .None } } }
+    for n in list { let t = housed(data.things.all[n.to_u64()], map); if thing_guid(t) == guid { return w.lift_place(t, data) } }
     .None
 }
 
@@ -112,8 +195,10 @@ pub fn World.show_boats(mut w: World, i: u64, data: content.Content) {
 pub fn World.tend_boats(mut w: World, data: content.Content) {
     w.tend_airships(data)
     w.sail_crews(data)
-    if data.boats.is_empty() || w.now_ms < w.boats_ms { return }
+    if w.now_ms < w.boats_ms { return }
     w.boats_ms = w.now_ms + BOATS_MS
+    for i in 0..w.players.len() { if w.players[i].move_.on >> 48 == FERRY_ID >> 48 && !w.players[i].away { w.sail(i, data) } }
+    if data.boats.is_empty() { return }
     let now = [b.berth(w.now_ms + LEAD_MS) for b in data.boats]
     let was = std.mem.replace(mut w.berths, [(b.place.map, b.leg) for b in now])
     w.man_ships(now, data)

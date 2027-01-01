@@ -221,6 +221,31 @@ test "a death knight who once began with too little first aid has what others ha
     }
 }
 
+test "who learns to forge runes has the skill of it at once, and the first runes with that; so has who learns to pick locks" {
+    provide { nav.Ways.None } {
+        let c = plain(500.0)
+        for x in [(53428u32, 776u32, 0u32, 0u32), (53341, 776, 1, 510), (53343, 776, 1, 510), (53344, 776, 0, 510), (1804, 633, 0, 0)] {
+            let a = content.Ability { spell: x.0, skill: x.1, races: 0, classes: 0, least: 1, how: x.2, gray: x.3, yellow: 0 }
+            c.trades.abilities.push_entry(x.0, a)
+            c.trades.of_skill.push_entry(x.1, a)
+        }
+        c.spells = content.made_spells([(x, [(28, 1), (46, 1)]) for x in [53428u32, 53341, 53343, 53344, 1804]], "", "")?
+        let w = entered(c, 5)
+        w.teach(0, 53428, c)
+        assert w.players[0].skill(776) == 1 && [s for s in [53341u32, 53343, 53344] if w.players[0].c.spells.contains(s)] == [53341, 53343]
+        // One of the runes alone brings no skill, nor does who has one begin again.
+        w.players[0].c.skills.clear()
+        w.teach(0, 53344, c)
+        assert w.players[0].skill(776) == 0
+        w.teach(0, 1804, c)
+        assert [(k.id, k.value, k.max) for k in w.players[0].c.skills] == [(633u32, 1u32, w.players[0].c.level * 5)]
+        // Who knew it before has it from the next visit on.
+        w.leave(1)
+        w.receive(c, 1, CMSG_PLAYER_LOGIN.to_u32(), body([1, 0]))
+        assert w.players[0].skill(776) == 1 && w.players[0].skill(633) == 1
+    }
+}
+
 test "things saved before they could wear or be enchanted still load" {
     let h = std.json.decode<Held>("{\"id\":3,\"entry\":11,\"count\":1,\"slot\":15}")?
     assert h.wear == 0 && h.works.is_empty() && h.inside.is_none() && !h.bound
@@ -440,5 +465,69 @@ test "a big chest is a party's to share, and what one wins may be taken apart" {
             w.receive(c, 2, CMSG_LOOT_RELEASE.to_u32(), words([0, 0]))
             assert is_gone(w, chest)
         }
+    }
+}
+
+// HandleSellItemOpcode.
+test "wear takes what mending would cost off a sale, rounded up" {
+    let c = craft_world()?
+    c.trades.wear_quality.insert(6, 0.3)
+    let h = Held { id: 1, entry: 11, slot: 23, count: 1 }
+    assert h.wear_off(c) is .Some(n) && n == 0
+    // Seven points at three a point and three tenths: 6.3.
+    h.wear = 7
+    assert h.wear_off(c) is .Some(n) && n == 7 && h.mending(c) == 6
+    // What costs nothing by the tables still costs a copper.
+    c.trades.wear_quality.insert(6, 0.0)
+    assert h.wear_off(c) is .Some(n) && n == 1 && h.mending(c) == 1
+    c.trades.wear_costs = Map.new()
+    assert h.wear_off(c).is_none() && h.mending(c) == 0
+}
+test "a vendor pays less for what is worn, and sells it back for as much" {
+    provide { nav.Ways.None } {
+        let c = craft_world()?
+        let trader = content.Kind.plain(8, 1)
+        trader.npc_flags = 0x80
+        c.kinds.insert(8, trader)
+        c.put_items("entry\tclass\tsubclass\tInventoryType\tQuality\tdisplayid\tstackable\tBuyCount\tspellcategory_1\tarmor\tdmg_min1\tdmg_max1\tdelay\tMaxDurability\tSellPrice\tRequiredLevel\tContainerSlots\tAllowableClass\tAllowableRace\tBuyPrice\tmaxcount\tblock\tbonding\tFlags\tItemLevel\n63\t2\t7\t13\t2\t5\t1\t1\t0\t0\t2\t4\t2000\t20\t50\t0\t0\t-1\t-1\t1\t0\t0\t0\t0\t5\n")?
+        let w = smith(c)
+        pass(mut w, c, 1500)
+        let npc = if w.creatures.find_index({ k => k.entry() == 8 }) is .Some(k) { w.creatures[k].guid } else { 0 }
+        // Whole, with seven points gone at six coppers each, and worn through.
+        for x in [(0u32, 50u32), (7, 8), (20, 1)] {
+            assert w.give_item(0, 63, 1, .Made, c)
+            let n = w.players[0].c.items.len() - 1
+            w.players[0].c.items[n].wear = x.0
+            let had = w.players[0].c.money
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(npc); b.push_u64_le(ITEM_ID | w.players[0].c.items[n].id.to_u64()); b.push_u32_le(1)
+            w.receive(c, 1, CMSG_SELL_ITEM.to_u32(), b.into_vec())
+            assert w.players[0].c.money == had + x.1 && w.players[0].c.count(63) == 0
+            let last = w.players[0].sold[w.players[0].sold.len() - 1].held.clone()
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(npc); b.push_u32_le(last.slot)
+            w.receive(c, 1, CMSG_BUYBACK_ITEM.to_u32(), b.into_vec())
+            assert w.players[0].c.money == had && w.players[0].c.count(63) == 1
+            let _ = w.players[0].c.take(63, 1)
+        }
+    }
+}
+
+// Spell::SendLoot, the linked trap.
+test "a trapped chest springs its trap on who opens it" {
+    provide { nav.Ways.None } {
+        let c = craft_world()?
+        c.spells = content.made_spells([(500, [(28, 1), (46, 2), (16, 0x4000), (71, 33), (86, 23), (110, 3), (222, 165)]), (600, [(28, 1), (40, 1), (71, 6), (95, 4), (74, 1), (86, 1)])], "", "")?
+        let d = vein_data()
+        d[7] = 901
+        c.things.kinds.insert(900, content.ThingKind { entry: 900, kind: 3, display: 1, name: "chest", icon: "", caption: "", note: "", size: 1.0, data: d, faction: 0, flags: 0, money: (0, 0) })
+        let trap: [u32; 24] = [0u32; 24]
+        trap[3] = 600
+        c.things.kinds.insert(901, content.ThingKind { entry: 901, kind: 6, display: 1, name: "needle", icon: "", caption: "", note: "", size: 1.0, data: trap, faction: 0, flags: 0, money: (0, 0) })
+        let w = smith(c)
+        pass(mut w, c, 1500)
+        assert w.give_item(0, 12, 1, .Made, c) && !w.bears(.One(0), 600, 0)
+        aim(mut w, c, 500, AT_OBJECT, thing_guid(c.things.all[0]))
+        assert w.players[0].looting != 0 && w.bears(.One(0), 600, 0)
     }
 }
