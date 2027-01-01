@@ -210,7 +210,7 @@ priv fn halves(mut _w: World, mut h: Harming, _data: content.Content) { if h.to 
 
 The function must have the folder's name, with `_` instead of `-`.
 
-Run `tools/live` next to `tools/play server`. It rebuilds the server when you save and swaps it in while everyone stays connected. The first build takes minutes, later ones seconds. The world pauses for a second or two during the swap. If the code doesn't compile, the running server isn't touched.
+Run `tools/live` next to `tools/play server`. It rebuilds the server when you save and swaps it in while everyone stays connected. Each build takes one to two minutes, so try things out in Lua first where you can. The world pauses for a second or two during the swap. If the code doesn't compile, the running server isn't touched.
 
 - To keep data across swaps, put it in `w.notes`.
 - `tools/live test` runs the plugins' tests, in `*_tests.blood`.
