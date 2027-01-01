@@ -82,6 +82,7 @@ Give someone a level with `tools/play rights NAME 3`, which counts from their ne
 | `LEYLINE_FIELD_MIN` | the game's own | Players needed on each side to start. Use `1` on a small server |
 | `LEYLINE_FIELD_READY` | the game's own | Seconds before the gates open |
 | `LEYLINE_FINDER_MIN` | `5` | Players the dungeon finder needs for a group. Use `2` on a small server |
+| `LEYLINE_FINDER_AGAIN` | `0` | Minutes for which the dungeon finder passes over a dungeon that one of the group has just done |
 | `LEYLINE_WINTERGRASP` | on | `0` turns off the battle for Wintergrasp |
 | `LEYLINE_ARENA_DAYS` | `7` | Days between handing out arena points to teams that played ten games. `0` leaves it to `.flusharenapoints` |
 | `LEYLINE_OUTDOOR_PVP` | on | `0` turns off fighting over towers and the like in the open world |
