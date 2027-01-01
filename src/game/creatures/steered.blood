@@ -1,0 +1,93 @@
+/// Units that a mod gives a player to steer: `world.control`.
+///
+/// It is done as a spell like Mind Control does it: a creature is held (`charms.blood`), a player loses their will
+/// (`astray.blood`), and whoever steers them sees through their eyes while their own body stands still. Only there is no
+/// spell, so nothing but what is here ends it: a time, a death, a teleport, another map or phase, either of the two leaving
+/// the world, or the one who steers letting go. Its mod then hears `control_over`.
+namespace game
+
+/// One who is steered by a player.
+@derive(keep.Keep)
+pub struct Steered {
+    /// The mod whose wish it is.
+    pub by: str
+    /// Who steers.
+    pub player: u64
+    pub until_ms: u64
+    /// One of them was taken off at once.
+    pub parted: bool = false
+}
+
+/// Has a player steer someone from now on, for so long. Gives an empty text, also when one of them is dead or on their way
+/// elsewhere, or what stands in the way.
+pub fn World.hands_over(mut w: World, m: u64, u: Who, ms: u64, by: str, data: content.Content) -> str {
+    let me = w.players[m].guid
+    let guid = w.guid_of(u)
+    if me == guid { return "everyone steers themselves already" }
+    if !w.lives(u) || !w.lives(.One(m)) || w.players[m].is_between() { return "" }
+    let until = w.now_ms + if ms == 0 { AT_MOST_MS } else { ms }
+    if w.steered.get_view(guid) is .Some(l) {
+        // The same once more is only another time.
+        if l.player == me && l.by == by { w.steered.insert(guid, Steered { by: by.clone(), player: me, until_ms: until }); return "" }
+        w.gives_back(guid, "stopped", data)
+    }
+    let (a, b) = (w.place_of(.One(m)), w.place_of(u))
+    if a.0 != b.0 || !w.same_phase(.One(m), u) { return "they aren't on the same map, or in the same phase" }
+    if ground.apart(a.1, b.1) > TAKEN_UP_FROM { return "they are more than ${TAKEN_UP_FROM.to_u32()} yards from each other" }
+    if w.players[m].ride.is_some() || w.players[m].astray.lost || w.players[m].astray.led { return "whoever is to steer doesn't steer themselves just now" }
+    if w.held_by(me).is_some() || w.thrall_of(me).is_some() || w.driven_by(me).is_some() { return "they steer somebody already" }
+    if w.holder_of(guid) != 0 { return "nobody steers one who is carried or sits in a vehicle" }
+    w.ends_trip(guid, "stopped")
+    // Who is steered steers nobody.
+    for g in in_order(w.steered.keys_view()) { if w.steered.get_view(g) is .Some(l) && l.player == guid { w.gives_back(g, "stopped", data) } }
+    let done = match u {
+        .One(i) => if w.players[i].is_between() { return "" } else { w.sways(i, .One(m), 0, true, data) }
+        .Beast(k) => {
+            // A companion is its master's.
+            if w.creatures[k].keep.sort == 0 || w.creatures[k].stay.by == me { w.takes_hold(m, k, 0, false, false, data) }
+            w.creatures[k].driver == me
+        }
+    }
+    if !done { return "nobody else can steer that one now" }
+    w.steered.insert(guid, Steered { by: by.clone(), player: me, until_ms: until })
+    ""
+}
+/// Whether a player still has them by the hand.
+priv fn World.is_steered_by(w: World, u: Who, player: u64) -> bool {
+    match u { .One(i) => w.players[i].astray.by == player && w.players[i].astray.by_hand, .Beast(k) => w.creatures[k].driver == player && w.is_held(w.creatures[k].guid) }
+}
+/// Someone has their own will back. Without a reason nobody hears of it.
+pub fn World.gives_back(mut w: World, guid: u64, why: str, data: content.Content) {
+    let .Some(l) = w.steered.remove(guid) else { return }
+    if w.who(guid) is .Some(u) && w.is_steered_by(u, l.player) {
+        match u {
+            .One(i) => { w.comes_to(i); w.reckon(u, data) }
+            .Beast(k) => if w.creatures[k].keep.sort != 0 { w.frees(guid, data) } else if w.loosens(guid) is .Some(h) {
+                w.reckon(u, data)
+                // It goes on with those it fought, and holds nothing against whoever had it.
+                for f in h.foes { if w.who(f.guid) is .Some(v) { if w.lives(u) && w.lives(v) && !w.is_friend(u, v, data) { w.provoke(k, v, f.threat, data) } } }
+            }
+        }
+    }
+    if !why.is_empty() { w.tells_mod(l.by, "control_over", [fact_of(guid), fact_of(l.player), .Text(why.clone())]) }
+}
+/// Once a step: what is over ends.
+pub fn World.tend_steered(mut w: World, data: content.Content) {
+    if w.steered.is_empty() { return }
+    for g in in_order(w.steered.keys_view()) { let why = w.steered_ends(g); if !why.is_empty() { w.gives_back(g, why, data) } }
+}
+/// Why it is over now, or an empty text.
+priv fn World.steered_ends(w: World, guid: u64) -> str {
+    let .Some(l) = w.steered.get_view(guid) else { return "" }
+    let (.Some(u), .Some(m)) = (w.who(guid), w.who(l.player)) else { return "gone" }
+    if !w.lives(u) || !w.lives(m) { return "death" }
+    if l.parted || w.place_of(u).0 != w.place_of(m).0 || !w.same_phase(u, m) { return "elsewhere" }
+    if l.until_ms <= w.now_ms { return "time" }
+    // Whoever steers let go of them: there is a button for that.
+    if w.is_steered_by(u, l.player) { "" } else { "left" }
+}
+/// One of the two is taken somewhere at once.
+pub fn World.parts_steered(mut w: World, guid: u64) {
+    if w.steered.is_empty() { return }
+    for g in w.steered.keys_view().to_vec() { if g == guid || w.steered.get_view(g) is .Some(l) && l.player == guid { if w.steered.index_of_opt(g) is .Some(n) { w.steered.with_value_mut(n) { l => l.parted = true } } } }
+}

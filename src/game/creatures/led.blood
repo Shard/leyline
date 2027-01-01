@@ -1,0 +1,148 @@
+/// Units that a mod sends somewhere: `world.move`, `world.face` and `world.stop`.
+///
+/// A creature is told as its own script would tell it. A player's keys do nothing while they are led: the server walks them,
+/// as it does with one who is afraid (`astray.blood`), by the ground's ways and through no wall and no shut door. They have
+/// their keys back as they arrive, or when it ends otherwise, which it does by itself after a while. Its mod then hears
+/// `move_over`.
+namespace game
+
+/// Someone who is on their way for a mod.
+@derive(keep.Keep)
+pub struct Trip {
+    /// The mod that sent them.
+    pub by: str
+    pub map: u32
+    pub to: Vec<f32>
+    pub runs: bool
+    /// When it ends at the latest, or 0.
+    pub until_ms: u64 = 0
+    /// How often there was no telling yet whether there is a way.
+    pub tries: u32 = 0
+    pub next_ms: u64 = 0
+}
+
+/// Whoever is this near is there.
+const THERE: f32 = 1.0
+/// How long it waits for land that has yet to be read, and in how many goes.
+priv const WAITS_MS: u64 = 200
+priv const LAND_WAITS: u32 = 50
+/// A way that leads only part of the way is worth going if it leads this much nearer.
+priv const WORTH_IT: f32 = 20.0
+
+/// Sends someone to a place on their map. Gives an empty text, also when they are dead, or what stands in the way.
+pub fn World.sends(mut w: World, u: Who, to: content.Place, runs: bool, by: str, data: content.Content) -> str {
+    let (map, me) = w.place_of(u)
+    let guid = w.guid_of(u)
+    if !w.lives(u) { return "" }
+    if to.map != map { return if u is .One(_) { "they aren't on that map" } else { "" } }
+    if w.trips.get_view(guid) is .Some(e) { if e.by != by { w.ends_trip(guid, "stopped") } }
+    let until = 0u64
+    match u {
+        .Beast(k) => w.walks_to(k, engine.Vec3 { x: to.x, y: to.y, z: to.z }, to.o, runs)
+        .One(i) => {
+            if w.players[i].is_between() { return "" }
+            if w.players[i].ride.is_some() || w.holder_of(guid) != 0 { return "they are carried, in a vehicle or on a flight" }
+            if w.players[i].move_.on != 0 { return "they are aboard a ship" }
+            if w.players[i].astray.by != 0 { return "somebody else has their will" }
+            if w.players[i].fields[U_FLAGS] & TIED != 0 { return "they steer somebody else" }
+            until = w.now_ms + AT_MOST_MS
+            w.stops_short(i)
+            w.players[i].astray.led = true
+            if w.players[i].fields[U_BYTES_1] & 255 != 0 { w.stand(i, 0) }
+            w.ground.ask(map, to.x, to.y, 0.0)
+        }
+    }
+    w.trips.insert(guid, Trip { by: by.clone(), map, to: [to.x, to.y, to.z], runs, until_ms: until })
+    ""
+}
+/// Turns someone who stands towards a point.
+pub fn World.turns_to(mut w: World, u: Who, at: engine.Vec3) {
+    let i = match u { .One(i) => i, .Beast(k) => { w.looks_at(k, at); return } }
+    let m = w.players[i].move_
+    let guid = w.players[i].guid
+    if !w.lives(u) || w.players[i].is_between() || w.players[i].ride.is_some() || w.players[i].astray.lost || m.on != 0 || m.flags & (MOVES | FALLING) != 0 { return }
+    if std.f32.hypot(at.x - m.x, at.y - m.y) < 0.01 { return }
+    w.players[i].move_.o = facing(m.x, m.y, at.x, at.y)
+    w.next_path += 1
+    let p = face_packet(guid, w.players[i].at(), w.next_path, w.players[i].move_.o)
+    w.around(guid, p, true)
+}
+
+/// It is over for one who was sent somewhere. Without a reason nobody hears of it.
+pub fn World.ends_trip(mut w: World, guid: u64, why: str) {
+    if w.trips.is_empty() { return }
+    let .Some(e) = w.trips.remove(guid) else { return }
+    if w.player(guid) is .Some(i) {
+        // Their keys are theirs again with their next turn.
+        w.players[i].astray.led = false
+        w.stops_short(i)
+        w.players[i].move_.flags &= ~MOVES
+    } else if why != "there" && w.by_guid.lookup(guid) is .Some(k) { if w.creatures[k].mind.order is .Point(id, _, _) { if id == MOD_WALK { w.halt(k); w.creatures[k].mind.order = .None } } }
+    if !why.is_empty() { w.tells_mod(e.by, "move_over", [fact_of(guid), .Text(why.clone())]) }
+}
+/// Once a step: who was sent somewhere goes on, and what is over ends.
+pub fn World.tend_trips(mut w: World, data: content.Content) needs { nav.Ways } {
+    if w.trips.is_empty() { return }
+    for g in in_order(w.trips.keys_view()) {
+        let why = w.trip_ends(g)
+        if why.is_empty() && w.player(g) is .Some(i) { why = w.leads_on(i, g, data) }
+        if !why.is_empty() { w.ends_trip(g, why) }
+    }
+}
+/// Why it is over now whatever the way, or an empty text.
+priv fn World.trip_ends(w: World, guid: u64) -> str {
+    let .Some(e) = w.trips.get_view(guid) else { return "" }
+    let .Some(u) = w.who(guid) else { return "gone" }
+    if !w.lives(u) { return "death" }
+    if w.place_of(u).0 != e.map { return "elsewhere" }
+    if e.until_ms != 0 && e.until_ms <= w.now_ms { return "time" }
+    match u {
+        .One(i) => if w.players[i].ride.is_some() { "elsewhere" } else if w.players[i].astray.by != 0 { "stopped" } else { "" }
+        // Something else told it to go elsewhere, or to stay.
+        .Beast(k) => if w.creatures[k].mind.order is .Point(id, _, _) { if id == MOD_WALK { "" } else { "stopped" } } else { "stopped" }
+    }
+}
+/// A player's next stretch of the way. Gives why it is over, if it is.
+priv fn World.leads_on(mut w: World, i: u64, guid: u64, data: content.Content) -> str needs { nav.Ways } {
+    if w.players[i].astray.path.is_some() || !w.players[i].astray.lost || w.players[i].held || w.players[i].magic.flags & (FLEEING | CONFUSED) != 0 { return "" }
+    let .Some(e) = w.trips.get_view(guid) else { return "" }
+    if w.now_ms < e.next_ms { return "" }
+    w.players[i].move_.flags &= ~MOVES
+    let map = e.map
+    let (runs, tries) = (e.runs, e.tries)
+    let to = engine.Vec3 { x: e.to[0], y: e.to[1], z: e.to[2] }
+    let me = w.players[i].at()
+    if flat(me.x, me.y, to.x, to.y) < THERE && std.f32.abs(me.z - to.z) < 5.0 { return "there" }
+    let flies = w.players[i].move_.flags & FLYING != 0
+    let way: Vec<engine.Vec3> = []
+    let whole = true
+    if flies { if w.sees_in(w.players[i].phase, map, eyes(me), eyes(to)) { way = [me, to] } } else {
+        w.ground.ask(map, to.x, to.y, 0.0)
+        if !w.ground.is_known(map, to.x, to.y) && tries < LAND_WAITS { w.waits_for_land(guid); return "" }
+        let p = w.ground.plan(map, me, to)
+        whole = p.whole
+        if p.points.len() >= 2 && (p.whole || ground.apart(p.points[p.points.len() - 1], to) + WORTH_IT < ground.apart(me, to)) { way = p.points }
+    }
+    // As far as nothing shut is in the way, and as clients can be told in one piece.
+    let far = 0.0f32
+    let n = 1u64
+    let free = true
+    while n < way.len() && far < LONGEST - 10.0 {
+        if w.is_barred(w.players[i].phase, map, eyes(way[n - 1]), eyes(way[n])) { free = false; break }
+        far += ground.apart(way[n - 1], way[n])
+        n += 1
+    }
+    way.truncate(n)
+    // As near as the ground comes to it.
+    if way.len() < 2 || far < THERE { return if whole && free && n >= 2 { "there" } else { "no way" } }
+    w.sends_player(i, move way, if runs { 7.0 } else { 2.5 }, 0, if flies { AIRBORNE } else { 0 })
+    w.players[i].move_.flags |= FORWARD
+    w.moves(i, data)
+    ""
+}
+priv fn World.waits_for_land(mut w: World, guid: u64) {
+    let now = w.now_ms
+    if w.trips.index_of_opt(guid) is .Some(n) { w.trips.with_value_mut(n) { e => e.tries += 1; e.next_ms = now + WAITS_MS } }
+}
+/// Someone is taken somewhere at once: what mods had them do there is over.
+pub fn World.is_taken_off(mut w: World, guid: u64) { w.ends_trip(guid, "elsewhere"); w.parts_loads(guid, "elsewhere", false); w.parts_steered(guid) }
