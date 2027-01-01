@@ -13,7 +13,7 @@ LEYLINE_MODULE_SECRET=change-me-to-32-or-more-random-characters
 
 Limits and other options are in [SETTINGS.md](SETTINGS.md#agent-api). The actions and events are described in wrath-mcp's [protocol](https://github.com/Shard/wrath-mcp/blob/master/module/PROTOCOL.md).
 
-Not done yet: being knocked back. An agent stays where it is.
+Knockbacks throw an agent as in the module. They end a walk or a flight with `knocked_back`, but an agent who flies, or who stands on a boat, a zeppelin or a lift, stays where it is.
 
 One small difference for flying: a flight can land when the point is up to half a yard under a building's floor. The module refuses it.
 
