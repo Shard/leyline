@@ -1,8 +1,7 @@
 /// AzerothCore's characters as Leyline keeps them.
 ///
 /// What the tables mean follows AzerothCore's `Player.cpp`, `Item.cpp`, `Pet.cpp`, `ReputationMgr.cpp`, `Mail.cpp`
-/// and `Guild.cpp` (GPL-2.0-or-later). Left out: auras, cooldowns, saved dungeons, the calendar, gifts still in their
-/// paper, and what was done today or this week.
+/// and `Guild.cpp` (GPL-2.0-or-later). Left out: gifts still in their paper, and what pets have on them or wait for.
 namespace arrive
 
 /// The tables that have rows for each character.
@@ -10,6 +9,7 @@ pub struct People {
     pub heads: Sheet, pub things: Sheet, pub bags: Sheet, pub spells: Sheet, pub talents: Sheet, pub glyphs: Sheet, pub skills: Sheet
     pub quests: Sheet, pub paid: Sheet, pub fame: Sheet, pub buttons: Sheet, pub homes: Sheet, pub feats: Sheet, pub marks: Sheet
     pub friends: Sheet, pub pets: Sheet, pub tricks: Sheet, pub sets: Sheet, pub letters: Sheet, pub inside: Sheet
+    pub auras: Sheet, pub waits: Sheet, pub today: Sheet, pub this_week: Sheet, pub this_month: Sheet, pub feasts: Sheet, pub bodies: Sheet
     /// The talent and its rank that each spell is.
     pub ranks: Map<u32, (u32, u32)>
 }
@@ -29,7 +29,9 @@ pub fn People.of(w: tables.World, data: content.Content) -> People {
         fame: Sheet.of(w, "character_reputation", "guid"), buttons: Sheet.of(w, "character_action", "guid"), homes: Sheet.of(w, "character_homebind", "guid")
         feats: Sheet.of(w, "character_achievement", "guid"), marks: Sheet.of(w, "character_achievement_progress", "guid"), friends: Sheet.of(w, "character_social", "guid")
         pets: Sheet.of(w, "character_pet", "owner"), tricks: Sheet.of(w, "pet_spell", "guid"), sets: Sheet.of(w, "character_equipmentsets", "guid")
-        letters: Sheet.of(w, "mail", "receiver"), inside: Sheet.of(w, "mail_items", "mail_id"), ranks: move ranks
+        letters: Sheet.of(w, "mail", "receiver"), inside: Sheet.of(w, "mail_items", "mail_id"), auras: Sheet.of(w, "character_aura", "guid")
+        waits: Sheet.of(w, "character_spell_cooldown", "guid"), today: Sheet.of(w, "character_queststatus_daily", "guid"), this_week: Sheet.of(w, "character_queststatus_weekly", "guid")
+        this_month: Sheet.of(w, "character_queststatus_monthly", "guid"), feasts: Sheet.of(w, "character_queststatus_seasonal", "guid"), bodies: Sheet.of(w, "corpse", "guid"), ranks: move ranks
     }
 }
 
@@ -104,6 +106,7 @@ pub fn People.comer(p: People, r: u64, account: str, data: content.Content) -> C
     p.pack(mut c, data)
     p.learn(mut c, r, data)
     p.recall(mut c)
+    p.bear(mut c, data)
     p.befriend(mut c, data)
     let spells = [p.spells.u32(k, "spell") for k in p.spells.of_one(id)]
     Comer { c: move c, spells: move spells }
@@ -181,6 +184,50 @@ priv fn People.recall(p: People, mut c: game.Character) {
     c.deeds.marks = [game.Tally { id: p.marks.u32(r, "criteria"), count: p.marks.u32(r, "counter"), at_s: p.marks.u32(r, "date") } for r in p.marks.of_one(c.id)]
     c.deeds.marks.sort_by_key { x => x.id }
 }
+
+/// What is on them and what they wait for, as it was when they left (`Player::_LoadAuras`, `_LoadSpellCooldowns`), and the
+/// quests that come back: those AzerothCore still had down were done in the day, week or month in which they were last here.
+priv fn People.bear(p: People, mut c: game.Character, data: content.Content) {
+    for r in p.auras.of_one(c.id) {
+        let t = p.auras
+        let .Some(sp) = data.spells.get(t.u32(r, "spell")) else { continue }
+        let left = t.int(r, "remainTime").to_i32()
+        // A spirit, if its body still lies somewhere. Without one they live.
+        if sp.id == GHOST || sp.id == WISP {
+            for b in p.bodies.of_one(c.id) {
+                if p.bodies.u32(b, "corpseType") == 0 { continue }
+                c.ghost = true
+                c.corpse = [p.bodies.u32(b, "mapId"), p.bodies.f32(b, "posX").to_bits(), p.bodies.f32(b, "posY").to_bits(), p.bodies.f32(b, "posZ").to_bits(), p.bodies.f32(b, "orientation").to_bits()]
+            }
+            continue
+        }
+        // What comes with a worn item comes again with it.
+        if sp.is_passive() || left < 0 && t.int(r, "itemGuid") != 0 { continue }
+        let by = t.int(r, "casterGuid").to_u64()
+        let charges = if sp.charges == 0 { 0u32 } else if t.u32(r, "remainCharges") == 0 { sp.charges } else { t.u32(r, "remainCharges") }
+        c.auras.push(game.PutBy {
+            spell: sp.id, from_high: (by >> 32).to_u32(), from: (by & 0xFFFF_FFFF).to_u32(), level: c.level, amounts: [t.int(r, "amount$k").to_i32() for k in 0..3u32], ticks: [0, 0, 0]
+            left_ms: left, max_ms: t.int(r, "maxDuration").to_i32(), stacks: std.num.max(t.u32(r, "stackCount"), 1), charges: charges, effects: t.u32(r, "effectMask") & 7
+        })
+    }
+    for r in p.waits.of_one(c.id) {
+        let t = p.waits
+        let ends = t.int(r, "time").to_u64()
+        if ends <= c.left_s || data.spells.get(t.u32(r, "spell")).is_none() { continue }
+        let left = (std.num.min(ends - c.left_s, 2_000_000) * 1000).to_u32()
+        c.waits.push(game.Resting { spell: t.u32(r, "spell"), category: 0, family: 0, left_ms: left, item: t.u32(r, "item") })
+        // Others of the same kind of item wait too.
+        if t.u32(r, "item") != 0 && t.u32(r, "category") != 0 { c.waits.push(game.Resting { spell: 0, category: t.u32(r, "category"), family: 0, left_ms: left, of_items: true }) }
+    }
+    c.quests.today = [p.today.u32(r, "quest") for r in p.today.of_one(c.id)]
+    c.quests.this_week = [p.this_week.u32(r, "quest") for r in p.this_week.of_one(c.id)]
+    c.quests.this_month = [p.this_month.u32(r, "quest") for r in p.this_month.of_one(c.id)]
+    c.quests.feasts = [game.Feast { quest: p.feasts.u32(r, "quest"), at_s: c.left_s } for r in p.feasts.of_one(c.id)]
+    c.quests.counted = game.day_numbers(c.left_s, 0)
+}
+
+priv const GHOST: u32 = 8326
+priv const WISP: u32 = 20584
 
 /// Friends, beasts and letters.
 priv fn People.befriend(p: People, mut c: game.Character, data: content.Content) {

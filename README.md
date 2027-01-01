@@ -62,7 +62,7 @@ mysqldump --hex-blob acore_characters > characters.sql
 tools/play import auth.sql characters.sql
 ```
 
-Everyone keeps their password, level, items, bank, spells, talents, quests, reputation, achievements, pets, mail and friends. Guilds with their banks and arena teams come too, and auctions are mailed back to their owners. Buffs, cooldowns, saved dungeons and calendar events don't. It only imports into a server that has no characters yet.
+Everyone keeps their password, level, items, bank, spells, talents, quests, reputation, achievements, pets, mail and friends. Guilds with their banks, arena teams, saved raids and calendar events come too, buffs and cooldowns run on, and auctions are mailed back to their owners. It only imports into a server that has no characters yet.
 
 ### On Linux without Docker
 
