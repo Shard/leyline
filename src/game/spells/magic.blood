@@ -139,6 +139,8 @@ pub fn World.who(w: World, guid: u64) -> Option<Who> {
 }
 pub fn World.guid_of(w: World, u: Who) -> u64 { match u { .One(i) => w.players[i].guid, .Beast(k) => w.creatures[k].guid } }
 pub fn World.auras_of(w: World, u: Who) -> Auras { match u { .One(i) => w.players[i].magic.auras.clone(), .Beast(k) => w.creatures[k].magic.auras.clone() } }
+/// The same to look at in passing, without a copy.
+pub fn World.auras_on(w: World, u: Who) -> view Auras from { w } { match u { .One(i) => w.players[i].magic.auras, .Beast(k) => w.creatures[k].magic.auras } }
 /// Whether this very aura is on them, by spell and who cast it; zero for anybody.
 pub fn World.bears(w: World, u: Who, spell: u32, caster: u64) -> bool { match u { .One(i) => w.players[i].magic.auras.find(spell, caster).is_some(), .Beast(k) => w.creatures[k].magic.auras.find(spell, caster).is_some() } }
 /// Whether an aura of a kind is on them.
@@ -385,7 +387,6 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
     let ca = w.minds_of(u)
     let other = v ?? u
     let x = if other == u { me } else { w.actor(other, data) }
-    let xa = w.auras_of(other)
     let ms = if c.triggered { 0u32 } else { cast_time(sp, me, ca) }
     if u is .One(i) && w.players[i].cheats_by(CHEAT_CAST) { ms = 0 }
     if u is .Beast(k) && w.creatures[k].mind.hurry != 1.0 { ms = (ms.to_f32() * w.creatures[k].mind.hurry).to_u32() }
@@ -396,7 +397,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
     }
     let t = w.attempt(u, sp, c, v, ms, false, data)
     let waits = w.cast_waits(u)
-    if may_cast(data.spells, sp, me, ca, x, xa, waits, t) is .Some(why) {
+    if may_cast(data.spells, sp, me, ca, x, w.auras_on(other), waits, t) is .Some(why) {
         let missing = match u { .One(i) => w.players[i].lacks(sp) ?? 0, _ => 0 }
         w.fails(u, sp, c, why, missing)
         return false
@@ -514,11 +515,12 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     let ca = w.minds_of(u)
     let other = v ?? u
     let x = if other == u { me } else { w.actor(other, data) }
-    let xa = w.auras_of(other)
+    // For how long a channel holds them, by what was on them before it began.
+    let xa = if sp.is_channeled() { w.auras_of(other) } else { Auras.new() }
     let waits = w.cast_waits(u)
     let t = w.attempt(u, sp, c, v, 0, true, data)
     w.asks_there(u, mut sp, data)
-    let stop = may_cast(data.spells, sp, me, ca, x, xa, waits, t)
+    let stop = may_cast(data.spells, sp, me, ca, x, w.auras_on(other), waits, t)
     let short = 0u32
     if stop.is_none() && u is .One(i) && w.hindrance(i, sp, c, data) is .Some(h) { stop = .Some(h.0); short = h.1 }
     if stop is .Some(why) {
@@ -619,7 +621,9 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
         if most > 0 && taken >= most { break }
         taken += 1
         let foe = y.2
-        let r = if c.triggered && !foe { Reach.Hit } else if t is .Beast(k) && w.creatures[k].mode == .Home { Reach.Evade } else { reaches(data.spells, sp, me, ca, a, w.auras_of(t), foe, mut w.rng) }
+        let dice = w.rng.clone()
+        let r = if c.triggered && !foe { Reach.Hit } else if t is .Beast(k) && w.creatures[k].mode == .Home { Reach.Evade } else { reaches(data.spells, sp, me, ca, a, w.auras_on(t), foe, mut dice) }
+        w.rng = dice
         match r {
             .Hit => { hits.push(a.guid); struck.push((a.guid, effects, 0, false)) }
             .Reflect => { misses.push((a.guid, r)); struck.push((guid, effects, 0, true)) }
@@ -845,9 +849,11 @@ priv fn World.land(mut w: World, f: Flight, data: content.Content) {
         if w.hindered { w.hindered = false; return }
         if w.instead is .Some(x) { sp.effects[x.0].base = x.1; sp.effects[x.0].sides = 0 }
     }
-    let list = deeds(data.spells, sp, f.effects, f.jump, me, ca, w.actor(v, data), w.auras_of(v), hostile, f.item, mut w.rng, f.many, f.fed)
+    let dice = w.rng.clone()
+    let list = deeds(data.spells, sp, f.effects, f.jump, me, ca, w.actor(v, data), w.auras_on(v), hostile, f.item, mut dice, f.many, f.fed)
+    w.rng = dice
     // A mocking blow that can't taunt does no harm either.
-    if sp.first == 694 && is_immune_to_effect(sp, 1, w.actor(v, data), w.auras_of(v), false) { list.retain { d => !(d is .Harm(_)) } }
+    if sp.first == 694 && is_immune_to_effect(sp, 1, w.actor(v, data), w.auras_on(v), false) { list.retain { d => !(d is .Harm(_)) } }
     if scripted {
         w.swell = 1.0
         let _ = w.spell_plays(sp.id, .Harms(u, v), data)
@@ -1022,7 +1028,7 @@ pub fn World.soak(mut w: World, v: Who, by: Option<Who>, damage: u32, school: u3
     mage -= a.shields_of(content.FAMILY_MAGE)
     w.put_auras(v, a)
     if r.0.mana > 0 { let _ = w.drain(v, POWER_MANA, r.0.mana) }
-    for t in mut told { t.1 -= w.auras_of(v).shield_by(t.0) }
+    for t in mut told { t.1 -= w.auras_on(v).shield_by(t.0) }
     w.lost_auras(v, r.1, data)
     for t in told { if t.1 > 0 { let _ = w.spell_plays(t.0, .Soaks(v, by, t.1.to_u32()), data) } }
     if mage > 0 { w.mage_absorbed(v, mage.to_u32(), data) }
@@ -1075,7 +1081,7 @@ priv fn World.set_back(mut w: World, i: u64, ends: u64, hits: u32) { if w.player
 pub fn World.deal(mut w: World, u: Option<Who>, from: u64, v: Who, h: Harm, sp: content.Spell, tick: Option<(Aura, u64)>, data: content.Content) -> u32 {
     if !w.lives(v) { return 0 }
     let to = w.guid_of(v)
-    let through = if u is .Some(x) { shields_pierced(w.auras_of(x), sp.school, .Some(sp)) } else { 0.0f32 }
+    let through = if u is .Some(x) { shields_pierced(w.auras_on(x), sp.school, .Some(sp)) } else { 0.0f32 }
     let r = w.soak(v, if sp.id == 33619 { .None } else { u }, h.damage, sp.school, data, tick.is_some(), through)
     w.share_out(v, u, r.left, sp.school, data)
     w.angers(u, v, r.left, r.absorbed)
@@ -1392,10 +1398,13 @@ priv fn World.tick_auras(mut w: World, u: Who, data: content.Content) {
                     let _ = w.spell_plays(x.spell, .Gnaws(x.caster, u), data)
                     if w.hindered { w.take_aura(u, x.spell, x.caster, data); continue }
                     // Its script may have changed how much.
-                    if w.auras_of(u).list.find_index({ y => y.spell == x.spell && y.caster == x.caster }) is .Some(m) { much = w.auras_of(u).list[m] } else { continue }
+                    if w.auras_on(u).list.find_index({ y => y.spell == x.spell && y.caster == x.caster }) is .Some(m) { much = w.auras_on(u).list[m] } else { continue }
                 }
                 let x = w.kit_tick(u, much, k, sp, data)
-                for d in tick(data.spells, x, k, me, ca, w.actor(u, data), w.auras_of(u), mut w.rng) { w.carry_out(d, x.caster, to, sp, f, .Some((x, k)), data) }
+                let dice = w.rng.clone()
+                let list = tick(data.spells, x, k, me, ca, w.actor(u, data), w.auras_on(u), mut dice)
+                w.rng = dice
+                for d in list { w.carry_out(d, x.caster, to, sp, f, .Some((x, k)), data) }
             }
         }
     }
