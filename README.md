@@ -108,7 +108,7 @@ Good to know:
 - **Quests:** about 96% of open-world quests can be completed: 99% up to level 20, and 95 to 96% from there to level 80. An automated test checks this. It proves a quest can be finished, not that it plays well.
 - **Clients:** it has only been tested with WrathPlus so far, not with Blizzard's own client.
 - **Memory:** ground that nobody has been near for 15 minutes is unloaded, but buildings stay loaded once visited.
-- **Agents:** programs that play through the agent API can walk, swim, take flight paths and ride boats, zeppelins, lifts and the tram, but they can't use flying mounts yet.
+- **Agents:** programs that play through the agent API can walk, swim, fly on their own mount, take flight paths and ride boats, zeppelins, lifts and the tram. Knockbacks don't move them yet.
 - **Argent Tournament:** jousting works, but pennants, duels in the saddle and summoning your own tournament mount don't.
 - **Raids:** every raid is in, and scripted fights test them. No real raid group has played them, so expect bugs, and expect some damage and timing to be off.
 - **Holidays:** a few small things are left out. The comment at the top of each file in `src/game/feasts` says which.
