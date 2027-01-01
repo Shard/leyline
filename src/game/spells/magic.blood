@@ -646,8 +646,10 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
             .Beast(k) => if price > 0 && sp.power == content.POWER_HEALTH { w.creatures[k].health = std.num.max(w.creatures[k].health, price + 1) - price; let h = w.creatures[k].health; w.show(k, [(U_HEALTH, h)]) } else if price > 0 && sp.power == w.creatures[k].uses { w.creatures[k].mana -= std.num.min(price, w.creatures[k].mana); w.creatures[k].spent_ms = w.now_ms; let m = w.creatures[k].mana; let at = U_POWER1 + w.creatures[k].uses.to_u64(); w.show(k, [(at, m)]) }
         }
         let swing = me.ranged.swing_ms
+        let held = false
+        if u is .One(i) && !c.triggered && c.item != 0 { if w.players[i].kind_held(c.item) is .Some(e) && waits_for_peace(sp, e, data) && !w.players[i].cheats_by(CHEAT_WAIT) { w.players[i].potion = e; held = true } }
         // A bow that keeps shooting waits by its own pace alone.
-        if !sp.cools_after() && !sp.is_auto_repeat() {
+        if !sp.cools_after() && !sp.is_auto_repeat() && !held {
             match u { .One(i) => if !w.players[i].cheats_by(CHEAT_WAIT) { w.players[i].magic.waits.start(sp, ca, swing, w.now_ms); if !data.own.marks.is_empty() { w.tell_own_wait(i, sp, data) } }, .Beast(k) => { w.creatures[k].magic.waits.start(sp, ca, swing, w.now_ms); if w.creatures[k].driver != 0 { w.tell_driver_wait(k, sp) } } }
         }
     }
@@ -663,6 +665,8 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
     }
     if !c.triggered { w.answer_cast(u, sp, 1, false, (sp.cast_ms ?? 0).to_u32(), data) }
     if !c.triggered || c.by_channel || sp.is_seen() { w.around(guid, spell_go(sp, note, (w.now_ms & 0xFFFF_FFFF).to_u32(), hits, misses, .Hit, c.targets), true) }
+    // After the cast has gone off, the wait of a potion drunk outside a fight (`Spell::finish`).
+    if u is .One(i) { if w.players[i].potion != 0 { w.potion_waits(i, data) } }
 
     if sp.is_channeled() {
         let ms = lasting(sp, me, ca, xa, 7)
@@ -1180,7 +1184,7 @@ pub fn World.lost_auras(mut w: World, v: Who, gone: Vec<Aura>, data: content.Con
     for x in gone {
         if x.slot != NO_SLOT { w.around(to, aura_gone(to, x.slot), true) }
         if v is .Beast(_) && x.parts.any({ p => p.kind == content.AURA_CONTROL_VEHICLE }) { w.step_down(x.caster, data) }
-        if v is .One(i) && x.caster == to && data.spells.get(x.spell) is .Some(sp) && sp.cools_after() {
+        if v is .One(i) && x.caster == to && x.item == 0 && data.spells.get(x.spell) is .Some(sp) && sp.cools_after() {
             let a = w.auras_of(v)
             w.players[i].magic.waits.start(sp, a, 0, w.now_ms)
             let sid = w.players[i].sid
@@ -1441,8 +1445,11 @@ priv fn World.use_up(mut w: World, i: u64, item: u64, spell: u32, data: content.
     for u in data.uses(it) {
         if u.spell != spell { continue }
         let wait = if u.wait_ms > 0 { u.wait_ms } else { 0u32 }
-        if wait > 0 { w.players[i].magic.waits.list.push(Wait { spell: spell, category: 0, family: 0, ends_ms: w.now_ms + wait.to_u64() }) }
-        if u.shared != 0 && u.shared_ms > 0 { w.players[i].item_waits.push((u.shared, w.now_ms + u.shared_ms.to_u64())) }
+        // One that waits for peace starts its waits in `potion_waits`.
+        if w.players[i].potion != w.players[i].c.items[n].entry {
+            if wait > 0 { w.players[i].magic.waits.list.push(Wait { spell: spell, category: 0, family: 0, ends_ms: w.now_ms + wait.to_u64() }) }
+            if u.shared != 0 && u.shared_ms > 0 { w.players[i].item_waits.push((u.shared, w.now_ms + u.shared_ms.to_u64())) }
+        }
         if u.charges == 0 { continue }
         // One that can be used more than once keeps count.
         if it.stack <= 1 { w.players[i].c.items[n].used += 1; if u.charges > 0 || left_of(u.charges, w.players[i].c.items[n].used) != 0 { w.show_things(i, data); return true } } else if u.charges != -1 { continue }
@@ -1477,6 +1484,8 @@ pub fn World.use_item(mut w: World, i: u64, u: UseItem, r: wire.Reader, data: co
         let far = x.shared != 0 && w.players[i].item_waits.any { t => t.0 == x.shared && t.1 > now + EARLY_MS.to_u64() }
         if !far && w.keeps_early(i, sp, CMSG_USE_ITEM, r) { return }
         if x.shared != 0 && w.players[i].item_waits.any({ t => t.0 == x.shared }) { w.send(sid, cast_failed(sp, u.cast.count, NOT_READY_ITEM, 0)); return }
+        // One potion in a fight: the next may come once the first one's wait has begun.
+        if w.players[i].potion != 0 && waits_for_peace(sp, h.entry, data) { w.send(sid, cast_failed(sp, u.cast.count, content.FAIL_NOT_READY, 0)); return }
         if x.charges != 0 && it.stack <= 1 && left_of(x.charges, h.used) == 0 { w.send(sid, cast_failed(sp, u.cast.count, NO_CHARGES, 0)); return }
         if it.binds == 3 { w.players[i].c.items[n].bound = true }
         let c = Cast.of(spell, u.cast.count, u.cast.targets.clone())
@@ -1486,6 +1495,29 @@ pub fn World.use_item(mut w: World, i: u64, u: UseItem, r: wire.Reader, data: co
         if x.spell == 483 || x.spell == 55884 { for y in data.uses(it) { if y.trigger == 6 { if w.players[i].c.spells.contains(y.spell) { return }; c.value = .Some(y.spell.to_i32()) } } }
         let _ = w.begin_cast(.One(i), move c, data)
         return
+    }
+}
+
+/// `ItemTemplate::IsPotion`, and `SpellInfo::IsCooldownStartedOnEvent` for any other thing.
+priv fn waits_for_peace(sp: content.Spell, entry: u32, data: content.Content) -> bool { sp.cools_after() || if data.items.lookup(entry) is .Some(it) { it.class == CONSUMABLE && it.subclass == POTION } else { false } }
+priv const CONSUMABLE: u8 = 0
+priv const POTION: u8 = 1
+
+/// `Player::UpdatePotionCooldown`: outside a fight the wait of the potion used last begins, and the client is told
+/// to begin its own (`SMSG_COOLDOWN_EVENT`), which it holds back until then.
+pub fn World.potion_waits(mut w: World, i: u64, data: content.Content) {
+    let e = w.players[i].potion
+    if e == 0 || w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 { return }
+    w.players[i].potion = 0
+    let .Some(it) = data.items.lookup(e) else { return }
+    for u in data.uses(it) {
+        if u.trigger != 0 && u.trigger != 5 { continue }
+        let .Some(sp) = data.spells.get(u.spell) else { continue }
+        if u.wait_ms == 0 && u.shared_ms == 0 { let a = w.auras_of(.One(i)); w.players[i].magic.waits.start(sp, a, 0, w.now_ms) }
+        if u.wait_ms > 0 { w.players[i].magic.waits.list.push(Wait { spell: u.spell, category: 0, family: 0, ends_ms: w.now_ms + u.wait_ms.to_u64() }) }
+        if u.shared != 0 && u.shared_ms > 0 { w.players[i].item_waits.push((u.shared, w.now_ms + u.shared_ms.to_u64())) }
+        let (sid, me) = (w.players[i].sid, w.players[i].guid)
+        w.send(sid, cooldown_event(u.spell, me))
     }
 }
 
