@@ -701,25 +701,26 @@ pub fn Door.retell(mut d: Door, mut w: game.World, data: content.Content) {
 
 /// One of the door's own events.
 pub fn Door.emit(mut d: Door, k: u64, name: str, op: u32, ts: u64, fill: (mut std.json.Writer) -> ()) {
-    let j = opening(d.agents[k].seq, name, op, ts)
+    let j = opening(name, op, ts)
     fill(mut j)
     d.post(k, move j)
 }
-/// An event up to where its own fields begin.
-priv fn opening(seq: u64, name: str, op: u32, ts: u64) -> std.json.Writer {
+/// An event up to where its own fields begin, without its number, which `Door.say` puts first.
+priv fn opening(name: str, op: u32, ts: u64) -> std.json.Writer {
     let j = std.json.Writer.with_capacity(256)
-    j.begin_object(); j.field_u64("seq", seq); j.field_str("opcode", name); j.field_u64("opcodeId", op.to_u64()); j.field_u64("ts", ts); j.key("data"); j.begin_object()
+    j.begin_object(); j.field_str("opcode", name); j.field_u64("opcodeId", op.to_u64()); j.field_u64("ts", ts); j.key("data"); j.begin_object()
     j
 }
 pub fn Door.post(mut d: Door, k: u64, move j: std.json.Writer) {
     let x = move j
     x.end_object(); x.end_object()
+    d.say(k, x.view_of())
+}
+/// Tells one of the door's players an event, which `text` has but for its number.
+priv fn Door.say(mut d: Door, k: u64, text: [u8]) {
+    let seq = d.agents[k].seq
     d.agents[k].seq += 1
-    let to = if d.agents[k].only.is_empty() { d.agents[k].ears.clone() } else { d.agents[k].only.clone() }
-    if to.is_empty() { return }
-    let b = frame(1, x.view_of())
-    for i in 1..to.len() { d.out.push((to[i], b.clone())) }
-    d.out.push((to[0], b))
+    for p in if d.agents[k].only.is_empty() { d.agents[k].ears } else { d.agents[k].only } { d.out.push((p, event(seq, text))) }
 }
 
 /// The zone and the area someone stands in: the building's part, if they are in one that has a name,
@@ -749,7 +750,7 @@ priv fn Door.tell_state(mut d: Door, k: u64, again: bool, w: game.World) {
     let m = w.players[i].move_
     let map = ground.land(w.players[i].c.map)
     let at = d.where_is(w, i)
-    let j = opening(d.agents[k].seq, "WB_SESSION_STATE", 0xFF03, wall_ms(w))
+    let j = opening("WB_SESSION_STATE", 0xFF03, wall_ms(w))
     j.field_str("character", d.agents[k].name); id(mut j, "guid", d.agents[k].guid); j.field_bool("inWorld", true); j.field_u64("map", map.to_u64())
     number(mut j, "x", m.x); number(mut j, "y", m.y); number(mut j, "z", m.z); number(mut j, "o", m.o); j.field_u64("level", w.players[i].c.level.to_u64())
     d.write_area(mut j, map, at.0, at.1)
@@ -769,10 +770,11 @@ pub fn Door.drain(mut d: Door, mut w: game.World, data: content.Content) {
     for _round in 0..32u64 {
         if w.out.is_empty() { break }
         for o in move std.mem.take(mut w.out) {
-            if o.to.is_empty() { if d.seats.lookup(o.sid) is .Some(k) { d.told(k, o.packet, mut w, data) } else { kept.push(o) }; continue }
+            let worded: Option<Worded> = .None
+            if o.to.is_empty() { if d.seats.lookup(o.sid) is .Some(k) { d.told(k, o.packet, mut worded, mut w, data) } else { kept.push(o) }; continue }
             let rest: Vec<u64> = []
-            for sid in o.to { if d.seats.lookup(sid) is .Some(k) { d.told(k, o.packet, mut w, data) } else { rest.push(sid) } }
-            if !rest.is_empty() { kept.push(game.Out { sid: rest[0], to: move rest, packet: o.packet.clone() }) }
+            for sid in o.to { if d.seats.lookup(sid) is .Some(k) { d.told(k, o.packet, mut worded, mut w, data) } else { rest.push(sid) } }
+            if rest.len() == o.to.len() { kept.push(o) } else if !rest.is_empty() { kept.push(game.Out { sid: rest[0], to: move rest, packet: o.packet.clone() }) }
         }
         for k in 0..d.agents.len() {
             if d.agents[k].seen.asks.is_empty() { continue }
@@ -784,28 +786,50 @@ pub fn Door.drain(mut d: Door, mut w: game.World, data: content.Content) {
     w.out = kept
 }
 
-/// One message to one of the door's players.
-priv fn Door.told(mut d: Door, k: u64, p: wire.Packet, mut w: game.World, data: content.Content) {
+/// A message as JSON. Everyone who hears it gets the same, but for the number of the event and what `to`
+/// speaks of, so it is written once for all of them.
+priv struct Worded {
+    text: std.bytes.Bytes
+    /// Items it speaks of.
+    items: Vec<u32>
+    to: Hearer
+}
+/// Who hears it as it is worded: anyone, one player alone, or those who take `guid` for that kind of object.
+priv enum Hearer { Any, One, Who { guid: u64, kind: u8 } }
+
+/// One message to one of the door's players. `worded` is how another heard it, if one did.
+priv fn Door.told(mut d: Door, k: u64, p: wire.Packet, mut worded: Option<Worded>, mut w: game.World, data: content.Content) {
+    let op = p.op.to_u32()
+    let same = worded is .Some(x) && match x.to { .Any => true, .One => false, .Who { guid, kind } => d.agents[k].seen.kind(guid) == kind }
+    if same { if worded is .Some(x) { d.agents[k].seen.ask_items(x.items) } } else { worded = d.word(k, p, w, data) }
+    if worded is .Some(x) { d.say(k, x.text.view_of()) } else { let n = d.dropped.lookup(op) ?? 0; d.dropped.insert(op, n + 1) }
+    d.react(k, op, p, mut w)
+}
+
+/// Words a message as one of the door's players hears it, who then has seen what is in it. Nothing for one that agents aren't told of.
+priv fn Door.word(mut d: Door, k: u64, p: wire.Packet, w: game.World, data: content.Content) -> Option<Worded> {
     let op = p.op.to_u32()
     let ts = wall_ms(w)
-    let seq = d.agents[k].seq
     let short = false
-    let j: Option<std.json.Writer> = .None
+    let name = ""
+    let x = std.json.Writer.new()
+    let items: Vec<u32> = []
+    let to = Hearer.Any
     if op == 0x0A9 {
         let r = wire.Reader.new(p.body.view_of().to_vec())
-        let x = opening(seq, "SMSG_UPDATE_OBJECT", op, ts)
-        try { d.agents[k].seen.update(mut r, mut x, d.fields, d.lore)? } catch { wire.Short {} => short = true }
-        j = .Some(x)
+        name = "SMSG_UPDATE_OBJECT"
+        x = opening(name, op, ts)
+        try { to = d.agents[k].seen.update(mut r, mut x, d.fields, d.lore)? } catch { wire.Short {} => short = true }
     } else if d.shapes.get_view(op) is .Some(s) {
         let r = wire.Reader.new(p.body.view_of().to_vec())
-        let x = opening(seq, s.name, op, ts)
-        let items: Vec<u32> = []
+        name = s.name.clone()
+        x = opening(name, op, ts)
         try { s.write(mut r, mut x, d.lore, data, mut items)? } catch { wire.Short {} => short = true }
         d.agents[k].seen.ask_items(items)
-        j = .Some(x)
-    } else if d.odd.get_view(op) is .Some(name) {
+    } else if d.odd.get_view(op) is .Some(n) {
         let r = wire.Reader.new(p.body.view_of().to_vec())
-        let x = opening(seq, name, op, ts)
+        name = n.to_owned()
+        x = opening(name, op, ts)
         let t = Told { me: d.agents[k].guid, race: d.agents[k].race, class: d.agents[k].class }
         try { t.odd(op, mut r, mut x, d.lore, data)? } catch { wire.Short {} => short = true }
         d.agents[k].seen.ask_items(t.items)
@@ -816,16 +840,17 @@ priv fn Door.told(mut d: Door, k: u64, p: wire.Packet, mut w: game.World, data: 
             for slot in l.1 { d.agents[k].seen.asks.push((0x108, [slot])) }
             d.agents[k].seen.asks.push((0x15F, guid_body(l.0)))
         }
-        j = .Some(x)
-    }
+        if t.alone { to = .One }
+        items = t.items.clone()
+    } else { return .None }
     if short {
-        let name = if d.shapes.get_view(op) is .Some(s) { s.name.clone() } else if d.odd.get_cloned(op) is .Some(n) { n } else { "SMSG_UPDATE_OBJECT" }
-        let x = opening(seq, name, op, ts)
+        // How far it was read may depend on who did.
+        to = .One
+        x = opening(name, op, ts)
         x.field_bool("decodeError", true)
-        j = .Some(x)
     }
-    if j is .Some(x) { d.post(k, move x) } else { let n = d.dropped.lookup(op) ?? 0; d.dropped.insert(op, n + 1) }
-    d.react(k, op, p, mut w)
+    x.end_object(); x.end_object()
+    .Some(Worded { text: x.finish_bytes(), items: move items, to: to })
 }
 
 /// What a client does by itself when it hears something.
@@ -899,7 +924,7 @@ priv fn Door.look_about(mut d: Door, k: u64, i: u64, mut w: game.World, data: co
     let ts = wall_ms(w)
     if spot != d.agents[k].spot && (at.1 != 0 || w.ground.has_mesh(map)) {
         d.agents[k].spot = spot
-        let j = opening(d.agents[k].seq, "WB_AREA", 0xFF07, ts)
+        let j = opening("WB_AREA", 0xFF07, ts)
         j.field_u64("mapId", ground.land(map).to_u64()); d.write_area(mut j, ground.land(map), at.0, at.1)
         d.post(k, move j)
         // The client says so itself when it comes to another zone.
@@ -918,7 +943,7 @@ priv fn Door.look_about(mut d: Door, k: u64, i: u64, mut w: game.World, data: co
     for n in near { key.push("${n.0},") }
     if key == d.agents[k].ways_out { return }
     d.agents[k].ways_out = key
-    let j = opening(d.agents[k].seq, "WB_PORTALS", 0xFF0A, ts)
+    let j = opening("WB_PORTALS", 0xFF0A, ts)
     j.field_u64("mapId", ground.land(map).to_u64()); j.key("portals"); j.begin_array()
     for n in near {
         let .Some(g) = data.places.triggers.get_view(n.0) else { continue }
