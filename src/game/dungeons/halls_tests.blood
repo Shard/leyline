@@ -59,6 +59,30 @@ test "a lever's script opens a door for good, in its copy and no other" {
 }
 priv fn named_id(g: u64) -> Vec<u8> { body([(g & 0xFFFF_FFFF).to_u32(), (g >> 32).to_u32()]) }
 
+// `SetLootState(GO_READY)` in `Map::ScriptsProcess`
+test "a thing that an event brings tells its script that it is ready" {
+    provide { nav.Ways.None } {
+        let c = vault([Row { who: 20, sort: 1, id: 0, event: 70, e: [1, 0, 0, 0, 0, 0], action: 9, target: 14, t: [101, 21, 0, 0] }], "")?
+        c.plots.steps.insert(50, [content.Deed { deed: 9, a: 100, b: 20, c: 0, after_s: 0, at: [0.0f32; 4] }])
+        let w = inside(c)
+        let .Some(lever) = w.thing_of(at_thing(w, 20), c) else { assert false; return }
+        let .Some(door) = w.thing_of(at_thing(w, 21), c) else { assert false; return }
+        let me = w.players[0].guid
+        let map = w.players[0].c.map
+        // One that is there already isn't brought.
+        w.start_event(50, me, 0, map, c)
+        run(mut w, c, 500)
+        assert w.is_out(lever) && w.thing_state(door) == 1
+        w.take_thing(lever, 3600, c)
+        assert !w.is_out(lever)
+        w.start_event(50, me, 0, map, c)
+        run(mut w, c, 500)
+        assert w.is_out(lever) && w.thing_state(door) == 0
+        run(mut w, c, 20_500)
+        assert !w.is_out(lever)
+    }
+}
+
 test "a door with a time of its own shuts again, and one its script breaks stays broken" {
     provide { nav.Ways.None } {
         let c = vault([
@@ -72,6 +96,22 @@ test "a door with a time of its own shuts again, and one its script breaks stays
         assert w.thing_state(a) == 0 && w.thing_state(b) == 2
         run(mut w, c, 4000)
         assert w.thing_state(a) == 1 && w.thing_state(b) == 2
+    }
+}
+
+test "a door that a script calls used up stays where it is, unless its kind goes when it is used" {
+    provide { nav.Ways.None } {
+        for goes in [false, true] {
+            let c = vault([Row { who: 20, sort: 1, id: 0, event: 70, e: [2, 0, 0, 0, 0, 0], action: 99, a: [3, 0, 0, 0, 0, 0], target: 14, t: [101, 21, 0, 0] }], "")?
+            if goes { c.things.kinds.insert(21, thing_kind(21, 0, [(3, 1)], false)) }
+            let w = inside(c)
+            let .Some(d) = w.thing_of(at_thing(w, 21), c) else { assert false; return }
+            w.receive(c, 1, CMSG_GAMEOBJ_USE.to_u32(), named_id(at_thing(w, 20)))
+            assert w.is_out(d) != goes
+        }
+        // Chests and what is clicked have another word of their kind for it.
+        assert !thing_kind(1, 3, [], false).goes() && thing_kind(1, 3, [(3, 1)], false).goes() && !thing_kind(1, 10, [], false).goes() && thing_kind(1, 10, [(5, 1)], false).goes()
+        assert !thing_kind(1, 1, [], false).goes() && thing_kind(1, 6, [], false).goes()
     }
 }
 
@@ -205,6 +245,9 @@ test "a raid whose boss died is kept for those who were there, through a restart
         c.spawns[n - 1].modes = 1
         c.spawns[n - 1].nth = 5
         c.plots.bosses.insert(20, 0)
+        // The boss's death is the dungeon's fourth encounter, and a spell, cast when it was over, its sixth.
+        c.plots.credits.insert(content.credit_key(false, 20), [(0u32, 3u32)])
+        c.plots.credits.insert(content.credit_key(true, 900), [(0u32, 5u32)])
         c.halls.insert(36, content.Hall { raid: true, door: .None, parent: 0, mounts: false, rigors: [content.Rigor { mode: 0, most: 40, level: 0, needs: [], reset_s: 604_800 }] })
         let (all, halls) = (c.spawns.clone(), c.halls.clone())
         c.plots.house(all, c.things, halls)
@@ -219,14 +262,19 @@ test "a raid whose boss died is kept for those who were there, through a restart
         assert times_sent(w, 0x2CC) == 1 && w.saved.is_empty()
         let boss = CREATURE_ID | 20u64 << 24 | copied_id(map, 5).to_u64()
         let .Some(k) = w.by_guid.lookup(boss) else { assert false; return }
+        assert w.dead_in(map) == 0
         w.end_life(k, c)
+        assert w.dead_in(map) == 8 && w.dead_in(w.players[1].c.map) == 0
         w.note_fact(map, 7, 9)
         w.set_encounter(map, 2, OVER, c)
         // Saved, and told so; the other, in a copy of their own, is not.
         assert w.saved.len() == 1 && w.saved[0].bound == [w.players[0].guid] && times_sent(w, 0x2CB) == 1
         assert w.saved[0].until_s > w.clock_s() && w.saved[0].until_s <= w.clock_s() + 604_800
         let kept = w.keep_saved(c)
-        assert kept[0].fallen.len() == 1 && kept[0].facts.len() == 1 && kept[0].facts[0].value == 9 && kept[0].states[2] == OVER
+        assert kept[0].fallen.len() == 1 && kept[0].facts.len() == 1 && kept[0].facts[0].value == 9 && kept[0].states[2] == OVER && kept[0].beaten == 8
+        w.ends_delve(map, true, 900, c)
+        assert w.saved[0].beaten == 40 && w.dead_saved(w.players[0].guid, 36, 0).1 == 40 && w.dead_saved(w.players[1].guid, 36, 0) == (0, 0)
+        let kept = w.keep_saved(c)
 
         // The server starts again.
         let v = entered(c, 5)
@@ -237,7 +285,15 @@ test "a raid whose boss died is kept for those who were there, through a restart
         v.receive(c, 1, 0xDC, [])
         run(mut v, c, 1000)
         let map = v.players[0].c.map
-        assert v.encounter(map, 2) == OVER && v.fact(map, 7) == 9
+        assert v.encounter(map, 2) == OVER && v.fact(map, 7) == 9 && v.dead_in(map) == 40
+        // Somebody else who comes in is asked first, and told what is dead.
+        let home = v.players[1].c.map
+        v.players[1].c.map = map
+        v.out.clear()
+        v.ask_lock(1)
+        assert last_body(v, 0x147) == [0x60u8, 0xEA, 0, 0, 40, 0, 0, 0, 0]
+        v.players[1].ask_ms = 0
+        v.players[1].c.map = home
         assert v.by_guid.lookup(CREATURE_ID | 20u64 << 24 | copied_id(map, 5).to_u64()) is .Some(b) && v.creatures[b].mode == .Gone
         run(mut v, c, 120_000)
         assert v.by_guid.lookup(CREATURE_ID | 20u64 << 24 | copied_id(map, 5).to_u64()) is .Some(b) && v.creatures[b].mode == .Gone
@@ -302,4 +358,536 @@ test "no two scripts have one name" {
         for n in 0..256u32 { let s = spell_in(h, n); if s.name.is_empty() { break }; if !spells.insert(s.name.clone()) { twice.push(s.name.clone()) } }
     }
     assert twice.is_empty()
+}
+
+/// How the frames of bosses came and went for the first player since the last time: what, whose if anybody's, and as which.
+priv fn frames(mut w: World) -> str {
+    let all: Vec<str> = []
+    for o in w.out {
+        if o.packet.op != 0x214 || !(o.sid == 1 || o.to.contains(1)) { continue }
+        let r = wire.Reader.new(o.packet.body.view_of().to_vec())
+        let what = r.u32() ?? 99
+        if what > 1 { all.push("$what"); continue }
+        let who = r.packed() ?? 0
+        all.push("$what ${if w.by_guid.lookup(who) is .Some(k) { w.creatures[k].entry() } else { 0 }} ${r.u8() ?? 99} ${r.left()}")
+    }
+    w.out.clear()
+    std.text.join(all, ", ")
+}
+test "Razorscale's frame comes when her fight begins and goes when it ends" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.plots.parts.insert(8, "boss_razorscale")
+        let w = inside(c)
+        let .Some(k) = w.mate(w.players[0].c.map, 8, c) else { assert false; return }
+        w.players[0].set(U_HEALTH, 100_000)
+        assert frames(mut w) == ""
+        w.provoke(k, .One(0), 1.0, c)
+        run(mut w, c, 100)
+        assert frames(mut w) == "0 8 0 0"
+        w.creatures[k].mind.evades = true
+        run(mut w, c, 100)
+        assert frames(mut w) == "1 8 0 0"
+        run(mut w, c, 20_000)
+        w.provoke(k, .One(0), 1.0, c)
+        run(mut w, c, 100)
+        w.end_life(k, c)
+        run(mut w, c, 100)
+        assert frames(mut w) == "0 8 0 0, 1 8 0 0"
+    }
+}
+test "whoever comes out of the twilight has their bosses' frames anew once those are seen, while Halion fights" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.plots.halls.insert(36, "instance_ruby_sanctum")
+        c.plots.house(c.spawns, c.things, c.halls)
+        let w = inside(c)
+        let map = w.players[0].c.map
+        for fights in [true, false] {
+            w.set_encounter(map, 6, if fights { UNDER_WAY } else { FAILED }, c)
+            w.out.clear()
+            out_of_twilight(mut w, 74812, .Leaves(0, .One(0)), c)
+            run(mut w, c, 400)
+            assert frames(mut w) == ""
+            run(mut w, c, 200)
+            assert frames(mut w) == if fights { "7" } else { "" }
+        }
+    }
+}
+// `ObjectMgr::LoadInstanceEncounters` has a list for each difficulty.
+test "a boss may have another place in the heroic dungeon's list" {
+    let p = content.Plots {}
+    p.credits.insert(content.credit_key(false, 8), [(0u32, 1u32), (1, 2)])
+    p.credits.insert(content.credit_key(true, 8), [(0u32, 7u32)])
+    assert p.credit(false, 8, 0) == Option.Some(1u32) && p.credit(false, 8, 1) == Option.Some(2u32)
+    assert p.credit(true, 8, 3) == Option.Some(7u32) && p.credit(true, 9, 0).is_none()
+}
+
+test "Kargath's executioner has more for the quick, and a flame arrow takes another mark each time, clear of fire" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.kinds.insert(17301, content.Kind.plain(17301, 70))
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let at = w.players[0].move_
+        let spot = content.Place { map: map, x: at.x, y: at.y, z: at.z, o: 0.0 }
+        let .Some(k) = w.summon(17301, spot, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        shattered_plays(mut w, map, .Opened, c)
+        assert w.creatures[k].mind.spoils == 3
+        shattered_plays(mut w, map, .Set(EXECUTION, 1), c)
+        shattered_plays(mut w, map, .Time(1), c)
+        assert w.creatures[k].mind.spoils == 1
+        // Of two marks with someone near them either is taken, but never one twice running, and none that burns.
+        let .Some(a) = w.summon(17301, spot, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        let .Some(b) = w.summon(17301, content.Place { x: at.x + 8.0, ..spot }, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        let .Some(far) = w.summon(17301, content.Place { x: at.x + 30.0, ..spot }, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        let all = [w.creatures[a].guid, w.creatures[b].guid, w.creatures[far].guid]
+        let firsts = [0u32, 0]
+        for _n in 0..20 {
+            w.note_fact(map, LAST_ARROW, 0)
+            let had = 0u64
+            for turn in 0..4u64 {
+                w.held = [g for g in all]
+                flame_arrow(mut w, 30952, .Gathers(.Beast(k)), c)
+                assert w.held.len() == 1 && w.held[0] != all[2] && w.held[0] != had
+                had = w.held[0]
+                if turn == 0 { firsts[if had == all[0] { 0 } else { 1 }] += 1 }
+            }
+        }
+        assert firsts[0] > 2 && firsts[1] > 2
+        c.things.kinds.insert(BLAZE, thing_kind(BLAZE, 6, [], false))
+        w.note_fact(map, LAST_ARROW, 0)
+        assert w.set_up(BLAZE, spot, .None, 0, 70_000, c).is_some()
+        w.held = [all[0]]
+        flame_arrow(mut w, 30952, .Gathers(.Beast(k)), c)
+        assert w.held.is_empty()
+        w.held = [all[1]]
+        flame_arrow(mut w, 30952, .Gathers(.Beast(k)), c)
+        assert w.held == [all[1]]
+    }
+}
+
+test "a grand champion shrugs off what holds and muddles until he fights on foot" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        let w = inside(c)
+        grand_champion(mut w, 0, .Reset, c)
+        let riding = w.creatures[0].mind.defies
+        // Feared and rooted bounce off; stunned does not.
+        assert riding >> 5 & 1 != 0 && riding >> 7 & 1 != 0 && riding >> 12 & 1 == 0
+        w.set_num(0, HOW_THEY_ARE, 2)
+        grand_champion(mut w, 0, .Reset, c)
+        assert w.creatures[0].mind.defies == 0
+    }
+}
+
+test "the Gordok tribute holds less for each guard that fell" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let chest = thing_kind(179564, 3, [], false)
+        assert w.chest_modes(thing_kind(20, 3, [], false), map) == USUAL
+        for x in [0x3Fu16, 0x1F, 0x07, 0] {
+            assert w.chest_modes(chest, map) == x
+            maul_plays(mut w, map, .Set(TRIBUTE, 1), c)
+        }
+    }
+}
+
+test "Zul'jin as a bear answers a dodge, and rain sets in on Akil'zon's platform" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.spells = content.made_spells([(43456, [(46, 5), (71, 3), (86, 6)])], "", "")?
+        let w = inside(c)
+        w.creatures[0].x = w.players[0].move_.x + 2.0
+        w.creatures[0].y = w.players[0].move_.y
+        w.creatures[0].z = w.players[0].move_.z
+        w.creatures[0].target = w.players[0].guid
+        w.creatures[0].foes.push(Foe { guid: w.players[0].guid, threat: 1.0 })
+        w.out.clear()
+        zuljin(mut w, 0, .Time(ZJ_LOOKS), c)
+        assert !w.out.any({ o => o.packet.op == SMSG_SPELL_GO })
+        // Too late, someone else, or while he changes his shape: no answer.
+        w.creatures[0].mind.dodged = w.players[0].guid
+        w.creatures[0].mind.dodged_ms = w.now_ms
+        zuljin(mut w, 0, .Time(ZJ_LOOKS), c)
+        w.creatures[0].mind.dodged_ms = w.now_ms + 5000
+        w.creatures[0].mind.dodged = 77
+        zuljin(mut w, 0, .Time(ZJ_LOOKS), c)
+        w.creatures[0].mind.dodged = w.players[0].guid
+        w.creatures[0].mind.swings = false
+        zuljin(mut w, 0, .Time(ZJ_LOOKS), c)
+        assert !w.out.any({ o => o.packet.op == SMSG_SPELL_GO })
+        w.creatures[0].mind.swings = true
+        zuljin(mut w, 0, .Time(ZJ_LOOKS), c)
+        assert w.out.any({ o => o.packet.op == SMSG_SPELL_GO }) && w.creatures[0].mind.dodged == 0
+        // Not again at once.
+        w.out.clear()
+        w.creatures[0].mind.dodged = w.players[0].guid
+        zuljin(mut w, 0, .Time(ZJ_LOOKS), c)
+        assert !w.out.any({ o => o.packet.op == SMSG_SPELL_GO })
+        akilzon(mut w, 0, .Time(AK_RAIN), c)
+        assert w.out.any({ o => o.packet.op == 0x2F4 })
+    }
+}
+
+test "only the builder who falls second has loot, and a vrykul catches breath when held" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        for e in [24200u32, 24201] { c.kinds.insert(e, content.Kind.plain(e, 70)) }
+        c.spells = content.made_spells([(42770, [(28, 1), (46, 1), (71, 6), (95, 4), (86, 1)]), (42771, [(28, 1), (40, 3), (46, 1), (71, 6), (95, 4), (86, 1)]), (408, [(3, 12), (71, 3), (86, 6)]), (116, [(71, 2), (86, 6)])], "", "")?
+        c.plots.spell_parts.insert(42770, ["spell_uk_second_wind"])
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let at = w.players[0].move_
+        let spot = content.Place { map: map, x: at.x + 20.0, y: at.y, z: at.z, o: 0.0 }
+        let .Some(a) = w.summon(24200, spot, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        let .Some(b) = w.summon(24201, spot, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        skarvald(mut w, a, .Reset, c)
+        dalronn(mut w, b, .Reset, c)
+        assert w.creatures[a].mind.lootless && w.creatures[b].mind.lootless
+        w.end_life(a, c)
+        skarvald(mut w, a, .Died(0), c)
+        assert w.creatures[a].mind.lootless && !w.creatures[b].mind.lootless
+        // And so it stays when the one left begins again.
+        dalronn(mut w, b, .Reset, c)
+        dalronn(mut w, b, .Fight(w.players[0].guid), c)
+        assert !w.creatures[b].mind.lootless
+        let me = w.players[0].guid
+        assert w.cast_freely(.One(0), 42770, me, c)
+        for x in [(116u32, false), (408, true)] {
+            w.behind = x.0
+            let aura = w.players[0].magic.auras.list[0]
+            assert w.script_answers(aura, .One(0), .One(0), 0, 0, c)
+            assert w.bears(.One(0), 42771, me) == x.1
+        }
+    }
+}
+
+test "Delrissa has nothing until her helpers are dead" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.kinds.insert(24560, content.Kind { min_gold: 5, max_gold: 5, ..content.Kind.plain(24560, 70) })
+        c.spells = content.made_spells([(46227, [(9, 8), (28, 1), (46, 1), (71, 6), (95, 4), (86, 1), (40, 3)]), (408, [(28, 1), (40, 3), (46, 1), (71, 6), (95, 12), (86, 1)])], "", "")?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let at = w.players[0].move_
+        let spot = content.Place { map: map, x: at.x + 20.0, y: at.y, z: at.z, o: 0.0 }
+        let .Some(d) = w.summon(24560, spot, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        delrissa(mut w, d, .Reset, c)
+        // She dies first: nothing is on her, until the fourth of them falls.
+        w.creatures[d].owner = w.players[0].guid
+        w.creatures[d].dealt = w.creatures[d].max_health
+        w.end_life(d, c)
+        assert w.creatures[d].mode == .Dead && w.creatures[d].loot.is_empty()
+        for n in 0..4 { delrissa(mut w, d, .SummonDied(0), c); assert w.creatures[d].loot.is_empty() == (n < 3) }
+        assert w.encounter(map, DELRISSA) == OVER
+    }
+}
+
+test "on heroic one of Delrissa's who is stunned uses the medallion, and not again for a minute" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.plots.parts.insert(8, "boss_kagani_nightstrike")
+        c.spells = content.made_spells([(46227, [(5, 0x8000), (9, 0x60008), (28, 1), (40, 1), (46, 1), (71, 6), (95, 77), (86, 1), (110, 1)]), (408, [(3, 12), (28, 1), (40, 3), (46, 1), (71, 6), (95, 12), (86, 1)])], "", "")?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        w.copies[0].rigor = 1
+        let .Some(k) = w.mate(map, 8, c) else { assert false; return }
+        w.creatures[k].max_health = 100_000; w.creatures[k].health = 100_000
+        w.players[0].set(U_HEALTH, 100_000)
+        w.put(k, engine.Vec3 { x: 5.0, y: 0.0, z: 0.0 }, 0.0)
+        w.provoke(k, .One(0), 1.0, c)
+        w.creatures[k].mind.swings = false
+        run(mut w, c, 3000)
+        let me = w.creatures[k].guid
+        assert !w.bears(.Beast(k), 46227, me)
+        assert w.cast_freely(.Beast(k), 408, me, c) && w.creatures[k].magic.auras.control().stunned
+        // The time for it runs on though she is stunned, and then she isn't.
+        run(mut w, c, 1100)
+        assert w.bears(.Beast(k), 46227, me) && !w.creatures[k].magic.auras.control().stunned
+        run(mut w, c, 12_000)
+        assert !w.bears(.Beast(k), 46227, me) && w.cast_freely(.Beast(k), 408, me, c)
+        run(mut w, c, 40_000)
+        assert w.creatures[k].magic.auras.control().stunned
+        run(mut w, c, 9000)
+        assert !w.creatures[k].magic.auras.control().stunned
+    }
+}
+
+test "nothing interrupts Kael'thas once he floats" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        // A bolt that takes a while, and a kick that interrupts.
+        c.spells = content.made_spells([(900, [(28, 3), (31, 0xF), (46, 1), (71, 3), (86, 1), (213, 1), (214, 1), (225, 4)]), (901, [(28, 1), (40, 1), (46, 5), (71, 68), (86, 6)])], "", "")?
+        let w = inside(c)
+        let .Some(k) = w.mate(w.players[0].c.map, 8, c) else { assert false; return }
+        w.creatures[k].max_health = 100_000; w.creatures[k].health = 100_000
+        w.put(k, engine.Vec3 { x: 5.0, y: 0.0, z: 0.0 }, 0.0)
+        w.provoke(k, .One(0), 1.0, c)
+        let me = w.creatures[k].guid
+        for floats in [true, false] {
+            if floats { felblood(mut w, k, .Below(50), c) } else { felblood(mut w, k, .Reset, c) }
+            w.creatures[k].magic.cast = .None
+            assert w.cast_on(k, 900, me, false, c) && w.creatures[k].magic.cast.is_some()
+            assert w.cast_freely(.One(0), 901, me, c)
+            assert w.creatures[k].magic.cast.is_some() == floats
+        }
+    }
+}
+
+test "the Wrath of the Titans answers a school with its own" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.spells = content.made_spells([(30554, [(28, 1), (40, 3), (46, 1), (49, 5), (71, 6), (95, 4), (86, 1)]), (30610, [(28, 1), (46, 1), (71, 3), (86, 1)]), (30609, [(28, 1), (46, 1), (71, 3), (86, 6)]), (116, [(71, 2), (86, 6), (225, 16)])], "", "")?
+        c.plots.spell_parts.insert(30610, ["spell_karazhan_wrath_titans_stacker"])
+        c.plots.spell_parts.insert(30554, ["spell_karazhan_wrath_titans_aura"])
+        let w = inside(c)
+        let me = w.players[0].guid
+        assert w.cast_freely(.One(0), 30610, me, c)
+        assert w.players[0].magic.auras.list[0].spell == 30554 && w.players[0].magic.auras.list[0].stacks == 5
+        w.behind = 116
+        assert w.script_answers(w.players[0].magic.auras.list[0], .One(0), .Beast(0), 0, 0, c)
+        assert w.players[0].magic.auras.list[0].stacks == 4
+    }
+}
+
+test "who strikes with two hands does half as much with the other, each in its own time, and misses more" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        let w = inside(c)
+        let k = 0u64
+        w.creatures[k].min = 1000.0; w.creatures[k].max = 1000.0
+        assert !w.actor(.Beast(k), c).clumsy
+        malchezaar(mut w, k, .Reset, c)
+        malchezaar(mut w, k, .Below(60), c)
+        let a = w.actor(.Beast(k), c)
+        assert a.clumsy && a.off.max == a.main.max / 2.0
+        // A strike of each hand at once first, a fifth of a second apart; then each as it is ready.
+        w.now_ms += 10_000
+        let from = w.now_ms
+        let swing = a.main.swing_ms.to_u64()
+        let mine: Vec<u64> = []
+        let other: Vec<u64> = []
+        for _n in 0..(swing * 7 / 50) {
+            let had = (w.creatures[k].mind.off_ms, w.out.len())
+            w.players[0].set(U_HEALTH, 1_000_000)
+            w.strikes(k, .One(0), c)
+            let struck = w.out[had.1..].any({ o => o.packet.op == 0x14A })
+            if struck { if w.creatures[k].mind.off_ms == w.now_ms + swing * 3 / 2 { other.push(w.now_ms - from) } else { mine.push(w.now_ms - from) } }
+            w.out.clear()
+            w.now_ms += 50
+        }
+        assert mine[0] == 0 && other[0] == 200 && mine.len() == 7 && (other.len() == 4 || other.len() == 5)
+        for m in mine { for o in other { assert m + 200 <= o || o + 200 <= m } }
+        malchezaar(mut w, k, .Below(30), c)
+        assert !w.actor(.Beast(k), c).clumsy
+    }
+}
+
+test "fungal decay comes on deep and wears off one stack at each tick" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.spells = content.made_spells([(32065, [(28, 1), (40, 3), (46, 1), (49, 6), (71, 6), (95, 3), (80, 9), (86, 6), (98, 1000)])], "", "")?
+        c.plots.spell_parts.insert(32065, ["spell_fungal_decay"])
+        let w = inside(c)
+        let me = w.players[0].guid
+        assert w.cast_freely(.Beast(0), 32065, me, c)
+        let stacks: u32 = w.players[0].magic.auras.list[0].stacks.to_u32()
+        assert stacks == 6
+        let by = w.creatures[0].guid
+        for n in [5u8, 4, 3, 2, 1] {
+            w.hindered = false
+            let _ = w.spell_plays(32065, .Gnaws(by, .One(0)), c)
+            assert !w.hindered && w.players[0].magic.auras.list[0].stacks == n
+        }
+        // With the last one it goes.
+        let _ = w.spell_plays(32065, .Gnaws(by, .One(0)), c)
+        assert w.hindered
+    }
+}
+
+test "a rager dragged off ends Golemagg's fight, and a disarmed lair guard's weapon goes out" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.kinds.insert(11988, content.Kind.plain(11988, 70))
+        c.spells = content.made_spells([(68959, [(28, 1), (40, 3), (46, 1), (71, 6), (95, 4), (86, 1)]), (676, [(28, 1), (40, 3), (46, 1), (71, 6), (95, 67), (86, 1)])], "", "")?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let at = w.players[0].move_
+        let near = content.Place { map: map, x: at.x + 50.0, y: at.y, z: at.z, o: 0.0 }
+        let far = content.Place { map: map, x: at.x + 250.0, y: at.y, z: at.z, o: 0.0 }
+        let .Some(g) = w.summon(11988, near, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        core_rager(mut w, 0, .Time(1), c)
+        assert !w.creatures[g].mind.evades && !w.creatures[0].mind.evades
+        w.creatures[g].x = far.x
+        core_rager(mut w, 0, .Time(1), c)
+        assert w.creatures[g].mind.evades && w.creatures[0].mind.evades
+        let me = w.creatures[0].guid
+        lair_guard(mut w, 0, .Time(1), c)
+        assert w.bears(.Beast(0), 68959, me)
+        lair_guard(mut w, 0, .Time(2), c)
+        assert w.bears(.Beast(0), 68959, me)
+        assert w.cast_freely(.Beast(0), 676, me, c)
+        lair_guard(mut w, 0, .Time(2), c)
+        assert !w.bears(.Beast(0), 68959, me)
+        lair_guard(mut w, 0, .Time(1), c)
+        assert !w.bears(.Beast(0), 68959, me)
+    }
+}
+
+test "a protector takes the school's shape, the inferno burns its own amount, and Pathaleon changes weapons" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        let forms = [34202u32, 34203, 34204, 34205]
+        let rows: Vec<(u32, Vec<(u64, u32)>)> = [(x, [(28, 1), (40, 3), (46, 1), (71, 6), (95, 4), (86, 1)]) for x in forms]
+        rows.push((35268, [(28, 1), (40, 3), (46, 1), (71, 6), (95, 23), (80, 699), (86, 1), (98, 2000), (116, 35283)]))
+        rows.push((35283, [(28, 1), (40, 3), (46, 1), (71, 6), (95, 4), (86, 1)]))
+        rows.push((116, [(71, 2), (86, 6), (225, 16)]))
+        rows.push((133, [(71, 2), (86, 6), (225, 4)]))
+        c.spells = content.made_spells(rows, "", "")?
+        let w = inside(c)
+        let me = w.creatures[0].guid
+        w.behind = 116
+        shifts_form(mut w, 34201, .Answers(me, .Beast(0), .One(0), 0, 0), c)
+        assert w.bears(.Beast(0), 34202, me)
+        w.behind = 133
+        shifts_form(mut w, 34201, .Answers(me, .Beast(0), .One(0), 0, 0), c)
+        assert w.bears(.Beast(0), 34203, me) && !w.bears(.Beast(0), 34202, me)
+        assert w.cast_freely(.Beast(0), 35268, me, c)
+        w.hindered = false
+        inferno_burns(mut w, 35268, .Sends(me, .Beast(0)), c)
+        assert w.hindered && w.creatures[0].magic.auras.list.any({ x => x.spell == 35283 && x.parts[0].amount == 699 })
+        c.equipment.insert(w.creatures[0].entry() << 8 | 1, [23382u32, 24328, 0])
+        c.equipment.insert(w.creatures[0].entry() << 8 | 2, [29455u32, 0, 0])
+        pathaleon(mut w, 0, .Reset, c)
+        assert w.creatures[0].weapons[0] == 23382
+        pathaleon(mut w, 0, .Below(20), c)
+        assert w.creatures[0].weapons[0] == 29455 && w.creatures[0].weapons[1] == 0
+    }
+}
+
+test "a possession channelled to its end takes hold, and lets go of one at half health" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.spells = content.made_spells([(32830, [(28, 1), (40, 3), (46, 1), (71, 6), (95, 6), (86, 6)])], "", "")?
+        c.plots.spell_parts.insert(32830, ["spell_auchenai_possess"])
+        let w = inside(c)
+        let by = w.creatures[0].guid
+        w.ran_down = false
+        possession(mut w, 33401, .Leaves(by, .One(0)), c)
+        assert !w.bears(.One(0), 32830, by)
+        w.ran_down = true
+        possession(mut w, 33401, .Leaves(by, .One(0)), c)
+        assert w.bears(.One(0), 32830, by)
+        assert w.players[0].magic.auras.list[0].parts[0].period_ms == 2000
+        w.hindered = false
+        possession(mut w, 32830, .Gnaws(by, .One(0)), c)
+        assert !w.hindered
+        w.puts_health(.One(0), w.health_of(.One(0)).1 / 2)
+        possession(mut w, 32830, .Gnaws(by, .One(0)), c)
+        assert w.hindered
+        // The beat looks in by itself.
+        run(mut w, c, 2100)
+        assert !w.bears(.One(0), 32830, by)
+    }
+}
+
+test "as a beast a priestess hits for a third more, and the slam forgets when someone stands clear" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.spells = content.made_spells([(24326, [(71, 2), (72, 98), (86, 6), (87, 22), (92, 1), (93, 2)])], "", "")?
+        let w = inside(c)
+        w.creatures[0].min = 100.0
+        w.creatures[0].max = 200.0
+        let (low, high) = (w.creatures[0].min, w.creatures[0].max)
+        arlokk(mut w, 0, .Time(6), c)
+        assert w.creatures[0].min > low * 1.34 && w.creatures[0].max < high * 1.36
+        arlokk(mut w, 0, .Time(7), c)
+        assert w.creatures[0].max > high * 0.99 && w.creatures[0].max < high * 1.01
+        w.creatures[0].x = w.players[0].move_.x + 2.0
+        w.creatures[0].y = w.players[0].move_.y
+        w.creatures[0].z = w.players[0].move_.z
+        let me = w.players[0].guid
+        w.creatures[0].foes.clear()
+        w.creatures[0].foes.push(Foe { guid: me, threat: 5.0 })
+        slam_forgets(mut w, 24326, .Lands(.Some(.Beast(0)), .One(0), 1, 0), c)
+        assert w.creatures[0].foes[0].threat == 5.0
+        w.creatures[0].foes.push(Foe { guid: 999_999, threat: 1.0 })
+        slam_forgets(mut w, 24326, .Lands(.Some(.Beast(0)), .One(0), 1, 0), c)
+        assert w.creatures[0].foes[0].threat == 0.0
+    }
+}
+
+test "a wave of the dead that is out counts as a fight at the door" {
+    assert !wave_out([]) && !wave_out([(SOULS_WAVE, 0), (3, 1)]) && wave_out([(3, 1), (SOULS_WAVE, 4)])
+}
+
+test "with nobody left about, Porung's scout is back at his post" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        let w = inside(c)
+        w.set_num(0, 0, 2)
+        w.veil(0, true)
+        // Someone stands near, and the archers would shoot if there were any.
+        halls_scout(mut w, 0, .Time(6), c)
+        assert w.num(0, 0) == 2
+        w.creatures[0].x += 1000.0
+        halls_scout(mut w, 0, .Time(6), c)
+        assert w.num(0, 0) == 0 && !w.creatures[0].hidden
+    }
+}
+
+test "Murmur's storm spares who is near him however high, and the ranger Marrah is for the Horde" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.kinds.insert(DARK_RANGER_MARRAH, content.Kind.plain(DARK_RANGER_MARRAH, 70))
+        let w = inside(c)
+        let at = w.players[0].move_
+        for x in [(20.0f32, 30.0f32, true), (30.0, 0.0, false), (30.0, 99.0, false), (101.0, 0.0, true)] {
+            w.creatures[0].x = at.x + x.0; w.creatures[0].y = at.y; w.creatures[0].z = at.z + x.1
+            w.hindered = false
+            murmur_spares(mut w, 0, .Picks(.Beast(0), .One(0)), c)
+            assert w.hindered == x.2
+        }
+        w.hindered = false
+        let map = w.players[0].c.map
+        let .Some(k) = w.summon(DARK_RANGER_MARRAH, content.Place { map: map, x: at.x + 5.0, y: at.y, z: at.z, o: 0.0 }, 0, TILL_DISMISSED, 0, c) else { assert false; return }
+        let .Some(r) = c.races.lookup(w.players[0].c.race) else { assert false; return }
+        for team in [HORDE, 0, HORDE] {
+            c.races.insert(w.players[0].c.race, content.Race { team: team, ..r })
+            utgarde_plays(mut w, map, .Entered(0), c)
+            assert w.creatures[k].hidden == (team != HORDE) && w.creatures[k].flags & 2 != 0
+        }
+    }
+}
+
+test "no dungeon's list of roles or spells has a hole in it, behind which nothing would be found" {
+    for h in 0..HALLS {
+        let (roles, spells) = (true, true)
+        for n in 0..256u32 {
+            let r = !role_in(h, n).name.is_empty()
+            let s = !spell_in(h, n).name.is_empty()
+            assert (roles || !r) && (spells || !s)
+            roles = r
+            spells = s
+        }
+    }
+}
+
+test "whom Mandokir finds no way to is brought before him, and a pet of theirs isn't" {
+    provide { nav.Ways.None } {
+        let c = vault([], "")?
+        c.spells = content.made_spells([(25104, [(6, 4), (7, 256), (28, 1), (46, 5), (71, 43), (74, 1), (86, 6), (89, 47), (225, 1)])], "", "")?
+        let w = inside(c)
+        let map = w.players[0].c.map
+        let at = w.players[0].move_
+        w.put(0, engine.Vec3 { x: at.x + 5.0, y: at.y, z: at.z }, 0.0)
+        mandokir(mut w, 0, .Reset, c)
+        assert w.creatures[0].mind.fetches == 25104
+        w.teleport(0, content.Place { map: map, x: at.x - 30.0, y: at.y, z: at.z, o: 0.0 })
+        assert w.fetches(0, .One(0), c) && !w.fetches(0, .Beast(0), c)
+        assert w.players[0].move_.x == w.creatures[0].x
+    }
 }

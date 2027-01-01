@@ -1,7 +1,8 @@
 /// Objects that stand in the world: doors, chairs, chests, mailboxes, campfires.
 ///
 /// Meanings of the tables follow AzerothCore's `GameObject.cpp`, `GameObjectData.h` and
-/// `ObjectMgr.cpp` (GPL-2.0-or-later).
+/// `ObjectMgr.cpp` (GPL-2.0-or-later). Unlike there, seats and a door whose turn is written the wrong way round
+/// in the table stand on their feet.
 namespace content
 
 /// A kind of object; what `data` means depends on its type.
@@ -24,9 +25,25 @@ pub struct ThingKind {
     pub ruins: [u32; 3] = [0u32; 3]
     /// Other looks that spells may give it.
     pub kits: [u32; 4] = [0u32; 4]
+    /// Shut or not, one sees through it (`DISABLE_TYPE_GO_LOS`).
+    pub airy: bool = false
 }
 /// Things that can be shot to pieces.
 pub const WALL: u32 = 33
+priv const SEEN_THROUGH: u32 = 7
+priv const SEAT: u32 = 7
+/// Lifts, and the cars of trams.
+pub const LIFT: u32 = 11
+/// Whether it waits, at either end of its way, for something to open or shut it (`transport.pauseAtTime`).
+pub fn ThingKind.waits(k: ThingKind) -> bool { k.kind == LIFT && k.data[0] != 0 }
+/// The turn of a seat or a door. Some are in the table with their four numbers back to front, which would have them
+/// stand on their head, in the floor and of no use to anyone. Other things may well hang or lie like that.
+pub fn ThingKind.on_its_feet(k: ThingKind, q: (f32, f32, f32, f32), o: f32) -> (f32, f32, f32, f32) {
+    let as_written = std.f32.abs(q.0 * std.f32.cos(o / 2.0) + q.1 * std.f32.sin(o / 2.0))
+    if (k.kind == SEAT || k.kind == 0) && as_written > 0.98 { (q.3, q.2, q.1, q.0) } else { q }
+}
+/// Kinds that stand aboard one that moves, and on which (`instance_ulduar.cpp`): the button and the rocket of a tram.
+pub const ABOARD: [(u32, u32); 2] = [(194437, 194675), (194904, 194675)]
 
 @derive(Copy, keep.Keep)
 pub struct Thing {
@@ -54,11 +71,12 @@ pub struct Things {
     pub all: Vec<Thing>
     pub cells: Map<u64, Vec<u32>>
     pub drops: Map<u32, Vec<Drop>>
-    /// Things that move, by map; they are in no cell.
+    /// Things that move, by map, and those that stand aboard one; they are in no cell.
     pub movers: Map<u32, Vec<u32>>
+    pub aboard: Map<u32, Vec<u32>> = []
     /// Each map's, by their `nth`.
     pub on: Map<u32, Vec<u32>> = []
-    /// Each map's doors.
+    /// Each map's doors, and its walls that can be shot to pieces.
     pub doors: Map<u32, Vec<u32>> = []
     /// Traps that wait for someone to come near, by cell.
     pub traps: Map<u64, Vec<u32>> = []
@@ -74,6 +92,10 @@ pub fn packed_turn(x: f32, y: f32, z: f32, w: f32) -> u64 {
     let c = (z * 1048576.0).to_i64() * s & 0x1F_FFFF
     (c | b << 21 | a << 42).to_u64()
 }
+
+/// Whether one that was used up goes until it comes back, as `GetDespawnPossibility` and `IsDespawnAtAction` have it:
+/// doors, levers and the like only do if their kind says so, and so do chests and what is clicked.
+pub fn ThingKind.goes(k: ThingKind) -> bool { match k.kind { 0 | 3 | 26 => k.data[3] != 0, 1 => k.data[4] != 0, 2 | 10 | 24 => k.data[5] != 0, _ => true } }
 
 /// Objects outside events and pools, like the creatures.
 /// Whether it is a trap that goes off by itself: it has a spell, and a reach.
@@ -116,12 +138,18 @@ pub fn load_things(content: str, dbc: str) -> Things needs { std.sys.Fs } fails 
             kinds.with_value_mut(i) { k => k.faction = one.0; k.flags = one.1; k.money = (one.2, one.3); k.kits = kits }
         }
     }
+    if std.sys.Fs.exists("$content/disables.tsv")? {
+        let x = d.rows("disables")?
+        let xc = (x.col("sourceType")?, x.col("entry")?)
+        while x.next() { if x.u32(xc.0) == SEEN_THROUGH && kinds.index_of_opt(x.u32(xc.1)) is .Some(i) { kinds.with_value_mut(i) { k => k.airy = true } } }
+    }
     let g = d.rows("gameobject")?
     let gc: Vec<u64> = []
     for n in ["guid", "id", "map", "position_x", "position_y", "position_z", "orientation", "rotation0", "rotation1", "rotation2", "rotation3", "spawntimesecs", "animprogress", "state", "spawnMask", "phaseMask"] { gc.push(g.col(n)?) }
     let all: Vec<Thing> = []
     let cells: Map<u64, Vec<u32>> = Map.new()
     let movers: Map<u32, Vec<u32>> = Map.new()
+    let aboard: Map<u32, Vec<u32>> = Map.new()
     // How the way of one that moves is turned.
     let ways: Map<u32, [f32; 2]> = Map.new()
     let o = d.rows("gameobject_addon")?
@@ -138,16 +166,19 @@ pub fn load_things(content: str, dbc: str) -> Things needs { std.sys.Fs } fails 
         on.push_entry(p.map, all.len().to_u32())
         // Without a rotation of its own, it stands upright and faces where it should.
         if std.f32.abs(q.0 * q.0 + q.1 * q.1 + q.2 * q.2 + q.3 * q.3 - 1.0) > 0.01 { q = (0.0, 0.0, std.f32.sin(p.o / 2.0), std.f32.cos(p.o / 2.0)) }
-        // One with a time to pause at waits for something to set it off.
-        let moves = if kinds.get_view(g.u32(gc[1])) is .Some(k) { k.kind == 11 && k.data[0] == 0 } else { false }
+        if kinds.get_view(g.u32(gc[1])) is .Some(k) { q = k.on_its_feet(q, p.o) }
+        let state = (g.u32(gc[13]) & 3).to_u8()
+        let moves = false
+        // One that waits begins at the end its kind says.
+        if kinds.get_view(g.u32(gc[1])) is .Some(k) { moves = k.kind == LIFT; if k.waits() { state = if k.data[1] != 0 { 0 } else { 1 } } }
         let roll = ways.lookup(g.u32(gc[0])) ?? [q.2, q.3]
-        if moves { q = (0.0, 0.0, std.f32.sin(p.o / 2.0), std.f32.cos(p.o / 2.0)); movers.push_entry(p.map, all.len().to_u32()) } else { cells.push_entry(cell(p.map, p.x, p.y), all.len().to_u32()) }
-        if kinds.get_view(g.u32(gc[1])) is .Some(k) && k.kind == 0 { doors.push_entry(p.map, all.len().to_u32()) }
+        if moves { q = (0.0, 0.0, std.f32.sin(p.o / 2.0), std.f32.cos(p.o / 2.0)); movers.push_entry(p.map, all.len().to_u32()) } else if ABOARD.any({ x => x.0 == g.u32(gc[1]) }) { aboard.push_entry(p.map, all.len().to_u32()) } else { cells.push_entry(cell(p.map, p.x, p.y), all.len().to_u32()) }
+        if kinds.get_view(g.u32(gc[1])) is .Some(k) && (k.kind == 0 || k.kind == WALL) { doors.push_entry(p.map, all.len().to_u32()) }
         if kinds.get_view(g.u32(gc[1])) is .Some(k) && k.waits_for_someone() { traps.push_entry(cell(p.map, p.x, p.y), all.len().to_u32()) }
         all.push(Thing {
             id: g.u32(gc[0]), kind: g.u32(gc[1]), place: p, turn: packed_turn(q.0, q.1, q.2, q.3), respawn_s: std.num.max(g.i64(gc[11]), 0).to_u32()
-            progress: (g.u32(gc[12]) & 255).to_u8(), state: (g.u32(gc[13]) & 3).to_u8(), moves: moves, roll: roll, modes: (g.u32(gc[14]) & 15).to_u8(), nth: nth, late: g.i64(gc[11]) < 0, phase: g.u32(gc[15])
+            progress: (g.u32(gc[12]) & 255).to_u8(), state: state, moves: moves, roll: roll, modes: (g.u32(gc[14]) & 15).to_u8(), nth: nth, late: g.i64(gc[11]) < 0, phase: g.u32(gc[15])
         })
     }
-    Things { kinds: move kinds, all: move all, movers: move movers, cells: move cells, on: move on, doors: move doors, traps: move traps, boxes: move boxes, drops: drops(d, "gameobject_loot_template")? }
+    Things { kinds: move kinds, all: move all, movers: move movers, aboard: move aboard, cells: move cells, on: move on, doors: move doors, traps: move traps, boxes: move boxes, drops: drops(d, "gameobject_loot_template")? }
 }

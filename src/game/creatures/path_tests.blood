@@ -1,0 +1,206 @@
+/// Ways that are bent, flown or endless. What the curves give was worked out by hand with the matrices of
+/// AzerothCore's `Spline.cpp`.
+namespace game
+
+priv fn four() -> Vec<engine.Vec3> { [at3(0.0, 0.0, 10.0), at3(20.0, 0.0, 12.0), at3(20.0, 20.0, 18.0), at3(0.0, 30.0, 10.0)] }
+fn at3(x: f32, y: f32, z: f32) -> engine.Vec3 { engine.Vec3 { x: x, y: y, z: z } }
+priv fn is_at(p: Path, ms: u64, x: f32, y: f32, z: f32, o: f32) -> bool { let a = p.place(ms); ground.apart(a.0, at3(x, y, z)) < 0.05 && std.f32.abs(a.1 - o) < 0.01 }
+priv fn read_point(mut r: wire.Reader) -> engine.Vec3 fails { wire.Short } { at3(r.f32()?, r.f32()?, r.f32()?) }
+
+test "one that flies goes along a curve, and is where clients see it" {
+    let p = Path.new(four(), 10.0, 1000, 1, AIRBORNE, 1.5707964)
+    assert p.took_ms > 6595 && p.took_ms < 6610
+    assert is_at(p, 1900, 8.55, -1.021, 10.528, 6.16) && is_at(p, 3500, 21.678, 3.124, 13.266, 1.272)
+    assert is_at(p, 5000, 20.866, 18.392, 17.957, 1.9844) && is_at(p, 7000, 4.107, 28.422, 11.785, 2.8023)
+    assert p.is_over(8000) && is_at(p, 99_000, 0.0, 30.0, 10.0, 2.6779)
+    assert p.behind(1000) == 0 && p.behind(3100) == 1 && p.behind(5400) == 2 && p.behind(99_000) == 3
+    // Nobody is flown along faster than clients do it.
+    assert Path.new(four(), 200.0, 0, 1, AIRBORNE).took_ms == Path.new(four(), 50.0, 0, 1, AIRBORNE).took_ms
+}
+
+test "one that goes round comes by its first point again and again" {
+    let p = Path.new(four(), 10.0, 0, 1, AIRBORNE | GOES_ROUND)
+    assert p.took_ms > 9830 && p.took_ms < 9845
+    assert is_at(p, 900, 8.039, -3.143, 10.496, 6.2501) && is_at(p, 7000, -0.667, 29.009, 9.747, 4.2544) && is_at(p, 9000, -1.99, 7.153, 9.637, 4.8424)
+    assert !p.is_over(1_000_000) && is_at(p, 900 + 100 * p.took_ms, 8.039, -3.143, 10.496, 6.2501)
+    // On straight lines too.
+    let s = Path.new([at3(0.0, 0.0, 0.0), at3(10.0, 0.0, 0.0), at3(10.0, 10.0, 0.0), at3(0.0, 10.0, 0.0)], 10.0, 0, 1, GOES_ROUND)
+    assert s.took_ms == 4000 && is_at(s, 3500, 0.0, 5.0, 0.0, 4.712389) && is_at(s, 4500, 5.0, 0.0, 0.0, 0.0)
+}
+
+test "a fall is as fast as things fall" {
+    let p = Path.new([at3(1.0, 2.0, 40.0), at3(1.0, 2.0, 10.0)], 7.0, 0, 1, FALLS, 2.0)
+    // The root of twice thirty over what pulls us down.
+    assert p.took_ms > 1760 && p.took_ms < 1767 && is_at(p, 1000, 1.0, 2.0, 30.354, 2.0) && is_at(p, 5000, 1.0, 2.0, 10.0, 2.0)
+    // From high up it falls no faster after a while.
+    let far = Path.new([at3(0.0, 0.0, 1000.0), at3(0.0, 0.0, 0.0)], 7.0, 0, 1, FALLS)
+    assert far.took_ms > 18_180 && far.took_ms < 18_190
+}
+
+test "clients are sent the points of a curve whole, and packed ones of a way with corners" {
+    let id = 0xF130_0000_0700_0001u64
+    let p = Path.new(four(), 10.0, 0, 77, AIRBORNE | PASSES_STOPS)
+    let m = p.packet(id)
+    let r = wire.Reader.new(m.body.clone().into_vec())
+    assert m.op == SMSG_MONSTER_MOVE && r.packed()? == id && r.u8()? == 0 && ground.apart(read_point(mut r)?, four()[0]) == 0.0 && r.u32()? == 77 && r.u8()? == 0
+    assert r.u32()? == 0x2000 && r.u32()? == p.took_ms.to_u32() && r.u32()? == 3
+    for i in 1..4u64 { assert ground.apart(read_point(mut r)?, four()[i]) == 0.0 }
+    assert r.left() == 0
+    // One who sets down on the way says so; straight on, the last point comes first and the two between are packed.
+    let m = Path.new(four(), 10.0, 0, 77, GOES_DOWN).packet(id)
+    let r = wire.Reader.new(m.body.clone().into_vec())
+    let _ = r.packed()?
+    let _ = r.u8()?
+    let _ = read_point(mut r)?
+    assert r.u32()? == 77 && r.u8()? == 0 && r.u32()? == 0x20_0000 && r.u8()? == 0 && r.u32()? == 0
+    let _ = r.u32()?
+    assert r.u32()? == 3 && ground.apart(read_point(mut r)?, four()[3]) == 0.0 && r.left() == 8
+}
+
+test "clients are told of a way that goes round as AzerothCore tells it" {
+    let want: [(u32, u32, [u64]); 3] = [(AIRBORNE | GOES_ROUND, 0x18_2000, [0, 1, 2, 3, 0]), (BENDS | GOES_ROUND, 0xC_0000, [1, 2, 3, 0, 9]), (GOES_ROUND, 0x8_0000, [0])]
+    for x in want {
+        let p = Path.new(four(), 10.0, 0, 77, x.0)
+        let m = p.packet(5)
+        let r = wire.Reader.new(m.body.clone().into_vec())
+        let _ = r.packed()?
+        let _ = r.u8()?
+        let _ = read_point(mut r)?
+        assert r.u32()? == 77 && r.u8()? == 0 && r.u32()? == x.1 && r.u32()? == p.took_ms.to_u32()
+        assert r.u32()? == if x.2.len() == 1 { 4 } else { 5 }
+        // The last point of a curve on the ground is no place at all.
+        for i in x.2 { assert ground.apart(read_point(mut r)?, if i == 9 { at3(0.0, 0.0, 0.0) } else { four()[i] }) == 0.0 }
+        assert r.left() == if x.2.len() == 1 { 12 } else { 0 }
+    }
+}
+
+test "whoever comes into view gets the curve with the points that bend its ends" {
+    for round in [false, true] {
+        let p = Path.new(four(), 10.0, 0, 77, if round { AIRBORNE | GOES_ROUND } else { BENDS }, 3.1415927)
+        let b = std.bytes.Bytes.new()
+        p.push_create(2500 + if round { p.took_ms * 3 } else { 0 }, mut b)
+        let r = wire.Reader.new(b.into_vec())
+        assert r.u32()? == if round { 0x8_2000 } else { 0x4_0000 }
+        assert r.u32()? == 2500 && r.u32()? == p.took_ms.to_u32() && r.u32()? == 77
+        for _i in 0..4 { let _ = r.u32()? }
+        assert r.u32()? == if round { 7 } else { 6 }
+        let first = read_point(mut r)?
+        // Before the first point lies the last of a round, or a step behind where one looked.
+        assert ground.apart(first, if round { four()[3] } else { at3(1.0, 0.0, 10.0) }) < 0.001
+        for i in 0..4u64 { assert ground.apart(read_point(mut r)?, four()[i]) == 0.0 }
+        assert ground.apart(read_point(mut r)?, if round { four()[0] } else { four()[3] }) == 0.0
+        if round { assert ground.apart(read_point(mut r)?, four()[1]) == 0.0 }
+        assert r.u8()? == 1 && ground.apart(read_point(mut r)?, if round { at3(0.0, 0.0, 0.0) } else { four()[3] }) == 0.0 && r.left() == 0
+    }
+}
+
+// ---- Rounds and escorts
+
+priv const SAYS_WHERE: str = "7\t1\t0\tpast the first\t14\t0\t100\t0\t0\t0\t0\t0\n7\t2\t0\tpast the second\t14\t0\t100\t0\t0\t0\t0\t0\n7\t3\t0\tpast the third\t14\t0\t100\t0\t0\t0\t0\t0\n7\t4\t0\tat the end\t14\t0\t100\t0\t0\t0\t0\t0\n"
+/// One who walks a round of four bent points, waiting at the last when `waits`, and says so at each (`event` tells it).
+priv fn bent(event: u32, path: u32, waits: u32) -> content.Content fails { content.BadContent, std.sys.IoError } {
+    let rows: Vec<Row> = [Row { who: 7, id: 0, event: event, e: [1, path, 0, 0, 0, 0], action: 1, a: [1, 0, 0, 0, 0, 0] }, Row { who: 7, id: 1, event: event, e: [2, path, 0, 0, 0, 0], action: 1, a: [2, 0, 0, 0, 0, 0] }, Row { who: 7, id: 2, event: event, e: [3, path, 0, 0, 0, 0], action: 1, a: [3, 0, 0, 0, 0, 0] }, Row { who: 7, id: 3, event: event, e: [4, path, 0, 0, 0, 0], action: 1, a: [4, 0, 0, 0, 0, 0] }]
+    let c = scripted(30.0, rows, "", SAYS_WHERE)?
+    if c.kinds.get_cloned(7) is .Some(k) { k.faction = 1; c.kinds.insert(7, k) }
+    c.spawns[1].movement = 2
+    c.spawns[1].route = 77
+    let way: Vec<content.Waypoint> = [content.Waypoint { x: 40.0, y: 0.0, z: 0.0, delay_ms: 0, runs: false, bends: true }, content.Waypoint { x: 40.0, y: 10.0, z: 0.0, delay_ms: 0, runs: false, bends: true }, content.Waypoint { x: 30.0, y: 10.0, z: 0.0, delay_ms: 0, runs: false, bends: true }, content.Waypoint { x: 20.0, y: 0.0, z: 0.0, delay_ms: waits, runs: false, bends: true }]
+    c.routes.insert(77, way)
+    c
+}
+
+test "a round that is bent is walked in one go as far as the next stop, and its points are told as it goes past" {
+    provide { nav.Ways.None } {
+        let c = bent(108, 77, 5000)?
+        let w = entered(c, 5)
+        run(mut w, c, 7000)
+        let .Some(p) = w.creatures[0].path else { assert false; return }
+        assert p.form == BENDS | PASSES_STOPS && p.points.len() == 5
+        let began = p.start_ms
+        let took = p.took_ms
+        // Twelve yards in, or so: the first point is behind it, and it is outside the corner.
+        let away = 0.0f32
+        for _n in 0..400 { if w.creatures[0].path.is_none() { break }; run(mut w, c, 50); away = std.num.max(away, w.creatures[0].x) }
+        assert w.now_ms >= began + took && w.now_ms < began + took + 200 && away > 40.3
+        assert spoke(w, "past the first") == 1 && spoke(w, "past the second") == 1 && spoke(w, "past the third") == 1
+        assert times_sent(w, SMSG_MONSTER_MOVE) == 1
+        run(mut w, c, 100)
+        assert spoke(w, "at the end") == 1 && ground.apart(w.creatures[0].at(), at3(20.0, 0.0, 0.0)) < 0.1
+        // It waits there, and goes round again.
+        run(mut w, c, 4500)
+        assert w.creatures[0].path.is_none()
+        run(mut w, c, 1000)
+        assert w.creatures[0].path.is_some() && times_sent(w, SMSG_MONSTER_MOVE) == 2
+    }
+}
+
+test "a round without a stop goes on over its first points, and one that was stopped goes on where it was" {
+    provide { nav.Ways.None } {
+        let c = bent(108, 77, 0)?
+        let w = entered(c, 5)
+        run(mut w, c, 7000)
+        let .Some(p) = w.creatures[0].path else { assert false; return }
+        // All four and the first three again, after where it stood.
+        assert p.points.len() == 8
+        let until = p.start_ms + 6000
+        while w.creatures[0].path.is_some() && w.now_ms < until { run(mut w, c, 50) }
+        assert spoke(w, "past the first") == 1 && spoke(w, "past the second") == 0
+        w.halt(0)
+        run(mut w, c, 12_000)
+        // The second was still to come, and it didn't miss it.
+        assert spoke(w, "past the first") == 1 && spoke(w, "past the second") == 1 && spoke(w, "past the third") == 1
+    }
+}
+
+test "a flier is led along all points of an escort in one curve" {
+    provide { nav.Ways.None } {
+        let c = bent(40, 5, 0)?
+        c.spawns[1].movement = 0
+        c.scripts.paths.insert(5, [content.Waypoint { x: 40.0, y: 0.0, z: 20.0, delay_ms: 0, runs: true }, content.Waypoint { x: 60.0, y: 10.0, z: 30.0, delay_ms: 0, runs: true }, content.Waypoint { x: 50.0, y: 30.0, z: 20.0, delay_ms: 0, runs: true }, content.Waypoint { x: 30.0, y: 0.0, z: 10.0, delay_ms: 0, runs: true }])
+        let w = entered(c, 5)
+        run(mut w, c, 500)
+        w.creatures[0].wings = true
+        w.send_along(0, Walk { path: 5, ours: true, escort: true, repeats: false, at: 0, going: false, waits_ms: 0, quest: 0, then_ms: 0, roles: 0, check_ms: w.now_ms + 1000 }, 0, c)
+        run(mut w, c, 100)
+        let .Some(p) = w.creatures[0].path else { assert false; return }
+        assert p.form == AIRBORNE | PASSES_STOPS && p.points.len() == 5
+        run(mut w, c, 1500)
+        assert w.creatures[0].z > 10.0
+        run(mut w, c, 15_000)
+        assert spoke(w, "past the first") == 1 && spoke(w, "past the second") == 1 && spoke(w, "past the third") == 1 && spoke(w, "at the end") == 1
+        assert times_sent(w, SMSG_MONSTER_MOVE) == 1 && w.creatures[0].mind.walk.is_none()
+    }
+}
+
+test "a flier told to run on its way sets out anew with what is left of it, and takes a way of points without a bend by hops" {
+    provide { nav.Ways.None } {
+        let c = bent(40, 5, 0)?
+        c.spawns[1].movement = 0
+        let way: Vec<content.Waypoint> = [content.Waypoint { x: 40.0, y: 0.0, z: 20.0, delay_ms: 0, runs: false }, content.Waypoint { x: 60.0, y: 10.0, z: 30.0, delay_ms: 0, runs: false }, content.Waypoint { x: 50.0, y: 30.0, z: 20.0, delay_ms: 0, runs: false }, content.Waypoint { x: 30.0, y: 0.0, z: 10.0, delay_ms: 0, runs: false }]
+        c.routes.insert(5, way.clone())
+        c.scripts.paths.insert(5, move way)
+        let w = entered(c, 5)
+        run(mut w, c, 500)
+        w.creatures[0].wings = true
+        w.creatures[0].mind.runs = false
+        let x = Walk { path: 5, ours: true, escort: true, repeats: false, at: 0, going: false, waits_ms: 0, quest: 0, then_ms: 0, roles: 0, check_ms: w.now_ms + 1000 }
+        w.send_along(0, x, 0, c)
+        // At a walk it is past the first point, and no further.
+        run(mut w, c, 10_000)
+        assert spoke(w, "past the first") == 1 && spoke(w, "past the second") == 0 && times_sent(w, SMSG_MONSTER_MOVE) == 1
+        w.creatures[0].mind.runs = true
+        run(mut w, c, 200)
+        let .Some(p) = w.creatures[0].path else { assert false; return }
+        assert p.points.len() == 4 && p.pace > 6.0 && times_sent(w, SMSG_MONSTER_MOVE) == 2
+        run(mut w, c, 13_000)
+        assert spoke(w, "past the first") == 1 && spoke(w, "past the second") == 1 && spoke(w, "past the third") == 1 && spoke(w, "at the end") == 1
+        assert w.creatures[0].mind.walk.is_none() && times_sent(w, SMSG_MONSTER_MOVE) == 2
+        // The same points as a way of the world's, whose points don't bend.
+        x.ours = false
+        x.check_ms = w.now_ms + 1000
+        w.send_along(0, x, 0, c)
+        run(mut w, c, 200)
+        let .Some(q) = w.creatures[0].path else { assert false; return }
+        assert q.points.len() == 2 && q.form & PASSES_STOPS == 0
+    }
+}

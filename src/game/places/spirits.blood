@@ -29,6 +29,9 @@ pub struct Due { pub at_ms: u64, pub step: content.Deed, pub from: u64, pub to: 
 
 pub fn Creature.is_spirit(c: Creature) -> bool { c.kind == 0 }
 
+/// Which kind of thing an id is of. The spirit of a thing is of no kind of creature, so its script asks this.
+pub fn thing_entry(guid: u64) -> u32 { (guid >> 24 & 0xFF_FFFF).to_u32() }
+
 /// The creature with an id, or the spirit of the thing with it.
 pub fn World.soul(w: World, guid: u64) -> Option<u64> { let k = w.by_guid.lookup(guid); if k.is_some() { k } else { w.spirits.lookup(guid) } }
 
@@ -216,7 +219,7 @@ pub fn World.haunt(mut w: World, i: u64, data: content.Content) {
 }
 
 /// A trap goes off at someone, unless it did just now.
-priv fn World.trip(mut w: World, t: content.Thing, k: content.ThingKind, u: Who, data: content.Content) {
+pub fn World.trip(mut w: World, t: content.Thing, k: content.ThingKind, u: Who, data: content.Content) {
     let guid = thing_guid(t)
     if w.cooled.lookup(guid) is .Some(ms) && ms > w.now_ms { return }
     w.cooled.insert(guid, w.now_ms + (if k.data[5] == 0 { 4 } else { std.num.min(k.data[5], 86400) }).to_u64() * 1000)
@@ -318,7 +321,12 @@ pub fn World.do_to_things(mut w: World, k: u64, l: content.Line, all: Vec<u64>, 
             99 => match a[0] {
                 1 => if !w.rest_thing(t, o, data) { w.hear_thing(t, STATE_CHANGED, who, 1, 0, data) }
                 2 => if o.kind == TRAP { if w.who(who) is .Some(u) { w.trip(t, o, u, data) } } else { w.hear_thing(t, STATE_CHANGED, who, 2, 0, data) }
-                3 => if !w.rest_thing(t, o, data) { w.take_thing(t, 0, data); w.hear_thing(t, STATE_CHANGED, who, 3, 0, data) }
+                3 => if !w.rest_thing(t, o, data) {
+                    let goes = t.late || o.goes() || w.placed_at(guid).is_some()
+                    if goes { w.take_thing(t, 0, data) }
+                    w.hear_thing(t, STATE_CHANGED, who, 3, 0, data)
+                    if !goes { w.hear_thing(t, STATE_CHANGED, who, 1, 0, data) }
+                }
                 _ => w.hear_thing(t, STATE_CHANGED, who, a[0], 0, data)
             }
             104 => w.mark_thing(t, o, 0xFFFF_FFFF, a[0], data)
@@ -338,7 +346,7 @@ pub fn World.set_state(mut w: World, t: content.Thing, state: u32, data: content
     if state > 2 || w.thing_state(t) == state { return }
     m.state = .Some(state)
     w.marks.insert(guid, m)
-    if data.things.kinds.get_view(t.kind) is .Some(o) { w.show_thing(t, o) }
+    if data.things.kinds.get_view(t.kind) is .Some(o) { if o.waits() { w.sets_off(t, o, state != 1, data) } else { w.show_thing(t, o) } }
 }
 /// Opens or shuts all doors of a kind in a copy.
 pub fn World.door(mut w: World, map: u32, kind: u32, open: bool, data: content.Content) { for t in w.fittings(map, kind, data) { w.set_state(t, if open { 0 } else { 1 }, data) } }
@@ -403,6 +411,7 @@ pub fn World.set_up(mut w: World, kind: u32, at: content.Place, turn: Option<u64
     w.placed.push(Placed { thing: t, by: by, spell: 0, until_ms: if ms == 0 { NEVER_MS } else { w.now_ms + ms } })
     for q in mut w.players { if q.c.map == at.map { q.look_at_ms = 0 } }
     if data.things.kinds.get_view(kind) is .Some(k) && k.smart || data.plots.thing_parts.contains(kind) { let _ = w.conjure(t, data) }
+    if w.copy_plan(at.map) is .Some(n) { w.tell_plan(n, .SetUp(kind, guid), data) }
     .Some(guid)
 }
 
@@ -426,11 +435,12 @@ pub fn World.start_event(mut w: World, id: u32, from: u64, to: u64, map: u32, da
 }
 
 /// What the tables say a spell's dummy effect does, at once unless they say otherwise or are deep in one another.
-pub fn World.spell_steps(mut w: World, sp: content.Spell, n: u64, from: Who, to: Who, data: content.Content) {
+/// `to` is whom it is done to, or zero when that is a thing.
+pub fn World.spell_steps(mut w: World, sp: content.Spell, n: u64, from: Who, to: u64, data: content.Content) {
     let .Some(steps) = data.plots.spell_steps.get_view(content.effect_key(sp.id, n)) else { return }
     let map = w.place_of(from).0
     for s in steps {
-        let d = Due { at_ms: w.now_ms + std.num.min(s.after_s, 86400).to_u64() * 1000, step: s, from: w.guid_of(from), to: w.guid_of(to), map: map }
+        let d = Due { at_ms: w.now_ms + std.num.min(s.after_s, 86400).to_u64() * 1000, step: s, from: w.guid_of(from), to: to, map: map }
         if s.after_s == 0 && w.depth < 4 { w.depth += 1; w.take_step(d, data); w.depth -= 1 } else if w.due.len() < 10_000 { w.due.push(d) }
     }
 }
@@ -484,6 +494,8 @@ priv fn World.take_step(mut w: World, d: Due, data: content.Content) {
             let t = w.own_thing(n, d.map, data)
             if w.is_out(t) { return }
             w.bring_thing(t, data)
+            // `SetLootState(GO_READY)`
+            w.hear_thing(t, STATE_CHANGED, 0, 1, 0, data)
             w.due.push(Due { at_ms: w.now_ms + std.num.max(s.b, 5).to_u64() * 1000, step: content.Deed { deed: TAKE_AWAY, a: 0, ..s }, from: thing_guid(t), to: 0, map: d.map })
         }
         10 => {

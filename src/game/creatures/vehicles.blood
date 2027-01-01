@@ -2,7 +2,8 @@
 ///
 /// Ported from AzerothCore's `Vehicle.cpp`, `VehicleHandler.cpp`, `Unit.cpp` and `Player.cpp`
 /// (GPL-2.0-or-later). Mounts that seat others are in `shared_mounts.blood`. Not ported: vehicles'
-/// immunities, spells that aim at passengers, and what single quests do on top.
+/// immunities, spells that aim at passengers, and what single quests do on top. What they take of their drivers'
+/// gear is `spell_gen_vehicle_scaling` of `spell_generic.cpp`.
 ///
 /// A seat is held by the aura that boarding leaves on the vehicle; when that goes, so does its rider.
 namespace game
@@ -129,7 +130,9 @@ pub fn World.click(mut w: World, i: u64, k: u64, seat: Option<u64>, data: conten
 
 /// Whether a spell calls a vehicle, and if so has it come to a place with a player on it.
 priv fn World.calls_ride(mut w: World, i: u64, v: Who, sp: content.Spell, data: content.Content) -> bool {
-    for e in sp.effects { if e.kind == content.EFFECT_SUMMON && w.call_vehicle(i, v, sp, e.misc.to_u32(), e.misc_b, .None, data) { return true } }
+    let done = w.logged.len()
+    let me = w.players[i].guid
+    for e in sp.effects { if e.kind == content.EFFECT_SUMMON && w.call_vehicle(i, v, sp, e.misc.to_u32(), e.misc_b, .None, data) { w.tells_log(done, me, sp.id); return true } }
     false
 }
 
@@ -237,14 +240,31 @@ pub fn World.takes_reins(mut w: World, i: u64, k: u64, data: content.Content) {
     w.show_reins(k, data)
     w.players[i].set_id(U_CHARM, guid)
     w.players[i].set_id(P_FARSIGHT, guid)
+    w.players[i].eyes_home = false
     w.players[i].look_at_ms = 0
     let p = wire.Packet.new(SMSG_REINS)
     p.packed(guid); p.u8(1)
     w.send(sid, p)
     // Its driver's client is told that it stays where it is.
     if data.rides.rooted.contains(w.creatures[k].entry()) { w.creatures[k].mind.rooted = true; w.tells_driver(k, SMSG_FORCE_MOVE_ROOT) }
-    if w.creatures[k].wings { let q = wire.Packet.new(SMSG_MAY_FLY); q.packed(guid); q.u32(w.players[i].orders); w.players[i].orders += 1; w.send(sid, q) }
+    if w.creatures[k].flies() { let q = wire.Packet.new(SMSG_MAY_FLY); q.packed(guid); q.u32(w.players[i].orders); w.players[i].orders += 1; w.send(sid, q) }
+    w.creatures[k].soars = 0.0
+    w.tells_flight(k)
 }
+/// Whoever steers one that flies is told how fast, when that is another speed than it was.
+pub fn World.tells_flight(mut w: World, k: u64) {
+    let .Some(i) = w.player(w.creatures[k].driver) else { return }
+    let now = w.creatures[k].flight(w.players[i].magic.auras.most(content.AURA_MOD_INCREASE_FLIGHT_SPEED))
+    // Nothing was said yet to whoever just took the reins, and one that only walks has nothing to say.
+    if std.f32.abs(now - w.creatures[k].soars) < 0.01 || w.creatures[k].soars == 0.0 && !w.creatures[k].flies() && now == 7.0 { return }
+    w.creatures[k].soars = now
+    let p = wire.Packet.new(SMSG_FORCE_FLIGHT_SPEED)
+    p.packed(w.creatures[k].guid); p.u32(w.players[i].orders); p.f32(now)
+    w.players[i].orders += 1
+    let sid = w.players[i].sid
+    w.send(sid, p)
+}
+pub const SMSG_FORCE_FLIGHT_SPEED: u16 = 0x381
 pub const SMSG_REINS: u16 = 0x159
 priv const SMSG_MAY_FLY: u16 = 0x343
 /// The part of taking and leaving the reins that others see.
@@ -259,14 +279,30 @@ pub fn World.show_loose_reins(mut w: World, k: u64) {
     w.show(k, [(U_CHARMED_BY, (who & 0xFFFF_FFFF).to_u32()), (U_CHARMED_BY + 1, (who >> 32).to_u32()), (U_FACTIONTEMPLATE, faction), (U_FLAGS, if c.mode == .Fight { c.flags | IN_COMBAT } else { c.flags & ~IN_COMBAT } | c.magic.flags)])
 }
 
+/// What is on a vehicle's bar: as the tables have it, and what its script taught it besides. The wild wyrm's is another
+/// while it has its rider in its jaws, and Haiphoon's goes by whether he looks like wind or water.
+pub fn World.bar_of(w: World, k: u64, data: content.Content) -> [u32; 8] {
+    let c = w.creatures[k]
+    if c.kind == WILD_WYRM && w.has_on(.Beast(k), JAWS_OF_DEATH) { return JAWS_BAR }
+    let like = if c.kind == WATER_ELEMENTAL && c.shown == WIND_MODEL { WIND_ELEMENTAL } else { c.kind }
+    let bar = data.rides.bars.lookup(like) ?? [0u32; 8]
+    for n in w.creatures[k].mind.part.nums { if n.0 >= TAUGHT && n.0 < TAUGHT + 8 { bar[(n.0 - TAUGHT).to_u64()] = n.1.to_u32() } }
+    bar
+}
+/// Its script puts a spell in one of the eight places of its bar.
+pub fn World.teaches(mut w: World, k: u64, place: u32, spell: u32) { if place < 8 { w.set_num(k, TAUGHT + place, spell.to_i64()) } }
+/// Numbers of a script from here on are places of the bar.
+priv const TAUGHT: u32 = 0xFFFF_FFE0
+
 /// The bar of what a vehicle can do.
+/// Shows its driver what a vehicle can do.
 pub fn World.show_vehicle_bar(mut w: World, i: u64, k: u64, data: content.Content) {
     let c = w.creatures[k]
     let p = wire.Packet.new(SMSG_VEHICLE_BAR)
     p.u64(c.guid); p.u16(0)
     p.u32(if c.stay.is_timed() && c.stay.until_ms > w.now_ms { (c.stay.until_ms - w.now_ms).to_u32() } else { 0 })
     p.u8(0); p.u8(0); p.u16(0x800)
-    let bar = data.rides.bars.lookup(c.kind) ?? [0u32; 8]
+    let bar = w.bar_of(k, data)
     let passive: Vec<u32> = []
     for n in 0..BAR_PLACES {
         let spell = if n < 8 { bar[n] } else { 0 }
@@ -301,7 +337,7 @@ pub fn World.drops_reins(mut w: World, guid: u64, k: u64) {
     let .Some(i) = w.player(guid) else { return }
     let sid = w.players[i].sid
     w.players[i].set_id(U_CHARM, 0)
-    w.looks_through(i, 0)
+    w.looks_off(i, host)
     for x in [(host, 0u8), (guid, 1)] { let p = wire.Packet.new(SMSG_REINS); p.packed(x.0); p.u8(x.1); w.send(sid, p) }
     let p = wire.Packet.new(SMSG_VEHICLE_BAR)
     p.u64(0)
@@ -322,7 +358,7 @@ pub fn World.unseat(mut w: World, guid: u64, lands: bool) {
     // The aura that held the seat.
     if k is .Some(c) {
         let gone = w.creatures[c].magic.auras.take { a => a.caster == guid && a.parts.any({ p => p.kind == content.AURA_CONTROL_VEHICLE }) }
-        for a in gone { if a.slot != NO_SLOT { w.around(host, aura_gone(host, a.slot), true) }; w.got_off.push((guid, a.spell)) }
+        for a in gone { if a.slot != NO_SLOT { w.around(host, aura_gone(host, a.slot), true) }; w.got_off.push((guid, a.spell, host)) }
     }
     let to: Option<(engine.Vec3, f32)> = .None
     if k is .Some(c) {
@@ -378,19 +414,27 @@ pub fn World.step_down(mut w: World, guid: u64, data: content.Content) {
     let .Some(x) = w.seat_of(guid) else { return }
     let host = w.rides[x.0].guid
     let flies = false
-    if w.by_guid.lookup(host) is .Some(k) { flies = w.creatures[k].wings } else if w.player(host) is .Some(h) { flies = w.players[h].move_.flags & FLYING != 0 }
+    if w.by_guid.lookup(host) is .Some(k) { flies = w.creatures[k].is_borne() } else if w.player(host) is .Some(h) { flies = w.players[h].move_.flags & FLYING != 0 }
     w.unseat(guid, true)
     if w.player(guid) is .Some(i) && flies && w.players[i].c.map < 0x1_0000 { w.cast_free(i, PARACHUTE, data) }
     w.hears_down(data)
 }
 priv fn World.hears_down(mut w: World, data: content.Content) { if !w.got_down.is_empty() { for x in std.mem.take(mut w.got_down) { if w.by_guid.lookup(x.0) is .Some(k) { w.hear(k, DESCENDED, x.1, 0, 0, 0, data) } } } }
 
+/// What a ride brought upon the vehicle beside the seat goes with whoever got out of it (`HandleAuraLinked`).
+priv fn World.loses_linked(mut w: World, x: (u64, u32, u64), data: content.Content) {
+    if w.seat_of(x.0) is .Some(s) && w.rides[s.0].guid == x.2 { return }
+    let .Some(v) = w.who(x.2) else { return }
+    let .Some(sp) = data.spells.get(x.1) else { return }
+    for e in sp.effects { if e.aura == BRINGS_ANOTHER { w.take_aura(v, e.trigger, x.0, data) } }
+}
+
 /// Has whoever no longer meets what a vehicle asks get out, one at a time: most are for one stretch of land.
 /// Where the ground isn't loaded nobody can tell which that is, so there they stay.
 pub fn World.tend_rides(mut w: World, data: content.Content) {
     w.hears_down(data)
     // Some of the spells that hold a seat do something to the rider too, like keeping them from harm.
-    if !w.got_off.is_empty() { for x in std.mem.take(mut w.got_off) { if w.seat_of(x.0).is_none() && w.who(x.0) is .Some(u) { w.take_aura(u, x.1, 0, data) } } }
+    if !w.got_off.is_empty() { for x in std.mem.take(mut w.got_off) { if w.seat_of(x.0).is_none() && w.who(x.0) is .Some(u) { w.take_aura(u, x.1, 0, data) }; w.loses_linked(x, data) } }
     for n in 0..w.rides.len() {
         if n >= w.rides.len() || w.now_ms < w.rides[n].ask_ms { continue }
         w.rides[n].ask_ms = w.now_ms + 1000
@@ -526,10 +570,9 @@ pub fn World.call_vehicle(mut w: World, i: u64, v: Who, sp: content.Spell, kind:
     let mine = w.players[i].at()
     if std.f32.abs(p.z - mine.z) > 6.0 { p.z = mine.z }
     let lasts = std.num.max(sp.duration_ms[0], 0).to_u64()
-    let .Some(k) = w.summon(kind, content.Place { map: at.0, x: p.x, y: p.y, z: p.z, o: w.players[i].move_.o }, me, if lasts > 0 { TIMED } else { TILL_DISMISSED }, lasts, data) else { return true }
+    let .Some(k) = w.summon(kind, content.Place { map: at.0, x: p.x, y: p.y, z: p.z, o: w.players[i].move_.o }, me, SIDED | if lasts > 0 { TIMED } else { TILL_DISMISSED }, lasts, data) else { return true }
+    w.logs(me, sp, effect_that(sp, { e => e.kind == content.EFFECT_SUMMON && e.misc == kind.to_i32() }), w.creatures[k].guid, [])
     w.creatures[k].faction = w.players[i].fields[U_FACTIONTEMPLATE]
-    // Its caller is its master, as a Minion's is, for what its spells say of one.
-    w.creatures[k].stay.sided = true
     let ride = PLAIN_RIDE
     if amount > 1 && data.spells.get(amount.to_u32()) is .Some(s) { if s.has_aura(content.AURA_CONTROL_VEHICLE) { ride = s.id } }
     let guid = w.creatures[k].guid
@@ -567,7 +610,7 @@ pub fn World.tell_driver_wait(mut w: World, k: u64, sp: content.Spell) {
 
 priv fn World.vehicle_casts(mut w: World, k: u64, move c: Cast, data: content.Content) {
     let spell = c.spell
-    let bar = data.rides.bars.lookup(w.creatures[k].kind) ?? [0u32; 8]
+    let bar = w.bar_of(k, data)
     if spell == 0 || !bar.any({ s => s == spell }) || !w.lives(.Beast(k)) { return }
     let _ = w.begin_cast(.Beast(k), move c, data)
 }
@@ -617,7 +660,7 @@ pub fn World.handle_vehicles(mut w: World, i: u64, op: u16, mut r: wire.Reader, 
         CMSG_DISMISS_CONTROLLED_VEHICLE => {
             if w.driven_by(me) is .Some(k) {
                 let guid = r.packed()?
-                let m = Movement.read_with(mut r, CAN_FLY | FLYING)?
+                let m = Movement.read_with(mut r, w.creatures[k].may_be())?
                 if guid == w.creatures[k].guid { w.drive(i, k, MSG_MOVE_HEARTBEAT, m) }
             }
             w.step_down(me, data)
@@ -632,8 +675,9 @@ pub fn World.handle_vehicles(mut w: World, i: u64, op: u16, mut r: wire.Reader, 
         }
         CMSG_CHANGE_SEATS => {
             let guid = r.packed()?
-            let m = Movement.read_with(mut r, CAN_FLY | FLYING)?
-            if w.driven_by(me) is .Some(k) { if w.creatures[k].guid == guid { w.drive(i, k, MSG_MOVE_HEARTBEAT, m) } }
+            let own = w.driven_by(me)
+            let m = Movement.read_with(mut r, if own is .Some(k) { w.creatures[k].may_be() } else { 0 })?
+            if own is .Some(k) { if w.creatures[k].guid == guid { w.drive(i, k, MSG_MOVE_HEARTBEAT, m) } }
             let other = r.packed()?
             let seat = r.u8()?
             if other == 0 { w.change_seat(i, .None, seat > 0 && seat < 128, data) } else { w.seat_elsewhere(i, other, seat.to_u64(), data) }
@@ -653,4 +697,54 @@ priv fn World.seat_elsewhere(mut w: World, i: u64, guid: u64, seat: u64, data: c
     let .Some(h) = w.by_guid.lookup(host) else { return }
     let tied = w.creatures[k].on == host || w.creatures[h].on == guid
     if tied && w.rides[x.0].chairs[x.1] is .Some(s) { if s.switches() { w.click(i, k, .Some(seat), data) } }
+}
+
+// ---- Gear Scaling
+
+/// `spell_gen_vehicle_scaling`: what a vehicle takes of its driver's gear.
+pub fn is_gear_scaling(spell: u32) -> bool { spell is 65266 | 65635 | 65636 | 66666 | 66667 | 66668 }
+/// The one of them that goes by the items' middle level; the others by their sum.
+priv const BY_MIDDLE_LEVEL: u32 = 66668
+/// The amounts of such an aura as `CalculateAmount` has them, or nothing when who casts it doesn't drive.
+pub fn World.geared(w: World, k: u64, sp: content.Spell, plan: AuraPlan, data: content.Content) -> Option<AuraPlan> {
+    if w.creatures[k].driver != plan.caster { return .None }
+    let .Some(i) = w.player(plan.caster) else { return .None }
+    let x = plan
+    if sp.id == BY_MIDDLE_LEVEL {
+        // Below 205 the spell's own stand.
+        let middle = w.item_levels(i, data) / WORN_COUNTED
+        if middle >= 205.0 { for n in 0..3u64 { if sp.effects[n].is_aura() { x.amounts[n] = (middle - 205.0).to_i32() } } }
+    } else {
+        let more = std.num.max((w.item_levels(i, data) - 2500.0) / 5.0 / 100.0, 0.1).to_i32()
+        for n in 0..3u64 { if sp.effects[n].is_aura() { x.amounts[n] = more } }
+    }
+    .Some(x)
+}
+/// All places but the shirt, the off hand, the ranged weapon and the tabard.
+priv const WORN_COUNTED: f32 = 15.0
+/// `Player::GetTotalItemLevel`: lesser kinds count for less than they are.
+priv fn World.item_levels(w: World, i: u64, data: content.Content) -> f32 {
+    let sum = 0.0f32
+    for h in w.players[i].c.items {
+        if h.slot >= 16 || h.slot == 3 { continue }
+        let .Some(it) = data.items.lookup(h.entry) else { continue }
+        let level = it.item_level.to_f32()
+        let counts = match it.quality { 0 | 1 | 2 => level - 26.0, 3 => level - 13.0, 7 => w.players[i].c.level.to_f32() * 2.33, _ => level }
+        sum += std.num.max(counts, 0.0)
+    }
+    sum
+}
+/// The health that such an aura adds to a vehicle, and takes back.
+pub fn World.plates(mut w: World, k: u64, x: Aura, on: bool) {
+    let more = 0
+    for p in x.parts { if p.kind == AURA_MORE_HEALTH_PERCENT { more += p.amount } }
+    if more <= 0 { return }
+    let times = (100 + more).to_u64()
+    let c = w.creatures[k]
+    let full = if on { c.max_health.to_u64() * times / 100 } else { c.max_health.to_u64() * 100 / times }
+    let now = if on { c.health.to_u64() * times / 100 } else { c.health.to_u64() * 100 / times }
+    w.creatures[k].max_health = std.num.max(full, 1).to_u32()
+    w.creatures[k].health = std.num.min(now.to_u32(), w.creatures[k].max_health)
+    let v = w.creatures[k]
+    w.show(k, [(U_HEALTH, v.health), (U_MAXHEALTH, v.max_health)])
 }
