@@ -1,15 +1,18 @@
-/// Every boss of a dungeon or a continent, fought on the real tables: `bouts CONTENT DATA MAP [hard | 0..3]`, with
-/// a number for the four a raid comes in. Three players who can't die
+/// Every boss of a dungeon or a continent, fought on the real tables: `bouts CONTENT DATA MAP [hard | 0..3] [warned]`, with
+/// a number for the four a raid comes in, and `warned` to have every blow announced to a mod first, which says nothing to
+/// the first player's, lets half of the second's miss, and blocks the third's. Three players who can't die
 /// stand against each boss for two minutes and a half, while its health goes down in steps and those it called fall, and then it falls too. Says
-/// what each of them cast and said, and fails when a boss with a script never casts, or its fight doesn't end.
+/// what each of them cast and said, and fails when a boss with a script never casts, its fight doesn't end, or a blow that was
+/// announced doesn't end exactly once.
 namespace bouts
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, content.BadContent } {
     let a = std.os.args()
-    if a.len() < 3 { std.sys.Stdio.eprintln("usage: bouts CONTENT DATA MAP [hard | 0..3]"); return 2 }
+    if a.len() < 3 { std.sys.Stdio.eprintln("usage: bouts CONTENT DATA MAP [hard | 0..3] [warned]"); return 2 }
     let c = content.load(a[0], "${a[1]}/dbc")?
     let map = (std.num.parse_u64(a[2]) ?? 0).to_u32()
-    let hard: u32 = if a.len() > 3 { (std.num.parse_u64(a[3]) ?? 1).to_u32() } else { 0 }
+    let warned = a[a.len() - 1] == "warned"
+    let hard: u32 = if a.len() > (if warned { 4u64 } else { 3 }) { (std.num.parse_u64(a[3]) ?? 1).to_u32() } else { 0 }
     let wrong = 0u64
     let there = 0u64
     let done: Vec<u32> = []
@@ -22,7 +25,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
             if r == 0 { continue }
             if book.roles[r.to_u64() - 1].boss.is_none() && !name.starts_with("boss_") || NOBODY.any({ e => e == s.kind }) { continue }
             done.push(s.kind)
-            if fought(c, a[1], s, hard) is .Some(ok) { there += 1; if !ok { wrong += 1 } }
+            if fought(c, a[1], s, hard, warned) is .Some(ok) { there += 1; if !ok { wrong += 1 } }
         }
     }
     std.sys.Stdio.write_out("bouts: $there bosses on map $map, $wrong wrong\n")?
@@ -32,7 +35,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
 /// Halion's other half, with which he falls; and the dreamwalker and what fights in her place, who cast nothing.
 priv const HIS_OTHER_HALF: u32 = 40142
 priv const AT_PEACE: [u32; 2] = [36789, 38752]
-priv struct Heard { pub spells: Vec<(u32, u32, u64)>, pub words: u64 }
+priv struct Heard { pub spells: Vec<(u32, u32, u64)>, pub words: u64
+    /// Blows that were announced and are still to come, and how often each end came.
+    pub coming: Vec<u32> = [], pub ends: Vec<(str, u64)> = [], pub odd: u64 = 0 }
+/// What a mod would hear, and say.
+priv fn judge(mut w: game.World, mut h: Heard) {
+    for n in std.mem.take(mut w.news) {
+        if n.name == "blow" && n.facts[0] is .Num(who) && n.facts[2] is .Table(t) && t[0].1 is .Num(id) {
+            let id = id.to_u32()
+            h.coming.push(id)
+            if w.player(who.to_u64()) is .Some(i) { if w.players[i].sid == 2 && id % 2 == 0 { w.judges(id, .Misses, "bouts") } else if w.players[i].sid == 3 { w.judges(id, .Blocks(0.5), "bouts") } }
+        }
+        if n.name == "blow_over" && n.facts[2] is .Num(id) && n.facts[3] is .Text(why) {
+            let id = id.to_u32()
+            if h.coming.contains(id) { h.coming.retain { x => x != id } } else { h.odd += 1 }
+            if h.ends.find_index({ x => x.0 == why }) is .Some(k) { h.ends[k].1 += 1 } else { h.ends.push((why.clone(), 1)) }
+        }
+    }
+}
 priv fn caster_of(b: [u8]) -> (u64, u32) fails { wire.Short } {
     let r = wire.Reader.new([x for x in b])
     let _ = r.packed()?
@@ -54,7 +74,7 @@ priv fn listen(w: game.World, mut h: Heard) {
     }
 }
 priv fn goes_on(mut w: game.World, c: content.Content, data: str, ms: u64, mut h: Heard) needs { nav.Ways, nav.Detour, std.sys.Fs } {
-    for _n in 0..ms / 50 { let to = w.now_ms + 50; w.step(c, to); loader.load(mut w.ground, data); hands.arrive(mut w, c); listen(w, mut h); w.out.clear() }
+    for _n in 0..ms / 50 { let to = w.now_ms + 50; w.step(c, to); loader.load(mut w.ground, data); hands.arrive(mut w, c); listen(w, mut h); judge(mut w, mut h); w.out.clear() }
 }
 
 priv fn calls_fall(mut w: game.World, c: content.Content, guid: u64, me: u64) {
@@ -80,7 +100,7 @@ priv fn roams(w: game.World, s: content.Spawn) -> Option<u64> {
     for k in 0..w.creatures.len() { let x = w.creatures[k]; if x.kind == s.kind && x.home.map == s.place.map && x.health > 0 { return .Some(k) } }
     .None
 }
-priv fn fought(c: content.Content, data: str, s: content.Spawn, hard: u32) -> Option<bool> needs { nav.Ways, nav.Detour, std.sys.Stdio, std.sys.Fs } {
+priv fn fought(c: content.Content, data: str, s: content.Spawn, hard: u32, warned: bool) -> Option<bool> needs { nav.Ways, nav.Detour, std.sys.Stdio, std.sys.Fs } {
     let w = game.World.new(17, 1_700_000_000, "")
     let h = Heard { spells: [], words: 0 }
     w.commands = true
@@ -96,7 +116,7 @@ priv fn fought(c: content.Content, data: str, s: content.Spawn, hard: u32) -> Op
         hands.say(mut w, c, sid, ".go ${p.x + far * std.f32.cos(p.o)} ${p.y + far * std.f32.sin(p.o)} ${p.z + 1.0} ${p.map}")
         hands.arrive(mut w, c)
         hands.wait(mut w, c, data, 100)
-        if w.player_of(sid) is .Some(i) { let g = w.players[i].guid; w.spare(g, 10_000_000) }
+        if w.player_of(sid) is .Some(i) { let g = w.players[i].guid; w.spare(g, 10_000_000); if warned { w.listened = true; w.foresees(g, game.Foresight { by: "bouts" }) } }
     }
     goes_on(mut w, c, data, 2000, mut h)
     let .Some(i) = w.player_of(1) else { return .Some(false) }
@@ -171,7 +191,9 @@ priv fn fought(c: content.Content, data: str, s: content.Spawn, hard: u32) -> Op
     for x in h.spells { if c.spells.at_rigor(x.1, w.rigor_of(map)) != x.1 { as_hard = false; std.sys.Stdio.eprintln("WRONG: ${x.1} isn't what ${x.0} casts at rigor ${w.rigor_of(map)}") } }
     // One that shares its encounter with others leaves it to them, and some die only in a way of their own.
     let open = if w.by_guid.lookup(guid) is .Some(n) { let r = w.creatures[n].mind.part.role; r != 0 && w.book.roles[r.to_u64() - 1].apart || w.lives(.Beast(n)) && w.creatures[n].mind.floor > 0 } else { false }
-    let ok = as_hard && (own > 0 || shut && !h.spells.is_empty() || NEVER_CASTS.any({ e => e == s.kind }) || AT_PEACE.any({ e => e == s.kind })) && (state == game.OVER || state == 99 || open) && fights > 0
+    // Whatever is still to come is over soon.
+    if warned { goes_on(mut w, c, data, 15_000, mut h); let late = [b.id for b in w.blows]; h.odd += h.coming.count({ x => !late.contains(x) }); for e in h.ends { all = "$all, ${e.1} ${e.0}" } }
+    let ok = as_hard && h.odd == 0 && (own > 0 || shut && !h.spells.is_empty() || NEVER_CASTS.any({ e => e == s.kind }) || AT_PEACE.any({ e => e == s.kind })) && (state == game.OVER || state == 99 || open) && fights > 0
     std.sys.Stdio.write_out("${if ok { " " } else { "WRONG" }} ${s.kind} $who: fought $fights of 11, down to $least, ended $state$early, ${h.words} said${if shut { ", kept apart at first" } else { "" }};$all\n") ?? ()
     .Some(ok)
 }

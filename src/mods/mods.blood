@@ -123,12 +123,17 @@ pub fn Host.hear(mut h: Host, mut w: game.World, data: content.Content) needs { 
             if n.name == "addon" { h.hear_client(mut w, data, n.facts); continue }
             if n.name == "logout" && n.facts[0] is .Num(id) { let g = id.to_u64(); let _ = h.clients.remove(g); let _ = h.coming.remove(g); let _ = h.menus.remove(g) }
             let args: Vec<script.Value> = []
-            for f in n.facts { args.push(match f { .Num(x) => script.Value.Num(x), .Text(s) => script.Value.Str(s.clone()), .Nobody => script.Value.Nil }) }
+            for f in n.facts { args.push(as_told(f)) }
             if n.name == "pick" { h.name_line(n.to, mut args) }
             if n.to.is_empty() { h.tell(mut w, data, n.name, args) } else { h.tell_one(mut w, data, n.to, n.name, args) }
         }
     }
     w.news.clear()
+}
+
+/// A fact as Lua has it.
+priv fn as_told(f: game.Fact) -> script.Value {
+    match f { .Num(x) => .Num(x), .Text(s) => .Str(s.clone()), .Nobody => .Nil, .Table(t) => .Table([(script.Value.Str(x.0.clone()), as_told(x.1)) for x in t]) }
 }
 
 /// The id that a mod gave the line which a player took, for that mod.
@@ -285,7 +290,7 @@ pub fn id_of(args: [script.Value], i: u64) -> Option<u64> {
     }
 }
 priv fn who(w: game.World, args: [script.Value], i: u64) -> Option<game.Who> { let .Some(g) = id_of(args, i) else { return .None }; w.who(g) }
-priv fn as_value(guid: u64) -> script.Value { match game.fact_of(guid) { .Num(x) => .Num(x), .Text(s) => .Str(s.clone()), .Nobody => .Nil } }
+priv fn as_value(guid: u64) -> script.Value { as_told(game.fact_of(guid)) }
 priv fn n(v: u32) -> script.Value { .Num(v.to_f64()) }
 priv fn list(all: Vec<u64>) -> script.Value { let v: Vec<(script.Value, script.Value)> = []; for i in 0..all.len() { v.push((script.Value.Num((i + 1).to_f64()), as_value(all[i]))) }; .Table(v) }
 
@@ -384,11 +389,20 @@ priv fn answer(w: game.World, data: content.Content, mut a: Asked, by: str, what
         "world.carrier" => return as_value(w.holder_of(w.guid_of(u)))
         "world.riders" => return list(w.riders_of(w.guid_of(u)))
         "world.entry" => return if u is .Beast(k) { n(w.creatures[k].entry()) } else { .Nil }
+        "world.rank" => return if u is .Beast(k) && data.kinds.get_view(w.creatures[k].kind) is .Some(o) { n(o.rank) } else { .Nil }
+        "world.immune" => {
+            let s = match text(args, 1) { "stun" => game.Sway.Stun, "throw" => game.Sway.Throw, "interrupt" => game.Sway.Interrupt, _ => return .Nil }
+            return .Bool(w.withstands(u, s, data))
+        }
         _ => ()
     }
     let .One(i) = u else { return .Nil }
     match what {
         "world.money" => n(w.players[i].c.money)
+        "world.class" => n(w.players[i].c.class)
+        "world.race" => n(w.players[i].c.race)
+        "world.knows" => { if thing(data, by, content.OWN_SPELL, args, 1) is .Some(s) && data.spells.contains(s) { .Bool(w.players[i].c.spells.contains(s)) } else { .Nil } }
+        "world.party" => list([w.players[k].guid for k in w.party(i)])
         "world.recall" => {
             let key = text(args, 1)
             for x in a.kept { if x.0 == w.players[i].guid && x.1 == by && x.2 == key { return understood(x.3) ?? .Nil } }
@@ -436,6 +450,22 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
             let (.Some(g), .Some(at)) = (id_of(args, 0), place(w, args, 2)) else { return true }
             return w.make_for(c.mod_name, g, at, (span(args, 3) ?? 300_000).to_u64(), data)
         }
+        // One that isn't there any more is no mistake: it may have landed meanwhile.
+        "world.answer" => {
+            let .Some(id) = whole(args, 0) else { return false }
+            let v = match text(args, 1) {
+                "land" => game.Verdict.Lands
+                "miss" => game.Verdict.Misses
+                "block" => {
+                    let part = if has(args, 2) { num(args, 2) ?? return false } else { 1.0 }
+                    if part < 0.0 || part > 1.0 { return false }
+                    game.Verdict.Blocks(part.to_f32())
+                }
+                _ => return false
+            }
+            w.judges(id, v, c.mod_name)
+            return true
+        }
         // That it can be kept was the answer.
         "world.remember" => {
             if args.len() > 2 && who(w, args, 1) is .Some(.One(i)) { w.keeps_with(i, c.mod_name, text(args, 2), if has(args, 3) { written(args[3]) ?? "" } else { "" }) }
@@ -476,6 +506,27 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
             let .Some(r) = game.RULES.find_index({ x => x.0 == what }) else { return false }
             let g = w.guid_of(u)
             w.holds_to(g, game.RULES[r].1, flag(args, 2), c.mod_name)
+            return true
+        }
+        "world.foresee" => {
+            let .One(_) = u else { return false }
+            let g = w.guid_of(u)
+            if !has(args, 1) { w.foresees_no_more(g, c.mod_name); return true }
+            let .Some(f) = foresight_of(args[1]) else { return false }
+            w.foresees(g, game.Foresight { by: c.mod_name.clone(), ..f })
+            return true
+        }
+        "world.strike" => {
+            if id_of(args, 1).is_none() { return false }
+            let .Some(x) = hit_of(data, c.mod_name, if has(args, 2) { args[2].clone() } else { .Nil }) else { return false }
+            if who(w, args, 1) is .Some(v) { w.strikes_for(u, v, x, data) }
+            return true
+        }
+        "world.push" => {
+            let turn = match text(args, 1) { "forward" => 0.0f64, "back" => 3.1415927, "left" => 1.5707963, "right" => -1.5707963, _ => num(args, 1) ?? 0.0 }
+            let .Some(x) = flight_of(num(args, 2), num(args, 3)) else { return false }
+            if turn < -100.0 || turn > 100.0 { return false }
+            w.tosses(u, w.looks(u) + turn.to_f32(), x.0, x.1, data)
             return true
         }
         "world.kill" => {
@@ -603,6 +654,53 @@ priv fn play_of(w: game.World, how: script.Value, u: game.Who) -> Option<game.Pl
     .Some(p)
 }
 
+/// Yards a second over the ground and upwards, if anyone can fly so.
+priv fn flight_of(speed: Option<f64>, up: Option<f64>) -> Option<(f32, f32)> {
+    let (.Some(s), .Some(u)) = (speed, up) else { return .None }
+    if s < 0.0 || s > 100.0 || u < 0.0 || u > 100.0 { .None } else { .Some((s.to_f32(), u.to_f32())) }
+}
+/// What a table says of how to warn a player, or `.None` if there is something in it that can't be.
+priv fn foresight_of(how: script.Value) -> Option<game.Foresight> {
+    let .Table(all) = how else { return .None }
+    let f = game.Foresight { by: "" }
+    for (key, v) in all {
+        let .Str(key) = key else { return .None }
+        let n = num([v.clone()], 0)?
+        match key {
+            "lead" => { if n < 0.0 || n > 10.0 { return .None }; f.lead_ms = (n * 1000.0).to_u64() }
+            "wait" => { if n < 0.0 || n > 5.0 { return .None }; f.wait_ms = (n * 1000.0).to_u64() }
+            "slow" => { if n < 0.1 || n > 20.0 { return .None }; f.slow = n.to_f32() }
+            _ => return .None
+        }
+    }
+    .Some(f)
+}
+/// And of how one strikes another.
+priv fn hit_of(data: content.Content, by: str, how: script.Value) -> Option<game.ModHit> {
+    let h = game.ModHit {}
+    if how is .Nil { return .Some(h) }
+    let .Table(all) = how else { return .None }
+    for (key, v) in all {
+        let .Str(key) = key else { return .None }
+        let one = [v.clone()]
+        match key {
+            "times" => { let n = num(one, 0)?; if n < 0.0 || n > 1000.0 { return .None }; h.told.times = n.to_f32() }
+            "amount" => { let n = whole(one, 0)?; if n > 100_000_000 { return .None }; h.told.amount = .Some(n) }
+            "spell" => { let s = thing(data, by, content.OWN_SPELL, one, 0)?; if !data.spells.contains(s) { return .None }; h.spell = s }
+            "off" => { let .Bool(b) = v else { return .None }; h.off = b }
+            "stun" => h.stun_ms = span(one, 0)?
+            "throw" => {
+                let .Table(way) = v else { return .None }
+                if way.any({ x => x.0 != script.Value.Str("speed") && x.0 != script.Value.Str("up") }) { return .None }
+                let x = flight_of(num([v.field("speed") ?? .Nil], 0), num([v.field("up") ?? .Nil], 0))?
+                h.speed = x.0; h.up = x.1
+            }
+            _ => return .None
+        }
+    }
+    .Some(h)
+}
+
 /// What a table says of how to carry someone, or `.None` if there is something in it that can't be.
 priv fn load_of(w: game.World, how: script.Value) -> Option<game.Load> {
     // In their arms, unless it says where.
@@ -634,6 +732,7 @@ priv fn to_creature(mut w: game.World, data: content.Content, k: u64, c: script.
         "world.despawn" => w.dismiss(k, 0, data)
         "world.attack" => { if id_of(args, 1).is_none() { return false }; if who(w, args, 1) is .Some(v) { w.goes_for(k, v, data) } }
         "world.calm" => w.calms(k, data)
+        "world.interrupt" => { let ms = if has(args, 1) { span(args, 1) ?? return false } else { 0u32 }; w.interrupts(k, ms.to_u64(), data) }
         "world.speak" => { let to = id_of(args, 3) ?? 0; return w.says_as(k, text(args, 2), text(args, 1), to, data) }
         "world.set_max_health" => { let .Some(v) = whole(args, 1) else { return false }; w.sets_most(k, v) }
         "world.set_size" => { let .Some(s) = num(args, 1) else { return false }; if s < 0.1 || s > 10.0 { return false }; w.resizes(k, s.to_f32()) }
@@ -680,7 +779,6 @@ priv fn to_player(mut h: Host, mut w: game.World, data: content.Content, i: u64,
             if to is .Some(p) { w.move_to(i, p, data); return true }
             return id_of(args, 1).is_some()
         }
-        // Which way as they face: "forward", "back", "left", "right" or an angle; yards a second, and upwards.
         "world.wear" => {
             if !has(args, 1) { w.undoes_looks(i, .None, c.mod_name); return !has(args, 2) }
             let what = text(args, 1)
@@ -690,13 +788,6 @@ priv fn to_player(mut h: Host, mut w: game.World, data: content.Content, i: u64,
             let .Some(item) = thing(data, c.mod_name, content.OWN_ITEM, args, 2) else { return false }
             if item != 0 && !(data.items.get_view(item) is .Some(it) && game.can_look(it, slot)) { return false }
             w.dresses_up(i, slot, item, c.mod_name)
-            return true
-        }
-        "world.push" => {
-            let turn = match text(args, 1) { "forward" => 0.0f64, "back" => 3.1415927, "left" => 1.5707963, "right" => -1.5707963, _ => num(args, 1) ?? 0.0 }
-            let (.Some(speed), .Some(up)) = (num(args, 2), num(args, 3)) else { return false }
-            if speed < 0.0 || speed > 100.0 || up < 0.0 || up > 100.0 || turn < -100.0 || turn > 100.0 { return false }
-            if w.players[i].is_alive() { w.push(i, w.players[i].move_.o + turn.to_f32(), speed.to_f32(), up.to_f32()) }
             return true
         }
         "world.menu" => {
