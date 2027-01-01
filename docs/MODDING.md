@@ -92,6 +92,48 @@ All see the same moment, also those who come later. Here `friend` is seen 1.4 ya
 
 Walking or a fight ends it, and your mod hears `play_over`. The server doesn't know how long an animation is, so say `seconds` when it should end by itself. For the next part of a scene, play the next animation.
 
+### Moving, carrying and steering
+
+These work on any unit, player or creature, and on any two together. Each has an event that says once how it ended.
+
+`world.move` walks somebody to a place:
+
+```lua
+world.move(player, { map = 0, x = -8902, y = -162, z = 82 }, true)  -- true is to run
+
+on("move_over", function(unit, why)
+  if why == "there" then world.face(unit, guard) end
+end)
+```
+
+A player's own keys do nothing on the way. They go round corners and through no wall or shut door, and have their keys back when they arrive. `world.stop` ends it early.
+
+`world.carry` has one carry another. The rider goes wherever the carrier goes, also on a mount, in the water or in the air:
+
+```lua
+world.carry(guard, friend, { ahead = 0.6, up = 1.1, turn = math.pi / 2, emote = 12 })  -- asleep in the guard's arms
+world.drop(friend)
+
+on("carry_over", function(rider, carrier, why) end)
+```
+
+Places are in yards from the carrier's feet, and the rider turns as they turn. Riders can do all but walk, and `world.play` works on them too. A player jumps off with the jump key or the button for leaving a vehicle, unless you say `may_leave = false`; whoever does it high up falls. Without an emote a rider stands. `world.carrier(unit)` and `world.riders(unit)` tell who carries whom. Up to four can be on top of each other.
+
+`world.control` lets a player steer somebody else and see through their eyes:
+
+```lua
+world.control(player, sheep, { seconds = 30 })
+world.release(sheep)
+
+on("control_over", function(unit, player, why) end)
+```
+
+Meanwhile the player's own body stands still, and whoever is steered can't act. Clients show no button to let go, so give your players a way, such as a `.command`, or a short time.
+
+Nobody stays stuck. All three end when one of them dies, logs out, is teleported or gets to another map or phase, and when your mod's code changes. A player is free after 300 seconds unless you give another time.
+
+Blizzard's client is told all this by its own messages, but nobody has tried it there. It probably seats riders on the carrier's shoulders, whatever place you give, and lets them neither fight nor cast.
+
 ### Keeping things about a character
 
 `world.remember(player, "helped", 3)` keeps a value with a character, and `world.recall(player, "helped")` gives it back. It is saved with the character and goes when they are deleted. Use `state` for what belongs to the mod or the world.
@@ -235,10 +277,13 @@ This is version 1 of the API.
 - `creature_fight(creature, by)`: It begins a fight.
 - `creature_calm(creature)`: Its fight is over and it lives.
 - `creature_death(creature, by)`: It died; `by` is nil when nobody did it.
-- `creature_arrived(creature)`: It is where `world.move` sent it.
+- `creature_arrived(creature)`: It is where `world.move` sent it; `move_over` tells of players too, and of how it ended otherwise.
 - `creature_gone(creature)`: It left the world for good.
 - `talk(player, creature)`: A player speaks to one that `world.talks`.
 - `play_over(unit, animation, why)`: What this mod had them play with `world.play` is over: "done", "moved", "fight", "dead", "gone", or "alone" when the one it was with isn't there any more. Not when the mod ended it.
+- `move_over(unit, why)`: They don't go where this mod sent them with `world.move` any more, once for each: "there" when they arrived, "no way" when none leads there, "stopped" by `world.stop` or because something else took them, "time", "death", "elsewhere" when they were teleported, took a flight or are on another map, or "gone" when they left the world.
+- `carry_over(rider, carrier, why)`: What this mod began with `world.carry` is over, once for each, and the rider is on the ground: "stopped" by `world.drop` or another `world.carry`, "left" when they got off, "time", "death" of either, "elsewhere" when one of them was teleported, took a flight or is on another map or in another phase, or "gone" when one left the world.
+- `control_over(unit, player, why)`: `player` doesn't steer them for this mod any more, once for each `world.control`: "stopped" by `world.release` or another `world.control`, "left" when the player let go of them, "time", "death" of either, "elsewhere" when one of them was teleported or is on another map or in another phase, or "gone" when one left the world.
 - `pick(player, creature, line, [id])`: They took a line of a `world.menu`: its number, from 1, and its `id` if it has one.
 - `brink(unit, by)`: What would have killed one whom this mod holds to the rule "undying" left them with 1 health; `by` is nil when nobody did it. Nothing else hurts them until this handler is done. Then `world.kill` lets them die after all, and `world.spare`, `world.peace` or `world.stun` keep them down.
 - `login(player, name, level)`
@@ -305,6 +350,8 @@ Answered at once.
 - `world.target(unit)`: Whom a creature fights, or whom a player has chosen; nil for nobody.
 - `world.fights(unit)`: Whether they are in a fight.
 - `world.aura(unit, spell)`: How many times over a spell's lasting effect is on them; nil when it isn't.
+- `world.carrier(unit)`: Who carries them, or whose seat they sit in; nil for nobody.
+- `world.riders(unit)`: A list of those they carry or have in their seats.
 - `world.entry(creature)`: Which kind it is: its number in the tables. nil for a player.
 - `world.money(player)`: In copper.
 - `world.items(player, item)`: How many they carry.
@@ -340,6 +387,13 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.kill(unit, [by])`: They die, whatever `world.rule` and `world.spare` say. `by`, a unit, gets the kill.
 - `world.emote(unit, emote, [seconds])`: A gesture, or with `seconds` how they hold themselves for so long; 0 as the emote ends that, and so does walking for a player who sits, sleeps, kneels or lies there. By the numbers of the client's Emotes.dbc: 1 talks, 4 cheers, 10 dances, 12 sleeps, 13 sits, 65 lies dead, 68 kneels.
 - `world.play(unit, [animation], [how])`: Has them play an animation that a mod brings to clients, such as "spin/dance", for everyone who sees them, at the same moment for all. `how` is a table with any of `seconds`, how long, or until you end it; `from`, how many seconds in; `speed`; `emote`, what they hold meanwhile for clients that don't have it; `through = true`, so that neither walking nor a fight ends it; and `with`, a unit beside whom they are seen, `ahead`, `left` and `up` in yards from where that one looks and `turn` in radians. Without an animation it ends.
+- `world.move(unit, place, [run])`: Sends them to a place on their map, on foot unless `run` is true; "move_over" when they are there or it ends otherwise. A creature stays there from then on. A player's keys do nothing until they arrive, for 300 seconds at most; they take the ways of the ground, and go through no wall and no shut door.
+- `world.stop(unit)`: They leave off where `world.move` sent them, and a player has their keys back. A creature leaves off its rounds as well and stays where it is; not one that fights, see `world.calm`.
+- `world.face(unit, unit or place)`: They turn that way, if they stand still.
+- `world.carry(carrier, rider, [how])`: Has one unit carry another: the rider goes wherever the carrier goes, for everyone who sees them, and can do all but walk. `how` is a table with any of `ahead`, `left` and `up`, in yards from the carrier's feet and as they look, in their arms if you give none of them; `turn` in radians; `emote`, how the rider holds themselves; `seconds`; and `may_leave = false`, so that a player can't jump off. A player is let down after 300 seconds unless you say how long. Called again it changes how. "carry_over" when it ends.
+- `world.drop(rider, [place])`: Whoever is carried stands on the ground beside their carrier, or at a place up to 20 yards off. Who sits in a vehicle gets out.
+- `world.control(player, unit, [how])`: Has a player steer a creature or another player by their own keys, and see through their eyes, as with Mind Control. Their own body stands still meanwhile, and whoever is steered can't act. It lasts 300 seconds, or `seconds` in the table `how`; "control_over" when it ends.
+- `world.release(unit)`: Whoever is steered has their own will back.
 - `world.cast(unit, spell, [target], [at_once])`: Has them cast: as they would themselves, with its time and cost, or at once and for nothing when `at_once` is true.
 - `world.give_aura(unit, spell, [seconds], [by])`: Leaves a spell's lasting effects on them without a cast, for its own time unless you say how long.
 - `world.take_aura(unit, spell)`: Takes them off.
@@ -348,9 +402,6 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.spawn(entry, place, [seconds])`: Makes a creature and gives its id at once, though it is only there once the handler is done; nil when there is no such kind. It goes after so many seconds, 300 unless you say, and when this mod's code changes. This mod hears of it.
 - `world.despawn(creature)`: Takes it away. One of the world's own comes back in its time.
 - `world.watch(creature or entry)`: This mod hears of that creature, or of all of a kind, as of one it made.
-- `world.move(creature, place, [run])`: Sends it to a place on its map, on foot unless `run` is true, where it stays from then on; "creature_arrived" when it is there.
-- `world.stop(creature)`: It leaves off where it was going, and its rounds, and stays where it is. Not one that fights; see `world.calm`.
-- `world.face(creature, unit or place)`: It turns that way, if it stands still.
 - `world.attack(creature, unit)`: Has it fight someone before anyone else. A player can only strike back at one whose faction lets them.
 - `world.calm(creature)`: It stops fighting, where it stands. One that hates whoever is near starts again.
 - `world.speak(creature, text, [how], [to])`: It says something for all to hear: "say", "yell", "emote", or "whisper" to one player. `$n` in the text is the name of whom it speaks to.
