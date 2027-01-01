@@ -88,7 +88,7 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 
 ## Features
 
-- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas, all six battlegrounds, Wintergrasp, PvP objectives in the open world, the dungeon finder and the raid browser.
+- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas that others can watch (`.spect`), all six battlegrounds, Wintergrasp, PvP objectives in the open world, the dungeon finder and the raid browser.
 - **Events:** holidays start and stop by date, with their quests, vendors and bosses. There is weather, a fishing contest and fireworks. Operators can start the Scourge invasion and set how far the Isle of Quel'Danas has been won back.
 - **Running a realm:** game master commands with AzerothCore's names and four levels of rights, bans, mutes, tickets, repeating notices, and [settings](docs/SETTINGS.md) for rates, levels and more.
 - **Mods:** write them in Lua, JSON or Blood. Save a file and the running server picks it up, without a restart. See [docs/MODDING.md](docs/MODDING.md).
@@ -101,7 +101,6 @@ Not there at all:
 
 - A remote console (telnet or SOAP)
 - Warden, the check for cheating clients
-- Watching arenas as a spectator
 
 Good to know:
 

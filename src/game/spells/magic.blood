@@ -265,7 +265,7 @@ pub fn World.feelings(w: World, a: Who, b: Who, data: content.Content) -> (bool,
     if x != a || y != b { return if x == y { (false, true) } else { w.feelings(x, y, data) } }
     match a {
         .One(i) => match b {
-            .One(k) => { let foes = w.foes(i, k, data); if w.sides_of(i, k, data) is .Some(s) { return (foes, s.1 && !foes) }; (foes, !foes && (w.allied(i, k) ?? team_of(w.players[i], data) == team_of(w.players[k], data))) }
+            .One(k) => { if w.players[i].watches || w.players[k].watches { return (false, false) }; let foes = w.foes(i, k, data); if w.sides_of(i, k, data) is .Some(s) { return (foes, s.1 && !foes) }; (foes, !foes && (w.allied(i, k) ?? team_of(w.players[i], data) == team_of(w.players[k], data))) }
             .Beast(k) => {
                 (w.may_attack(i, k, data), !w.is_enemy(i, w.creatures[k].faction, data) && w.likes(i, w.creatures[k].faction, data))
             }
@@ -297,7 +297,7 @@ priv fn World.likes(w: World, i: u64, faction: u32, data: content.Content) -> bo
 /// Everything alive or dead within `reach` of a point, itself included.
 pub fn World.nearby(w: World, map: u32, at: engine.Vec3, reach: f32) -> Vec<Who> {
     let v: Vec<Who> = []
-    for i in 0..w.players.len() { if !w.players[i].away && w.players[i].c.map == map && ground.apart(w.players[i].at(), at) <= reach { v.push(.One(i)) } }
+    for i in 0..w.players.len() { if !w.players[i].away && !w.players[i].watches && w.players[i].c.map == map && ground.apart(w.players[i].at(), at) <= reach { v.push(.One(i)) } }
     let xs = (content.cell_index(at.x - reach), content.cell_index(at.x + reach))
     let ys = (content.cell_index(at.y - reach), content.cell_index(at.y + reach))
     for a in xs.0..xs.1 + 1 { for b in ys.0..ys.1 + 1 {
@@ -375,6 +375,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
     c.spell = w.spell_there(w.place_of(u).0, c.spell, data)
     let .Some(sp) = data.spells.get(c.spell) else { return false }
     if !w.cowed.is_empty() && u is .Beast(k) && w.leaves_off(k, sp) { return false }
+    if u is .One(i) && w.players[i].watches && sp.id != THROUGH_THEIR_EYES { w.fails(u, sp, c, content.FAIL_NOT_HERE, 0); return false }
     w.asks_there(u, mut sp, data)
     w.aim(u, sp, mut c, data)
     // What finds its own targets and spares its caster wasn't aimed at them.
@@ -426,6 +427,7 @@ pub fn World.begin_cast(mut w: World, u: Who, move c: Cast, data: content.Conten
     if !c.triggered {
         let guid = note.caster
         w.around(guid, spell_start(sp, note, ms, c.targets), true)
+        if w.war.watched && !sp.is_channeled() { w.shows_cast(u, sp.id, ms.to_i32()) }
         match u { .One(i) => if !w.players[i].cheats_by(CHEAT_WAIT) { w.players[i].magic.waits.start_global(sp, me, ca, w.now_ms) }, .Beast(k) => if w.creatures[k].keep.sort != 0 { w.creatures[k].magic.waits.start_global(sp, me, ca, w.now_ms) } }
         // Some may be done from hiding.
         if !sp.has(FROM_HIDING) { w.wear(u, content.AURA_INTERRUPT_CAST, sp.id, data) }
@@ -455,13 +457,14 @@ priv fn World.aim(w: World, u: Who, sp: content.Spell, mut c: Cast, data: conten
     c.targets.thing = at
 }
 
-/// Breaks off what a unit is casting or channeling.
-pub fn World.break_cast(mut w: World, u: Who, why: u8, data: content.Content) {
+/// Breaks off what a unit is casting or channeling; `own` for when they did so themselves.
+pub fn World.break_cast(mut w: World, u: Who, why: u8, data: content.Content, own: bool = false) {
     let was = match u { .One(i) => std.mem.replace(mut w.players[i].magic.cast, .None), .Beast(k) => std.mem.replace(mut w.creatures[k].magic.cast, .None) }
     let .Some(c) = was else { return }
     let .Some(sp) = data.spells.get(c.spell) else { return }
     let guid = w.guid_of(u)
     if !w.blows.is_empty() && u is .Beast(k) { w.cast_stops(k, c) }
+    if w.war.watched { w.shows_cast(u, c.spell, if own { CAST_LEFT } else { CAST_BROKEN }) }
     if c.channel { w.end_channel(u, c, sp, data); return }
     match u { .One(i) => w.players[i].magic.waits.cancel_global(sp), .Beast(k) => w.creatures[k].magic.waits.cancel_global(sp) }
     w.fails(u, sp, c, why, 0)
@@ -741,6 +744,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
 priv fn World.channels(mut w: World, u: Who, sp: content.Spell, c: Cast, at: u64, ms: i32) {
     let guid = w.guid_of(u)
     w.around(guid, channel_start(guid, sp.id, if ms < 0 { 0xFFFF_FFFF } else { ms.to_u32() }), true)
+    if w.war.watched { w.shows_cast(u, sp.id, -ms) }
     w.show_channel(u, at, sp.id)
     let to = c.targets.clone()
     if to.thing == 0 { to.thing = at }
@@ -1789,7 +1793,7 @@ pub fn World.moves(mut w: World, i: u64, data: content.Content) {
     let spell = c.spell
     let channel = c.channel
     let .Some(sp) = data.spells.get(spell) else { return }
-    if if channel { sp.channel_interrupts & BY_MOVING != 0 } else { sp.interrupts & content.INTERRUPT_MOVEMENT != 0 } { w.break_cast(.One(i), INTERRUPTED, data) }
+    if if channel { sp.channel_interrupts & BY_MOVING != 0 } else { sp.interrupts & content.INTERRUPT_MOVEMENT != 0 } { w.break_cast(.One(i), INTERRUPTED, data, true) }
 }
 
 /// Messages about spells. False when it is about something else.
@@ -1818,7 +1822,7 @@ pub fn World.handle_magic(mut w: World, i: u64, op: u16, mut r: wire.Reader, dat
                 w.players[i].magic.next = .None
                 let guid = w.players[i].guid
                 w.around(guid, spell_failure(guid, count, spell, INTERRUPTED), true)
-            } else if w.players[i].magic.cast is .Some(c) { if !c.channel { w.break_cast(u, INTERRUPTED, data) } }
+            } else if w.players[i].magic.cast is .Some(c) { if !c.channel { w.break_cast(u, INTERRUPTED, data, true) } }
         }
         CMSG_CANCEL_AURA => {
             let spell = read_cancel(mut r)?

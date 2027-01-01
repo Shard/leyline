@@ -1,0 +1,389 @@
+/// Watching an arena: `.spect spectate NAME` takes one to a player's match as somebody nobody sees and nothing
+/// touches, `.spect watch NAME` has one look through a player's eyes, and `.spect leave` takes one back. An addon
+/// that shows the match is told of it in messages of its own, as AzerothCore's spectator addon reads them.
+///
+/// What is told of those who play is found by comparing them with what was told last, ten times a second and only
+/// while somebody watches; casts are told as they happen.
+///
+/// Ported from AzerothCore's `ArenaSpectator.cpp`, `ArenaSpectator.h`, `cs_spectator.cpp` and what `Player.cpp`,
+/// `Unit.cpp`, `Spell.cpp`, `SpellAuras.cpp`, `Object.cpp`, `Battleground.cpp`, `MovementHandler.cpp`, `ChatHandler.cpp`,
+/// `GroupHandler.cpp` and `TradeHandler.cpp` have for it (GPL-2.0-or-later). Not as there: the messages have their
+/// values filled in, where AzerothCore sends its format strings as they stand since it changed how it puts text together;
+/// the commands can be said, which it takes for talk and refuses; and the end of an aura is only told if the aura
+/// was. Not ported: `.gm spectator`, which is for game masters anywhere. A companion whose side or marks change while
+/// somebody watches it looks to them as it does to everyone, until it comes into view again.
+namespace game
+
+/// What every message to the addon begins with, and the oldest addon that understands them all.
+priv const ADDON_NAME: str = "ASSUN\t"
+priv const ADDON_VERSION: u32 = 27
+priv const WATCHERS_PACE: u32 = 1557
+pub const THROUGH_THEIR_EYES: u32 = 6277
+/// What a watcher looks like, if only to themselves.
+priv const WATCHERS_BODY: u32 = 23691
+priv const NOT_TO_BE_ATTACKED: u32 = 0x2
+priv const RING_OF_VALOR: u32 = 618
+priv const START_OF_KNIGHTS: u32 = 609
+/// The marks of whoever is out for a fight, which a watcher's client isn't shown: with them it would take one side for foes.
+priv const WARLIKE: u32 = 0xD00
+/// How long a match may last, for the addon's clock.
+priv const MATCH_S: u64 = 2760
+/// Waits shorter and longer than this are nobody's business.
+priv const LEAST_WAIT_MS: u64 = 20_000
+priv const MOST_WAIT_MS: u64 = 900_000
+/// Ends of a cast, in place of how long it takes: by the caster's own doing, or somebody else's.
+pub const CAST_LEFT: i32 = 99998
+pub const CAST_BROKEN: i32 = 99999
+priv const ICONLESS: u32 = 1
+priv const NO_ICON: u32 = 60
+priv const MARK_ONLY: u32 = 0x40
+/// Bad for one, but no reason not to watch.
+priv const NO_BAR: [u32; 8] = [71041, 71328, 26013, 57724, 57723, 25771, 15007, 24755]
+/// Where `/who` says that they are.
+pub const WATCHERS_ZONE: u32 = 4395
+
+/// One who watches a match, and of whom they were told everything.
+@derive(keep.Keep)
+pub struct Spectator { pub guid: u64, pub told: Vec<u64> = [] }
+
+/// One who plays, as those who watch were last told.
+@derive(keep.Keep)
+pub struct Shown {
+    pub guid: u64
+    /// Most health and health, whether alive, and power by kind, most and now.
+    pub life: [u32; 3]
+    pub power: [u32; 3]
+    /// Their companion's health in hundredths, and its family.
+    pub pet: [u32; 2]
+    pub target: u64
+    pub auras: Vec<ShownAura> = []
+    pub waits: Vec<ShownWait> = []
+}
+@derive(Copy, keep.Keep)
+pub struct ShownAura { pub spell: u32, pub caster: u64, pub dispel: u32, pub positive: bool, pub stacks: u32, pub max_ms: i32, pub ends_ms: u64 }
+/// A spell that waits; `whole_s` is zero where the wait began unwatched and so isn't told.
+@derive(Copy, keep.Keep)
+pub struct ShownWait { pub spell: u32, pub ends_ms: u64, pub whole_s: u64 }
+
+// ---- Commands
+
+pub fn spect_orders() -> Vec<Command> {
+    [
+        order_of(ANYONE, "spect", "How to watch an arena", spect_help)
+        order_of(ANYONE, "spect spectate", "NAME: watch the arena this player is in", spect_order)
+        order_of(ANYONE, "spect watch", "NAME: look through this player's eyes, or no longer", spect_watch)
+        order_of(ANYONE, "spect leave", "Stop watching and go back", spect_leave)
+        order_of(ANYONE, "spect reset", "For the addon: tell it of everyone it hasn't heard of", spect_reset)
+        order_of(ANYONE, "spect version", "N: for the addon, whether it is too old", spect_version)
+    ]
+}
+priv fn spect_help(mut w: World, t: Typed, _data: content.Content) { for s in ["Incorrect syntax.", "Command has subcommands:", "   spectate", "   leave"] { w.tell(t.sid, s) } }
+priv fn spect_order(mut w: World, t: Typed, data: content.Content) { w.spectate(t.i, t.at(0), data) }
+priv fn spect_watch(mut w: World, t: Typed, data: content.Content) { w.looks_over(t.i, t.at(0), data) }
+priv fn spect_leave(mut w: World, t: Typed, data: content.Content) { if w.players[t.i].watches { w.stops_watching(t.i, data) } else { w.tell(t.sid, "You are not a spectator.") } }
+priv fn spect_reset(mut w: World, t: Typed, data: content.Content) { if w.players[t.i].watches { w.tells_all_to(t.i, data) } }
+priv fn spect_version(mut w: World, t: Typed, _data: content.Content) { if t.has(0) && t.num(0) < ADDON_VERSION { w.send(t.sid, to_addon("OUTDATED")) } }
+
+// ---- Going there and back
+
+/// A player in the world by name, whoever they are to the one who asks.
+priv fn World.called_so(w: World, name: str) -> Option<u64> { let n = proper(name) ?? ""; w.players.find_index { q => q.c.name == n } }
+
+/// What keeps a player from watching, each to be put right first.
+priv fn World.unfit_to_watch(w: World, i: u64, data: content.Content) -> Vec<str> {
+    let v: Vec<str> = []
+    let p = w.players[i]
+    let me = p.guid
+    if p.away { v.push("Can't use while being teleported.") }
+    if p.c.map > 0xFFFF { v.push("Can't use while in instance, bg or arena.") }
+    if w.seat_of(me).is_some() { v.push("Can't be on a vehicle.") }
+    if p.fields[U_FLAGS] & IN_COMBAT != 0 { v.push("Can't be in combat.") }
+    if w.is_seeking(me) { v.push("Can't spectate while using LFG system.") }
+    if w.war.queue.any({ q => q.who.any({ x => x.0 == me }) }) { v.push("Can't be queued for arena or bg.") }
+    if w.group_of(me).is_some() { v.push("Can't be in a group.") }
+    if p.magic.auras.list.any({ x => x.mechanics >> content.MECHANIC_BANISH & 1 != 0 }) { v.push("Can't be isolated.") }
+    if p.astray.by != 0 || w.driven_by(me).is_some() { v.push("You must control yourself.") }
+    if p.ride.is_some() { v.push("Can't be in flight.") }
+    if p.magic.auras.has(content.AURA_MOUNTED) { v.push("Dismount before spectating.") }
+    if !p.is_alive() { v.push("Must be alive.") }
+    if w.kept.any({ k => w.creatures[k.to_u64()].mode != .Gone && w.creatures[k.to_u64()].master() == me }) { v.push("Can't be controlling creatures.") }
+    let soon = w.now_ms + 3_600_000
+    if p.magic.auras.list.any({ x => !x.positive && x.slot != NO_SLOT && x.max_ms > 0 && x.ends_ms < soon && !NO_BAR.any({ s => s == x.spell }) }) { v.push("Can't have negative auras.") }
+    v
+}
+
+/// A player asks to watch the arena that another one plays in. One who watches already looks through their eyes instead.
+pub fn World.spectate(mut w: World, i: u64, name: str, data: content.Content) {
+    if w.players[i].watches { w.looks_over(i, name, data); return }
+    let sid = w.players[i].sid
+    let me = w.players[i].guid
+    if w.players[i].c.class == 6 && ground.land(w.players[i].c.map) == START_OF_KNIGHTS { w.tell(sid, "Death Knights can't spectate before finishing questline."); return }
+    let .Some(k) = w.called_so(name) else { w.tell(sid, "Requested player not found."); return }
+    if w.players[k].watches { w.tell(sid, "Requested player is a spectator."); return }
+    let .Some(n) = w.match_on(w.players[k].c.map) else { w.tell(sid, "Requested player is not in arena."); return }
+    if w.war.matches[n].size == 0 { w.tell(sid, "Requested player is not in arena."); return }
+    if w.war.matches[n].phase == .Over { w.tell(sid, "This arena battle has finished."); return }
+    let wrong = w.unfit_to_watch(i, data)
+    for m in mut w.war.matches { m.asked_in.retain { x => x.0 != me } }
+    // Game masters may come before it starts.
+    let early = w.war.matches[n].phase != .On && w.own_rank(i) == 0
+    if early {
+        w.tell(sid, "Arena is not in progress yet. You will be invited as soon as it starts.")
+        let whom = w.players[k].guid
+        w.war.matches[n].asked_in.push((me, whom))
+    }
+    if !wrong.is_empty() {
+        w.tell(sid, "To spectate, please fix the following:")
+        for s in wrong { w.tell(sid, "- $s") }
+        return
+    }
+    if early { return }
+    let m = w.players[i].move_
+    w.players[i].c.back = [w.players[i].c.map, m.x.to_bits(), m.y.to_bits(), m.z.to_bits(), m.o.to_bits()]
+    let at = w.players[k].move_
+    let map = w.war.matches[n].map
+    let z = at.z + 0.25
+    // In the Ring of Valor whoever plays may still be down in the lift.
+    if ground.land(map) == RING_OF_VALOR { z = std.num.max(z, 28.27) }
+    w.players[i].bids = map
+    w.move_to(i, content.Place { map: map, x: at.x, y: at.y, z: z, o: at.o }, data)
+    if w.players[i].c.map != map { w.players[i].bids = 0; w.players[i].c.back = [] }
+}
+
+/// Their client has loaded a map: if they came to watch they do from now on, and if not they no longer do.
+pub fn World.arrive_watcher(mut w: World, i: u64, data: content.Content) {
+    let bids = w.players[i].bids
+    if bids == 0 && !w.players[i].watches { return }
+    w.players[i].bids = 0
+    let me = w.players[i].guid
+    if w.players[i].watches { w.is_one_again(i, data) }
+    if bids != w.players[i].c.map { w.players[i].c.back = []; return }
+    let .Some(n) = w.match_on(bids) else { return }
+    w.players[i].watches = true
+    w.give_aura(.One(i), WATCHERS_PACE, .One(i), data)
+    w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] | NOT_TO_BE_ATTACKED)
+    w.players[i].set(U_BYTES_2, w.players[i].fields[U_BYTES_2] & ~FFA_FLAG)
+    w.players[i].guise = WATCHERS_BODY
+    w.change_shape(.One(i), data)
+    let sid = w.players[i].sid
+    w.send(sid, to_addon("ENABLE"))
+    w.war.matches[n].watchers.retain { x => x.guid != me }
+    if w.war.matches[n].watchers.is_empty() { w.takes_stock(n, data) }
+    w.war.matches[n].watchers.push(Spectator { guid: me })
+    w.war.watched = true
+    w.tells_all_to(i, data)
+}
+/// They can be seen and touched as anyone.
+priv fn World.is_one_again(mut w: World, i: u64, data: content.Content) {
+    w.players[i].watches = false
+    w.strip_auras(.One(i), WATCHERS_PACE, data)
+    w.players[i].set(U_FLAGS, w.players[i].fields[U_FLAGS] & ~NOT_TO_BE_ATTACKED)
+    w.players[i].guise = 0
+    w.change_shape(.One(i), data)
+}
+/// A watcher goes back to where they were.
+pub fn World.stops_watching(mut w: World, i: u64, data: content.Content) {
+    let to = w.players[i].c.back_place()
+    w.players[i].c.back = []
+    w.stand_up(i, data)
+    if to is .Some(at) { w.move_to(i, at, data) }
+}
+
+/// A watcher looks through the eyes of one who plays, or with their own again if they did already.
+pub fn World.looks_over(mut w: World, i: u64, name: str, data: content.Content) {
+    if !w.players[i].watches { return }
+    let .Some(n) = w.match_on(w.players[i].c.map) else { return }
+    if w.war.matches[n].phase != .On { return }
+    let .Some(k) = w.called_so(name) else { return }
+    if k == i || w.players[k].watches || w.players[k].away || !w.players[k].is_alive() || w.players[k].c.map != w.players[i].c.map { return }
+    let whom = w.players[k].guid
+    if w.war.matches[n].at(whom).is_none() { return }
+    let me = w.players[i].guid
+    let now = w.players[i].sees_by()
+    if w.who(now) is .Some(u) {
+        w.take_aura(u, THROUGH_THEIR_EYES, me, data)
+        w.take_aura(.One(i), THROUGH_THEIR_EYES, me, data)
+        if now == whom { return }
+    }
+    if w.players[i].sees_by() != 0 || !w.players[i].seen.contains(whom) { return }
+    let _ = w.set_off(.One(i), THROUGH_THEIR_EYES, whom, .None, data)
+}
+
+/// The match began: whoever asked to watch is asked to come, and those who are there already hear of everyone.
+pub fn World.calls_watchers(mut w: World, n: u64, data: content.Content) {
+    for x in std.mem.replace(mut w.war.matches[n].asked_in, []) {
+        let .Some(i) = w.player(x.0) else { continue }
+        let .Some(k) = w.player(x.1) else { continue }
+        if w.players[k].c.map != w.war.matches[n].map { continue }
+        let m = w.players[k].move_
+        w.summon_to(x.1, i, content.Place { map: w.players[k].c.map, x: m.x, y: m.y, z: m.z, o: m.o }, w.players[k].c.zone, WATCH_CALL_MS)
+        w.players[i].calls_to_watch = true
+    }
+    if w.war.matches[n].watchers.is_empty() { return }
+    w.takes_stock(n, data)
+    for x in w.war.matches[n].watchers.clone() { if w.player(x.guid) is .Some(i) { w.tells_all_to(i, data) } }
+}
+priv const WATCH_CALL_MS: u64 = 15_000
+
+/// Once a tick for a match that somebody watches: those who left watch no longer, the others hear what changed, and all go
+/// home when nobody plays any more.
+pub fn World.tend_watchers(mut w: World, n: u64, data: content.Content) {
+    let map = w.war.matches[n].map
+    let still: Vec<Spectator> = []
+    for x in w.war.matches[n].watchers { if w.player(x.guid) is .Some(i) { if w.players[i].watches && !w.players[i].away && w.players[i].c.map == map { still.push(x.clone()) } } }
+    w.war.matches[n].watchers = move still
+    if w.war.matches[n].watchers.is_empty() { w.war.matches[n].shown = []; w.war.watched = w.war.matches.any({ m => !m.watchers.is_empty() }); return }
+    if w.war.matches[n].mates.is_empty() {
+        for x in w.war.matches[n].watchers.clone() { if w.player(x.guid) is .Some(i) { w.stops_watching(i, data) } }
+        return
+    }
+    if w.war.matches[n].phase == .On { w.tells_changes_of(n, data) }
+}
+
+/// Whether someone is off watching, so that nobody may go into a dungeon from there.
+pub fn World.watches_still(mut w: World, i: u64, to: u32, data: content.Content) -> bool {
+    if !w.players[i].watches || ground.land(to) == ground.land(w.players[i].c.map) || !(to > 0xFFFF || data.halls.contains(to)) { return false }
+    w.turn_away(i, ground.land(to), NOT_FROM_HERE, 0)
+    true
+}
+priv const NOT_FROM_HERE: u8 = 0x10
+
+// ---- What a watcher's client is shown
+
+/// The fields of a unit as a watcher is shown them: on their own side, and out for no fight.
+pub fn World.seems_friendly(w: World, i: u64, mut fields: Vec<u32>) { fields[U_BYTES_2] &= ~WARLIKE; fields[U_FACTIONTEMPLATE] = w.players[i].fields[U_FACTIONTEMPLATE] }
+/// What just changed about a player was told to all who see them; watchers are told once more what it is to them.
+pub fn World.seems_so_to_watchers(mut w: World, guid: u64, shown: Vec<(u64, u32)>) {
+    if !shown.any({ c => c.0 == U_BYTES_2 || c.0 == U_FACTIONTEMPLATE }) { return }
+    let .Some(k) = w.player(guid) else { return }
+    let marks = w.players[k].fields[U_BYTES_2] & ~WARLIKE
+    for i in 0..w.players.len() {
+        if !w.players[i].watches || i == k || !w.players[i].seen.contains(guid) { continue }
+        let u = Updates.new()
+        u.values(guid, [(U_BYTES_2, marks), (U_FACTIONTEMPLATE, w.players[i].fields[U_FACTIONTEMPLATE])])
+        let sid = w.players[i].sid
+        w.send(sid, u.packet())
+    }
+}
+
+// ---- What the addon is told
+
+priv fn to_addon(text: str) -> wire.Packet { chat_packet_as(7, 0xFFFF_FFFF, 0, 0, "$ADDON_NAME$text", 0) }
+priv fn hex_id(guid: u64) -> str { "0x${std.text.ascii_upper_str(hex_of(guid))}" }
+priv fn said_of(guid: u64, key: str, value: str) -> str { "${hex_id(guid)};$key=$value;" }
+priv fn aura_said(x: ShownAura, gone: bool, now_ms: u64) -> str {
+    let left: i64 = if x.max_ms < 0 { -1 } else if x.ends_ms > now_ms { (x.ends_ms - now_ms).to_i64() } else { 0 }
+    "${if gone { "1" } else { "0" }},${x.stacks},$left,${x.max_ms},${x.spell},${x.dispel},${if x.positive { "1" } else { "0" }},${hex_id(x.caster)}"
+}
+
+/// Something about one who plays, for all who watch.
+priv fn World.tells_watchers(mut w: World, n: u64, text: str) {
+    let to: Vec<u64> = []
+    for x in w.war.matches[n].watchers { if w.player(x.guid) is .Some(i) { to.push(w.players[i].sid) } }
+    if to.len() > 0 { w.out.push(Out { sid: to[0], to: move to, packet: to_addon(text) }) }
+}
+
+/// Whether the client shows an aura, and whether it is worth telling of.
+priv fn is_worth_showing(x: Aura, whose: u64, data: content.Content) -> bool {
+    let .Some(sp) = data.spells.get(x.spell) else { return false }
+    if x.slot == NO_SLOT || sp.icon == ICONLESS || sp.has(NO_ICON) { return false }
+    if sp.custom & MARK_ONLY != 0 || sp.family == 0 { return true }
+    x.parts.any({ p => p.kind != 0 && p.amount != 0 && (x.positive || x.caster != whose) || [77u32, 37, 38, 39, 41].any({ k => k == p.kind }) })
+}
+priv fn ShownAura.same(a: ShownAura, b: ShownAura) -> bool { a.spell == b.spell && a.caster == b.caster }
+
+/// What there is to tell of one who plays now; `was` is what was told last.
+priv fn World.shown_now(w: World, i: u64, was: Vec<ShownWait>, fresh: bool, data: content.Content) -> Shown {
+    let p = w.players[i]
+    let kind = p.stats.power
+    // Rage and runic power are kept in tenths.
+    let part: u32 = if kind == 1 || kind == 6 { 10 } else { 1 }
+    let pet = [0u32, 0]
+    if w.pet(i) is .Some(k) && data.kinds.get_view(w.creatures[k].kind) is .Some(c) && c.family != 0 { pet = [(w.creatures[k].health.to_u64() * 100 / std.num.max(w.creatures[k].max_health, 1).to_u64()).to_u32(), c.family] }
+    let auras: Vec<ShownAura> = []
+    for x in p.magic.auras.list {
+        if !is_worth_showing(x, p.guid, data) { continue }
+        auras.push(ShownAura { spell: x.spell, caster: x.caster, dispel: x.dispel, positive: x.positive, stacks: if x.charges > 1 { x.charges.to_u32() } else { x.stacks.to_u32() }, max_ms: x.max_ms, ends_ms: if x.max_ms < 0 { 0 } else { x.ends_ms } })
+    }
+    let waits: Vec<ShownWait> = []
+    for x in p.magic.waits.list {
+        if x.ends_ms <= w.now_ms || waits.any({ y => y.spell == x.spell }) { continue }
+        if was.find_index({ y => y.spell == x.spell && y.ends_ms == x.ends_ms }) is .Some(n) { waits.push(was[n]); continue }
+        let left = x.ends_ms - w.now_ms
+        let counts = !fresh && left + TICK_MS >= LEAST_WAIT_MS && left <= MOST_WAIT_MS && (x.item != 0 || p.c.spells.contains(x.spell)) && (if data.spells.get(x.spell) is .Some(sp) { sp.icon != ICONLESS } else { false })
+        waits.push(ShownWait { spell: x.spell, ends_ms: x.ends_ms, whole_s: if counts { (left + 999) / 1000 } else { 0 } })
+    }
+    Shown { guid: p.guid, life: [p.stats.health, p.fields[U_HEALTH], if p.is_alive() { 1 } else { 0 }], power: [kind, p.stats.max_power() / part, p.power() / part], pet: pet, target: p.target, auras: auras, waits: waits }
+}
+/// Those who play and are there, by their places.
+priv fn World.players_of(w: World, n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for x in w.war.matches[n].mates { if x.here && w.player(x.guid) is .Some(i) { if !w.players[i].away && w.players[i].c.map == w.war.matches[n].map { v.push(i) } } }
+    v
+}
+/// Notes how everyone is, telling nobody: whoever comes to watch is told everything at once.
+priv fn World.takes_stock(mut w: World, n: u64, data: content.Content) {
+    let all: Vec<Shown> = []
+    for i in w.players_of(n) { all.push(w.shown_now(i, [], true, data)) }
+    w.war.matches[n].shown = move all
+}
+priv fn World.tells_changes_of(mut w: World, n: u64, data: content.Content) {
+    let all: Vec<Shown> = []
+    let old = std.mem.replace(mut w.war.matches[n].shown, [])
+    let now_ms = w.now_ms
+    for i in w.players_of(n) {
+        let g = w.players[i].guid
+        let .Some(o) = old.find_index { x => x.guid == g } else { all.push(w.shown_now(i, [], true, data)); continue }
+        let was = old[o].clone()
+        let now = w.shown_now(i, was.waits, false, data)
+        let say: Vec<(str, str)> = []
+        for k in 0..3u64 { if now.life[k] != was.life[k] { say.push((["MHP", "CHP", "STA"][k].clone(), "${now.life[k]}")) } }
+        // Another kind of power is told with all there is to it.
+        let other = now.power[0] != was.power[0]
+        for k in 0..3u64 { if other || now.power[k] != was.power[k] { say.push((["PWT", "MPW", "CPW"][k].clone(), "${now.power[k]}")) } }
+        for k in 0..2u64 { if now.pet[k] != was.pet[k] { say.push((["PHP", "PET"][k].clone(), "${now.pet[k]}")) } }
+        if now.target != was.target { say.push(("TRG", hex_id(now.target))) }
+        for x in was.auras { if !now.auras.any({ y => y.same(x) }) { say.push(("AUR", aura_said(x, true, now_ms))) } }
+        for x in now.auras { if !was.auras.any({ y => y.same(x) && y.stacks == x.stacks && y.max_ms == x.max_ms && y.ends_ms == x.ends_ms }) { say.push(("AUR", aura_said(x, false, now_ms))) } }
+        for x in was.waits { if x.ends_ms > now_ms && !now.waits.any({ y => y.spell == x.spell }) { say.push(("RCD", "${x.spell}")) } }
+        for x in now.waits { if x.whole_s != 0 && !was.waits.any({ y => y.spell == x.spell && y.ends_ms == x.ends_ms }) { say.push(("ACD", "${x.spell},${x.whole_s},${x.whole_s}")) } }
+        for c in say { w.tells_watchers(n, said_of(g, c.0, c.1)) }
+        all.push(now)
+    }
+    w.war.matches[n].shown = move all
+}
+
+/// A watcher is told everything about those who play that they haven't been told of yet.
+priv fn World.tells_all_to(mut w: World, i: u64, data: content.Content) {
+    let .Some(n) = w.match_on(w.players[i].c.map) else { return }
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    if w.war.matches[n].phase != .On { return }
+    let .Some(k) = w.war.matches[n].watchers.find_index { x => x.guid == me } else { return }
+    let ran_s = (w.now_ms - w.war.matches[n].first_ms) / 1000
+    for x in w.war.matches[n].mates.clone() {
+        if w.war.matches[n].watchers[k].told.contains(x.guid) { continue }
+        let .Some(o) = w.player(x.guid) else { continue }
+        w.war.matches[n].watchers[k].told.push(x.guid)
+        let waits = if w.war.matches[n].shown.find_index({ y => y.guid == x.guid }) is .Some(s) { w.war.matches[n].shown[s].waits.clone() } else { [] }
+        let s = w.shown_now(o, waits, true, data)
+        let c = w.players[o].c
+        let say: Vec<(str, str)> = [
+            ("NME", c.name.clone()), ("TEM", if x.side == GOLD { "469" } else { "67" }), ("CLA", "${c.class}"), ("MHP", "${s.life[0]}"), ("CHP", "${s.life[1]}"), ("STA", "${s.life[2]}")
+            ("PWT", "${s.power[0]}"), ("MPW", "${s.power[1]}"), ("CPW", "${s.power[2]}"), ("PHP", "${s.pet[0]}"), ("PET", "${s.pet[1]}"), ("TRG", hex_id(s.target)), ("RES", "1"), ("CDC", "1")
+            ("TIM", "${if ran_s < MATCH_S { MATCH_S - ran_s } else { 0 }}")
+        ]
+        for y in s.waits { if y.whole_s != 0 && y.ends_ms >= w.now_ms + 1000 { say.push(("ACD", "${y.spell},${(y.ends_ms - w.now_ms) / 1000},${y.whole_s}")) } }
+        for y in s.auras { say.push(("AUR", aura_said(y, false, w.now_ms))) }
+        for y in say { w.send(sid, to_addon(said_of(x.guid, y.0, y.1))) }
+    }
+}
+
+/// Someone casts: for how long, less than nothing for a channel, or that it ended too soon. Ask only while `war.watched`.
+pub fn World.shows_cast(mut w: World, u: Who, spell: u32, ms: i32) {
+    let .One(i) = u else { return }
+    let g = w.players[i].guid
+    let .Some(n) = w.match_on(w.players[i].c.map) else { return }
+    if w.war.matches[n].phase != .On || w.war.matches[n].watchers.is_empty() || w.war.matches[n].at(g).is_none() { return }
+    w.tells_watchers(n, said_of(g, "SPE", "${content.shown_spell(spell)},$ms"))
+}
