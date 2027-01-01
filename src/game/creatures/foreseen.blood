@@ -1,0 +1,413 @@
+/// Blows that are announced before they land: `world.foresee`, `world.answer` and `world.interrupt`.
+///
+/// A mod opts a player in. From then on what creatures do to that player has two halves. First it is announced: the swing or
+/// the spell stands in `World.blows`, and the mod hears `blow`. When its time has come it waits a moment for the mod's word,
+/// and then it lands as it always did, or passes them by. Without a word it lands. The mod hears `blow_over` once for each.
+///
+/// Swings part in `World.blow` of `foes.blood`, where a creature would strike. Spells part in `World.finish_cast` of
+/// `magic.blood`, where each of those who are hit has what hits them on its way; a cast that takes a while is announced as it
+/// begins, or as they come into its reach. All of that is skipped with one look while no player is opted in, and whoever isn't
+/// is struck when they always were.
+///
+/// Not held back: what an aura that they bear does to them, what lies on the ground, auras around a creature, what answers
+/// their own blows by itself, things and traps, spells that only tell a script something, those that put them into a seat,
+/// and the harm that some scripts do without any spell.
+namespace game
+
+/// How one player is warned, and for which mod.
+@derive(keep.Keep)
+pub struct Foresight {
+    pub by: str
+    /// So long before it lands it is announced, and so long after that it waits for an answer.
+    pub lead_ms: u64 = 800
+    pub wait_ms: u64 = 250
+    /// Creatures take so many times as long between two swings at them.
+    pub slow: f32 = 1.0
+}
+
+/// What a mod said about a blow.
+@derive(Copy, Eq, keep.Keep)
+pub enum Verdict { Open, Lands, Misses, Blocks(f32) }
+
+@derive(Copy, Eq, keep.Keep)
+pub enum Form { Swing, Aimed, Missile, Around, Place, Cone }
+/// As mods know them.
+priv fn Form.word(f: Form) -> str { match f { .Swing => "swing", .Aimed => "aimed", .Missile => "missile", .Around => "around", .Place => "place", .Cone => "cone" } }
+/// What a blow covers.
+@derive(Copy, keep.Keep)
+pub struct Extent {
+    pub form: Form
+    /// How far it reaches, from the creature or from `at`; 0 when that is no matter.
+    pub reach: f32 = 0.0
+    /// Half of how wide a cone is, and the way it points.
+    pub half: f32 = 0.0
+    pub o: f32 = 0.0
+    pub at: engine.Vec3 = engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// A blow that was announced and hasn't landed.
+@derive(keep.Keep)
+pub struct Coming {
+    pub id: u32
+    /// The mod that heard of it; none any more once that has new code.
+    pub by: str
+    pub player: u64
+    pub creature: u64
+    /// Nothing for a swing, and whether that is its other hand's.
+    pub spell: u32 = 0
+    pub off: bool = false
+    pub school: u32 = 1
+    pub shape: Extent
+    pub lands_ms: u64
+    /// Until when it waits for an answer.
+    pub until_ms: u64
+    pub verdict: Verdict = .Open
+    /// When the hand was ready, for a swing that comes to nothing; not for one on top of its own.
+    pub had_ms: Option<u64> = .None
+    /// It was meant for whom the creature fights, and the creature fought.
+    pub aimed: bool = false
+    pub fought: bool = false
+    /// When the cast began that is still under way.
+    pub cast_ms: u64 = 0
+    /// What lands, once the cast is done, and for how long a channel holds from there.
+    pub flight: Option<Flight> = .None
+    pub holds_ms: u64 = 0
+    /// When it was last found to reach them, and whether its time has come: from there on nobody runs out of it.
+    pub found_ms: u64 = 0
+    pub struck: bool = false
+}
+
+/// The blow that is landing now: what it sets off at the same player comes along with it. `part` of it is kept off.
+@derive(Copy, keep.Keep)
+pub struct Befalling { pub creature: u64, pub player: u64, pub part: f32 }
+
+/// How far off a player counts as no matter for what was sent at them from further away than it goes.
+const NO_MATTER: f32 = 0.0
+
+// ---- Who is warned
+
+/// Warns a player from now on, for a mod. Of two mods the one that said it last has its way.
+pub fn World.foresees(mut w: World, guid: u64, move f: Foresight) { w.foreseen.insert(guid, f) }
+/// No more, if it is this mod that does. What was announced goes on as it was.
+pub fn World.foresees_no_more(mut w: World, guid: u64, by: str) {
+    let mine = if w.foreseen.get_view(guid) is .Some(f) { f.by == by } else { false }
+    if mine { let _ = w.foreseen.remove(guid) }
+}
+/// How long ahead someone is warned of a blow, and how much slower creatures swing at them; nothing for everybody else.
+pub fn World.warned(w: World, v: Who) -> Option<(u64, f32)> {
+    if w.foreseen.is_empty() { return .None }
+    let .One(i) = v else { return .None }
+    if w.foreseen.get_view(w.players[i].guid) is .Some(f) { .Some((f.lead_ms, f.slow)) } else { .None }
+}
+
+// ---- Announced
+
+/// Notes a blow, and has the mod that warns its player hear of it.
+priv fn World.announces(mut w: World, move b: Coming) {
+    let .Some(f) = w.foreseen.get_view(b.player) else { return }
+    b.by = f.by.clone()
+    b.until_ms = b.lands_ms + f.wait_ms
+    w.next_blow = if w.next_blow == 0xFFFF_FFFF { 1 } else { w.next_blow + 1 }
+    b.id = w.next_blow
+    let s = b.shape
+    let t: Vec<(str, Fact)> = [("id", .Num(b.id.to_f64())), ("seconds", .Num((b.lands_ms - std.num.min(w.now_ms, b.lands_ms)).to_f64() / 1000.0)), ("shape", .Text(s.form.word())), ("school", .Num(b.school.to_f64()))]
+    if b.spell != 0 { t.push(("spell", .Num(b.spell.to_f64()))) }
+    if s.reach > NO_MATTER { t.push(("reach", .Num(s.reach.to_f64()))) }
+    if s.form is .Around | .Place | .Cone { t.push(("x", .Num(s.at.x.to_f64()))); t.push(("y", .Num(s.at.y.to_f64()))); t.push(("z", .Num(s.at.z.to_f64()))) }
+    if s.form is .Cone { t.push(("o", .Num(s.o.to_f64()))); t.push(("angle", .Num((s.half * 2.0).to_f64()))) }
+    w.tells_mod(b.by, "blow", [fact_of(b.player), fact_of(b.creature), .Table(t)])
+    w.blows.push(move b)
+}
+/// A creature lifts its arm: the swing lands at `at`. `had` is when that hand was ready.
+pub fn World.lifts_arm(mut w: World, k: u64, v: Who, off: bool, at: u64, had: u64, kind: content.Kind) {
+    let c = w.creatures[k].guid
+    let to = w.guid_of(v)
+    let reach = melee_of(w.reach_of(.Beast(k)), w.reach_of(v))
+    // A script may have it strike from further off.
+    if ground.apart(w.creatures[k].at(), w.place_of(v).1) >= reach { reach = NO_MATTER }
+    let school = w.creatures[k].arm(kind).school
+    let (aimed, fought) = (w.creatures[k].target == to, w.creatures[k].mode == .Fight)
+    w.announces(Coming { id: 0, by: "", player: to, creature: c, off, school, shape: Extent { form: .Swing, reach }, lands_ms: at, until_ms: at, had_ms: if w.extra_of == 0 { .Some(had) } else { .None }, aimed, fought, found_ms: w.now_ms })
+}
+
+/// Whether an effect does something by itself. The rest tell a script of it, or bring on another spell that is looked at in
+/// its turn.
+priv fn weighs(sp: content.Spell, effects: u32) -> bool {
+    let any = false
+    for n in 0..3u64 {
+        let e = sp.effects[n]
+        if effects >> n.to_u32() & 1 == 0 || e.kind == 0 { continue }
+        // Whoever is taken into a seat is there at once: scripts go by that.
+        if e.is_aura() && e.aura == content.AURA_CONTROL_VEHICLE { return false }
+        // A mark that means something to a script alone.
+        if e.kind == content.EFFECT_APPLY_AURA && e.aura == content.AURA_DUMMY { continue }
+        match e.kind {
+            content.EFFECT_DUMMY | content.EFFECT_SCRIPT_EFFECT | content.EFFECT_TRIGGER_SPELL | content.EFFECT_TRIGGER_MISSILE | content.EFFECT_TRIGGER_SPELL_WITH_VALUE | content.EFFECT_TRIGGER_MISSILE_SPELL_WITH_VALUE => ()
+            _ => any = true
+        }
+    }
+    any
+}
+/// Whether those effects of a creature's spell are a blow to a player.
+priv fn World.is_blow(w: World, k: u64, i: u64, sp: content.Spell, effects: u32, data: content.Content) -> bool {
+    !w.creatures[k].is_spirit() && (!sp.is_positive() || sp.has_effect(content.EFFECT_DISPEL)) && weighs(sp, effects) && w.feelings(.Beast(k), .One(i), data).0
+}
+/// What some effects of a spell cover.
+priv fn extent_of(sp: content.Spell, effects: u32, c: Actor, ca: Auras, v: Actor, aim: Option<engine.Vec3>, spot: Option<engine.Vec3>) -> Extent {
+    let s = Extent { form: .Aimed }
+    for n in 0..3u64 {
+        let e = sp.effects[n]
+        if effects >> n.to_u32() & 1 == 0 || e.kind == 0 { continue }
+        for t in [e.target_a, e.target_b] {
+            let k = content.target_kind(t)
+            if !k.is_area() || k.object == 1 || k.object == 2 { continue }
+            let (at, r) = covers(sp, e, k, c, ca, v, aim, spot)
+            let form = if k.choice == 4 { Form.Cone } else if ground.apart(at, c.at) < 0.01 { Form.Around } else { Form.Place }
+            if s.form is .Aimed { s.form = form; s.at = at; if form is .Cone { s.half = cone_half(sp, t); s.o = if sp.is_custom(content.CUSTOM_CONE_BACK) { c.facing + 3.1415927 } else { c.facing } } }
+            if s.form == form { s.reach = std.num.max(s.reach, r) }
+        }
+    }
+    if !(s.form is .Aimed) { return s }
+    if sp.speed > 0.0 && !sp.is_channeled() { s.form = .Missile }
+    if span(sp, c, ca, v, true, true) is .Some(far) && ground.apart(c.at, v.at) < far.1 { s.reach = far.1 }
+    s
+}
+
+/// Whether what a creature's spell does to a player waits, because that is announced first. Then it is noted here.
+pub fn World.awaits_word(mut w: World, f: Flight, c: Cast, sp: content.Spell, me: Actor, ca: Auras, aim: Option<engine.Vec3>, data: content.Content) -> bool {
+    if f.reflected { return false }
+    let (.Some(.Beast(k)), .Some(.One(i))) = (w.who(f.caster), w.who(f.target)) else { return false }
+    let holds = if sp.is_channeled() && w.creatures[k].magic.cast is .Some(x) && x.channel && x.spell == c.spell && x.ends_ms != NEVER_MS { x.ends_ms - std.num.min(w.now_ms, x.ends_ms) } else { 0u64 }
+    let nth = w.blows.find_index({ b => b.cast_ms == c.began_ms && b.creature == f.caster && b.player == f.target && b.spell == c.spell && b.flight.is_none() && b.cast_ms != 0 })
+    if nth is .Some(n) {
+        // They were told as the cast began.
+        w.blows[n].flight = .Some(f)
+        w.blows[n].holds_ms = holds
+        w.blows[n].found_ms = w.now_ms
+        let until = w.blows[n].until_ms
+        w.channels_on(k, c.spell, until + holds)
+        return true
+    }
+    let .Some(x) = w.warned(.One(i)) else { return false }
+    // What a blow brings with it, and what gnaws at them already.
+    if w.landing is .Some(l) && l.creature == f.caster && l.player == f.target || w.ticking == f.target { return false }
+    if !w.is_blow(k, i, sp, f.effects, data) { return false }
+    let at = std.num.max(f.lands_ms, w.now_ms + x.0)
+    let shape = extent_of(sp, f.effects, me, ca, w.actor(.One(i), data), aim, f.spot)
+    let fought = w.creatures[k].mode == .Fight
+    w.announces(Coming { id: 0, by: "", player: f.target, creature: f.caster, spell: sp.id, school: sp.school, shape, lands_ms: at, until_ms: at, fought, flight: .Some(f), holds_ms: holds, found_ms: w.now_ms })
+    if holds > 0 { let until = w.blows[w.blows.len() - 1].until_ms; w.channels_on(k, c.spell, until + holds) }
+    true
+}
+/// A channel that takes hold later lasts as much longer.
+priv fn World.channels_on(mut w: World, k: u64, spell: u32, until: u64) {
+    let .Some(c) = w.creatures[k].magic.cast.clone() else { return }
+    if !c.channel || c.spell != spell || c.ends_ms >= until || c.ends_ms == NEVER_MS { return }
+    c.ends_ms = until
+    w.creatures[k].magic.cast = .Some(move c)
+    let guid = w.creatures[k].guid
+    w.around(guid, channel_update(guid, (until - w.now_ms).to_u32()), true)
+}
+
+// ---- Casts that take a while
+
+/// Some spells find out only when they go off whom they are for: by lot, by a script, or the nearest.
+priv fn World.is_plain(w: World, sp: content.Spell, c: Cast, data: content.Content) -> bool {
+    if sp.max_targets > 0 || c.most != 0 || c.only != 0 || w.has_script(sp.id, data) { return false }
+    !sp.effects.any { e => e.kind != 0 && (content.target_kind(e.target_a).choice == 3 || content.target_kind(e.target_b).choice == 3 || e.target_a == KNOWN_PLACE) }
+}
+/// Tells the players whom a cast under way would hit now, those who haven't heard of it. False when nobody else will have to.
+priv fn World.looks_ahead(mut w: World, k: u64, data: content.Content) -> bool {
+    let u = Who.Beast(k)
+    let .Some(c) = w.creatures[k].magic.cast.clone() else { return false }
+    let .Some(sp) = data.spells.get(c.spell) else { return false }
+    if c.channel || !w.lives(u) || sp.is_positive() && !sp.has_effect(content.EFFECT_DISPEL) || w.creatures[k].is_spirit() { return false }
+    let area = sp.is_area()
+    if area && !w.is_plain(sp, c, data) { return false }
+    sp.school = w.school_of(u, sp, data)
+    let guid = w.creatures[k].guid
+    let here = w.place_of(u)
+    let v = w.pointed(c.targets)
+    let aim: Option<engine.Vec3> = if v is .Some(t) { .Some(w.place_of(t).1) } else { .None }
+    let spot: Option<engine.Vec3> = if c.targets.mask & AT_GROUND != 0 { .Some(c.targets.ground.at) } else { .None }
+    let me = w.actor(u, data)
+    let ca = w.minds_of(u)
+    let laid = ground_effects(sp)
+    for g in in_order(w.foreseen.keys_view()) {
+        let .Some(i) = w.player(g) else { continue }
+        let t = Who.One(i)
+        let aimed = v == Option.Some(t)
+        if !aimed && !area || w.players[i].c.map != here.0 || w.players[i].away || !w.lives(t) || !w.same_phase(u, t) { continue }
+        if w.blows.any({ b => b.cast_ms == c.began_ms && b.creature == guid && b.player == g && b.spell == c.spell }) { continue }
+        let a = w.actor(t, data)
+        let hostile = w.feelings(u, t, data)
+        let seen = Seen { hostile: hostile.0, friendly: hostile.1, party: false, raid: false, aimed, pet: false }
+        if area { seen.sought = w.sought(u, t, sp, data) }
+        let effects = landing(sp, me, ca, a, seen, aim, spot) & ~laid
+        if effects == 0 || !w.is_blow(k, i, sp, effects, data) { continue }
+        if area && !sp.has(content.ATTR2_IGNORE_LINE_OF_SIGHT) && !w.casts_in(w.phase_of(u), here.0, eyes(spot ?? here.1), eyes(a.at)) { continue }
+        let .Some(x) = w.warned(t) else { continue }
+        let flies = if sp.speed > 0.0 { (std.num.max(ground.apart(here.1, a.at), 5.0) / sp.speed * 1000.0).to_u64() } else { 0 }
+        let at = std.num.max(c.ends_ms + flies, w.now_ms + x.0)
+        let shape = extent_of(sp, effects, me, ca, a, aim, spot)
+        let fought = w.creatures[k].mode == .Fight
+        w.announces(Coming { id: 0, by: "", player: g, creature: guid, spell: c.spell, school: sp.school, shape, lands_ms: at, until_ms: at, fought, cast_ms: c.began_ms, found_ms: w.now_ms })
+    }
+    area
+}
+/// A creature began a cast that takes a while.
+pub fn World.looms(mut w: World, k: u64) { let g = w.creatures[k].guid; if !w.looming.contains(g) { w.looming.push(g) } }
+/// A cast is done, and its own dice kept it off some of them.
+pub fn World.dice_kept(mut w: World, guid: u64, c: Cast, misses: Vec<(u64, Reach)>) {
+    for m in misses { if w.blows.find_index({ b => b.cast_ms == c.began_ms && b.cast_ms != 0 && b.creature == guid && b.player == m.0 && b.spell == c.spell && b.flight.is_none() }) is .Some(n) { w.blow_ends(n, "missed") } }
+}
+/// A cast was broken off.
+pub fn World.cast_stops(mut w: World, k: u64, c: Cast) {
+    let guid = w.creatures[k].guid
+    for id in w.blows_where({ b => b.creature == guid && b.spell == c.spell && (if c.channel { b.holds_ms > 0 } else { b.cast_ms == c.began_ms && b.flight.is_none() }) }) {
+        let .Some(n) = w.nth_blow(id) else { continue }
+        let over = w.creatures[k].health == 0 || w.blows[n].fought && w.creatures[k].mode != .Fight
+        w.blow_ends(n, if over { "gone" } else { "stopped" })
+    }
+}
+
+// ---- Every step
+
+priv fn World.blows_where(w: World, is: (Coming) -> bool) -> Vec<u32> { let v: Vec<u32> = []; for b in w.blows { if is(b) { v.push(b.id) } }; v }
+priv fn World.nth_blow(w: World, id: u32) -> Option<u64> { w.blows.find_index({ b => b.id == id }) }
+
+pub fn World.tend_blows(mut w: World, data: content.Content) {
+    if !w.cowed.is_empty() { let now = w.now_ms; w.cowed.retain { c => c.1 > now } }
+    if !w.looming.is_empty() {
+        let still: Vec<u64> = []
+        for g in std.mem.take(mut w.looming) { if w.by_guid.lookup(g) is .Some(k) { if w.looks_ahead(k, data) { still.push(g) } } }
+        w.looming = move still
+    }
+    if w.blows.is_empty() { return }
+    for id in w.blows_where({ _ => true }) {
+        let .Some(n) = w.nth_blow(id) else { continue }
+        let why = w.comes_to_nothing(n)
+        if !why.is_empty() { w.blow_ends(n, why); continue }
+        if w.now_ms < w.blows[n].lands_ms || w.blows[n].spell != 0 && w.blows[n].flight.is_none() { continue }
+        if !w.blows[n].struck {
+            if w.now_ms > w.blows[n].found_ms && w.falls_short(w.blows[n]) { w.blow_ends(n, "far"); continue }
+            w.blows[n].struck = true
+        }
+        if w.blows[n].verdict is .Open && w.now_ms < w.blows[n].until_ms && !w.blows[n].by.is_empty() { continue }
+        let .Ok(b) = try w.blows.remove(n) else { continue }
+        let word = w.comes_down(b, data)
+        w.tells_end(b, word)
+    }
+}
+/// Why a blow won't land any more, or an empty text.
+priv fn World.comes_to_nothing(w: World, n: u64) -> str {
+    let b = w.blows[n]
+    let .Some(i) = w.player(b.player) else { return "gone" }
+    let p = w.players[i]
+    // That their client has yet to say that it was put elsewhere is no shelter: `blows_pass` has seen to what was on its way.
+    if !p.is_alive() || p.away { return "gone" }
+    let begun = b.flight.is_some()
+    let at = w.by_guid.lookup(b.creature)
+    // What has left the hand of one who fell by itself since, as what bursts does, is on its way all the same.
+    let .Some(k) = at else { return if begun { "" } else { "gone" } }
+    if !w.lives(.Beast(k)) { return if begun { "" } else { "gone" } }
+    let c = w.creatures[k]
+    if c.home.map != p.c.map || !w.same_phase(.Beast(k), .One(i)) || b.fought && c.mode != .Fight { return "gone" }
+    if b.struck { return "" }
+    if b.spell == 0 {
+        if b.aimed && c.target != b.player { return "gone" }
+        if b.aimed && (c.magic.flags != 0 || c.flags & PACIFIED != 0) { return "stopped" }
+        return ""
+    }
+    if begun { return if b.holds_ms > 0 && !(c.magic.cast is .Some(x) && x.channel && x.spell == b.spell) { "stopped" } else { "" } }
+    // The cast went off, and not at them.
+    if c.magic.cast is .Some(x) && x.began_ms == b.cast_ms && x.spell == b.spell && !x.channel { "" } else { "far" }
+}
+/// Whether someone isn't there any more when a blow lands.
+priv fn World.falls_short(w: World, b: Coming) -> bool {
+    let .Some(v) = w.who(b.player) else { return true }
+    let it = w.place_of(v).1
+    let s = b.shape
+    match s.form {
+        .Missile => false
+        .Swing | .Aimed => s.reach > NO_MATTER && w.who(b.creature) is .Some(u) && w.lives(u) && ground.apart(w.place_of(u).1, it) >= s.reach
+        .Around | .Place => ground.apart(s.at, it) > s.reach
+        .Cone => ground.apart(s.at, it) > s.reach || !is_within(s.at, s.o, s.half, it)
+    }
+}
+/// Ends one that doesn't land. A hand that struck nobody is as ready as it was before.
+priv fn World.blow_ends(mut w: World, n: u64, why: str, ready: bool = true) {
+    let .Ok(b) = try w.blows.remove(n) else { return }
+    if ready && b.had_ms is .Some(had) && w.by_guid.lookup(b.creature) is .Some(k) && !(why == "far" && w.blows.any({ o => o.creature == b.creature && o.player == b.player && o.spell == 0 && o.off == b.off })) {
+        if b.off { w.creatures[k].mind.off_ms = std.num.min(w.creatures[k].mind.off_ms, had) } else { w.creatures[k].swing_ms = std.num.min(w.creatures[k].swing_ms, had) }
+    }
+    w.tells_end(b, why)
+}
+priv fn World.tells_end(mut w: World, b: Coming, why: str) {
+    if b.by.is_empty() { return }
+    w.tells_mod(b.by, "blow_over", [fact_of(b.player), fact_of(b.creature), .Num(b.id.to_f64()), .Text(why.clone())])
+}
+/// It lands, or passes them by. Gives how it ended.
+priv fn World.comes_down(mut w: World, b: Coming, data: content.Content) -> str {
+    let .Some(v) = w.who(b.player) else { return "gone" }
+    let by = w.by_guid.lookup(b.creature)
+    if b.verdict is .Misses {
+        if b.flight is .Some(f) { w.around(b.player, miss_log(f.caster, f.spell, [(b.player, .Miss)]), true) } else if by is .Some(_) {
+            let none = Hurt { school: b.school, damage: 0, resisted: 0, absorbed: 0 }
+            w.around(b.creature, swing_packet(b.creature, b.player, Blow { outcome: .Miss, hurts: [none, none], blocked: 0 }, w.health_of(v).0, b.off), false)
+        }
+        return "missed"
+    }
+    let was = w.landing
+    w.landing = .Some(Befalling { creature: b.creature, player: b.player, part: if b.verdict is .Blocks(x) { x } else { 0.0 } })
+    let hit = true
+    if b.flight is .Some(f) { let done = w.logged.len(); w.land(f, data); w.tells_log(done, f.caster, f.spell) } else if by is .Some(k) { hit = w.lands_blow(k, v, data, b.off) }
+    w.landing = was
+    if !hit { "missed" } else if b.verdict is .Blocks(_) { "blocked" } else { "landed" }
+}
+
+/// What a mod's word keeps off a blow that is landing now: of so much damage, how much.
+pub fn World.fended(w: World, from: u64, to: u64, damage: u32) -> u32 {
+    if w.landing is .Some(l) && l.part > 0.0 && l.creature == from && l.player == to { std.num.min(std.f32.ceil(damage.to_f32() * l.part).to_u32(), damage) } else { 0 }
+}
+
+// ---- What mods say
+
+/// A mod's word about a blow that it heard of. The last one counts.
+pub fn World.judges(mut w: World, id: u32, v: Verdict, by: str) { if w.nth_blow(id) is .Some(n) && w.blows[n].by == by { w.blows[n].verdict = v } }
+/// Breaks off all that a creature is about to do to anyone, and keeps it from more of that for so long. Nothing happens to one
+/// that can't be interrupted.
+pub fn World.interrupts(mut w: World, k: u64, ms: u64, data: content.Content) {
+    if w.withstands(.Beast(k), .Interrupt, data) { return }
+    let guid = w.creatures[k].guid
+    for id in w.blows_where({ b => b.creature == guid }) { if w.nth_blow(id) is .Some(n) { w.blow_ends(n, "stopped", false) } }
+    w.break_cast(.Beast(k), INTERRUPTED, data)
+    if ms == 0 { return }
+    let until = std.num.max(w.now_ms + ms, if w.cowed.find_index({ c => c.0 == guid }) is .Some(n) { w.cowed[n].1 } else { 0 })
+    w.cowed.retain { c => c.0 != guid }
+    w.cowed.push((guid, until))
+}
+pub fn World.is_cowed(w: World, guid: u64) -> bool { !w.cowed.is_empty() && w.cowed.any({ c => c.0 == guid && c.1 > w.now_ms }) }
+/// Whether a creature that was interrupted has to leave off a spell: one that does others harm.
+pub fn World.leaves_off(w: World, k: u64, sp: content.Spell) -> bool {
+    if !w.is_cowed(w.creatures[k].guid) || w.ticking != 0 && w.ticking != w.creatures[k].guid { return false }
+    !sp.is_positive() && weighs(sp, 7) && sp.effects.any({ e => e.kind != 0 && e.kind != content.EFFECT_SUMMON && !(e.target_b == 0 && e.target_a == 1) })
+}
+
+// ---- When somebody goes
+
+/// A player is somewhere else, or nowhere: nothing that was on its way reaches them.
+pub fn World.blows_pass(mut w: World, player: u64) {
+    if w.blows.is_empty() { return }
+    for id in w.blows_where({ b => b.player == player }) { if w.nth_blow(id) is .Some(n) { w.blow_ends(n, "gone") } }
+}
+/// Somebody killed a creature: what it was about to do dies with it.
+pub fn World.blows_die(mut w: World, creature: u64) {
+    if w.blows.is_empty() { return }
+    for id in w.blows_where({ b => b.creature == creature }) { if w.nth_blow(id) is .Some(n) { w.blow_ends(n, "gone") } }
+}
+/// A mod has new code, or none any more: it hears nothing of what the old was told, and that lands at its time.
+pub fn World.forgets_blows(mut w: World, by: str) {
+    for g in in_order(w.foreseen.keys_view()) { w.foresees_no_more(g, by) }
+    for b in mut w.blows { if b.by == by { b.by = "" } }
+}

@@ -66,6 +66,8 @@ Nothing hurts them until your function is done. If it does nothing, the next blo
 
 `examples/mods/last-stand` is a whole mod: players go down, and a friend can help them up in time.
 
+There are three more rules. With `"no_regen"` they don't get health back by resting. With `"no_falls"` no fall hurts a player. With `"casts_moving"` players cast, channel and shoot as they walk. Blizzard's client may still refuse or break off such a spell by itself.
+
 ### How gear looks
 
 `world.wear` changes what everyone sees, not what somebody wears:
@@ -133,6 +135,60 @@ Meanwhile the player's own body stands still, and whoever is steered can't act. 
 Nobody stays stuck. All three end when one of them dies, logs out, is teleported or gets to another map or phase, and when your mod's code changes. A player is free after 300 seconds unless you give another time.
 
 Blizzard's client is told all this by its own messages, but nobody has tried it there. It probably seats riders on the carrier's shoulders, whatever place you give, and lets them neither fight nor cast.
+
+### Blows that can be dodged
+
+`world.foresee` tells your mod of the blows of creatures before they land, so that a player can do something about them:
+
+```lua
+on("login", function(player) world.foresee(player, { lead = 0.8 }) end)
+
+on("blow", function(player, creature, blow)
+  if blow.shape == "swing" and dodging[player] then world.answer(blow.id, "miss") end
+end)
+
+on("blow_over", function(player, creature, id, why) end)
+```
+
+Every swing and every harmful spell of a creature at that player comes with `blow`, about `lead` seconds before it lands. A spell with a cast time comes when the cast begins, or when the player comes into its reach. `blow` says how long it takes, its shape and how far it reaches.
+
+`world.answer` says how it ends: `"land"`, `"miss"`, or `"block"` with a part from 0 to 1. You can answer at once or later. When the blow is due, the server waits `wait` seconds more for your answer, so a key that was pressed in time still counts when it arrives late. Without an answer the blow lands, so nobody is safe because their connection is slow.
+
+- A blow that lands does what it always did, with the same dice. It may still miss by itself.
+- One that misses does nothing at all to that player. It leaves no aura, and nothing else that comes with it.
+- A spell that strikes several people is decided for each of them. Those who aren't warned are struck when they always were.
+- Who is out of reach when it is due isn't struck. `blow_over` says `"far"` then. What covers an area stays where it was announced. Something that flies always arrives.
+- What a blow sets off at the same player shares its answer. It isn't announced again.
+- `slow = 1.5` gives creatures half as much time again between two swings at that player.
+
+`world.interrupt(creature, 2)` breaks off its cast and its announced blows. For two seconds it begins no swing and no harmful spell, and then it fights on. Many bosses can't be interrupted in this game, and then nothing happens. Ask `world.immune(creature, "interrupt")` first. `world.answer` works on everyone's blows.
+
+Some things aren't held back, and land as always:
+
+- Damage over time that the player has already, and whatever it sets off.
+- Fire, poison and other things on the ground, and traps.
+- Auras around a creature, and those that hurt whoever strikes it, like thorns.
+- Spells that only tell a boss's script something. The spell that the script casts then is announced.
+- Spells that seize a player, as some bosses and vehicles do.
+- The few deaths and wounds that a boss's script gives without any spell.
+- What was on its way before you called `world.foresee`.
+- Hits that a mod makes with `world.strike` or `world.hurt`.
+
+### Hits of your own
+
+`world.strike` has somebody hit as with their weapon, whenever you want:
+
+```lua
+world.strike(player, creature, { times = 1.5, stun = 1, throw = { speed = 12, up = 5 } })
+```
+
+It never misses, and neither distance nor facing matters, so check those yourself. All else is as in a normal hit: the weapon's dice, armor, critical hits, threat, the kill and its experience. Their next swing comes when it would have come anyway. To have a player hit only when you say so, keep them from swinging by themselves in your `client.lua`.
+
+Most bosses are immune to stuns and throws in this game. The hit then does its damage without them. `world.immune(creature, "stun")` and `world.immune(creature, "throw")` tell you beforehand.
+
+Creatures fly in an arc, and come down before a wall or the edge of a drop. `world.push` throws them too, and it also throws bosses, so ask first if yours shouldn't.
+
+`examples/mods/parry` uses both: a swing that is parried in time does nothing, and the player strikes back.
 
 ### Keeping things about a character
 
@@ -285,6 +341,8 @@ This is version 1 of the API.
 - `carry_over(rider, carrier, why)`: What this mod began with `world.carry` is over, once for each, and the rider is on the ground: "stopped" by `world.drop` or another `world.carry`, "left" when they got off, "time", "death" of either, "elsewhere" when one of them was teleported, took a flight or is on another map or in another phase, or "gone" when one left the world.
 - `control_over(unit, player, why)`: `player` doesn't steer them for this mod any more, once for each `world.control`: "stopped" by `world.release` or another `world.control`, "left" when the player let go of them, "time", "death" of either, "elsewhere" when one of them was teleported or is on another map or in another phase, or "gone" when one left the world.
 - `pick(player, creature, line, [id])`: They took a line of a `world.menu`: its number, from 1, and its `id` if it has one.
+- `blow(player, creature, blow)`: A creature is about to strike a player of `world.foresee`. `blow` is a table with `id`, for `world.answer`; `seconds` until it lands; `spell`, nil for a swing; `shape`: "swing", "aimed", "missile", "around" the creature, "place" or "cone"; `school`, 1 physical, 2 holy, 4 fire, 8 nature, 16 frost, 32 shadow and 64 arcane; `reach`, how far off in yards it strikes, from the creature or from `x`, `y` and `z`, which the last three shapes have; and for a cone also `o`, where it points, and `angle`, how wide it is, both in radians.
+- `blow_over(player, creature, id, why)`: How that blow ended, once for each: "landed"; "missed", by your answer or the game's own dice; "blocked"; "stopped" by `world.interrupt`, a stun or whatever else breaks off a cast; "far" when it was due and didn't reach them; or "gone" when one of the two died, left or was teleported, or the creature fights somebody else or nobody any more.
 - `brink(unit, by)`: What would have killed one whom this mod holds to the rule "undying" left them with 1 health; `by` is nil when nobody did it. Nothing else hurts them until this handler is done. Then `world.kill` lets them die after all, and `world.spare`, `world.peace` or `world.stun` keep them down.
 - `login(player, name, level)`
 - `logout(player, name)`: They are gone already, so only the name tells who it was.
@@ -353,6 +411,12 @@ Answered at once.
 - `world.carrier(unit)`: Who carries them, or whose seat they sit in; nil for nobody.
 - `world.riders(unit)`: A list of those they carry or have in their seats.
 - `world.entry(creature)`: Which kind it is: its number in the tables. nil for a player.
+- `world.rank(creature)`: 0 normal, 1 elite, 2 rare elite, 3 boss, 4 rare. nil for a player.
+- `world.immune(unit, what)`: Whether the game keeps them from a "stun", a "throw" or an "interrupt", as it does most bosses. `world.strike` then does its damage alone, and `world.interrupt` nothing.
+- `world.class(player)`: 1 warrior, 2 paladin, 3 hunter, 4 rogue, 5 priest, 6 death knight, 7 shaman, 8 mage, 9 warlock, 11 druid.
+- `world.race(player)`: 1 human, 2 orc, 3 dwarf, 4 night elf, 5 undead, 6 tauren, 7 gnome, 8 troll, 10 blood elf, 11 draenei.
+- `world.knows(player, spell)`: Whether it is in their book; nil when there is no such spell.
+- `world.party(player)`: A list of everyone in their party or raid who is in the world, themselves as well; only themselves when they are alone.
 - `world.money(player)`: In copper.
 - `world.items(player, item)`: How many they carry.
 - `world.recall(player, key)`: What this mod had `world.remember` keep with them; nil when there is nothing.
@@ -376,17 +440,20 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.learn(player, spell)`: Puts a spell in their book. Clients show one of a mod's own as the spell it looks like.
 - `world.unlearn(player, spell)`: Takes it out.
 - `world.wear(player, [slot], [item])`: Has what they wear there look like another item to everyone, or like nothing with 0. Without an item it looks as it is again, and without a slot all does. What they really wear stays, with all that it does. The slots are "head", "shoulders", "back", "chest", "shirt", "tabard", "wrists", "hands", "waist", "legs", "feet", "main_hand", "off_hand" and "ranged". It lasts until they leave, so do it again on "login".
-- `world.push(player, way, speed, up)`: Sends a player flying: "forward", "back", "left", "right" or an angle from where they face, yards a second over the ground, and upwards.
+- `world.foresee(player, [how])`: Announces to this mod, by "blow", whatever creatures are about to do to this player, and waits for its word when it is due. `how` is a table, which may be empty, with any of `lead`, how many seconds before it lands, 0.8 unless you say, up to 10; `wait`, how many it waits after that for `world.answer`, 0.25 unless you say, up to 5; and `slow`, so many times as long between two swings at them, from 0.1 to 20. Without `how` it ends. It also ends when they log out or this mod's code changes, so call it in "login" and "start". Of two mods the one that said it last hears of the blows.
+- `world.answer(id, how, [part])`: How a blow of "blow" ends: "land", "miss", or "block" with the part of its damage that is kept off, from 0 to 1, all of it unless you say. The last answer before it ends counts, and it waits until the blow is due. Without one it lands.
 - `world.set_rate(what, times)`: How much of its worth a kill ("xp") or a quest ("quest") gives, for everyone.
 - `world.heal(unit, amount)`: Gives back health, up to what they can have.
 - `world.set_health(unit, health)`: Their health now, from 1 up to what they can have. Outside of a fight they soon get back what they lack.
 - `world.hurt(unit, amount, [by])`: Takes health, past armor and shields. `by`, a unit, gets the kill and the enmity.
 - `world.spare(unit, seconds)`: Nothing hurts them for so long.
 - `world.peace(unit, seconds)`: Nobody can attack them for so long, and those who do leave off. A player who attacks someone ends it. 0 ends it now.
-- `world.rule(unit, rule, on)`: Holds them to a rule, or lets them off. "undying": what would kill them leaves them with 1 health, and this mod hears "brink"; a few ends that a raid's script brings kill all the same. "no_regen": they don't get health back by resting. A rule lasts until `on` is false, they log out or this mod's code changes, so set it in "login" and "start".
+- `world.rule(unit, rule, on)`: Holds them to a rule, or lets them off. "undying": what would kill them leaves them with 1 health, and this mod hears "brink"; a few ends that a raid's script brings kill all the same. "no_regen": they don't get health back by resting. "no_falls": no fall hurts a player. "casts_moving": walking neither ends nor forbids what a player casts. A rule lasts until `on` is false, they log out or this mod's code changes, so set it in "login" and "start".
 - `world.kill(unit, [by])`: They die, whatever `world.rule` and `world.spare` say. `by`, a unit, gets the kill.
 - `world.emote(unit, emote, [seconds])`: A gesture, or with `seconds` how they hold themselves for so long; 0 as the emote ends that, and so does walking for a player who sits, sleeps, kneels or lies there. By the numbers of the client's Emotes.dbc: 1 talks, 4 cheers, 10 dances, 12 sleeps, 13 sits, 65 lies dead, 68 kneels.
 - `world.play(unit, [animation], [how])`: Has them play an animation that a mod brings to clients, such as "spin/dance", for everyone who sees them, at the same moment for all. `how` is a table with any of `seconds`, how long, or until you end it; `from`, how many seconds in; `speed`; `emote`, what they hold meanwhile for clients that don't have it; `through = true`, so that neither walking nor a fight ends it; and `with`, a unit beside whom they are seen, `ahead`, `left` and `up` in yards from where that one looks and `turn` in radians. Without an animation it ends.
+- `world.push(unit, way, speed, up)`: Sends them flying: "forward", "back", "left", "right" or an angle from where they face, yards a second over the ground, and upwards. A creature flies in an arc, at most 60 yards, and comes down on the ground before a wall or the edge of a drop; that breaks off its cast. Bosses fly as well. Not one that is carried, steered, aboard a ship or on its way back from a fight.
+- `world.strike(unit, target, [how])`: `unit` hits `target` as with the weapon they hold, and never misses: with their strength and auras, critical hits, the target's armor, and all that follows from a hit. Distance and facing don't matter, and their own next swing comes when it would have. Nothing happens when `unit` may not attack `target`. `how` is a table with any of `times`, so many times the damage, up to 1000; `amount`, so much instead of what the weapon does, before armor; `spell`, what the log calls it; `off = true`, with the other hand; `stun`, in seconds; and `throw = { speed = 10, up = 5 }`, which sends them flying away from `unit`. A stun or a throw that they are immune to is left out, and the rest of the hit lands; see `world.immune`.
 - `world.move(unit, place, [run])`: Sends them to a place on their map, on foot unless `run` is true; "move_over" when they are there or it ends otherwise. A creature stays there from then on. A player's keys do nothing until they arrive, for 300 seconds at most; they take the ways of the ground, and go through no wall and no shut door.
 - `world.stop(unit)`: They leave off where `world.move` sent them, and a player has their keys back. A creature leaves off its rounds as well and stays where it is; not one that fights, see `world.calm`.
 - `world.face(unit, unit or place)`: They turn that way, if they stand still.
@@ -404,6 +471,7 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.watch(creature or entry)`: This mod hears of that creature, or of all of a kind, as of one it made.
 - `world.attack(creature, unit)`: Has it fight someone before anyone else. A player can only strike back at one whose faction lets them.
 - `world.calm(creature)`: It stops fighting, where it stands. One that hates whoever is near starts again.
+- `world.interrupt(creature, [seconds])`: Breaks off its cast and all its blows that were announced, and for so long it begins no swing and no spell that harms anyone. It goes on with its fight otherwise. One that is immune to being interrupted isn't; see `world.immune`.
 - `world.speak(creature, text, [how], [to])`: It says something for all to hear: "say", "yell", "emote", or "whisper" to one player. `$n` in the text is the name of whom it speaks to.
 - `world.set_max_health(creature, health)`: The most it can have, and all of that now.
 - `world.set_size(creature, times)`: 1 is its own size, from 0.1 to 10.
