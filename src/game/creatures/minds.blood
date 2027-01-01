@@ -3,8 +3,9 @@
 /// Ported from AzerothCore's `SmartScript.cpp`, `SmartAI.cpp`, `SmartScriptMgr.h` and
 /// `ConditionMgr.cpp` (GPL-2.0-or-later). What lines do and to whom is in `minds_deeds.blood`, where
 /// they send creatures in `orders.blood`, what they say in `speech.blood`.
-/// Not ported: events about charms and transports, creatures noticing other creatures by script, and conditions other than
-/// those in `holds_for`; a line with one of these doesn't come up.
+/// Who comes near a creature's script hears from `World.spies`, when it is another creature, and when it is a player
+/// from `World.look`. Not ported: events about charms and transports, and conditions other than those in `holds_for`;
+/// a line with one of these doesn't come up.
 ///
 /// A creature's script costs nothing until something happens to it or one of its times comes:
 /// `wake_ms` says when that is, and `hears` which events any of its lines asks for.
@@ -98,6 +99,11 @@ pub struct Mind {
     pub last_ms: u64
     pub wake_ms: u64
     pub watch_ms: u64
+    /// When it next looks for other creatures that come near, and when it last did: only those do whose lines ask for
+    /// it, and this far about them.
+    pub spy_ms: u64 = NO_TIME
+    pub spied_ms: u64 = 0
+    pub spies: f32 = 0.0
     pub deep: u32
     /// The list of actions under way: its next line, its end, how long until it, and when its time runs:
     /// 0 at rest, 1 in a fight, else always.
@@ -234,8 +240,10 @@ pub fn World.learn_lines(mut w: World, k: u64, of: (u32, u32), data: content.Con
         let hears = [0u64; 2]
         let far: f32 = 0.0
         let main = false
+        let spies: f32 = 0.0
         for n in 0..of.1.to_u64() {
             let l = data.scripts.lines[of.0.to_u64() + n]
+            if (l.event == SEEN_AT_REST || l.event == SEEN_FIGHTING) && l.e[4] == 0 { spies = std.num.max(spies, std.num.min(l.e[1].to_f32(), MOST_SPIED)) }
             beats.push(Beat { left: w.first_wait(l), ran: false, late: false, sure: false })
             if l.event < 128 { hears[(l.event / 64).to_u64()] |= 1u64 << (l.event % 64).to_u64() }
             // Its main spell says how far from its foe it stays; without one the first that asks for it.
@@ -246,6 +254,8 @@ pub fn World.learn_lines(mut w: World, k: u64, of: (u32, u32), data: content.Con
         w.creatures[k].mind.lines = of
         w.creatures[k].mind.beats = beats
         w.creatures[k].mind.hears = hears
+        w.creatures[k].mind.spies = spies
+        w.creatures[k].mind.spy_ms = if spies > 0.0 { w.now_ms } else { NO_TIME }
         w.creatures[k].mind.keep = far
         w.creatures[k].mind.reach = far
         w.creatures[k].mind.wake_ms = if of.1 > 0 { w.now_ms } else { NO_TIME }
@@ -503,6 +513,43 @@ priv fn World.bears_part(w: World, u: Who, spell: u32, n: u32) -> bool {
 pub fn World.faces(w: World, u: Who, at: engine.Vec3) -> bool { match u { .One(i) => { let m = w.players[i].move_; is_ahead(m.x, m.y, m.o, at.x, at.y, 1.5707964) }, .Beast(k) => { let c = w.creatures[k]; is_ahead(c.x, c.y, c.o, at.x, at.y, 1.5707964) } } }
 /// Players and creatures within `reach` of a creature, itself included.
 pub fn World.all_near(w: World, k: u64, reach: f32) -> Vec<Who> { w.nearby(w.creatures[k].home.map, w.creatures[k].at(), std.num.min(reach, 250.0) + 1.5) }
+
+// ---- Who comes near
+
+/// How often one looks, in milliseconds. AzerothCore tells everyone near whenever a creature has gone a yard, a half
+/// second later at most; here only those look whose lines ask for it, and they are few.
+priv const SPY_MS: u64 = 1000
+/// No farther than `Unit::ExecuteDelayedUnitAINotifyEvent` looks.
+priv const MOST_SPIED: f32 = 60.0
+
+/// One whose lines care for who comes near hears of each creature there that went anywhere since it last looked, and of
+/// all of them when it did so itself, or looks for the first time.
+pub fn World.spies(mut w: World, k: u64, data: content.Content) {
+    w.creatures[k].mind.spy_ms = w.now_ms + SPY_MS + k % 8 * 50
+    if w.creatures[k].mode != .Rest && w.creatures[k].mode != .Fight || w.creatures[k].magic.flags & SIGHTLESS != 0 { return }
+    let since = std.mem.replace(mut w.creatures[k].mind.spied_ms, w.now_ms)
+    let c = w.creatures[k]
+    let far = c.mind.spies + 5.0
+    let all = since == 0 || c.trod_ms >= since
+    let (map, at, phase) = (c.home.map, c.at(), c.phase)
+    let there: Vec<u64> = []
+    let xs = (content.cell_index(at.x - far), content.cell_index(at.x + far))
+    let ys = (content.cell_index(at.y - far), content.cell_index(at.y + far))
+    for a in xs.0..xs.1 + 1 { for b in ys.0..ys.1 + 1 {
+        let .Some(list) = w.grid.get_view(content.cell_of(map, a, b)) else { continue }
+        for n32 in list {
+            let n = n32.to_u64()
+            let o = w.creatures[n]
+            if n == k || !all && o.trod_ms < since || !near(at.x, at.y, o.x, o.y, far) || o.mode != .Rest && o.mode != .Fight && o.mode != .Home || o.hidden || o.phase & phase == 0 { continue }
+            there.push(o.guid)
+        }
+    } }
+    for g in there {
+        let event = if w.creatures[k].mode == .Fight { SEEN_FIGHTING } else { SEEN_AT_REST }
+        if !w.creatures[k].mind.asks(event) || w.creatures[k].mode == .Dead || w.creatures[k].mode == .Gone { continue }
+        if w.who(g) is .Some(u) && w.lives(u) { w.hear(k, event, g, 0, 0, 0, data) }
+    }
+}
 
 // ---- What happens to it
 
