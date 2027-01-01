@@ -1,0 +1,141 @@
+/// What the members of a party know of each other out of view: how they are, where, what is on them, and the
+/// same of the companion at their side.
+///
+/// Ported from AzerothCore's `GroupHandler.cpp` (`BuildPartyMemberStatsChangedPacket` and
+/// `HandleRequestPartyMemberStatsOpcode`), `Group.cpp` (`UpdatePlayerOutOfRange`), `Group.h` and
+/// `Unit.cpp` (`UpdateAuraForGroup`) (GPL-2.0-or-later). AzerothCore notes every change and tells of them after each
+/// step; here whatever differs from the last time is told every `STATS_MS`. A change of an aura carries its marks
+/// as the whole message does, where AzerothCore writes 1 for a player's. It also never says that a seat changed.
+namespace game
+
+/// What a message has in it, as bits in the order in which it comes: status, health, most health, kind of power, power,
+/// most power, level, zone, place, auras; the companion's id, name, looks, health, most health, kind of power, power, most
+/// power, auras; the seat in a vehicle.
+priv const AFAR_ALL: u32 = 0x7_FFFF
+priv const AFAR_ASKED: u32 = 0x4_1BF7
+priv const AFAR_POWER_KIND: u32 = 0x8
+priv const AFAR_POWERS: u32 = 0x30
+priv const AFAR_AURAS: u32 = 0x200
+priv const AFAR_PET: u32 = 0x400
+priv const AFAR_PET_NAME: u32 = 0x800
+/// The companion's life and power, which the answer to a question only has when there is one.
+priv const AFAR_PET_LIFE: u32 = 0x3_E000
+priv const AFAR_PET_POWER_KIND: u32 = 0x8000
+priv const AFAR_PET_POWERS: u32 = 0x3_0000
+priv const AFAR_PET_AURAS: u32 = 0x4_0000
+priv const AFAR_SEAT: u32 = 0x8_0000
+/// Bytes of each that is a number.
+priv const AFAR_WIDTHS: [u8; 20] = [2, 4, 4, 1, 2, 2, 2, 2, 4, 0, 0, 0, 2, 4, 4, 1, 2, 2, 0, 4]
+/// The most places for auras that fit in.
+priv const AFAR_PLACES: u8 = 64
+
+/// How a member was when those of the party who don't see them last heard.
+@derive(keep.Keep)
+pub struct Afar {
+    /// By the bits above.
+    pub numbers: [u32; 20] = [0u32; 20]
+    pub auras: Vec<AfarAura> = []
+    pub pet: u64 = 0
+    pub pet_name: str = ""
+    pub pet_auras: Vec<AfarAura> = []
+}
+@derive(Copy, Eq, keep.Keep)
+pub struct AfarAura { pub slot: u8, pub spell: u32, pub marks: u8 }
+
+priv fn from_afar(a: Auras, unit: u64) -> Vec<AfarAura> { [AfarAura { slot: x.slot, spell: content.shown_spell(x.spell), marks: x.marks(unit) } for x in a.list if x.slot < AFAR_PLACES] }
+
+priv fn World.afar(w: World, i: u64) -> Afar {
+    let p = w.players[i]
+    let a = Afar { auras: from_afar(p.magic.auras, p.guid) }
+    let war = p.fields[U_BYTES_2]
+    a.numbers[0] = 1 | (if war & FLAGGED != 0 { 2u32 } else { 0 }) | (if p.c.ghost { 8u32 } else if p.fields[U_HEALTH] == 0 { 4 } else { 0 }) | (if war & FOR_ALL != 0 { 0x10u32 } else { 0 })
+        | (if p.fields[P_FLAGS] & AWAY != 0 { 0x40u32 } else { 0 }) | (if p.fields[P_FLAGS] & NOT_NOW != 0 { 0x80u32 } else { 0 })
+    a.numbers[1] = if p.c.ghost { 1 } else { p.fields[U_HEALTH] }; a.numbers[2] = p.fields[U_MAXHEALTH]
+    a.numbers[3] = p.stats.power; a.numbers[4] = p.power(); a.numbers[5] = p.stats.max_power()
+    a.numbers[6] = p.c.level; a.numbers[7] = p.c.zone
+    a.numbers[8] = (p.move_.x.to_i64() & 0xFFFF).to_u32() | (p.move_.y.to_i64() & 0xFFFF).to_u32() << 16
+    if w.pet(i) is .Some(k) {
+        let c = w.creatures[k]
+        a.pet = c.guid; a.pet_name = c.keep.name.clone(); a.pet_auras = from_afar(c.magic.auras, c.guid)
+        a.numbers[12] = c.shown; a.numbers[13] = if c.mode == .Dead { 0 } else { c.health }; a.numbers[14] = c.max_health
+        a.numbers[15] = c.uses; a.numbers[16] = c.mana; a.numbers[17] = c.max_mana
+    }
+    if !w.rides.is_empty() && w.seat_of(p.guid) is .Some(x) { if w.rides[x.0].chairs[x.1] is .Some(s) { a.numbers[19] = s.id } }
+    a
+}
+
+/// The places where `now` differs from `was`, a bit each.
+priv fn places_moved(now: Vec<AfarAura>, was: Vec<AfarAura>) -> u64 {
+    let m = 0u64
+    for x in now { if !was.contains(x) { m |= 1u64 << x.slot.to_u32() } }
+    for x in was { if !now.any({ y => y.slot == x.slot }) { m |= 1u64 << x.slot.to_u32() } }
+    m
+}
+/// What differs from the last time.
+priv fn Afar.moved(a: Afar, was: Afar) -> u32 {
+    let m = 0u32
+    for b in 0..20u64 { if a.numbers[b] != was.numbers[b] { m |= 1u32 << b.to_u32() } }
+    if places_moved(a.auras, was.auras) != 0 { m |= AFAR_AURAS }
+    if a.pet != was.pet { m |= AFAR_PET }
+    if a.pet_name != was.pet_name { m |= AFAR_PET_NAME }
+    if places_moved(a.pet_auras, was.pet_auras) != 0 { m |= AFAR_PET_AURAS }
+    // Another kind of power comes with how much there is of it.
+    if m & AFAR_POWER_KIND != 0 { m |= AFAR_POWERS }
+    if m & AFAR_PET_POWER_KIND != 0 { m |= AFAR_PET_POWERS }
+    m
+}
+
+/// The auras in these places; one that is empty has no spell.
+priv fn put_afar_auras(mut p: wire.Packet, list: Vec<AfarAura>, places: u64) {
+    p.u64(places)
+    for k in 0..AFAR_PLACES {
+        if places >> k.to_u32() & 1 == 0 { continue }
+        if list.find_index({ x => x.slot == k }) is .Some(n) { p.u32(list[n].spell); p.u8(list[n].marks) } else { p.u32(0); p.u8(0) }
+    }
+}
+priv fn Afar.message(a: Afar, op: u16, who: u64, mask: u32, places: u64, pet_places: u64) -> wire.Packet {
+    let p = wire.Packet.new(op)
+    if op == SMSG_PARTY_MEMBER_STATS_FULL { p.u8(0) }
+    p.packed(who)
+    p.u32(mask)
+    for b in 0..20u64 {
+        if mask >> b.to_u32() & 1 == 0 { continue }
+        let v = a.numbers[b]
+        match b {
+            9 => put_afar_auras(mut p, a.auras, places)
+            10 => p.u64(a.pet)
+            11 => p.text(a.pet_name)
+            18 => put_afar_auras(mut p, a.pet_auras, pet_places)
+            _ => match AFAR_WIDTHS[b] { 1 => p.u8((v & 0xFF).to_u8()), 2 => p.u16((v & 0xFFFF).to_u16()), _ => p.u32(v) }
+        }
+    }
+    p
+}
+
+/// Tells the rest of the party how a member is: everything to all of them, or what changed to those who can't see it.
+pub fn World.tell_stats(mut w: World, i: u64, everyone: bool) {
+    let me = w.players[i].guid
+    let to = [w.players[k].sid for k in w.party(i) if k != i && (everyone || !w.players[k].seen.contains(me))]
+    // Whoever is the first to go out of view hears everything.
+    if to.is_empty() { w.players[i].told_afar = .None; return }
+    let now = w.afar(i)
+    let mask = AFAR_ALL | if now.numbers[19] != 0 { AFAR_SEAT } else { 0 }
+    let places = 0xFFFF_FFFF_FFFF_FFFFu64
+    let pet_places = if now.pet != 0 { places } else { 0 }
+    if !everyone && w.players[i].told_afar is .Some(was) {
+        mask = now.moved(was)
+        places = places_moved(now.auras, was.auras)
+        pet_places = places_moved(now.pet_auras, was.pet_auras)
+    }
+    if mask != 0 { let p = now.message(SMSG_PARTY_MEMBER_STATS, me, mask, places, pet_places); w.out.push(Out { sid: to[0], to: to, packet: move p }) }
+    w.players[i].told_afar = .Some(now)
+}
+
+/// The answer to a client that asks how someone of its party is, as it does when they go out of view.
+pub fn World.answer_stats(mut w: World, sid: u64, k: u64) {
+    // All out of view have to know the same, since from now on they hear only of what is different from this.
+    w.tell_stats(k, false)
+    let now = w.afar(k)
+    let mask = AFAR_ASKED | (if now.numbers[3] != 0 { AFAR_POWER_KIND } else { 0 }) | (if now.pet != 0 { AFAR_PET | AFAR_PET_LIFE } else { 0 }) | (if now.numbers[19] != 0 { AFAR_SEAT } else { 0 })
+    w.send(sid, now.message(SMSG_PARTY_MEMBER_STATS_FULL, w.players[k].guid, mask, places_moved(now.auras, []), places_moved(now.pet_auras, [])))
+}
