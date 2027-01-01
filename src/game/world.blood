@@ -80,6 +80,8 @@ pub struct World {
     pub by_guid: Map<u64, u64>
     /// Live creatures by the cell they stand in now.
     pub grid: Map<u64, Vec<u32>>
+    /// Those of them that are seen from afar, by square; see `distant.blood`.
+    pub distant: Map<u64, Vec<u32>> = Map.new()
     /// Cells whose spawns are live.
     pub woken: Set<u64>
     /// What the pools of each map chose.
@@ -906,26 +908,26 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
     w.ground.ask(map, x, y, SIGHT + AHEAD)
     w.open_pools(map, data)
     let ghost = w.players[i].c.ghost
-    // On a field players see each other from further off.
-    let far = if w.match_on(map).is_some() { 250.0 } else { SIGHT }
+    let reach = w.sight_from(map, x, y)
+    let far = w.sight_of_players(map, reach)
     let apart = w.players[i].magic.auras.shades(content.AURA_MOD_INVISIBILITY)
     let phase = w.players[i].phase
     let u = Updates.new()
     let now: Set<u64> = Set.new()
     let new: Vec<u64> = []
     let close: Vec<u64> = []
-    let cx = (content.cell_index(x - SIGHT), content.cell_index(x + SIGHT))
-    let cy = (content.cell_index(y - SIGHT), content.cell_index(y + SIGHT))
+    let cx = (content.cell_index(x - reach), content.cell_index(x + reach))
+    let cy = (content.cell_index(y - reach), content.cell_index(y + reach))
     for a in cx.0..cx.1 + 1 { for b in cy.0..cy.1 + 1 {
         let cell = content.cell_of(map, a, b)
         w.wake(data, cell)
         if w.grid.get_view(cell) is .Some(list) {
             for k in list {
                 let c = w.creatures[k.to_u64()]
-                if !near(x, y, c.x, c.y, SIGHT + 10.0) { continue }
+                if !near(x, y, c.x, c.y, reach + 10.0) { continue }
                 if c.phase & phase == 0 { continue }
                 close.push(k.to_u64())
-                if !near(x, y, c.x, c.y, SIGHT) || !w.can_be_seen(k.to_u64(), i, ghost, apart, data) { continue }
+                if !c.is_in_sight(x, y, reach) || !w.can_be_seen(k.to_u64(), i, ghost, apart, data) { continue }
                 let _ = now.insert(c.guid)
                 if !w.players[i].seen.contains(c.guid) { new.push(c.guid) }
             }
@@ -934,16 +936,17 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
     // Whoever looks elsewhere is noticed where they stand all the same.
     if w.players[i].fields[P_FARSIGHT] != 0 { for v in w.nearby(map, w.players[i].at(), SIGHT) { if v is .Beast(k) { if !close.contains(k) { close.push(k) } } } }
     for q in w.players {
-        if q.guid != me && !q.away && q.c.map == map && q.phase & phase != 0 && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, far) && !w.is_hidden_from(q, i) { let _ = now.insert(q.guid); if !w.players[i].seen.contains(q.guid) { new.push(q.guid) } }
+        if q.guid != me && !q.away && q.c.map == map && q.phase & phase != 0 && (ghost || !q.c.ghost) && near(x, y, q.move_.x, q.move_.y, reaches_to(far, map, q.move_.x, q.move_.y)) && !w.is_hidden_from(q, i) { let _ = now.insert(q.guid); if !w.players[i].seen.contains(q.guid) { new.push(q.guid) } }
     }
-    w.look_at_things(i, data, map, x, y, w.players[i].seen, mut now, mut u)
-    w.look_at_movers(data, map, x, y, w.players[i].seen, mut now, mut u)
-    w.look_at_flags(data, map, x, y, w.players[i].seen, mut now, mut u)
+    w.look_afar(i, map, x, y, ghost, apart, mut now, mut new, data)
+    w.look_at_things(i, data, map, x, y, reach, w.players[i].seen, mut now, mut u)
+    w.look_at_movers(data, map, x, y, reach, w.players[i].seen, mut now, mut u)
+    w.look_at_flags(data, map, x, y, reach, w.players[i].seen, mut now, mut u)
     w.look_at_props(data, map, w.players[i].seen, mut now, mut u)
-    w.look_at_corpses(me, phase, map, x, y, w.players[i].seen, mut now, mut u, data)
-    w.look_at_bones(map, x, y, w.players[i].seen, mut now, mut u)
-    w.look_at_traps(phase, map, x, y, w.players[i].seen, mut now, mut u, data)
-    w.look_at_areas(phase, map, x, y, w.players[i].seen, mut now, mut u)
+    w.look_at_corpses(me, phase, map, x, y, reach, w.players[i].seen, mut now, mut u, data)
+    w.look_at_bones(map, x, y, reach, w.players[i].seen, mut now, mut u)
+    w.look_at_traps(phase, map, x, y, reach, w.players[i].seen, mut now, mut u, data)
+    w.look_at_areas(phase, map, x, y, reach, w.players[i].seen, mut now, mut u)
     // What carries someone has to be there before them.
     let last: Vec<u64> = []
     for g in new { if w.by_guid.lookup(g) is .Some(k) { if w.creatures[k].on != 0 { last.push(g) } } }
@@ -984,7 +987,7 @@ pub fn World.look(mut w: World, data: content.Content, i: u64) {
 }
 
 /// Whether a creature that is near enough is there for a player to see, who is a ghost or `apart` from the world by an aura.
-priv fn World.can_be_seen(w: World, k: u64, i: u64, ghost: bool, apart: u32, data: content.Content) -> bool {
+pub fn World.can_be_seen(w: World, k: u64, i: u64, ghost: bool, apart: u32, data: content.Content) -> bool {
     let c = w.creatures[k]
     if c.mode == .Gone || c.hidden || c.mind.whose != 0 && c.mind.whose != w.players[i].guid { return false }
     if !ghost && data.kinds.get_view(c.kind) is .Some(kind) && kind.npc_flags & GHOST_ONLY != 0 { return false }
@@ -1012,7 +1015,7 @@ pub fn World.comes_into_view(mut w: World, k: u64, data: content.Content) {
     let to = [i for i in 0..w.players.len() if !w.players[i].away && w.players[i].c.map == c.home.map && w.players[i].phase & c.phase != 0 && !w.players[i].seen.contains(guid)]
     for i in to {
         let eye = w.viewpoint(i)
-        if !near(eye.x, eye.y, c.x, c.y, SIGHT) || !w.can_be_seen(k, i, w.players[i].c.ghost, w.players[i].magic.auras.shades(content.AURA_MOD_INVISIBILITY), data) { continue }
+        if !c.is_in_sight(eye.x, eye.y, w.sight_from(c.home.map, eye.x, eye.y)) || !w.can_be_seen(k, i, w.players[i].c.ghost, w.players[i].magic.auras.shades(content.AURA_MOD_INVISIBILITY), data) { continue }
         let u = Updates.new()
         w.creates(k, i, mut u, data)
         let _ = w.brings_in_view(i, guid)
