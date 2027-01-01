@@ -4,8 +4,8 @@
 ///
 /// Ported from AzerothCore's `MiscHandler.cpp`, `MovementHandler.cpp`, `ItemHandler.cpp`,
 /// `SpellHandler.cpp`, `QuestHandler.cpp`, `TicketHandler.cpp` and `Player.cpp` (GPL-2.0-or-later).
-/// Not ported: tickets and reports, which nobody here would read, declined names
-/// and voices.
+/// Not ported: keeping complaints, which nobody here would read, declined names and voices. AzerothCore leaves out
+/// the second byte of the answer to a complaint.
 namespace game
 
 priv const CMSG_MOUNTSPECIAL_ANIM: u16 = 0x171
@@ -65,6 +65,9 @@ priv const HOVERS_UP: u32 = 0x4000_0000
 @derive(Copy, std.Json, keep.Keep)
 pub struct Paid { pub by: u32, pub at_s: u32, pub money: u32, pub cost: u32 }
 
+/// Says thanks for a complaint; the second byte of this would be what is wrong with one about the calendar.
+pub fn World.hears_complaint(mut w: World, sid: u64) { let p = wire.Packet.new(SMSG_COMPLAIN_RESULT); p.u8(0); p.u8(0); w.send(sid, p) }
+
 pub fn World.handle_odds(mut w: World, i: u64, op: u16, mut r: wire.Reader, data: content.Content) -> bool fails { wire.Short } {
     if w.handle_habits(i, op, mut r, data)? || w.handle_acks(i, op, mut r)? || w.handle_standing(i, op, mut r, data)? || w.handle_war(i, op, mut r, data)? || w.handle_deeds(i, op, mut r, data)? || w.handle_channels(i, op, mut r, data)? || w.handle_planner(i, op, mut r, data)? { return true }
     let sid = w.players[i].sid
@@ -88,7 +91,13 @@ pub fn World.handle_odds(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
         }
         CMSG_MOUNTSPECIAL_ANIM => { let p = wire.Packet.new(SMSG_MOUNTSPECIAL_ANIM); p.u64(guid); w.around(guid, p, false) }
         CMSG_INSPECT => w.inspect(i, r.u64()?, data)
-        CMSG_COMPLAIN => { let p = wire.Packet.new(SMSG_COMPLAIN_RESULT); p.u8(0); w.send(sid, p) }
+        CMSG_COMPLAIN => {
+            let chat = r.u8()? != 0
+            // Who it is about, the language or nothing, the letter or the kind of message, the channel; for a line of chat how old it is, and its words.
+            let _ = r.bytes(20)?
+            if chat { let _ = r.u32()?; let _ = r.text()? }
+            w.hears_complaint(sid)
+        }
         CMSG_QUERY_QUESTS_COMPLETED => {
             let done = w.players[i].c.quests.done
             let p = wire.Packet.new(SMSG_QUESTS_COMPLETED)
@@ -121,7 +130,7 @@ pub fn World.handle_odds(mut w: World, i: u64, op: u16, mut r: wire.Reader, data
         CMSG_CORPSE_MAP_POSITION => { let p = wire.Packet.new(SMSG_CORPSE_MAP_POSITION); p.zeros(16); w.send(sid, p) }
         CMSG_SUMMON_RESPONSE => { let by = r.u64()?; w.answer_summons(i, by, r.u8()? != 0, data) }
         // Whether they look through what they were given to look through (`HandleFarSightOpcode`).
-        CMSG_FAR_SIGHT => { let on = r.u8()? != 0; w.players[i].eyes_home = !on; w.players[i].look_at_ms = 0 }
+        CMSG_FAR_SIGHT => if r.u8()? != 0 { w.players[i].eyes_home = false; w.players[i].look_at_ms = 0 } else { w.looks_back(i) }
         // Nothing to do about these: films, the way flights are drawn, reports,
         // the warden, voices, and names declined.
         0x0FB | 0x04A | 0x389 | 0x32A | 0x4F0 | 0x502 | 0x1CA | 0x2E7 | 0x3AF | 0x3D3 | 0x3D6 | 0x419 => ()
@@ -161,12 +170,29 @@ priv const GOES: u32 = 0xC0_000F
 /// How far one may have gone since the server last heard of it.
 priv const STRAYS: f32 = 30.0
 
-/// Tells of a creature that is held where it is, or no longer: everyone who sees it, or whoever drives it, whose client
-/// says so to the others then. Nobody hears of one that only its own script holds, as they do in AzerothCore.
+/// Something that is on a creature holds it where it is, or no longer.
 pub fn World.keeps_put(mut w: World, k: u64, held: bool) {
     // One that is thrown comes down first.
     if held == w.creatures[k].magic.held || held && w.creatures[k].is_thrown(w.now_ms) { return }
     w.creatures[k].magic.held = held
+    if !w.creatures[k].mind.tied { w.tells_put(k, held) }
+}
+/// A creature's script roots it where it is, or lets it go (`Unit::SetControlled` with a root). Some only have theirs
+/// not move, by `mind.rooted` alone: nobody is told of that.
+pub fn World.roots_it(mut w: World, k: u64, on: bool) {
+    // One that is rooted by nature stays so.
+    if !on && w.creatures[k].gait.rooted { return }
+    w.creatures[k].mind.rooted = on
+    if w.creatures[k].mind.tied == on { return }
+    w.creatures[k].mind.tied = on
+    if on { w.halt(k) }
+    if !w.creatures[k].magic.held && !w.creatures[k].is_thrown(w.now_ms) { w.tells_put(k, on) }
+}
+/// Held by something that is on it, or by its script.
+pub fn Creature.is_put(c: Creature) -> bool { c.magic.held || c.mind.tied }
+/// Tells of a creature that is held where it is, or no longer: everyone who sees it, or whoever drives it, whose client
+/// says so to the others then.
+priv fn World.tells_put(mut w: World, k: u64, held: bool) {
     w.creatures[k].stay_asked = .None
     if w.player(w.creatures[k].driver) is .Some(i) {
         w.creatures[k].stay_asked = .Some(w.players[i].orders)
@@ -182,7 +208,7 @@ pub fn World.keeps_put(mut w: World, k: u64, held: bool) {
 priv fn World.vehicle_stays(mut w: World, i: u64, guid: u64, op: u16, mut r: wire.Reader) fails { wire.Short } {
     let .Some(k) = w.driven_by(w.players[i].guid) else { return }
     if w.creatures[k].guid != guid || w.creatures[k].stay_asked != .Some(r.u32()?) { return }
-    let m = Movement.read(mut r)?
+    let m = Movement.read_with(mut r, w.creatures[k].may_be())?
     if !m.is_sane() { return }
     w.creatures[k].stay_asked = .None
     let p = wire.Packet.new(if op == CMSG_FORCE_MOVE_ROOT_ACK { MSG_MOVE_ROOT } else { MSG_MOVE_UNROOT })
@@ -194,7 +220,7 @@ priv fn World.vehicle_stays(mut w: World, i: u64, guid: u64, op: u16, mut r: wir
 /// What a driver says of the vehicle, in the server's time. One that is held stays where it is, and only turns.
 pub fn Creature.as_driven(c: Creature, m: Movement, now_ms: u64) -> Movement {
     let v = Movement { on: 0, flags: m.flags & ~ON_TRANSPORT, time: (now_ms & 0xFFFF_FFFF).to_u32(), ..m }
-    if c.magic.held { v.x = c.x; v.y = c.y; v.z = c.z; v.flags &= ~(GOES | MOVES) }
+    if c.is_put() { v.x = c.x; v.y = c.y; v.z = c.z; v.flags &= ~(GOES | MOVES) }
     v
 }
 
@@ -412,7 +438,7 @@ pub fn Held.show_odds(h: Held, mut f: Vec<u32>, me: u32, played_s: u32) {
 // ---- Given back
 
 pub fn Player.played_s(p: Player, now_ms: u64) -> u32 { p.c.played_s + ((now_ms - p.entered_ms) / 1000).to_u32() }
-priv fn Held.may_return(h: Held, me: u32, played_s: u32) -> bool { if h.paid is .Some(x) { x.by == me && played_s - std.num.min(x.at_s, played_s) <= GOES_BACK_S } else { false } }
+fn Held.may_return(h: Held, me: u32, played_s: u32) -> bool { if h.paid is .Some(x) { x.by == me && played_s - std.num.min(x.at_s, played_s) <= GOES_BACK_S } else { false } }
 
 /// Notes what new things cost, when they can be given back. `had` is the last item there was before.
 pub fn World.note_cost(mut w: World, i: u64, had: u32, money: u32, cost: u32, data: content.Content) {
