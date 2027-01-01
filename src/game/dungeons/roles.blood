@@ -80,6 +80,8 @@ pub struct Role {
     pub apart: bool = false
     /// It is a player's, and follows its script besides them.
     pub owned: bool = false
+    /// What it set itself to do at rest goes on when a fight ends: it has a story to tell.
+    pub steady: bool = false
     pub act: fn(mut World, u64, On, content.Content) -> ()
 }
 pub fn role(name: str, act: fn(mut World, u64, On, content.Content) -> ()) -> Role { Role { name: name.clone(), act: act } }
@@ -146,7 +148,7 @@ priv fn inert(mut _w: World, _spell: u32, _on: Spelled, _data: content.Content) 
 @derive(keep.Keep)
 pub struct Book { pub roles: Vec<Entry> = [], pub by_name: Map<str, u32> = [], pub plans: Map<str, u32> = [], pub spells: Map<str, u32> = [] }
 @derive(Copy, keep.Keep)
-pub struct Entry { pub hall: u32, pub nth: u32, pub boss: Option<u32>, pub sees: bool, pub late: bool = false, pub owned: bool = false, pub apart: bool = false }
+pub struct Entry { pub hall: u32, pub nth: u32, pub boss: Option<u32>, pub sees: bool, pub late: bool = false, pub owned: bool = false, pub apart: bool = false, pub steady: bool = false }
 
 pub fn Book.new() -> Book {
     let b = Book {}
@@ -154,7 +156,7 @@ pub fn Book.new() -> Book {
         for n in 0..256u32 {
             let r = role_in(h, n)
             if r.name.is_empty() { break }
-            b.roles.push(Entry { hall: h, nth: n, boss: r.boss, sees: r.sees, late: r.late, owned: r.owned, apart: r.apart })
+            b.roles.push(Entry { hall: h, nth: n, boss: r.boss, sees: r.sees, late: r.late, owned: r.owned, apart: r.apart, steady: r.steady })
             b.by_name.insert(r.name, b.roles.len().to_u32())
         }
         for n in 0..256u32 { let s = spell_in(h, n); if s.name.is_empty() { break }; b.spells.insert(s.name, h << 8 | n + 1) }
@@ -211,15 +213,6 @@ pub struct Part {
 
 // ---- Hearing
 
-/// Whether a report of a use means nothing to the script of this: it is a thing, and no chest. AzerothCore's
-/// report reaches no `OnGossipHello` of a thing's script, only a thing's AI, so a client that sends it alone
-/// opens no locked cage by it. A chest hears of a use in no other way here.
-priv fn World.is_only_reported(w: World, k: u64, data: content.Content) -> bool {
-    if !w.creatures[k].is_spirit() { return false }
-    let .Some(t) = w.thing_of(w.creatures[k].guid, data) else { return false }
-    if data.things.kinds.get_view(t.kind) is .Some(o) { o.kind != 3 } else { false }
-}
-
 /// Hands a role what `World.hear` heard.
 pub fn World.play(mut w: World, k: u64, event: u32, by: u64, a: u32, b: u32, spell: u32, data: content.Content) {
     let on: On = match event {
@@ -240,7 +233,9 @@ pub fn World.play(mut w: World, k: u64, event: u32, by: u64, a: u32, b: u32, spe
         SUMMON_DIED => .SummonDied(by)
         SUMMON_LEFT => .SummonGone(by)
         SEEN_AT_REST | SEEN_FIGHTING => .Seen(by)
-        GREETED => { if a == 1 && w.is_only_reported(k, data) { return }; .Greeted(by) }
+        // That a thing was used counts once it is: a client that only says so opens no locked cage or chest by it.
+        // AzerothCore's report reaches no `OnGossipHello` of a thing's script either, only a thing's lines.
+        GREETED => { if a == 1 && w.creatures[k].is_spirit() { return }; .Greeted(by) }
         LINE_PICKED => .Picked(by, a, b)
         QUEST_TAKEN => .Taken(by, a)
         QUEST_PAID => .Paid(by, a)
@@ -289,12 +284,16 @@ pub fn World.keeps_within(mut w: World, k: u64, boss: u32) {
     w.set_clock(k, Clock { id: BOUNDS, at_ms: at, low: LOOKS_MS, high: LOOKS_MS, spell: 0, aim: .Nobody, calm: false })
 }
 priv const BOUNDS: u32 = 0xFFFF_FF01
+priv const ENDS: u32 = 0xFFFF_FF02
+/// Ends a creature's life by nobody's hand, in a while.
+pub fn World.ends_in(mut w: World, k: u64, ms: u32) { w.later(k, ENDS, ms) }
 priv const LOOKS_MS: u32 = 2500
 /// A boss's encounter is under way, and everyone is in it.
 pub fn World.begins(mut w: World, k: u64, data: content.Content) { if w.boss_of(k) is .Some(b) { let map = w.creatures[k].home.map; w.set_encounter(map, b, UNDER_WAY, data); w.all_in(k, data) } }
 priv fn World.leave_fight(mut w: World, k: u64, state: u32, data: content.Content) {
     // Someone on their way goes on with what they were at: they don't begin anew.
-    if state != OVER && w.creatures[k].mind.walk.is_some() { w.creatures[k].mind.part.clocks.retain { c => c.calm } } else { w.cancel_all(k) }
+    let r = w.creatures[k].mind.part.role
+    if state != OVER && (w.creatures[k].mind.walk.is_some() || r != 0 && w.book.roles[r.to_u64() - 1].steady) { w.creatures[k].mind.part.clocks.retain { c => c.calm } } else { w.cancel_all(k) }
     w.creatures[k].mind.part.marks.clear()
     if w.boss_of(k) is .Some(b) { w.free_all(k, data); if state == OVER && w.book.roles[w.creatures[k].mind.part.role.to_u64() - 1].apart { return }; let map = w.creatures[k].home.map; w.set_encounter(map, b, state, data) }
 }
@@ -323,6 +322,7 @@ pub fn World.keep_time(mut w: World, k: u64, data: content.Content) {
         let x = c.mind.part.clocks[n]
         if x.high == 0 { let _ = try w.creatures[k].mind.part.clocks.remove(n) } else { let wait = std.num.max(w.draw(x.low, x.high), 1); w.creatures[k].mind.part.clocks[n].at_ms = w.now_ms + wait.to_u64() }
         if x.id == BOUNDS { if !w.in_bounds(w.creatures[k].home.map, w.num(k, BOUNDS).to_u32(), w.creatures[k].at()) { w.creatures[k].mind.evades = true }; continue }
+        if x.id == ENDS { w.end_life(k, data); continue }
         if x.spell != 0 { let _ = w.cast_at(k, x.spell, x.aim, data) } else { w.act(k, .Time(x.id), data) }
     }
 }

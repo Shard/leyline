@@ -130,6 +130,9 @@ pub struct Kind {
     pub heals: bool
     /// The kinds it is in heroic dungeons and bigger raids, or zero.
     pub harder: [u32; 3] = [0, 0, 0]
+    pub gait: Gait = Gait {}
+    /// From how far it is seen, in yards, or zero for as far as anyone.
+    pub seen_from: f32 = 0.0
 }
 
 @derive(Copy)
@@ -155,6 +158,8 @@ pub struct Spawn {
     pub nth: u16 = 0
     /// The phases it is in, a bit each.
     pub phase: u32 = 1
+    /// From how far it is seen, or below zero for what its kind says.
+    pub seen_from: f32 = -1.0
 }
 
 /// No spawn: a creature someone summoned is as its kind says.
@@ -166,7 +171,7 @@ pub fn Spawn.none() -> Spawn {
 }
 
 @derive(Copy)
-pub struct Model { pub radius: f32, pub reach: f32, pub gender: u8 }
+pub struct Model { pub radius: f32, pub reach: f32, pub gender: u8, pub tall: f32 = 2.03128 }
 
 @derive(Copy)
 pub struct CreatureLevel { pub health: [u32; 3], pub mana: u32, pub armor: u32, pub power: u32, pub damage: [f32; 3], pub spirit: u32 = 0 }
@@ -179,7 +184,13 @@ pub struct Faction { pub faction: u32, pub ours: u32, pub friendly: u32, pub hos
 pub struct Reputation { pub faction: u32, pub list: u32, pub races: [u32; 4], pub classes: [u32; 4], pub base: [u32; 4], pub flags: [u32; 4] }
 
 @derive(Copy)
-pub struct Waypoint { pub x: f32, pub y: f32, pub z: f32, pub delay_ms: u32, pub runs: bool }
+pub struct Waypoint {
+    pub x: f32, pub y: f32, pub z: f32, pub delay_ms: u32, pub runs: bool
+    /// It is passed in a bend that goes on to the next ones, instead of being a corner.
+    pub bends: bool = false
+    /// Whether one lands as one sets out for it (1), or takes off (2).
+    pub lifts: u8 = 0
+}
 
 /// One line of a loot table. With a `table`, it stands for that whole table.
 @derive(Copy)
@@ -271,8 +282,12 @@ pub struct Content {
     pub plots: Plots = Plots {}
     /// The first stands for no spawn at all: what creatures that were summoned have.
     pub spawns: Vec<Spawn>
+    /// Which other kinds may stand at a spawn instead of its own, by the spawn's id.
+    pub others: Map<u32, Vec<u32>> = []
     pub models: Map<u32, Model>
     pub equipment: Map<u32, [u32; 3]>
+    /// How spawns get about that do so otherwise than their kind, by spawn id.
+    pub gaits: Map<u32, Gait> = []
     pub creature_levels: Map<u32, CreatureLevel>
     /// Health of a Wrath warrior creature by level: what crowd control bears before it breaks.
     pub crowd_health: Vec<u32> = []
@@ -281,6 +296,8 @@ pub struct Content {
     pub routes: Map<u32, Vec<Waypoint>>
     /// Which spawns lie in each cell of a map; `cell` names the cells.
     pub cells: Map<u64, Vec<u32>>
+    /// Which of those cells hold somebody that is seen from afar, by the square of `square_of`.
+    pub distant: Map<u64, Vec<Landmark>> = Map.new()
     pub spells: Spells
     pub trades: Trades
     /// Spells that a new character has on: bits of races and classes, zero for all, and the spell.
@@ -323,6 +340,26 @@ pub const CELL: f32 = 66.66666
 pub fn cell_of(map: u32, cx: u32, cy: u32) -> u64 { map.to_u64() << 32 | cx.to_u64() << 16 | cy.to_u64() }
 pub fn cell_index(v: f32) -> u32 { let c = (v / CELL + 512.0).to_i64(); if c < 0 { 0 } else if c > 1023 { 1023 } else { c.to_u32() } }
 pub fn cell(map: u32, x: f32, y: f32) -> u64 { cell_of(map, cell_index(x), cell_index(y)) }
+/// The square of eight by eight cells that a cell is in.
+pub fn square_of(cell: u64) -> u64 { cell & 0xFFFF_FFFF_0000_0000 | (cell >> 19 & 0x1FFF) << 16 | cell >> 3 & 0x1FFF }
+
+/// A spawn that is seen from afar: where, from how far, and its cell.
+@derive(Copy)
+pub struct Landmark { pub x: f32, pub y: f32, pub from: f32, pub cell: u64 }
+
+/// Yards by AzerothCore's `VisibilityDistanceType`.
+priv fn seen_from(sort: u32) -> f32 { match sort { 1 => 25.0, 2 => 50.0, 3 => 200.0, 4 => 400.0, 5 => 533.0, _ => 0.0 } }
+/// Those further off than a player sees by himself.
+pub fn landmarks(live: Vec<Spawn>, kinds: Map<u32, Kind>) -> Map<u64, Vec<Landmark>> {
+    let m: Map<u64, Vec<Landmark>> = Map.new()
+    for s in live {
+        let from = if s.seen_from >= 0.0 { s.seen_from } else if kinds.get_view(s.kind) is .Some(k) { k.seen_from } else { 0.0 }
+        if from <= 100.0 { continue }
+        let at = cell(s.place.map, s.place.x, s.place.y)
+        m.push_entry(square_of(at), Landmark { x: s.place.x, y: s.place.y, from: from, cell: at })
+    }
+    m
+}
 
 pub fn pair(race: u32, class: u32) -> u32 { race << 8 | class }
 
@@ -378,13 +415,20 @@ pub fn load(content: str, dbc: str) -> Content needs { std.sys.Fs } fails { std.
     let sorts = kinds(d)?
     // What moves things that act; see `src/game/places/spirits.blood`.
     sorts.insert(0, Kind.spirit())
+    // Tables from before it was read don't have it.
+    let gaits = if std.sys.Fs.exists("$content/creature_movement_override.tsv")? { own_gaits(sorts, live, d.rows("creature_movement_override")?)? } else { Map.new() }
+    let distant = landmarks(live, sorts)
     let halls = load_halls(content, dbc)?
     let plots = load_plots(content, dbc, mut spells, live, things, halls)?
+    let more = others(d, sorts, live)?
+    plots.house_others(live, more, halls)
+    let scripts = load_scripts(content, sorts, things)?
+    scripts.join(live, sorts)
     let ladder = creature_levels(d)?
     let crowd = [if ladder.lookup(pair(1, l)) is .Some(x) { x.health[2] } else { 1 } for l in 0..84u32]
     Content {
         kits: load_kits(d)?
-        scripts: load_scripts(content, sorts, things)?, plots: move plots
+        scripts: move scripts, plots: move plots
         spells: move spells, roads: move roads, trades: load_trades(content, dbc)?, first_casts: first_casts(d)?
         quests: load_quests(content, dbc)?, npcs: load_npcs(content, dbc)?, places: load_places(content, dbc)?, lands: load_lands(content, dbc)?, odds: load_odds(content, dbc)?, deeds: load_deeds(content, dbc)?, things: move things, halls: move halls, battles: load_battles(content, dbc)?, rides: load_rides(content, dbc)?, seeks: load_seeks(content)?, finder: load_finder(content, dbc)?, boats: move boats, gunships: move gunships, ferries: load_ferries(dbc)?
         pools: move pools, seasons: move seasons, grasp: move grasp, fronts: move fronts, swaps: load_swaps(content)?
@@ -393,7 +437,7 @@ pub fn load(content: str, dbc: str) -> Content needs { std.sys.Fs } fails { std.
         starts: starts(d)?, outfits: outfits(d)?, races: races(d)?, powers: powers(d)?
         class_levels: class_levels(d)?, race_stats: race_stats(d)?, xp: xp(d)?
         items: item_index, item_rows: move items
-        kinds: move sorts, spawns: move live, cells: move cells, emotes: move emotes, models: models(d)?, equipment: equipment(d)?
+        others: move more, kinds: move sorts, gaits: move gaits, spawns: move live, cells: move cells, distant: move distant, emotes: move emotes, models: models(d)?, equipment: equipment(d)?
         creature_levels: move ladder, crowd_health: move crowd, factions: factions(d)?, reputations: reputations(d)?, routes: routes(d)?, names: load_names(d)?
     }
 }
@@ -633,7 +677,7 @@ priv fn kinds(d: Dir) -> Map<u32, Kind> needs { std.sys.Fs } fails { std.sys.IoE
     for n in ["entry", "name", "subname", "IconName", "minlevel", "maxlevel", "faction", "npcflag", "unit_flags", "unit_flags2"
         "dynamicflags", "type_flags", "flags_extra", "type", "family", "rank", "unit_class", "exp", "speed_walk", "speed_run"
         "detection_range", "DamageModifier", "BaseAttackTime", "BaseVariance", "HealthModifier", "ManaModifier", "ArmorModifier", "ExperienceModifier", "lootid", "mingold"
-        "maxgold", "KillCredit1", "KillCredit2", "RacialLeader", "movementId", "MovementType", "AIName", "RegenHealth", "ScriptName", "skinloot", "pickpocketloot", "PetSpellDataId", "dmgschool", "CreatureImmunitiesId"] { c.push(r.col(n)?) }
+        "maxgold", "KillCredit1", "KillCredit2", "RacialLeader", "movementId", "MovementType", "AIName", "RegenHealth", "ScriptName", "skinloot", "pickpocketloot", "PetSpellDataId", "dmgschool", "CreatureImmunitiesId", "HoverHeight"] { c.push(r.col(n)?) }
     let m: Map<u32, Kind> = Map.with_capacity(30000)
     let immune: Map<u32, (u64, u32, u64)> = Map.new()
     let y = d.rows("creature_immunities")?
@@ -651,6 +695,7 @@ priv fn kinds(d: Dir) -> Map<u32, Kind> needs { std.sys.Fs } fails { std.sys.IoE
             min_gold: r.u32(c[29]), max_gold: r.u32(c[30]), credit: (r.u32(c[31]), r.u32(c[32])), racial_leader: r.u32(c[33]) != 0
             movement_id: r.u32(c[34]), movement: r.u32(c[35]), models: [], bytes1: 0, bytes2: 1, emote: 0, mount: 0, harder: [r.u32(h.0), r.u32(h.1), r.u32(h.2)]
             ai: r.text(c[36]), dummy: r.text(c[38]) == "npc_training_dummy" || r.text(c[38]) == "npc_tournament_training_dummy", heals: r.u32(c[37]) != 0, pocket: r.u32(c[40]), pet_spells: r.u32(c[41]), school: 1u32 << std.num.min(r.u32(c[42]), 6), resist: [0u32; 7], immune: wards.0, immune_schools: wards.1, shuts: wards.2 | if r.u32(c[12]) & AVOIDS_AREAS != 0 { NO_AREA | NO_CHAIN } else { 0 }
+            gait: Gait { led: r.u32(c[12]) & LED_BY_SCRIPT != 0, hover: r.f32(c[44]) }
         })
     }
     let v = d.rows("creature_template_model")?
@@ -671,13 +716,15 @@ priv fn kinds(d: Dir) -> Map<u32, Kind> needs { std.sys.Fs } fails { std.sys.IoE
         }
     }
     let a = d.rows("creature_template_addon")?
-    let ac = (a.col("entry")?, a.col("mount")?, a.col("bytes1")?, a.col("bytes2")?, a.col("emote")?)
+    let ac = (a.col("entry")?, a.col("mount")?, a.col("bytes1")?, a.col("bytes2")?, a.col("emote")?, a.col("visibilityDistanceType")?)
     while a.next() {
         if m.index_of_opt(a.u32(ac.0)) is .Some(i) {
             let one = (a.u32(ac.1), a.u32(ac.2), a.u32(ac.3), a.u32(ac.4))
-            m.with_value_mut(i) { k => k.mount = one.0; k.bytes1 = one.1; k.bytes2 = one.2; k.emote = one.3 }
+            let far = seen_from(a.u32(ac.5))
+            m.with_value_mut(i) { k => k.mount = one.0; k.bytes1 = one.1; k.bytes2 = one.2; k.emote = one.3; k.seen_from = far }
         }
     }
+    put_gaits(mut m, d.rows("creature_template_movement")?)?
     m
 }
 
@@ -702,13 +749,34 @@ priv fn spawns(d: Dir) -> Vec<Spawn> needs { std.sys.Fs } fails { std.sys.IoErro
         })
     }
     let a = d.rows("creature_addon")?
-    let ac = (a.col("guid")?, a.col("path_id")?, a.col("mount")?, a.col("bytes1")?, a.col("bytes2")?, a.col("emote")?)
+    let ac = (a.col("guid")?, a.col("path_id")?, a.col("mount")?, a.col("bytes1")?, a.col("bytes2")?, a.col("emote")?, a.col("visibilityDistanceType")?)
     while a.next() {
         if at.lookup(a.u32(ac.0)) is .Some(i) {
-            v[i].route = a.u32(ac.1); v[i].mount = a.u32(ac.2); v[i].bytes1 = a.u32(ac.3); v[i].bytes2 = a.u32(ac.4); v[i].emote = a.u32(ac.5)
+            v[i].route = a.u32(ac.1); v[i].mount = a.u32(ac.2); v[i].bytes1 = a.u32(ac.3); v[i].bytes2 = a.u32(ac.4); v[i].emote = a.u32(ac.5); v[i].seen_from = seen_from(a.u32(ac.6))
         }
     }
     v
+}
+
+/// The most kinds besides its own that a spawn may have.
+priv const MOST_OTHERS: u64 = 2
+/// Spawns of more than one kind, from `creature_multispawn`, as `ObjectMgr::LoadCreatures` takes them: no kind that
+/// isn't there or is only another's in a harder dungeon.
+priv fn others(d: Dir, kinds: Map<u32, Kind>, spawns: Vec<Spawn>) -> Map<u32, Vec<u32>> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
+    let m: Map<u32, Vec<u32>> = Map.new()
+    let known: Set<u32> = Set.new()
+    for i in 1..spawns.len() { let _ = known.insert(spawns[i].id) }
+    let harder: Set<u32> = Set.new()
+    for k in kinds.values_view() { for x in k.harder { let _ = harder.insert(x) } }
+    let r = d.rows("creature_multispawn")?
+    let c = (r.col("spawnId")?, r.col("entry")?)
+    while r.next() {
+        let id = r.u32(c.0)
+        let kind = r.u32(c.1)
+        if !known.contains(id) || !kinds.contains(kind) || harder.contains(kind) || m.get_view(id) is .Some(l) && l.len() >= MOST_OTHERS { continue }
+        m.push_entry(id, kind)
+    }
+    m
 }
 
 priv fn models(d: Dir) -> Map<u32, Model> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
@@ -716,6 +784,15 @@ priv fn models(d: Dir) -> Map<u32, Model> needs { std.sys.Fs } fails { std.sys.I
     let c = (r.col("DisplayID")?, r.col("BoundingRadius")?, r.col("CombatReach")?, r.col("Gender")?)
     let m: Map<u32, Model> = Map.new()
     while r.next() { m.insert(r.u32(c.0), Model { radius: r.f32(c.1), reach: r.f32(c.2), gender: r.u32(c.3).to_u8() }) }
+    // How tall a look is: its shape's height, and both their sizes.
+    let shapes = d.table("CreatureModelData")?
+    let talls: Map<u32, f32> = Map.new()
+    for i in 0..shapes.rows { talls.insert(shapes.u32(i, 0), shapes.f32(i, 15) * shapes.f32(i, 4)) }
+    let looks = d.table("CreatureDisplayInfo")?
+    for i in 0..looks.rows {
+        let tall = (talls.lookup(looks.u32(i, 1)) ?? 0.0) * looks.f32(i, 4)
+        if tall > 0.0 && m.index_of_opt(looks.u32(i, 0)) is .Some(n) { m.with_value_mut(n) { x => x.tall = tall } }
+    }
     m
 }
 
@@ -764,10 +841,10 @@ priv fn reputations(d: Dir) -> Vec<Reputation> needs { std.sys.Fs } fails { std.
 
 priv fn routes(d: Dir) -> Map<u32, Vec<Waypoint>> needs { std.sys.Fs } fails { std.sys.IoError, BadContent } {
     let r = d.rows("waypoint_data")?
-    let c = (r.col("id")?, r.col("position_x")?, r.col("position_y")?, r.col("position_z")?, r.col("delay")?, r.col("move_type")?)
+    let c = (r.col("id")?, r.col("position_x")?, r.col("position_y")?, r.col("position_z")?, r.col("delay")?, r.col("move_type")?, r.col("smoothTransition")?)
     let m: Map<u32, Vec<Waypoint>> = Map.new()
     // Those that land or take off go as fast as those that run.
-    while r.next() { m.push_entry(r.u32(c.0), Waypoint { x: r.f32(c.1), y: r.f32(c.2), z: r.f32(c.3), delay_ms: r.u32(c.4), runs: r.u32(c.5) != 0 }) }
+    while r.next() { m.push_entry(r.u32(c.0), Waypoint { x: r.f32(c.1), y: r.f32(c.2), z: r.f32(c.3), delay_ms: r.u32(c.4), runs: r.u32(c.5) != 0, bends: r.u32(c.6) != 0, lifts: match r.u32(c.5) { 2 => 1u8, 3 => 2, _ => 0 } }) }
     m
 }
 

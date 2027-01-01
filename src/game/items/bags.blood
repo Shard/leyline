@@ -1,12 +1,12 @@
 /// What a character carries and wears, and moving it about.
 ///
 /// Ported from AzerothCore's `PlayerStorage.cpp`, `ItemHandler.cpp`, `Item.cpp` and `Bag.cpp`
-/// (GPL-2.0-or-later). Not ported: and requirements of reputation or season. The bank and its like
-/// are in `bank.blood`, wear in `wear.blood`, enchantments in `works.blood`.
+/// (GPL-2.0-or-later). The bank and its like are in `bank.blood`, wear in `wear.blood`, enchantments in `works.blood`.
 namespace game
 
 /// Reasons the client knows for refusing.
 priv const LEVEL_TOO_LOW: u8 = 1
+priv const NO_REPUTATION: u8 = 64
 priv const WRONG_SLOT: u8 = 3
 priv const NO_SKILL: u8 = 8
 priv const NEVER_FITS: u8 = 10
@@ -124,7 +124,8 @@ pub fn Player.proficiencies(p: Player) -> Vec<wire.Packet> {
 }
 
 /// Whoever learns to use a weapon or armor has the skill of it too. As in `Player::addSpell`, where such a spell's
-/// row says that it comes with the skill (2).
+/// row says that it comes with the skill (2). So has who learns to forge runes or to pick locks, by the row that no
+/// practice goes with; the first two runes come with that skill.
 pub fn World.takes_up(mut w: World, i: u64, spell: u32, data: content.Content) {
     let .Some(all) = data.trades.abilities.get_view(spell) else { return }
     let new = false
@@ -132,9 +133,12 @@ pub fn World.takes_up(mut w: World, i: u64, spell: u32, data: content.Content) {
         let armor = a.skill is 413 | 414 | 415 | 293 | 433
         let arms = false
         for s in 0..21u8 { if weapon_skill(s) == a.skill { arms = true } }
-        if !armor && !arms { continue }
-        if a.how != 2 || w.players[i].skill(a.skill) > 0 || w.players[i].c.skills.len() >= 128 { continue }
-        w.players[i].c.skills.push(Known { id: a.skill, value: 1, max: if armor { 1 } else { w.players[i].c.level * 5 }, step: 0 })
+        let runes = a.skill == SKILL_RUNES
+        let whole = (runes || a.skill == SKILL_LOCKS) && a.gray == 0
+        if !whole && (!armor && !arms || a.how != 2) { continue }
+        if w.players[i].skill(a.skill) > 0 || w.players[i].c.skills.len() >= 128 { continue }
+        w.players[i].c.skills.push(Known { id: a.skill, value: 1, max: if armor || runes { 1 } else { w.players[i].c.level * 5 }, step: 0 })
+        if whole { w.skill_spells(i, a.skill, data) }
         new = true
     }
     if !new { return }
@@ -147,12 +151,16 @@ pub fn World.takes_up(mut w: World, i: u64, spell: u32, data: content.Content) {
 priv fn Player.refuses(p: Player, it: content.Item, slot: u32, data: content.Content) -> u8 {
     if !p.is_alive() { return DEAD }
     if slot < MAIN_HAND && p.fields[U_FLAGS] & IN_COMBAT != 0 { return IN_FIGHT }
+    p.is_unfit(it, slot, data)
+}
+/// The same whatever they are doing at the moment.
+fn Player.is_unfit(p: Player, it: content.Item, slot: u32, data: content.Content) -> u8 {
     if is_bag_slot(slot) { return if it.slot != 18 { WRONG_SLOT } else if slot >= BANK_BAGS && slot - BANK_BAGS >= p.c.bank_bags { 34 } else { 0 } }
     let w = wear(it.slot)
     let off = (it.slot == 13 || p.grips(it)) && slot == OFF_HAND
     if w.0 != slot && w.1 != slot && !off { return WRONG_SLOT }
     if it.classes & 1u32 << (p.c.class - 1) == 0 || it.races & 1u32 << (p.c.race - 1) == 0 { return NEVER_FITS }
-    let why = p.may_use(it, data)
+    let why = p.is_unable(it, data)
     if why != 0 { return why }
     let k = skill_of(it)
     if k != 0 && k != 162 && p.skill(k) == 0 { return NO_SKILL }
@@ -160,15 +168,32 @@ priv fn Player.refuses(p: Player, it: content.Item, slot: u32, data: content.Con
     if slot == OFF_HAND && p.holds_both(data) { return TWO_HANDED }
     0
 }
-/// Whether a warrior swings this weapon for two hands in one.
-pub fn Player.grips(p: Player, it: content.Item) -> bool { it.class == 2 && it.slot == 17 && (it.subclass == 1 || it.subclass == 5 || it.subclass == 8) && p.c.class == 1 && p.c.talents.any({ t => t.id == TITANS_GRIP }) }
+/// Whether an item is a holiday's, and it isn't that holiday.
+pub fn World.is_untimely(w: World, it: content.Item, data: content.Content) -> bool {
+    let holiday = data.item_u32(it, "HolidayId")
+    holiday != 0 && !data.seasons.all.any({ s => s.called == holiday && w.is_season(s.id) })
+}
+/// Why the world won't have one use an item that is otherwise theirs to use, or zero: a holiday's outside
+/// its holiday, or one that asks a standing they haven't got (`Player::CanUseItem`).
+pub fn World.lacks_for(w: World, i: u64, it: content.Item, data: content.Content) -> u8 {
+    if w.is_untimely(it, data) { return CANT_NOW }
+    let faction = data.item_u32(it, "RequiredReputationFaction")
+    if faction != 0 && w.rank_with(i, faction, data) < data.item_u32(it, "RequiredReputationRank") { return NO_REPUTATION }
+    0
+}
+/// Whether a warrior swings this weapon for two hands in one (`SPELL_EFFECT_TITAN_GRIP`): by the talent, or by
+/// its spell learned some other way, as a game master does.
+pub fn Player.grips(p: Player, it: content.Item) -> bool { it.class == 2 && it.slot == 17 && (it.subclass == 1 || it.subclass == 5 || it.subclass == 8) && p.c.class == 1 && (p.c.talents.any({ t => t.id == TITANS_GRIP }) || p.c.spells.contains(TITANS_GRIP_SPELL)) }
 priv const TITANS_GRIP: u32 = 1867
+priv const TITANS_GRIP_SPELL: u32 = 46917
 /// Whether the weapon in the right hand takes the left one too.
-priv fn Player.holds_both(p: Player, data: content.Content) -> bool { p.c.item_at(MAIN_HAND) is .Some(i) && data.items.lookup(p.c.items[i].entry) is .Some(m) && m.slot == 17 && !p.grips(m) }
+pub fn Player.holds_both(p: Player, data: content.Content) -> bool { p.c.item_at(MAIN_HAND) is .Some(i) && data.items.lookup(p.c.items[i].entry) is .Some(m) && m.slot == 17 && !p.grips(m) }
 
 /// Why an item can't be used at all, or zero.
 pub fn Player.may_use(p: Player, it: content.Item, data: content.Content) -> u8 {
-    if !p.is_alive() { return DEAD }
+    if !p.is_alive() { DEAD } else { p.is_unable(it, data) }
+}
+priv fn Player.is_unable(p: Player, it: content.Item, data: content.Content) -> u8 {
     if it.classes & 1u32 << (p.c.class - 1) == 0 || it.races & 1u32 << (p.c.race - 1) == 0 { return NEVER_FITS }
     if it.skill.0 != 0 { let has = p.skill(it.skill.0); if has == 0 { return NO_SKILL }; if has < it.skill.1 { return 2 } }
     let knows = if it.class == 2 || it.class == 4 || it.class == 9 || it.class == 15 { data.item_u32(it, "requiredspell") } else { 0 }
@@ -268,6 +293,25 @@ pub fn World.refuse(mut w: World, i: u64, why: u8, a: u64, b: u64, level: u32) {
 @derive(Copy, keep.Keep)
 pub struct Make { pub random: i32 = 0, pub seed: u32 = 0, pub maker: u32 = 0 }
 
+/// The item a spell was cast from turns into another where it lies, as a waiver does that is signed, and what is on it
+/// for good or for now goes along, and its wear (`Spell::EffectSummonChangeItem`). It stays as it is when they can't
+/// have another of the new one. Where its last charge has used it up already, the new one is given instead.
+pub fn World.change_item(mut w: World, i: u64, held: u64, entry: u32, data: content.Content) {
+    let .Some(it) = data.items.lookup(entry) else { return }
+    let .Some(n) = w.players[i].c.find_held(held) else { let _ = w.give_item(i, entry, 1, .Made, data); w.count_quests(i, data); return }
+    let old = w.players[i].c.items[n].clone()
+    let has = 0u32
+    for h in w.players[i].c.items { if h.entry == entry { has += h.count } }
+    if it.unique > 0 && has >= it.unique { return }
+    w.next_item += 1
+    let new = Held { id: w.next_item, entry: entry, count: 1, slot: old.slot, works: [x for x in old.works if x.at < 2] }
+    if data.items.lookup(old.entry) is .Some(was) && was.durability > 0 && old.wear > 0 {
+        new.lose(std.num.max((it.durability.to_f32() * std.num.min(old.wear, was.durability).to_f32() / was.durability.to_f32()).to_u32(), 1), data)
+    }
+    w.players[i].c.items[n] = move new
+    w.show_things(i, data)
+}
+
 /// Gives a player items and says so. False when they don't fit.
 pub fn World.give_item(mut w: World, i: u64, entry: u32, count: u32, from: Source, data: content.Content) -> bool {
     let .Some(it) = data.items.lookup(entry) else { return false }
@@ -328,12 +372,12 @@ pub fn World.swap(mut w: World, i: u64, from: u32, to: u32, data: content.Conten
     let why: u8 = 0
     let full = false
     for h in w.players[i].c.items { if is_bag_slot(from) && h.slot >> 8 == from { full = true } }
-    if worn { why = w.players[i].refuses(it, to, data) } else if is_worn(from) && from < MAIN_HAND && w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 { why = IN_FIGHT }
+    if worn { why = w.players[i].refuses(it, to, data); if why == 0 && !is_bag_slot(to) { why = w.lacks_for(i, it, data) } } else if is_worn(from) && from < MAIN_HAND && w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 { why = IN_FIGHT }
     if full && !is_bag_slot(to) || to > 255 && to >> 8 == from { why = BAG_NOT_EMPTY }
     if why == 0 && b is .Some(n) {
         let y = w.players[i].c.items[n].clone()
         if is_worn(from) || is_bag_slot(from) {
-            if data.items.lookup(y.entry) is .Some(other) { if w.players[i].refuses(other, from, data) != 0 { why = CANT_SWAP } }
+            if data.items.lookup(y.entry) is .Some(other) { if w.players[i].refuses(other, from, data) != 0 || !is_bag_slot(from) && w.lacks_for(i, other, data) != 0 { why = CANT_SWAP } }
         } else if data.items.lookup(y.entry) is .Some(other) { if !w.players[i].c.takes(other, from, data) { why = 15 } }
         // A bag with things in it stays where bags go.
         for h in w.players[i].c.items { if y.slot < 256 && h.slot > 255 && h.slot >> 8 == y.slot && !is_bag_slot(from) { why = BAG_NOT_EMPTY } }

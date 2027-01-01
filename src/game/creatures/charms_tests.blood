@@ -7,7 +7,7 @@ priv fn thralls() -> content.Content fails { std.sys.IoError, content.BadContent
         but(badge(1098, content.AURA_MOD_CHARM, 40, 0), [(28, 1), (46, 3), (86, 6), (5, 1)])
         but(badge(1002, 128, 1, 0), [(28, 1), (46, 3), (86, 5), (5, 0x4)])
         (126, [(28, 1), (46, 1), (40, 3), (71, 28), (72, 6), (96, 4), (110, 10), (113, 65), (86, 1), (87, 1), (5, 0x4)])
-        but(echo(900), [(46, 3)]), but(echo_own(901), [(46, 1)]), badge(51923, content.AURA_FLY, 0, 0), but(badge(2096, content.AURA_BIND_SIGHT, 0, 0), [(46, 3), (86, 6)])
+        but(echo(900), [(46, 3)]), but(echo_own(901), [(46, 1)]), badge(51923, content.AURA_FLY, 0, 0), badge(51890, content.AURA_MOD_INCREASE_FLIGHT_SPEED, 280, 0), but(badge(2096, content.AURA_BIND_SIGHT, 0, 0), [(46, 3), (86, 6)])
         (6197, [(28, 1), (46, 3), (40, 1), (71, 72), (16, 0x40)])
         (61999, [(28, 1), (46, 3), (4, 0), (71, 3), (74, 1), (80, 46618), (86, 57), (6, 1)])
         (46619, [(28, 1), (46, 1), (40, 3), (71, 28), (72, 6), (96, 4), (110, 30230), (113, 65), (86, 1), (87, 1), (4, 0x80_0000), (6, 1), (7, 0x10_0000)])
@@ -24,6 +24,8 @@ priv fn World.orders(mut w: World, c: content.Content, k: u64, what: u32, at: u6
     b.push_u64_le(w.creatures[k].guid); b.push_u32_le(what); b.push_u64_le(at)
     w.receive(c, 1, 0x175, b.into_vec())
 }
+/// How fast a driver was told that what they steer flies, each time.
+priv fn told_flight(w: World) -> Vec<f32> { [std.f32.from_bits(std.bytes.load_u32_le(o.packet.body.view_of(), o.packet.body.len() - 4)) for o in w.out if o.packet.op == 0x381] }
 /// Another creature of the same kind, two yards from the first.
 priv fn World.another(mut w: World, c: content.Content) -> u64 {
     let a = w.creatures[0]
@@ -212,6 +214,12 @@ test "a script leads what somebody looks through, who sees what is about it, and
         assert !w.creatures[e].wings
         let _ = w.set_off(.Beast(e), 51923, g, .None, c)
         assert w.creatures[e].wings && times_sent(w, 0x343) == 1
+        // At 7 yards a second until something on it says how fast, and by how it runs from then on. Who steers it hears.
+        let run = w.creatures[e].run
+        let _ = w.set_off(.Beast(e), 51890, g, .None, c)
+        assert [(v * 10.0 + 0.5).to_u32() for v in told_flight(w)] == [70, (run * 38.0 + 0.5).to_u32()]
+        w.take_aura(.Beast(e), 51890, g, c)
+        assert told_flight(w).len() == 3 && told_flight(w)[2] == 7.0
         w.take_aura(.Beast(e), 51923, g, c)
         assert !w.creatures[e].wings && times_sent(w, 0x344) == 1
         w.take_aura(.One(0), 126, me, c)
@@ -231,6 +239,12 @@ test "a hunter looks from a spot far off, and a priest through another's eyes" {
         assert w.viewpoint(0).x == 500.0
         w.pass(c, 1200)
         assert !w.players[0].seen.contains(old)
+        // The client may look from its own character meanwhile, and back again.
+        w.receive(c, 1, 0x27A, [0])
+        w.pass(c, 1200)
+        assert w.viewpoint(0).x == w.players[0].move_.x && w.players[0].seen.contains(old) && w.players[0].fields[P_FARSIGHT] != 0
+        w.receive(c, 1, 0x27A, [1])
+        assert w.viewpoint(0).x == 500.0
         // Ten seconds, and it is over.
         w.pass(c, 10_000)
         assert w.players[0].fields[P_FARSIGHT] == 0 && w.players[0].seen.contains(old) && w.areas.is_empty()
@@ -242,6 +256,43 @@ test "a hunter looks from a spot far off, and a priest through another's eyes" {
         assert w.viewpoint(0).x == 9.0
         w.take_aura(.Beast(0), 2096, w.players[0].guid, c)
         assert w.players[0].fields[P_FARSIGHT] == 0
+    }
+}
+
+// HandleFarSightOpcode, and the old viewpoint of DynamicObject.
+test "off and on again, far sight goes back to whom one looked through before the spot" {
+    provide { nav.Ways.None } {
+        let c = thralls()?
+        let w = begun(c)
+        let old = w.creatures[0].guid
+        let me = w.players[0].guid
+        w.put(0, engine.Vec3 { x: 9.0, y: 0.0, z: 0.0 }, 0.0)
+        let far = c.spells.get(6197) ?? return
+        let at = engine.Vec3 { x: 500.0, y: 0.0, z: 0.0 }
+        let _ = w.set_off(.One(0), 2096, old, .None, c)
+        w.sees_afar(0, far, at, c)
+        assert w.viewpoint(0).x == 500.0
+        // Off: through the creature's eyes. And off again: the spot, for as long as they channel it.
+        w.receive(c, 1, 0x27A, [0])
+        assert w.viewpoint(0).x == 9.0 && !w.players[0].eyes_home
+        w.players[0].set(U_CHANNEL_SPELL, 6197)
+        w.receive(c, 1, 0x27A, [0])
+        assert w.viewpoint(0).x == 500.0
+        w.unlay(me, 6197, c)
+        assert w.viewpoint(0).x == 9.0
+        // Nothing else to look at: home, and back.
+        w.receive(c, 1, 0x27A, [0])
+        assert w.viewpoint(0).x == w.players[0].move_.x && w.players[0].sees_by() == old
+        w.receive(c, 1, 0x27A, [1])
+        assert w.viewpoint(0).x == 9.0
+        // Those eyes are gone by the time the spot is.
+        w.sees_afar(0, far, at, c)
+        w.take_aura(.Beast(0), 2096, me, c)
+        assert w.viewpoint(0).x == 500.0
+        w.receive(c, 1, 0x27A, [0])
+        assert w.players[0].eyes_home
+        w.unlay(me, 6197, c)
+        assert w.players[0].sees_by() == 0
     }
 }
 
@@ -257,5 +308,24 @@ test "a place on the bar of one who has no bar is nobody's to fill" {
         b.push_u64_le(g); b.push_u32_le(0); b.push_u32_le(0x0700_0000)
         w.receive(c, 1, 0x174, b.into_vec())
         assert w.creatures[0].keep.bar.is_empty() && w.cut_short == 0
+    }
+}
+
+test "one under somebody's will is noticed on its way, also when its script has it follow" {
+    provide { nav.Ways.None } {
+        let made = thralls()?
+        let c = scripted_on(thralls()?, [Row { who: 8, id: 0, event: 10, e: [2, 8, 1000, 1000, 0, 0], action: 1, a: [0, 0, 0, 0, 0, 0] }], "22\t1\t8\t0\t0\t1\t0\t1098\t0\t0\t0\n", "8\t0\t0\tthere it is\t12\t0\t100\t0\t0\t0\t0\t0\n")?
+        c.spells = made.spells
+        for follows in [false, true] {
+            let w = begun(c)
+            let at = w.creatures[0].home
+            w.creatures[0].level = 10
+            assert w.does(c, 1098, true) && w.creatures[0].keep.sort == CHARMED
+            if follows { w.creatures[0].mind.order = .Follow(w.players[0].guid, 2.0, 0.0) }
+            let _ = w.summon(8, content.Place { map: at.map, x: w.creatures[0].x + 4.0, y: w.creatures[0].y, z: at.z, o: 0.0 }, 0, UNTIL_DEAD, 0, c)
+            w.out.clear()
+            w.pass(c, 2500)
+            assert spoke(w, "there it is") > 0
+        }
     }
 }

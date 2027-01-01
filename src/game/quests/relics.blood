@@ -1,0 +1,213 @@
+/// The game that the Apexis relics around Ogri'la play: they show a row of colours, and whoever put a shard in has to
+/// press the crystals in the same order. Each level has one more. At the sixth, the eighth and the tenth a small one
+/// gives a boon; a monument sends its guardian instead, as it does for every mistake.
+///
+/// Ported from `npc_simon_bunny`, `go_simon_cluster` and `go_apexis_relic` in AzerothCore's
+/// `zone_blades_edge_mountains.cpp` (GPL-2.0-or-later). A level that ends in the half second after the last tick isn't
+/// counted as too late as well, which it is there, and a monument's four crystals all rest while it shows its row, where
+/// there only the blue one does and the others do nothing.
+namespace game
+
+pub fn relics(n: u32) -> Role {
+    match n {
+        0 => role("go_apexis_relic", apexis_relic)
+        1 => role("go_simon_cluster", relic_crystal)
+        2 => role("npc_simon_bunny", relic_game)
+        _ => no_role()
+    }
+}
+
+priv const APEXIS_RELIC: u32 = 185890
+priv const APEXIS_MONUMENT: u32 = 185944
+priv const ITS_PLAYER: u32 = 22923
+priv const MONUMENT_GUARD: u32 = 22275
+priv const APEXIS_SHARD: u32 = 32569
+/// By colour, blue, red, green and yellow: how a small crystal looks and a large one, what shows that it is pressed,
+/// its sound, and what glows around it while the row is being made.
+priv const CRYSTALS: [(u32, u32, u32, u32, u32); 4] = [(7369, 7364, 40244, 11588, 185872), (7373, 7366, 40246, 11590, 185874), (7371, 7365, 40245, 11589, 185873), (7375, 7367, 40247, 11591, 185875)]
+
+/// Whoever puts in what it asks for begins a game.
+priv fn apexis_relic(mut w: World, k: u64, on: On, data: content.Content) {
+    let .Picked(who, _, _) = on else { return }
+    w.shuts_window(who)
+    let .Some(i) = w.player(who) else { return }
+    let .Some(t) = w.thing_of(w.creatures[k].guid, data) else { return }
+    let large = t.kind == APEXIS_MONUMENT
+    // One game at a time.
+    if w.players[i].c.count(APEXIS_SHARD) < (if large { 35 } else { 1 }) || w.near_mate(k, ITS_PLAYER, 10.0, data).is_some() { return }
+    let c = Cast.of(if large { 41146 } else { 41145 }, 0, Targets.none())
+    c.bidden = true
+    let _ = w.begin_cast(.One(i), move c, data)
+    let _ = w.summon(ITS_PLAYER, t.place, who, TILL_DISMISSED, 0, data)
+}
+
+/// Which colour a crystal is.
+priv fn crystal_colour(t: content.Thing, large: bool, data: content.Content) -> Option<u64> {
+    let .Some(o) = data.things.kinds.get_view(t.kind) else { return .None }
+    for n in 0..4u64 { if o.display == (if large { CRYSTALS[n].1 } else { CRYSTALS[n].0 }) { return .Some(n) } }
+    .None
+}
+priv fn relic_crystal(mut w: World, k: u64, on: On, data: content.Content) {
+    let .Greeted(who) = on else { return }
+    let .Some(i) = w.player(who) else { return }
+    let .Some(t) = w.thing_of(w.creatures[k].guid, data) else { return }
+    // A monument's are further from it, and may be as near to a small one of the four around it.
+    for n in w.mates_near(k, ITS_PLAYER, 16.0, data) { if w.lives(.Beast(n)) { if crystal_colour(t, w.num(n, IS_MONUMENT) != 0, data) is .Some(c) { w.crystal_pressed(n, c, data); break } } }
+    if data.things.kinds.get_view(t.kind) is .Some(o) { let _ = w.cast_freely(.One(i), o.data[10], who, data) }
+    w.hindered = true
+}
+
+// ---- The game
+
+/// What it keeps: whether it is a monument, the level, how often it went wrong, how often it ticked, its row with two
+/// bits for a colour, how much of that has been shown and pressed, and whether it waits for its player.
+priv const IS_MONUMENT: u32 = 0
+priv const RELIC_LEVEL: u32 = 1
+priv const RELIC_FAILS: u32 = 2
+priv const RELIC_TICKS: u32 = 3
+priv const RELIC_ROW: u32 = 4
+priv const RELIC_PLACE: u32 = 5
+priv const RELIC_LISTENS: u32 = 6
+priv const RELIC_ROUND_OVER: u32 = 1
+priv const RELIC_MAKES_ROW: u32 = 2
+priv const RELIC_SHOWS_ROW: u32 = 3
+priv const RELIC_TICK: u32 = 4
+priv const RELIC_TOO_LATE: u32 = 5
+priv const RELIC_PLAYER_THERE: u32 = 6
+
+priv fn relic_game(mut w: World, k: u64, on: On, data: content.Content) {
+    match on {
+        .Called(who) => {
+            let c = w.creatures[k]
+            let large = !w.things_near(c.home.map, c.at(), 1.0, APEXIS_MONUMENT, data).is_empty()
+            w.keep_id(k, 0, who)
+            w.set_num(k, IS_MONUMENT, if large { 1 } else { 0 })
+            w.takes_off(k, true)
+            if large { w.resizes(k, 2.0) }
+            w.later(k, RELIC_ROUND_OVER, 1000)
+            w.later(k, RELIC_PLAYER_THERE, 2000)
+            w.relic_rests(k, false, data)
+        }
+        .Time(RELIC_ROUND_OVER) => w.relic_round_over(k, data)
+        .Time(RELIC_MAKES_ROW) => {
+            w.cancel(k, RELIC_TICK)
+            w.crystals_rest(k, true, true, data)
+            let c = w.creatures[k].home
+            w.set_down(k, engine.Vec3 { x: c.x, y: c.y, z: c.z + if w.num(k, IS_MONUMENT) != 0 { 8.0 } else { 2.75 } }, c.o)
+            let row = 0i64
+            for n in 0..w.num(k, RELIC_LEVEL) + 1 { row |= w.draw(0, 3).to_i64() << 2 * n }
+            w.set_num(k, RELIC_ROW, row)
+            w.set_num(k, RELIC_PLACE, 0)
+            w.later(k, RELIC_SHOWS_ROW, 1000)
+        }
+        .Time(RELIC_SHOWS_ROW) => {
+            let at = w.num(k, RELIC_PLACE)
+            if at <= w.num(k, RELIC_LEVEL) {
+                w.relic_shows(k, (w.num(k, RELIC_ROW) >> 2 * at & 3).to_u64(), data)
+                w.set_num(k, RELIC_PLACE, at + 1)
+                w.later(k, RELIC_SHOWS_ROW, 1500)
+                return
+            }
+            // Now it is the player's turn.
+            w.set_num(k, RELIC_LISTENS, 1)
+            w.set_num(k, RELIC_PLACE, 0)
+            w.set_num(k, RELIC_TICKS, 0)
+            let _ = w.cast_now(k, 40436, .Me, data)
+            w.crystals_rest(k, false, false, data)
+            w.later(k, RELIC_TICK, 3000)
+        }
+        .Time(RELIC_TICK) => {
+            let _ = w.cast_now(k, 40391, .Me, data)
+            let n = w.num(k, RELIC_TICKS)
+            if n > w.num(k, RELIC_LEVEL) { w.later(k, RELIC_TOO_LATE, 500) } else { w.later(k, RELIC_TICK, 3000) }
+            w.set_num(k, RELIC_TICKS, n + 1)
+        }
+        .Time(RELIC_TOO_LATE) => w.relic_went_wrong(k, data)
+        .Time(RELIC_PLAYER_THERE) => {
+            let .Some(i) = w.player(w.id_kept(k, 0)) else { w.relic_done(k, data); return }
+            let c = w.creatures[k].home
+            let p = w.players[i].at()
+            if !w.players[i].is_alive() || w.players[i].c.map != c.map { w.relic_done(k, data) } else if !near(p.x, p.y, c.x, c.y, 2.0 * w.relic_reach(k)) { w.relic_punishes(k, data); w.relic_done(k, data) } else { w.later(k, RELIC_PLAYER_THERE, 2000) }
+        }
+        _ => ()
+    }
+}
+/// How far its crystals are from the middle at most.
+priv fn World.relic_reach(w: World, k: u64) -> f32 { if w.num(k, IS_MONUMENT) != 0 { 13.0 } else { 5.0 } }
+/// The four crystals may be pressed or not; whatever glows around them goes, or comes as well.
+priv fn World.crystals_rest(mut w: World, k: u64, rest: bool, glow: bool, data: content.Content) {
+    let c = w.creatures[k].home
+    let large = w.num(k, IS_MONUMENT) != 0
+    for t in w.things_near(c.map, engine.Vec3 { x: c.x, y: c.y, z: c.z }, w.relic_reach(k), 0, data) {
+        if CRYSTALS.any({ x => x.4 == t.kind }) { w.take_thing(t, 0, data); continue }
+        let .Some(n) = crystal_colour(t, large, data) else { continue }
+        if data.things.kinds.get_view(t.kind) is .Some(o) { w.mark_thing(t, o, if rest { 0 } else { NOT_SELECTABLE }, if rest { NOT_SELECTABLE } else { 0 }, data) }
+        // A monument's need no glow.
+        if glow && !large { let me = w.creatures[k].guid; let _ = w.set_up(CRYSTALS[n].4, t.place, .None, me, 60_000, data) }
+    }
+}
+/// The relic itself waits until the game is over.
+priv fn World.relic_rests(mut w: World, k: u64, over: bool, data: content.Content) {
+    let c = w.creatures[k].home
+    for t in w.things_near(c.map, engine.Vec3 { x: c.x, y: c.y, z: c.z }, 1.0, if w.num(k, IS_MONUMENT) != 0 { APEXIS_MONUMENT } else { APEXIS_RELIC }, data) {
+        if data.things.kinds.get_view(t.kind) is .Some(o) { w.mark_thing(t, o, if over { NOT_SELECTABLE } else { 0 }, if over { 0 } else { NOT_SELECTABLE }, data) }
+    }
+}
+priv fn World.relic_shows(mut w: World, k: u64, n: u64, data: content.Content) {
+    let _ = w.cast_now(k, CRYSTALS[n].2, .Nobody, data)
+    w.sound(.Beast(k), CRYSTALS[n].3, false, 0)
+}
+/// Its player pressed a crystal, which counts while it listens.
+fn World.crystal_pressed(mut w: World, k: u64, n: u64, data: content.Content) {
+    if w.num(k, RELIC_LISTENS) == 0 { return }
+    w.relic_shows(k, n, data)
+    let at = w.num(k, RELIC_PLACE)
+    if (w.num(k, RELIC_ROW) >> 2 * at & 3).to_u64() != n { w.relic_went_wrong(k, data); return }
+    w.set_num(k, RELIC_PLACE, at + 1)
+    if at < w.num(k, RELIC_LEVEL) { return }
+    let level = w.num(k, RELIC_LEVEL) + 1
+    w.set_num(k, RELIC_LEVEL, level)
+    w.relic_round_over(k, data)
+}
+priv fn World.relic_went_wrong(mut w: World, k: u64, data: content.Content) { if !w.relic_punishes(k, data) { w.relic_round_over(k, data) } }
+/// What a level earns, and on to the next, or the same again.
+priv fn World.relic_round_over(mut w: World, k: u64, data: content.Content) {
+    w.set_num(k, RELIC_LISTENS, 0)
+    w.cancel(k, RELIC_TICK); w.cancel(k, RELIC_TOO_LATE)
+    let _ = w.cast_now(k, 40387, .Me, data)
+    let level = w.num(k, RELIC_LEVEL)
+    if level == 6 && w.num(k, IS_MONUMENT) != 0 { let _ = w.relic_punishes(k, data); return }
+    let boon = match level { 6 => 40310u32, 8 => 40311, 10 => 40312, _ => 0 }
+    if boon != 0 { let who = w.id_kept(k, 0); let _ = w.cast_on(k, boon, who, true, data) }
+    if level == 10 { w.relic_done(k, data) } else { w.later(k, RELIC_MAKES_ROW, 1000) }
+}
+/// It strikes its player, a third of all their health harder each time, and has enough of them the fourth time. A
+/// monument sends its guardian. Whether the game is over.
+priv fn World.relic_punishes(mut w: World, k: u64, data: content.Content) -> bool {
+    let who = w.id_kept(k, 0)
+    if w.num(k, IS_MONUMENT) != 0 {
+        let c = w.creatures[k].home
+        if w.calls(k, MONUMENT_GUARD, [c.x, c.y, c.z, 0.0], TIMED_AT_REST, 20_000, data) is .Some(n) { w.sets_on(n, who, 0.0, data) }
+        // It stays when the game is over.
+        w.creatures[k].mind.summons.clear()
+        w.relic_done(k, data)
+        return true
+    }
+    let fails = w.num(k, RELIC_FAILS) + 1
+    w.set_num(k, RELIC_FAILS, fails)
+    if w.player(who) is .Some(i) {
+        let _ = w.cast_on(k, 41241, who, true, data)
+        let all = w.health_of(.One(i)).1
+        let _ = w.cast_worth(.One(i), 40065, who, (all.to_f32() * 0.33 * fails.to_f32()).to_i32(), data)
+    }
+    if fails >= 4 { w.relic_done(k, data); return true }
+    false
+}
+priv fn World.relic_done(mut w: World, k: u64, data: content.Content) {
+    w.cancel_all(k)
+    w.set_num(k, RELIC_LISTENS, 0)
+    w.sound(.Beast(k), 11758, false, 0)
+    w.crystals_rest(k, true, false, data)
+    w.relic_rests(k, true, data)
+    w.goes_away(k, 1000)
+}

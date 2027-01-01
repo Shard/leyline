@@ -13,6 +13,10 @@ priv const PF_BUYBACK_SLOT: u64 = 472
 priv const PF_BUYBACK_PRICE: u64 = 1201
 priv const PF_BUYBACK_TIME: u64 = 1213
 priv const NPC_INN: u32 = 0x1_0000
+/// How a lesson looks: whoever gives it stretches out a hand, and whoever gets it salutes. These are kits of
+/// `SpellVisualKit.dbc`, with the movements 53 and 113.
+priv const TEACHES: u32 = 179
+priv const IS_TAUGHT: u32 = 362
 /// A quest whose thanks don't reach a faction's kin.
 priv const NO_KIN: u32 = 0x40
 
@@ -45,6 +49,8 @@ pub fn World.seeker(w: World, i: u64, data: content.Content) -> Seeker {
     s.beast = w.pet(i) is .Some(k) && w.creatures[k].keep.tamed
     if w.copy_at(w.players[i].c.map) is .Some(n) { s.hall_facts = w.copies[n].memory.facts.clone(); s.hall_states = w.copies[n].memory.states.clone() }
     for e in w.seasons.items_view() { s.seasons.push(e) }
+    // What a quest asks of the world is told here: so far only that the fishing contest has been won.
+    if w.has_angler() { s.told.push((content.Need { group: 0, kind: 11, a: FISHING_HAS_WINNER, b: 1, c: 0, not: false, of_npc: false }, true)) }
     if w.in_grasp(i) { s.barred = w.grasp_bars(s, data) }
     for x in w.players[i].magic.auras.list { if x.spell != 0 { let which = 0u32; for n in 0..3u64 { if x.parts[n].kind != 0 { which |= 1u32 << n.to_u32() } }; s.auras.push((x.spell, which)) } }
     for r in data.reputations { let v = w.players[i].c.stands(r); if v != 0 { s.standing.insert(r.faction, v) } }
@@ -77,7 +83,8 @@ pub fn discount(g: Giver, s: Seeker, data: content.Content) -> f32 {
     if data.kinds.get_view(g.entry) is .Some(k) && data.factions.lookup(k.faction) is .Some(f) { price_share(s.stands(f.faction)) } else { 1.0 }
 }
 
-/// The marks over everyone in sight who has quests, and the shine on what quests want.
+/// The marks over everyone in sight who has quests, the shine on what quests want, and the wheels over those who take
+/// up only whom a quest sent, as in `Player::UpdateForQuestWorldObjects`.
 pub fn World.show_givers(mut w: World, i: u64, data: content.Content) {
     let s = w.seeker(i, data)
     let l = w.players[i].c.quests.clone()
@@ -90,6 +97,7 @@ pub fn World.show_givers(mut w: World, i: u64, data: content.Content) {
             let c = w.creatures[k]
             let .Some(kind) = data.kinds.get_view(c.kind) else { continue }
             let flags = c.npc_flags(kind, data.spawns[c.spawn.to_u64()])
+            if flags & CLICKABLE != 0 && data.rides.minds_quests(c.entry()) { u.values(g, [(U_NPC_FLAGS, if w.shows_wheel(i, k, data) { flags } else { flags & ~CLICKABLE })]) }
             if flags & NPC_QUESTS == 0 { continue }
             marks.push((g, if w.is_enemy(i, c.faction, data) { 0 } else { giver_mark(Giver { guid: g, entry: c.entry(), flags: flags, extra: w.season_quests(c.entry(), false, data), withheld: c.mind.part.withheld.clone() }, l, s, data.quests) }))
         } else if g >> 48 == THING_ID >> 48 {
@@ -241,6 +249,7 @@ pub fn World.greet(mut w: World, i: u64, guid: u64, data: content.Content) {
     let .Some(g) = w.giver(i, guid, 0, data) else { return }
     if !g.is_object && g.flags & (NPC_GOSSIP | NPC_QUESTS) == 0 { return }
     w.meet(i, guid, data)
+    if w.by_guid.lookup(guid) is .Some(k) { w.hears_out(k, data) }
     // Its window is a mod's, which opens it once it has heard.
     if w.has_own_window(guid) { w.players[i].talking = guid; if w.soul(guid) is .Some(k) { w.hear(k, GREETED, w.players[i].guid, 0, 0, 0, data) }; return }
     w.count_quests(i, data)
@@ -371,6 +380,7 @@ priv fn World.restock(mut w: World, vendor: u64, stock: u32, data: content.Conte
 pub fn World.show_wares(mut w: World, i: u64, guid: u64, stock: u32, data: content.Content) {
     let .Some(g) = w.giver(i, guid, NPC_VENDOR, data) else { return }
     let from = if stock != 0 { stock } else { g.entry }
+    if w.by_guid.lookup(guid) is .Some(k) { w.hears_out(k, data) }
     w.players[i].talking = guid
     w.players[i].stock = from
     w.restock(guid, from, data)
@@ -422,6 +432,9 @@ priv fn World.sell(mut w: World, i: u64, vendor: u64, item: u64, count: u32, dat
     let full = !w.players[i].c.is_free(n) || is_banked(h.slot)
     if it.sell == 0 || some > h.count || full { w.send(sid, sell_failed(vendor, item, SELL_REFUSED)); return }
     let price = std.num.min(it.sell.to_u64() * some.to_u64(), 1_000_000_000).to_u32()
+    let .Some(off) = h.wear_off(data) else { w.send(sid, sell_failed(vendor, item, SELL_REFUSED)); return }
+    // Some of what one begins with costs more to mend than it sells for.
+    if off > price { price = 1 } else { price -= off }
     // A part of a stack goes as a stack of its own.
     let gone = h.clone()
     gone.count = some; gone.slot = 0
@@ -468,6 +481,7 @@ priv fn World.train(mut w: World, i: u64, guid: u64, spell: u32, data: content.C
         .Err(why) => w.send(sid, train_failed(guid, spell, why))
         .Ok(l) => {
             if !w.pay(i, l.money) { return }
+            if w.who(guid) is .Some(u) { w.poses_as(u, TEACHES); w.poses_at(u, w.players[i].guid, IS_TAUGHT) }
             for x in l.spells { w.teach(i, x, data) }
             if l.tier.0 != 0 {
                 w.set_tier(i, l.tier.0, l.tier.1, data)

@@ -155,6 +155,53 @@ priv fn World.tells_of(mut w: World, c: content.Content, op: u16, guid: u64, num
     w.receive(c, 1, op.to_u32(), b.into_vec())
 }
 
+// WorldSession::ReadMovementInfo, of a mover that isn't the player.
+test "a wagon weighs something whatever its driver says, and one with wings doesn't" {
+    provide { nav.Ways.None } {
+        let c = wagons()?
+        let w = begun(c)
+        joined(mut w, c)
+        w.players[1].move_.x = 5.0
+        let .Some(k) = w.summon(700, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        let g = w.creatures[k].guid
+        run(mut w, c, 1100)
+        w.receive(c, 1, 0x3F8, of_guid(g))
+        for x in [(false, FORWARD), (true, FORWARD | CAN_FLY | FLYING | WEIGHTLESS)] {
+            w.creatures[k].wings = x.0
+            w.out.clear()
+            let b = std.bytes.Bytes.new()
+            wire.push_packed(mut b, g)
+            Movement { flags: FORWARD | CAN_FLY | FLYING | WEIGHTLESS, ..Movement.at(content.Place { map: 0, x: 9.0, y: 0.0, z: 0.0, o: 0.0 }) }.write(mut b)
+            w.receive(c, 1, MSG_MOVE_HEARTBEAT.to_u32(), b.into_vec())
+            let r = last_of(w, MSG_MOVE_HEARTBEAT)
+            assert r.packed()? == g && r.u32()? == x.1
+        }
+    }
+}
+
+// WorldSession::HandleGameobjectReportUse
+test "what nobody can pick isn't used, whatever a client says, nor is anything by one who drives" {
+    provide { nav.Ways.None } {
+        let c = wagons()?
+        let thing = errand_thing(mut c, 900, 0, [0u32; 24], 2.0)
+        c.deeds.put_deed(deed(1, 0, 0))
+        c.deeds.put(goal(11, 1, content.GOAL_USE_THING, 900, 9))
+        let w = begun(c)
+        let .Some(k) = w.summon(700, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        let g = w.creatures[k].guid
+        run(mut w, c, 1100)
+        assert w.players[0].seen.contains(thing)
+        for x in [(0x10u32, 0u32), (0, 1), (0, 1)] {
+            w.marks.insert(thing, Mark { on: x.0 })
+            w.receive(c, 1, CMSG_GAMEOBJ_REPORT_USE.to_u32(), of_guid(thing))
+            w.mind_feats(0, c)
+            assert count_of(w, 11) == x.1
+            // From here on they drive.
+            if x.1 == 1 { w.receive(c, 1, 0x3F8, of_guid(g)); assert w.driven_by(1) == Option.Some(k) }
+        }
+    }
+}
+
 // Unit::SendMoveRoot, WorldSession::HandleMoveRootAck, WorldSession::ProcessMovementInfo
 test "a wagon that is held stays, and its driver hears it first" {
     provide { nav.Ways.None } {
@@ -350,6 +397,52 @@ test "what one drives is noticed by those it comes by, as well as its driver" {
     }
 }
 
+// Icefang takes whoever mounts her through the valley, by `SMART_ACTION_MOVEMENT_PATH` and its like.
+test "a mount that its script sends along a path goes there, whoever sits on it" {
+    provide { nav.Ways.None } {
+        let base = wagons()?
+        let bear = content.Kind.plain(700, 35)
+        bear.ai = "SmartAI"
+        base.kinds.insert(700, bear)
+        // Nobody else gets on.
+        base.rides.riders = []
+        let c = scripted_on(base, [Row { who: 700, id: 0, event: 27, e: [0, 0, 0, 0, 0, 0], action: 233, a: [5, 5, 0, 0, 0, 0] }], "", "")?
+        c.spells = wagons()?.spells
+        c.routes.insert(5, [content.Waypoint { x: x, y: 0.0, z: 0.0, delay_ms: 0, runs: true } for x in [10.0f32, 30.0]])
+        let w = entered(c, 5)
+        let .Some(k) = w.summon(700, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        run(mut w, c, 1100)
+        assert w.creatures[k].x == 3.0
+        w.receive(c, 1, 0x3F8, of_guid(w.creatures[k].guid))
+        assert w.driven_by(1) == Option.Some(k)
+        run(mut w, c, 6000)
+        assert w.creatures[k].x > 29.0 && w.driven_by(1) == Option.Some(k)
+    }
+}
+
+// `SMART_TARGET_OWNER_OR_SUMMONER`
+test "whose a vehicle is, is for its script who drives it, and who brought it when nobody does" {
+    provide { nav.Ways.None } {
+        let base = wagons()?
+        let gun = content.Kind.plain(700, 35)
+        gun.ai = "SmartAI"
+        base.kinds.insert(700, gun)
+        base.kinds.insert(99, content.Kind.plain(99, 35))
+        let c = scripted_on(base, [Row { who: 700, id: 0, event: 1, e: [3000, 3000, 60_000, 60_000, 0, 0], action: 33, a: [99, 0, 0, 0, 0, 0], target: 23 }], "", "")?
+        c.spells = wagons()?.spells
+        c.quests.all.insert(1, content.Quest { id: 1, goals: [(99, 5), (0, 0), (0, 0), (0, 0)] })
+        for drives in [true, false] {
+            let w = entered(c, 5)
+            w.players[0].c.quests.taken.push(Taken { id: 1, slot: 0 })
+            let .Some(k) = w.summon(700, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, if drives { 0 } else { 1 }, UNTIL_DEAD, 0, c) else { assert false; return }
+            if drives { w.receive(c, 1, 0x3F8, of_guid(w.creatures[k].guid)) }
+            assert w.driven_by(1).is_some() == drives && w.players[0].c.quests.taken[0].counts[0] == 0
+            run(mut w, c, 5000)
+            assert w.players[0].c.quests.taken[0].counts[0] == 1
+        }
+    }
+}
+
 test "a vehicle's script goes on while it is driven, and one that is rooted stays put" {
     provide { nav.Ways.None } {
         let base = wagons()?
@@ -389,5 +482,84 @@ test "one who comes seated with a wagon counts as bearing the ride's spell, unti
         w.unseat(rider, true)
         run(mut w, c, 2000)
         assert w.out.any({ o => o.packet.op == SMSG_MESSAGECHAT })
+    }
+}
+
+/// Fifteen epics of level 226, as `spell_gen_vehicle_scaling_aura` counts them: 3390, which is 1 percent over 2500.
+priv fn gear_rows() -> str { "entry\tclass\tsubclass\tInventoryType\tQuality\tdisplayid\tstackable\tBuyCount\tspellcategory_1\tarmor\tdmg_min1\tdmg_max1\tdelay\tMaxDurability\tSellPrice\tRequiredLevel\tContainerSlots\tAllowableClass\tAllowableRace\tBuyPrice\tmaxcount\tblock\tbonding\tItemLevel\n1\t0\t0\t0\t4\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t226\n2\t0\t0\t0\t3\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t226\n" }
+
+test "a vehicle takes from its driver's gear, and from nobody else's" {
+    provide { nav.Ways.None } {
+        let c = wagons()?
+        c.put_items(gear_rows())?
+        // Healing, damage and health, as Gear Scaling has them.
+        c.spells = content.made_spells([(65266, [(28, 1), (40, 21), (71, 6), (72, 6), (73, 6), (95, 118), (96, 79), (97, 133), (80, 2), (81, 0xFFFF_FFFF), (82, 0), (86, 25)])], "", "")?
+        let w = entered(c, 5)
+        let .Some(k) = w.summon(700, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        let me = w.players[0].guid
+        w.players[0].c.level = 80
+        for slot in 0..15u32 { w.players[0].c.items.push(Held { id: slot + 100, slot: if slot < 3 { slot } else { slot + 1 }, entry: 1, count: 1 }) }
+        w.creatures[k].max_health = 1000; w.creatures[k].health = 500
+        let .Some(sp) = c.spells.get(65266) else { assert false; return }
+        let plan = AuraPlan { amounts: [3, 0, 1], effects: 7, max_ms: -1, charges: 0, haste: 1.0, share: 0, caster: me, caster_level: 80, item: 0, by_friend: false }
+        // Not yet at the reins.
+        w.put_aura(.Beast(k), sp, plan, c)
+        assert w.creatures[k].magic.auras.list.is_empty()
+        w.creatures[k].driver = me
+        // 15 times 226 is 3390: (3390 - 2500) / 500 is 1.
+        w.put_aura(.Beast(k), sp, plan, c)
+        assert w.creatures[k].magic.auras.list[0].parts[0].amount == 1 && w.creatures[k].max_health == 1010 && w.creatures[k].health == 505
+        w.shed_kind(.Beast(k), 118, c)
+        assert w.creatures[k].max_health == 1000 && w.creatures[k].health == 500
+        // Lesser kinds count for less than they are.
+        for h in mut w.players[0].c.items { h.entry = 2 }
+        assert (w.geared(k, sp, plan, c) ?? plan).amounts == [1, 1, 1]
+    }
+}
+
+test "what a driver's gear lends a vehicle goes with them, whoever drives it next" {
+    provide { nav.Ways.None } {
+        let c = wagons()?
+        c.put_items(gear_rows())?
+        c.spells = content.made_spells([(65031, [(28, 1), (40, 21), (46, 5), (71, 6), (72, 6), (86, 25), (87, 25), (95, 236), (96, 284), (117, 65266)]), (65266, [(28, 1), (40, 21), (46, 5), (71, 6), (72, 6), (73, 6), (95, 118), (96, 79), (97, 133), (80, 2), (81, 0xFFFF_FFFF), (82, 0), (86, 25)])], "", "")?
+        let w = entered(c, 5)
+        let .Some(k) = w.summon(700, content.Place { map: 0, x: 3.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        let me = w.players[0].guid
+        for slot in 0..15u32 { w.players[0].c.items.push(Held { id: slot + 100, slot: if slot < 3 { slot } else { slot + 1 }, entry: 1, count: 1 }) }
+        w.creatures[k].max_health = 1000; w.creatures[k].health = 1000
+        let g = w.creatures[k].guid
+        for _n in 0..2 {
+            assert w.cast_freely(.One(0), 65031, g, c)
+            assert w.driven_by(me) is .Some(n) && n == k
+            assert w.bears(.Beast(k), 65266, me) && w.creatures[k].max_health == 1010
+            w.unseat(me, true)
+            // At once, before it goes back to where it was and loses all it has.
+            w.tend_rides(c)
+            assert w.driven_by(me).is_none() && !w.bears(.Beast(k), 65266, 0) && w.creatures[k].max_health == 1000
+        }
+    }
+}
+
+// `Minion::InitStats` and `Unit::GetReactionTo`. A gargoyle of Drakuru's disguises whoever it carries as it comes.
+test "a wagon that is called knows its caller for its master as it comes, and their disguise does for both" {
+    provide { nav.Ways.None } {
+        let base = wagons()?
+        let wagon = content.Kind.plain(700, 35)
+        wagon.ai = "SmartAI"
+        base.kinds.insert(700, wagon)
+        base.rides.riders = []
+        base.rides.summons.insert(200, 4)
+        let c = scripted_on(base, [Row { who: 700, id: 0, event: 54, action: 11, a: [560, 2, 0, 0, 0, 0], target: 23 }], "", "")?
+        c.spells = content.made_spells([(46598, [(28, 1), (71, 6), (95, 236), (86, 25), (40, 3), (208, 0), (46, 5)]), (560, [(28, 1), (71, 6), (95, 139), (110, 2), (74, 1), (80, 3), (86, 27), (40, 3), (208, 0), (46, 5)])], "", "")?
+        let w = entered(c, 5)
+        let .Some(sp) = c.spells.get(46598) else { assert false; return }
+        assert w.call_vehicle(0, .One(0), sp, 700, 200, .None, c)
+        let .Some(k) = w.seat_of(1) else { assert false; return }
+        let .Some(.Beast(k)) = w.who(w.rides[k.0].guid) else { assert false; return }
+        assert w.players[0].magic.auras.has_spell(560) && !w.creatures[k].magic.auras.has_spell(560)
+        let .Some(n) = w.summon(8, content.Place { map: 0, x: 40.0, y: 0.0, z: 0.0, o: 0.0 }, 0, UNTIL_DEAD, 0, c) else { assert false; return }
+        assert !w.hates(.Beast(n), .Beast(k), c) && !w.hates(.Beast(k), .Beast(n), c) && w.is_friend(.Beast(n), .Beast(k), c)
+        w.strip_auras(.One(0), 560, c)
+        assert w.hates(.Beast(n), .Beast(k), c) && !w.is_friend(.Beast(n), .Beast(k), c)
     }
 }

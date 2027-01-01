@@ -1,4 +1,4 @@
-/// Getting about: finding new areas, falling, holding one's breath, the deep sea, lava, resting at an inn, and going
+/// Getting about: finding new areas, falling, holding one's breath, the deep sea, lava, resting at an inn or in a city, and going
 /// through doors that lead to other places and other maps.
 ///
 /// Ported from AzerothCore's `Player.cpp`, `PlayerUpdates.cpp`, `MiscHandler.cpp` and
@@ -15,6 +15,8 @@ priv const SMSG_ENVIRONMENTAL_DAMAGE_LOG: u16 = 0x1FC
 priv const MSG_MOVE_FALL_LAND: u16 = 0xC9
 priv const P_REST: u64 = 1169
 pub const RESTING: u32 = 0x20
+priv const REST_ZONE_HORDE: u32 = 0x40_0000
+priv const REST_ZONE_ALLIANCE: u32 = 0x80_0000
 priv const BREATH: u32 = 1
 priv const VIGOR: u32 = 0
 /// How long one can hold it, how long one can swim out at sea, and how often lava burns.
@@ -78,10 +80,8 @@ pub fn World.fall(mut w: World, i: u64, op: u16) {
 
 /// Once a second or so: the area underfoot, breath, and rest.
 pub fn World.look_around(mut w: World, i: u64, ms: u64, data: content.Content) {
-    if w.players[i].ride.is_some() { return }
+    if w.players[i].ride.is_some() { let _ = w.here(i, data); w.mind_rest(i, ms, data); return }
     w.mind_trade(i)
-    let m = w.players[i].move_
-    let map = w.players[i].c.map
     w.tread(i, data)
     let area = w.players[i].stand.area
     let zone = w.players[i].stand.zone
@@ -91,11 +91,28 @@ pub fn World.look_around(mut w: World, i: u64, ms: u64, data: content.Content) {
     if w.players[i].is_alive() && area != 0 && data.places.areas.lookup(area) is .Some(a) { w.find(i, area, a, data) }
 
     w.mind_liquid(i, ms, data)
+    w.mind_rest(i, ms, data)
+}
 
+/// Whether they rest where they are, and what that is worth. Who flies over a city rests there too.
+priv fn World.mind_rest(mut w: World, i: u64, ms: u64, data: content.Content) {
+    let m = w.players[i].move_
+    let map = w.players[i].c.map
     if w.players[i].inn is .Some(t) {
         let stays = if data.places.triggers.lookup(t) is .Some(x) { near(m.x, m.y, x.place.x, x.place.y, INN_REACH) && x.place.map == ground.land(map) } else { false }
-        if stays { w.players[i].rested(ms.to_f32() / 1000.0, false, data) } else { w.players[i].inn = .None; w.players[i].set(P_FLAGS, w.players[i].fields[P_FLAGS] & ~RESTING) }
+        if !stays { w.players[i].inn = .None }
     }
+    let resting = w.players[i].inn.is_some() || w.in_rest_area(i, data)
+    w.players[i].set(P_FLAGS, if resting { w.players[i].fields[P_FLAGS] | RESTING } else { w.players[i].fields[P_FLAGS] & ~RESTING })
+    if resting { w.players[i].rested(ms.to_f32() / 1000.0, RESTS_HERE, data) }
+}
+/// Whether where they stand rests them without an inn: a capital that isn't the enemy's to them or is a
+/// sanctuary (`Player::UpdateZone`), or an area that serves their side as an inn (`Player::UpdateArea`).
+priv fn World.in_rest_area(w: World, i: u64, data: content.Content) -> bool {
+    let s = w.players[i].stand
+    if data.places.areas.lookup(s.zone) is .Some(z) && z.flags & CAPITAL != 0 && (z.flags & SANCTUARY != 0 || !w.is_at_odds(i, z, data)) { return true }
+    let mine = if team_of(w.players[i], data) == 1 { REST_ZONE_HORDE } else { REST_ZONE_ALLIANCE }
+    if data.places.areas.lookup(s.area) is .Some(a) { a.flags & mine != 0 } else { false }
 }
 
 /// What the liquid they are in or over does to them (`Player::ProcessTerrainStatusUpdate` and `HandleDrowning`).
@@ -171,14 +188,20 @@ priv fn World.run_down(mut w: World, i: u64, bar: u32, most: i64, left: i64, was
     (now, false)
 }
 
-/// Adds what so many seconds of rest are worth: a full level's in twenty hours, less out in the wild.
-pub fn Player.rested(mut p: Player, seconds: f32, wild: bool, data: content.Content) {
+/// Adds what so many seconds of rest are worth, `share` being the part of a level that one earns in `REST_S`. It counts
+/// double when it is used, so eight hours away at an inn are a twentieth of a level, and there are never more than one and a half.
+pub fn Player.rested(mut p: Player, seconds: f32, share: f32, data: content.Content) {
     let l = p.c.level.to_u64()
     if l >= 80 || l >= data.xp.len() { p.c.rest = 0.0; p.show_rest(); return }
     let next = data.xp[l].to_f32()
-    p.c.rest = std.num.min(p.c.rest + seconds * next / 72000.0 / if wild { 4.0 } else { 1.0 }, next * 1.5 / 2.0)
+    p.c.rest = std.num.min(p.c.rest + seconds * next / REST_S * share, next * 1.5 / 2.0)
     p.show_rest()
 }
+priv const REST_S: f32 = 72000.0
+/// The shares: in the game (`Player::Update`), and away, at an inn or in a city and out in the wild (`Player::LoadFromDB`).
+pub const RESTS_HERE: f32 = 0.125
+pub const RESTS_AWAY: f32 = 0.0625
+pub const RESTS_WILD: f32 = 0.0155
 
 pub fn Player.show_rest(mut p: Player) {
     p.set(P_BYTES_2, p.fields[P_BYTES_2] & 0xFF_FFFF | (if p.c.rest > 10.0 { 1u32 } else if p.c.rest <= 1.0 { 2 } else { p.fields[P_BYTES_2] >> 24 }) << 24)
