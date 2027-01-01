@@ -248,6 +248,45 @@ Chat shows `Anna says hello`, with your own name, each time you save `client.lua
 
 `examples/mods/dodge-roll` uses both sides, and `examples/mods/roll-call` sends tables both ways.
 
+## Files for the client
+
+What is in a mod's `client` folder is for [wrathblood](https://github.com/Shard/wrathblood): models, textures, animations, rows of tables, addons and more. [Its guide](https://github.com/Shard/wrathblood/blob/main/docs/MODDING.md) shows what can go in there. Blizzard's client can't load any of it.
+
+You don't have to hand the folder out. Players who have allowed your server's mods with `wrathblood setup --server-mods on` are asked when they come in, and get the files from the server:
+
+- **Just save.** A few seconds after you've changed something, everybody in the game who can take it is offered what is new. Only files that changed are sent.
+- Everything in `mods.d/*/client` is sent, to anybody who has an account, so keep nothing else in there. Files and folders whose names begin with a dot stay here, and so do links. A mod's own folder may be a link.
+- File names may have letters without accents, digits, spaces and most signs, and two can't differ only in their capitals. The log names files that can't be sent.
+- There can be 4,096 files, each up to 64 MB, and 512 MB in all.
+- Lua and XML only count inside an addon, `client/Interface/AddOns/Name/`.
+- Players fetch over the login port, so there's nothing more to open. All of them together get 10 MB a second, unless you [set another speed](SETTINGS.md#network). `LEYLINE_MOD_FILES=0` sends nobody anything.
+
+### How they are sent
+
+This is for those who write a client. In the world, both sides whisper addon messages to the player himself, with the prefix `LEY`, as the addon does:
+
+| From | Text | |
+|---|---|---|
+| client | `hello 3` | It can take files. Sent each time it comes into the world. The server says nothing of files to anybody else |
+| server | `F` hash `\1` size | The SHA-256 of the list of files, in small hexadecimal digits, and its length in bytes. Sent after each `hello 3`, and when the list changes. With no files the length is 0 |
+| client | `w` | It wants a key |
+| server | `K` key | 16 bytes as 32 hexadecimal digits. Good once, for a minute, and until the next one. Nobody gets more than one a second |
+
+Then the client opens a connection to the login port. Numbers have their lowest byte first:
+
+| From | Bytes | |
+|---|---|---|
+| client | `0x35`, 16 bytes | The key. It comes first. Without a good one the server hangs up |
+| client | `0x36`, 4 bytes | It wants a file, by its line in the list, from 1. 0 is the list. It may ask for all of them at once, and for each once |
+| server | `0x31`, 2 bytes, data | The next piece, with its length, 1 to 16,384. What was asked for comes in that order, without anything between two files |
+| server | `0x34` | It can't be had any more, since the files have changed. The server hangs up |
+
+The last two are the messages with which Blizzard's login server sent patches.
+
+The list is a text with a line for each file, `hash size mod/path`, each line ended by `\n` and in the order of the names in small letters. The hash is the file's SHA-256, and the path counts from the mod's `client` folder. `spin/Creature/Wolf/Wolf.m2` is such a name: up to 200 letters of ASCII without `\ : * ? " < > |`, in up to 16 parts, none of which is empty, begins with a dot or a space or ends with one. A client should check all of that again, and every hash.
+
+A player has one such connection at a time, and there are 128 in all. Who takes nothing for half a minute is let go.
+
 ## mod.json
 
 This file and all its fields are optional.
