@@ -1,0 +1,332 @@
+/// Flying as a client does it: whoever was told that they can fly takes off, flies a straight line at flight speed, and
+/// lands, hovers, swims on in water, or falls once they can't fly any more.
+///
+/// Ported from wrath-mcp's `WbManager.cpp` and `WbSwim.h` (MIT), by its `PROTOCOL.md` ("Flying", "Arcs"). What a player
+/// steers and flies, a beast or an eye, is in `walk.blood`. Not covered: being knocked about in the air, and the height a
+/// fall has when the deck it was to land on has moved on.
+namespace door
+
+priv const RISING: u32 = 0x40_0000
+/// A flight that ends this near the ground lands.
+priv const TO_LAND: f32 = 1.0
+/// Lines are looked along this far over the feet, as the ground may stand so far over them: asked for by the place of
+/// someone who stands there, a point lies a little under the floor as often as over it.
+priv const OVER_FEET: f32 = 0.5
+/// How much of a body the water has to cover for it to swim, and how much deeper than that it is held at the surface.
+priv const COVERS: f32 = 0.75
+priv const DEEPER: f32 = 0.05
+/// Who floats down falls no faster than this.
+priv const GENTLE: f32 = 7.0
+/// How long a fall goes on when there is nothing under it.
+priv const LONGEST_MS: u64 = 30_000
+priv const FALLS_GENTLY: u32 = 105
+
+/// What this client knows of its own flying.
+@derive(Copy, keep.Keep)
+pub struct Wings {
+    /// The server said that it can, and didn't take it back.
+    pub able: bool = false
+    /// It is up there now.
+    pub aloft: bool = false
+    /// It can't any more and was up there: it falls from the next moment on.
+    falls: bool = false
+    /// What listeners were last told of the two: one for the first and two for the second.
+    told: u8 = 0
+}
+
+// ---- What the client knows
+
+priv fn Wings.sum(a: Wings) -> u8 { (if a.able { 1u8 } else { 0 }) | if a.aloft { 2 } else { 0 } }
+/// Tells of it when it is new.
+fn Door.note_flight(mut d: Door, k: u64, w: game.World) { let a = d.agents[k].wings; if a.told != a.sum() { d.tell_flight(k, w) } }
+fn Door.tell_flight(mut d: Door, k: u64, w: game.World) {
+    let a = d.agents[k].wings
+    d.agents[k].wings.told = a.sum()
+    d.emit(k, "WB_FLIGHT_STATE", 0xFF0C, wall_ms(w), { j => j.field_bool("canFly", a.able); j.field_bool("airborne", a.aloft) })
+}
+/// The server put it elsewhere, where it stands.
+fn Door.comes_to_stand(mut d: Door, k: u64, w: game.World) { d.agents[k].wings.aloft = false; d.agents[k].wings.falls = false; d.note_flight(k, w) }
+
+/// The server says that it can fly, or no longer: the client does as told and answers from where it is by then, which is
+/// where a fall begins. The answer doesn't say that it can fly, as nothing it sends from the ground does.
+fn Door.wings_told(mut d: Door, k: u64, able: bool, count: u32, w: game.World) {
+    d.agents[k].wings.able = able
+    if !able && d.agents[k].wings.aloft { d.agents[k].wings.aloft = false; d.agents[k].wings.falls = true }
+    d.note_flight(k, w)
+    let .Some(i) = w.player_of(d.agents[k].sid) else { return }
+    let m = game.Movement { time: (w.now_ms & 0xFFFF_FFFF).to_u32(), ..w.players[i].move_ }
+    let a = d.agents[k].walk
+    if a.mover == 0 && a.arc is .Some(c) {
+        if c.jump || c.sinks {
+            let t = std.num.min(w.now_ms - c.began_ms, c.took_ms)
+            let p = c.point(t)
+            m.x = p.x; m.y = p.y; m.z = p.z; m.flags |= FALLING; m.fall_ms = t.to_u32(); m.jump = [-c.up, std.f32.sin(a.o), std.f32.cos(a.o), c.speed]
+        }
+    } else if a.active && a.mover == 0 {
+        m.x = a.at.x; m.y = a.at.y; m.z = a.z; m.o = a.o; m.fall_ms = 0
+        m.flags = FORWARD | if a.swims { SWIMMING } else { 0 } | m.flags & game.ON_TRANSPORT
+    }
+    m.flags &= ~(game.FLYING | game.CAN_FLY | RISING)
+    d.goes_up(k, mut m)
+    let q = wire.Packet.new(0x345)
+    q.packed(d.agents[k].guid); q.u32(count)
+    m.write(mut q.body)
+    q.u32(if able { 1 } else { 0 })
+    d.agents[k].seen.asks.push((0x345, q.body.view_of().to_vec()))
+}
+
+/// Has a message say that its sender flies, if they do, and how steeply they go.
+fn Door.goes_up(d: Door, k: u64, mut m: game.Movement) {
+    let a = d.agents[k].walk
+    if a.mover != 0 { return }
+    if d.agents[k].wings.aloft { m.flags = m.flags & ~(FALLING | SWIMMING) | game.FLYING | game.CAN_FLY }
+    if m.flags & (SWIMMING | game.FLYING) != 0 { m.pitch = if a.active && a.flies { std.f32.atan2(a.want.z - a.points[0].z, flat(a.points[0], a.want)) } else { 0.0 } }
+}
+/// Whether nothing carries the sender of a message, whatever is right under them.
+fn Door.is_free(d: Door, k: u64, flags: u32) -> bool { d.agents[k].wings.aloft || flags & FALLING != 0 && d.agents[k].walk.arc is .Some(a) && a.sinks }
+/// Whether it falls and can do nothing about it.
+fn Door.is_falling(d: Door, k: u64) -> bool { d.agents[k].wings.falls || d.agents[k].walk.arc is .Some(a) && a.sinks }
+
+/// Why a flight or a walk is refused before anything else is looked at: whatever it does now, it goes on with.
+fn Door.grounds(d: Door, k: u64, i: u64, f: Fact, w: game.World) -> Option<str> {
+    if steered(w, i).is_some() { return .None }
+    if d.is_falling(k) { return .Some("falling") }
+    if f.yes("fly") && !d.agents[k].wings.able { .Some("cannot_fly") } else { .None }
+}
+
+// ---- The air, the ground and the water
+
+/// What a liquid does at a point: how high it stands, and how deep it is there.
+@derive(Copy)
+priv struct Pool { level: f32, bed: f32 }
+priv fn pool_at(w: game.World, map: u32, p: engine.Vec3) -> Option<Pool> {
+    let .Some(level) = w.ground.liquid(map, p) else { return .None }
+    .Some(Pool { level: level, bed: w.ground.floor(map, p) ?? level - 100.0 })
+}
+/// Whether a body of that height swims with its feet there.
+priv fn is_swum(w: game.World, map: u32, p: engine.Vec3, tall: f32) -> bool { pool_at(w, map, p) is .Some(l) && l.level - p.z > tall * COVERS && p.z >= l.bed - OVER_FEET }
+
+/// The last clear point of a straight line, if something is in its way: the ground, what stands on it, a shut door, or a ship.
+priv fn Door.in_the_way(d: Door, k: u64, i: u64, from: engine.Vec3, to: engine.Vec3, w: game.World, data: content.Content) -> Option<engine.Vec3> {
+    let map = w.players[i].c.map
+    let phase = w.players[i].phase
+    let mid = between(from, to, 0.5)
+    let leaves = doors_near(w, data, map, mid.x, mid.y, flat(from, to) / 2.0 + DOORS_NEAR)
+    let ships = if d.agents[k].cars.is_empty() { [] } else { w.vessels(map, data, { g => d.agents[k].cars.contains(g) }) }
+    let n = std.num.max(std.f32.ceil(ground.apart(from, to) / 4.0).to_u64(), 1)
+    let last = from
+    for m in 1..n + 1 {
+        let p = between(from, to, m.to_f32() / n.to_f32())
+        if w.ground.height(map, p.x, p.y) is .Some(h) && h > p.z + OVER_FEET { return .Some(last) }
+        if !w.sees_in(phase, map, engine.Vec3 { z: last.z + OVER_FEET, ..last }, engine.Vec3 { z: p.z + OVER_FEET, ..p }) { return .Some(last) }
+        if leaves.any({ l => l.blocks(w, last, p).is_some() }) { return .Some(last) }
+        for v in ships { if w.ground.sight.blocks(v.look, (v.at.x, v.at.y, v.at.z), v.at.o, v.size, (last.x, last.y, last.z + 1.0), (p.x, p.y, p.z + 1.0)).is_some() { return .Some(last) } }
+        last = p
+    }
+    .None
+}
+
+/// What one could land on right there: a deck, or solid ground that isn't deep under water.
+priv fn Door.to_land_on(d: Door, k: u64, w: game.World, map: u32, p: engine.Vec3, tall: f32, data: content.Content) -> Option<f32> {
+    if !d.agents[k].cars.is_empty() {
+        for v in w.vessels(map, data, { g => d.agents[k].cars.contains(g) }) { if v.holds(p) && w.deck(v, p, TO_LAND) is .Some(z) && std.f32.abs(z - p.z) <= TO_LAND { return .Some(z) } }
+    }
+    // Looked for from no higher than it may be.
+    let .Some(h) = w.ground.floor(map, engine.Vec3 { x: p.x, y: p.y, z: p.z - TO_LAND }) else { return .None }
+    if std.f32.abs(h - p.z) > TO_LAND || is_swum(w, map, engine.Vec3 { x: p.x, y: p.y, z: h }, tall) { .None } else { .Some(h) }
+}
+
+/// The places near a straight line that do something.
+priv fn near_line(data: content.Content, map: u32, a: engine.Vec3, b: engine.Vec3) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let far = flat(a, b)
+    for t in data.places.triggers.keys_view() {
+        let .Some(g) = data.places.triggers.get_view(t) else { continue }
+        if g.place.map != ground.land(map) { continue }
+        let f = if far < 0.01 { 0.0 } else { std.num.clamp(((g.place.x - a.x) * (b.x - a.x) + (g.place.y - a.y) * (b.y - a.y)) / (far * far), 0.0, 1.0) }
+        let p = between(a, b, f)
+        if game.near(p.x, p.y, g.place.x, g.place.y, 40.0 + g.radius + g.size[0] + g.size[1]) { out.push(t) }
+    }
+    out
+}
+
+// ---- A flight
+
+priv fn wing_speed(w: game.World, i: u64) -> f32 { let s = w.players[i].speeds(); if s[5] > 0.01 { s[5] } else { s[1] } }
+
+/// Sets off through the air to a point, which was found to be near enough.
+fn Door.fly(mut d: Door, k: u64, i: u64, want: engine.Vec3, mut w: game.World, data: content.Content) -> Reply {
+    // What moves has taken them along since they last stirred.
+    if is_vessel(w.players[i].move_.on) { w.sail(i, data) }
+    let from = w.players[i].at()
+    let map = w.players[i].c.map
+    d.agents[k].host = .None
+    d.agents[k].cars = [v.guid for v in d.vessels_near(k, i, w, data)]
+    if d.in_the_way(k, i, from, want, w, data) is .Some(p) {
+        let wet = is_swum(w, map, p, w.tall(i, data))
+        return d.refuse(k, i, "path_incomplete", w, { j => j.field_bool("flight", true); point(mut j, "reachedPos", p); if wet { j.field_bool("swim", true) } })
+    }
+    let far = ground.apart(from, want)
+    let ms = (far / wing_speed(w, i) * 1000.0).to_u64()
+    let o = if flat(from, want) < 0.01 { w.players[i].move_.o } else { turn(from, want) }
+    let near = near_line(data, map, from, want)
+    let inside = [t for t in near if data.places.triggers.get_view(t) is .Some(g) && g.holds(ground.land(map), from.x, from.y, from.z, 0.0)]
+    let id = d.agents[k].walk.id
+    d.agents[k].walk = Walk {
+        active: true, flies: true, id: id, at: from, z: from.z, o: o, swims: w.players[i].move_.flags & SWIMMING != 0, rise: 1, length: far, eta_ms: ms
+        last_ms: w.now_ms, beat_ms: w.now_ms, told_ms: w.now_ms, want: want, near: move near, inside: move inside, points: [from, want]
+    }
+    let _ = d.meets_water(k, i, 0, mut w, data)
+    if !d.agents[k].walk.swims && !d.agents[k].wings.aloft {
+        d.agents[k].wings.aloft = true
+        d.send_move(k, mut w, data, 0x359, RISING, from, o, .None)
+        d.note_flight(k, w)
+    }
+    d.send_move(k, mut w, data, 0x0B5, FORWARD | if d.agents[k].walk.swims { SWIMMING } else { 0 }, from, o, .None)
+    let r = good()
+    r.field_str("action", "move_to"); r.field_u64("moveId", id); r.field_bool("flight", true); number(mut r, "pathLength", far); r.field_u64("etaMs", ms)
+    done(move r)
+}
+
+/// Has who flies swim where the line goes through water, and fly where it is out of it again. True when it comes up and
+/// can't: the water took the steed.
+priv fn Door.meets_water(mut d: Door, k: u64, i: u64, flags: u32, mut w: game.World, data: content.Content) -> bool {
+    let map = w.players[i].c.map
+    let tall = w.tall(i, data)
+    let a = d.agents[k].walk
+    let p = engine.Vec3 { x: a.at.x, y: a.at.y, z: a.z }
+    let o = a.o
+    let swam = a.swims
+    let wet = is_swum(w, map, p, tall)
+    if wet == swam { return false }
+    if !wet && !d.agents[k].wings.able {
+        if pool_at(w, map, p) is .Some(l) && l.level - l.bed > tall * COVERS + DEEPER { d.agents[k].walk.z = l.level - tall * COVERS - DEEPER }
+        return true
+    }
+    d.agents[k].walk.swims = wet; d.agents[k].wings.aloft = !wet; d.agents[k].walk.beat_ms = w.now_ms
+    d.send_move(k, mut w, data, if wet { 0x0CA } else { 0x0CB }, flags | if wet { SWIMMING } else { 0 }, p, o, .None)
+    d.note_flight(k, w)
+    false
+}
+
+/// Takes a flight as far as `left_ms` allows.
+fn Door.step_flight(mut d: Door, k: u64, i: u64, left_ms: u64, mut w: game.World, data: content.Content) {
+    let at = d.agents[k].walk.at
+    let to = d.agents[k].walk.want
+    let o = d.agents[k].walk.o
+    let far = ground.apart(at, to)
+    let step = (if d.agents[k].walk.swims { w.players[i].speeds()[3] } else { wing_speed(w, i) }) * left_ms.to_f32() / 1000.0
+    let over = step >= far
+    let p = if over { to } else { between(at, to, step / far) }
+    d.agents[k].walk.at = p; d.agents[k].walk.z = p.z
+    if d.meets_water(k, i, FORWARD, mut w, data) {
+        let top = engine.Vec3 { z: d.agents[k].walk.z, ..p }
+        d.send_move(k, mut w, data, 0x0B7, SWIMMING, top, o, .None)
+        d.end_walk(k, "interrupted", w)
+        return
+    }
+    if d.touch(k, p, mut w, data) { return }
+    if over {
+        let swims = d.agents[k].walk.swims
+        if !swims && d.to_land_on(k, w, w.players[i].c.map, p, w.tall(i, data), data) is .Some(h) {
+            p.z = h
+            d.agents[k].walk.z = h
+            d.agents[k].wings.aloft = false
+            d.note_flight(k, w)
+        }
+        d.send_move(k, mut w, data, 0x0B7, if swims { SWIMMING } else { 0 }, p, o, .None)
+        d.end_walk(k, "arrived", w)
+        return
+    }
+    d.goes_on(k, p, mut w, data)
+}
+
+// ---- A fall
+
+/// How far someone has come down after so long, and how long so far takes (`Movement::computeFallElevation` and `computeFallTime`).
+priv fn sunk(s: f32, gently: bool) -> f32 {
+    let most = if gently { GENTLE } else { TERMINAL }
+    if s * GRAVITY <= most { GRAVITY * s * s / 2.0 } else { most * most / (2.0 * GRAVITY) + (s - most / GRAVITY) * most }
+}
+priv fn sink_ms(down: f32, gently: bool) -> u64 {
+    if !gently { return fall_ms(down) }
+    let quick = GENTLE * GENTLE / (2.0 * GRAVITY)
+    if down <= quick { fall_ms(down) } else { ((GENTLE / GRAVITY + (down - quick) / GENTLE) * 1000.0).to_u64() }
+}
+/// Where it is so long after it left.
+fn Arc.point(a: Arc, t_ms: u64) -> engine.Vec3 {
+    let s = t_ms.to_f32() / 1000.0
+    if a.sinks { return engine.Vec3 { z: a.from.z - sunk(s, a.gently), ..a.from } }
+    let p = between(a.from, a.to, t_ms.to_f32() / std.num.max(a.took_ms, 1).to_f32())
+    p.z = a.from.z + a.up * s - GRAVITY * s * s / 2.0
+    p
+}
+
+/// The first solid thing straight under a point, however far: a deck, a building or the ground.
+priv fn Door.far_below(d: Door, k: u64, w: game.World, map: u32, p: engine.Vec3, data: content.Content) -> Option<f32> {
+    let found: Option<f32> = .None
+    // Buildings are felt for 50 yards at a time.
+    let z = p.z - 1.0
+    while found.is_none() && z > p.z - 2000.0 {
+        if w.ground.floor(map, engine.Vec3 { x: p.x, y: p.y, z: z }) is .Some(h) && (h >= z - 45.0 || w.ground.height(map, p.x, p.y) is .Some(t) && t >= z - 45.0) { found = .Some(h) }
+        z -= 45.0
+    }
+    if d.agents[k].cars.is_empty() { return found }
+    for v in w.vessels(map, data, { g => d.agents[k].cars.contains(g) }) {
+        if v.apart(p.x, p.y) > game.SIGHT || v.box is .Some(b) && (p.x < b.0.x || p.x > b.1.x || p.y < b.0.y || p.y > b.1.y) { continue }
+        if w.deck(v, p, std.num.max(p.z - (found ?? p.z - 2000.0), 1.0)) is .Some(h) && h <= p.z + 1.0 && h > (found ?? -100000.0) { found = .Some(h) }
+    }
+    found
+}
+
+/// Begins the fall of who can't fly any more, and takes one that began as far as it is by now. True while there is one:
+/// nothing else moves them then.
+fn Door.step_fall(mut d: Door, k: u64, mut w: game.World, data: content.Content) -> bool {
+    let .Some(i) = w.player_of(d.agents[k].sid) else { return false }
+    if d.agents[k].wings.falls { d.start_fall(k, i, w, data) }
+    let .Some(a) = d.agents[k].walk.arc else { return false }
+    if !a.sinks { return false }
+    // A seat or a flight master's beast caught them.
+    if w.ridden_by(w.players[i].guid).is_some() || w.players[i].ride.is_some() { d.agents[k].walk.arc = .None; return false }
+    let t = w.now_ms - a.began_ms
+    let o = d.agents[k].walk.o
+    if t < a.took_ms {
+        if w.now_ms < d.agents[k].walk.beat_ms + BEAT_MS { return true }
+        d.agents[k].walk.beat_ms = w.now_ms
+        d.send_move(k, mut w, data, 0x0EE, FALLING, a.point(t), o, .Some((t.to_u32(), 0.0, 0.0)))
+        return true
+    }
+    if a.endless { d.agents[k].walk.arc = .None; return false }
+    let to = a.to
+    let wet = a.wet
+    d.send_move(k, mut w, data, if wet { 0x0CA } else { 0x0C9 }, if wet { SWIMMING } else { 0 }, to, o, .Some((a.took_ms.to_u32(), 0.0, 0.0)))
+    d.agents[k].walk.arc = .None
+    let op = if wet { "MSG_MOVE_START_SWIM" } else { "MSG_MOVE_FALL_LAND" }
+    d.emit(k, "WB_SELF_MOVE", 0xFF09, wall_ms(w), { j => j.field_str("opcode", op); j.field_str("cause", "fall"); place(mut j, "pos", to.x, to.y, to.z, .Some(o)); number(mut j, "fromZ", a.from.z) })
+    true
+}
+
+priv fn Door.start_fall(mut d: Door, k: u64, i: u64, w: game.World, data: content.Content) {
+    d.agents[k].wings.falls = false
+    // A flight was further along than the server had last heard.
+    let b = d.agents[k].walk
+    let on = b.active && b.mover == 0
+    let from = if on { engine.Vec3 { x: b.at.x, y: b.at.y, z: b.z } } else { w.players[i].at() }
+    let o = if on { b.o } else { w.players[i].move_.o }
+    d.end_walk(k, "interrupted", w)
+    if w.ridden_by(w.players[i].guid).is_some() || w.players[i].ride.is_some() { return }
+    let map = w.players[i].c.map
+    let gently = w.players[i].magic.auras.has(FALLS_GENTLY)
+    d.agents[k].cars = [v.guid for v in d.vessels_near(k, i, w, data)]
+    let a = Arc { from: from, to: from, began_ms: w.now_ms, took_ms: LONGEST_MS, up: 0.0, speed: 0.0, jump: false, sinks: true, gently: gently, endless: true }
+    if d.far_below(k, w, map, from, data) is .Some(h) {
+        let tall = w.tall(i, data)
+        a.endless = false
+        a.to.z = std.num.min(h, from.z)
+        let met = a.to.z
+        if pool_at(w, map, a.to) is .Some(l) && l.level - h > tall * COVERS + DEEPER { a.wet = true; met = l.level; a.to.z = l.level - tall * COVERS - DEEPER }
+        a.took_ms = sink_ms(std.num.max(from.z - met, 0.0), gently)
+    }
+    d.agents[k].walk.o = o; d.agents[k].walk.beat_ms = w.now_ms
+    d.agents[k].walk.arc = .Some(a)
+}
