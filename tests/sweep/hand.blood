@@ -36,6 +36,8 @@ pub struct Play {
     pub spent: Vec<u64> = []
     /// The last one killed.
     pub corpse: u64 = 0
+    /// Whether what is channeled is left running, for something to be done meanwhile.
+    pub hasty: bool = false
     /// What a vehicle's spell was last cast at.
     pub aimed_at: u64 = 0
     /// Whom what one drives is at: that one is left to it.
@@ -184,9 +186,11 @@ pub fn Play.near_one(p: Play, kind: u32, reach: f32) -> Option<u64> {
     for u in p.w.nearby(p.map(), at, reach) {
         let game.Who.Beast(k) = u else { continue }
         let v = p.w.creatures[k]
-        if v.kind != kind && v.entry() != kind || v.hidden || !p.w.same_phase(.One(p.me()), u) || v.health == 0 || !p.w.lives(u) { continue }
+        // One that has turned into another is still who it was, by its id, but comes after those who are that now.
+        let turned = v.kind != kind && v.entry() != kind
+        if turned && (v.guid >> 24 & 0xFF_FFFF).to_u32() != kind || v.hidden || !p.w.same_phase(.One(p.me()), u) || v.health == 0 || !p.w.lives(u) { continue }
         // One of them may be set apart for a scene, and struck by nobody.
-        let d = ground.apart(v.at(), at) + if p.spent.contains(v.guid) { reach } else { 0.0 } + if v.flags & UNTOUCHED != 0 { reach * 2.0 } else { 0.0 }
+        let d = ground.apart(v.at(), at) + if turned { reach * 4.0 } else { 0.0 } + if p.spent.contains(v.guid) { reach } else { 0.0 } + if v.flags & UNTOUCHED != 0 { reach * 2.0 } else { 0.0 }
         if !found || d < best.1 || d == best.1 && v.guid < p.w.creatures[best.0].guid { best = (k, d); found = true }
     }
     if found { .Some(best.0) } else { .None }
@@ -274,6 +278,17 @@ pub fn Play.find(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> Option
         p.run(c, 500)
         p.come_to(c, phases_at(c, a, kind, s.place))
         if p.near_one(kind, 90.0) is .Some(k) { p.beside(c, k); return .Some(k) }
+        // One that has gone far from there, on a road of its own, is sought where it is.
+        for k in 0..p.w.creatures.len() {
+            let v = p.w.creatures[k]
+            if v.spawn != n || v.home.map != p.map() || v.hidden || !p.w.lives(.Beast(k)) || ground.apart(v.at(), engine.Vec3 { x: s.place.x, y: s.place.y, z: s.place.z }) < 300.0 { continue }
+            let at = v.at()
+            let map = p.map()
+            p.go(c, spot(map, at))
+            p.run(c, 500)
+            if p.near_one(kind, 90.0) is .Some(m) { p.beside(c, m); return .Some(m) }
+            break
+        }
         // One that died or left on its way is back at once.
         for k in 0..p.w.creatures.len() { if p.w.creatures[k].spawn == n && p.w.creatures[k].home.map == p.map() { p.w.respawn(k, c); p.run(c, 500); break } }
         if p.near_one(kind, 90.0) is .Some(k) { p.beside(c, k); return .Some(k) }
@@ -325,6 +340,11 @@ priv fn Play.one_beside(p: Play, kind: u32, other: u32, reach: f32, spell: u32) 
 /// Walks to where a kind of creature stands, a little ahead of whoever comes along.
 pub fn Play.lead(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> bool needs { nav.Ways, nav.Detour, std.sys.Fs } {
     let who = p.friend
+    // One that was called and follows comes before whoever was spoken to last.
+    let me = p.w.players[p.me()].guid
+    for k in 0..p.w.creatures.len() {
+        if p.w.creatures[k].mind.order is .Follow(g, _, _) && g == me && p.w.creatures[k].spawn == 0 && p.w.lives(.Beast(k)) { who = p.w.creatures[k].guid }
+    }
     let list = near_first(p, [(i, c.spawns[i.to_u64()].place) for i in list_of(a.spawns, kind)], c)
     if list.is_empty() { return false }
     let to = c.spawns[list[0].to_u64()].place
@@ -332,6 +352,9 @@ pub fn Play.lead(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> bool n
     let map = p.map()
     if ground.land(to.map) != ground.land(map) { return false }
     for _n in 0..600 {
+        // Nobody walks on once the quest is done.
+        let quest = p.q
+        if p.w.players[p.me()].c.quests.taken.any({ t => t.id == quest && t.state == .Ready }) { return true }
         let .Some(k) = p.w.by_guid.lookup(who) else { return false }
         let from = p.w.creatures[k].at()
         let left = ground.apart(from, end)
@@ -343,6 +366,13 @@ pub fn Play.lead(mut p: Play, c: content.Content, a: Atlas, kind: u32) -> bool n
             let far: f32 = 0.0
             next = engine.Vec3 { x: from.x + (end.x - from.x) * 15.0 / left, y: from.y + (end.y - from.y) * 15.0 / left, z: from.z }
             for i in 1..way.len() { far += ground.apart(way[i - 1], way[i]); next = way[i]; if far > 12.0 { break } }
+            // Where no way is known, one goes straight on, as a player who swims or climbs would.
+            if ground.apart(next, p.at()) < 2.0 {
+                next = engine.Vec3 { x: from.x + (end.x - from.x) * 15.0 / left, y: from.y + (end.y - from.y) * 15.0 / left, z: from.z }
+                p.w.ground.ask(map, next.x, next.y, 100.0)
+                p.load()
+                if p.w.ground.height(map, next.x, next.y) is .Some(h) { next.z = h }
+            }
         }
         p.go(c, spot(map, next))
         if p.wakes != 0 && !(p.w.creatures[k].mind.order is .Follow(_, _, _)) { p.beside(c, k); let _ = p.use_item(c, a, p.wakes, who) }
@@ -635,6 +665,7 @@ priv fn Play.cast(mut p: Play, c: content.Content, op: u32, body: Vec<u8>, spell
         p.stay(c, ms + 200, cut)
         if p.ear.cast_failed is .Some(w) && !p.ear.went { p.tell("refused $w at the end"); continue }
         // What it does may take a moment: something flies, or is channeled.
+        if p.hasty { return true }
         if p.w.players[p.me()].magic.cast is .Some(x) {
             let left = std.num.min(std.num.max(x.ends_ms, p.w.now_ms) - p.w.now_ms, 60_000)
             if cut { p.stay(c, left + 200, true); return true }
