@@ -674,6 +674,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
         for y in near.0 { if on == 0 && y is .Some(t) && t != u { on = w.guid_of(t) } }
         if ms > 0 || ms == -1 && holds { w.channels(u, sp, c, on, ms) }
     }
+    let done = w.logged.len()
     if laid != 0 { w.lay_area(u, sp, here.0, spot ?? aim ?? here.1, data) }
     if u is .One(i) && sp.has_effect(FAR_SIGHT) { w.sees_afar(i, sp, spot ?? aim ?? here.1, data) }
     w.reach_things(u, sp, c, spot ?? aim ?? here.1, data)
@@ -691,6 +692,7 @@ pub fn World.finish_cast(mut w: World, u: Who, move c: Cast, data: content.Conte
         let fl = Flight { lands_ms: w.now_ms + if sp.speed > 0.0 && (s.0 != guid || flung) && !sp.is_channeled() { (std.num.max(far, 5.0) / sp.speed * 1000.0).to_u64() } else { 0 }, caster: guid, target: s.0, spell: sp.id, effects: s.1, jump: s.2, item: c.item, reflected: s.3, triggered: c.triggered, value: c.value, part: c.part, many: many, from: if s.3 { aim } else { blast }, fed: fed, spot: spot }
         if fl.lands_ms <= w.now_ms { w.land(fl, data) } else { w.flights.push(fl) }
     }
+    w.tells_log(done, guid, sp.id)
     for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_CHARGE { for s in struck { if s.1 >> n.to_u32() & 1 != 0 && !s.3 && w.who(s.0) is .Some(t) && w.lives(u) { w.charge(u, t, sp, data) } } } }
     // Points count for what they were spent on, and stay when it missed.
     if u is .One(i) && sp.is_finisher() && !c.triggered && !missed { w.clear_combo(i, data) }
@@ -895,12 +897,14 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
             w.around(to, if tick is .Some(t) { tick_energize_log(to, t.0, t.1, kind, n) } else { energize_log(to, from, sp.id, kind, n) }, true)
         }
         .Drain(kind, n, share) => {
-            let _ = w.drain(v, kind, n)
+            let took = w.drain(v, kind, n)
+            if tick is .None { w.logs(from, sp, effect_that(sp, { e => e.kind == content.EFFECT_POWER_DRAIN }), to, [took, kind, share.to_bits()]) }
             if tick is .Some(t) { w.around(to, tick_drain_log(to, t.0, t.1, kind, n, share), true) }
             if u is .Some(x) && share > 0.0 { w.carry_out(.Energize(kind, (n.to_f32() * share).to_u32()), from, w.guid_of(x), sp, f, .None, data) }
         }
         .Burn(kind, n, rate) => {
             let points = w.drain(v, kind, n)
+            if tick is .None { w.logs(from, sp, effect_that(sp, { e => e.kind == content.EFFECT_POWER_BURN }), to, [points, kind, 0]) }
             let me = if u is .Some(x) { w.actor(x, data) } else { Actor.plain(from, 1) }
             let h = burnt(data.spells, sp, points, rate, me, Auras.new(), w.actor(v, data), w.auras_of(v), mut w.rng)
             let _ = w.deal(u, from, v, h, sp, tick, data)
@@ -925,6 +929,7 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
         .Interrupt(ms) => {
             let busy = match v { .One(i) => w.players[i].magic.cast, .Beast(k) => w.creatures[k].magic.cast }
             if busy is .Some(b) && data.spells.get(b.spell) is .Some(o) && may_interrupt(o, b.channel) {
+                w.logs(from, sp, effect_that(sp, { e => e.kind == content.EFFECT_INTERRUPT_CAST }), to, [content.shown_spell(o.id)])
                 w.break_cast(v, INTERRUPTED, data)
                 match v { .One(i) => w.players[i].magic.waits.lock(o.school, ms, w.now_ms), .Beast(k) => w.creatures[k].magic.waits.lock(o.school, ms, w.now_ms) }
             }
@@ -941,7 +946,7 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
             w.show_state(k, data)
         }
         .Kill => match v { .One(i) => w.hurt_player_by(i, from, w.players[i].fields[U_HEALTH], data), .Beast(k) => if u is .Some(.One(i)) { let n = w.creatures[k].health; w.hurt_creature(k, i, n, data) } else { w.end_life(k, data) } }
-        .Raise(health, mana) => if v is .One(i) { w.offer_life(u, i, health, mana, sp, data) }
+        .Raise(health, mana) => if v is .One(i) { if !sp.has_effect(content.EFFECT_SELF_RESURRECT) { w.logs(from, sp, effect_that(sp, { e => e.kind == content.EFFECT_RESURRECT || e.kind == content.EFFECT_RESURRECT_NEW }), to, []) }; w.offer_life(u, i, health, mana, sp, data) }
         .Learn(spell) => if v is .One(i) { w.teach(i, spell, data) }
         .Force(spell, value) => if w.lets(sp.id, spell, data) && w.depth < 4 { let c = Cast.of(spell, 0, if data.spells.get(spell) is .Some(x) && x.target_mask & (UNIT_TARGET | 0x8200) != 0 { Targets.unit(from) } else { Targets.none() }); c.triggered = true; c.value = value; w.depth += 1; let _ = w.begin_cast(v, move c, data); w.depth -= 1 }
         .Trigger(spell, value) => if (if tick is .Some(t) && !needs_its_caster(data.spells, spell, sp, t.1) { Option.Some(v) } else { u }) is .Some(x) && w.lets(sp.id, spell, data) { let c = Cast.of(spell, 0, Targets.unit(to)); c.triggered = true; c.value = value; let by = w.guid_of(x); if w.brings.find_index({ b => b.0 == by && b.1 == sp.id }) is .Some(n) { c.value = .Some(w.brings[n].2); let _ = try w.brings.swap_remove(n) }; c.by_channel = tick.is_some() && sp.is_channeled(); if tick.is_some() && x == v && w.channels_at(x, sp.id) is .Some(g) { c.targets = Targets.unit(g) }; if tick.is_some() && x != v && data.spells.get(spell) is .Some(n) && n.target_mask & (UNIT_TARGET | AT_ANY) == 0 && !n.effects.any({ e => e.kind != 0 && (e.target_a == CHANNEL_UNIT || e.target_b == CHANNEL_UNIT) }) { c.targets = Targets.none() }; if f.spot is .Some(at) && tick.is_none() && is_flung(sp, spell) && data.spells.get(spell) is .Some(next) && lands_on_ground(next) { c.targets = Targets.none(); c.targets.mask = AT_GROUND; c.targets.ground.at = at }; if w.rained_on(x, sp.id) is .Some(s) { c.targets = Targets { mask: AT_GROUND, thing: 0, ground: s, ..Targets.none() } }; if w.depth < 4 { w.depth += 1; let _ = w.begin_cast(x, move c, data); w.depth -= 1 } }
@@ -950,7 +955,7 @@ priv fn World.carry_out(mut w: World, d: Deed, from: u64, to: u64, sp: content.S
             // A creature goes only where it already is, elsewhere on its own map.
             .Beast(k) => if ground.land(w.creatures[k].home.map) == p.map { w.set_down(k, engine.Vec3 { x: p.x, y: p.y, z: p.z }, p.o) }
         }
-        .Create(item, n) => if v is .One(i) { w.make(i, sp, item, n, data) }
+        .Create(item, n) => if v is .One(i) { w.make(i, sp, item, n, data); w.logs(from, sp, effect_that(sp, { e => e.kind == content.EFFECT_CREATE_ITEM && e.item == item }), 0, [item]) }
         .Summon(what, sort) => if u is .Some(.Beast(k)) && !w.is_totem_of_player(k) { if what > 0 && w.lets(sp.id, 0, data) { w.call_up(k, v, sp, what.to_u32(), sort, data) } } else if u is .Some(.One(i)) && what > 0 && w.battle.on && w.builds_engine(i, what.to_u32(), sp, data) { () } else if u is .Some(.One(i)) && what > 0 && w.call_vehicle(i, v, sp, what.to_u32(), sort, .None, data) { () } else if u is .Some(x) { for n in 0..3u64 { if sp.effects[n].kind == content.EFFECT_SUMMON && sp.effects[n].misc == what { let own = if x is .One(i) { !w.call_wild(i, v, sp, n, f.spot, data) } else { true }; if own { w.summon_for(x, sp, n, data) }; break } } }
         // A tick may be its aura's last, so it brings along what it is worth.
         .Other(kind, n) => if tick is .Some(t) && kind == content.EFFECT_APPLY_AURA { let g = f; g.value = .Some(t.0.parts[t.1].amount); w.named_deed(u, v, sp, kind, n, g, data) } else { w.named_deed(u, v, sp, kind, n, f, data) }
@@ -1384,12 +1389,14 @@ pub fn World.stop_shooting(mut w: World, i: u64) {
 
 /// What was thrown and has arrived by now.
 pub fn World.tend_flights(mut w: World, data: content.Content) {
+    // No cast is under way now, so what is still noted had none behind it.
+    w.logged.clear()
     if w.flights.is_empty() { return }
     let still: Vec<Flight> = []
     let here: Vec<Flight> = []
     for f in std.mem.take(mut w.flights) { if f.lands_ms <= w.now_ms { here.push(f) } else { still.push(f) } }
     w.flights = still
-    for f in here { w.land(f, data) }
+    for f in here { let done = w.logged.len(); w.land(f, data); w.tells_log(done, f.caster, f.spell) }
 }
 
 // ---- What answers a blow
@@ -1721,7 +1728,7 @@ priv fn World.named_deed(mut w: World, u: Option<Who>, v: Who, sp: content.Spell
             for m in to { w.credit_kill(m, f.caster, o, data) }
         }
         EFFECT_HONOR => if v is .One(i) { w.spell_honor(i, sp.effects[n].least(), f.item != 0) }
-        EFFECT_DUEL => if u is .Some(.One(i)) && v is .One(k) { for e in sp.effects { if e.kind == EFFECT_DUEL { w.challenge(i, k, std.num.max(e.misc, 0).to_u32(), data) } } }
+        EFFECT_DUEL => if u is .Some(.One(i)) && v is .One(k) { for e in sp.effects { if e.kind == EFFECT_DUEL { let had = w.duels.len(); w.challenge(i, k, std.num.max(e.misc, 0).to_u32(), data); if w.duels.len() > had { w.logs(f.caster, sp, n, thing_guid(w.duels[had].flag), []) } } } }
         REPUTATION => if v is .One(i) { w.earn(i, sp.effects[n].misc.to_u32(), sp.effects[n].least().to_f32(), .Spell, .None, data) }
         // What classes do is in `kits.blood`.
         _ => { w.kit_deed(u, v, sp, kind, n, f, data); w.script_deed(u, v, sp, kind, n, f.value, data); w.odd_effect(u, v, sp, kind, n, f, data) }
