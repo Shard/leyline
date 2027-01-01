@@ -1,7 +1,8 @@
 /// A creature's way from one place to another, which clients play back by themselves.
 ///
-/// Ported from AzerothCore's `MoveSpline.cpp`, `MoveSplineInit.cpp` and
-/// `MovementPacketBuilder.cpp` (GPL-2.0-or-later). Not ported: curved, flying and endless paths.
+/// Ported from AzerothCore's `MoveSpline.cpp`, `Spline.cpp`, `MoveSplineInit.cpp`, `MovementUtil.cpp` and
+/// `MovementPacketBuilder.cpp` (GPL-2.0-or-later). Not ported: falls of those with a slow fall, and ways that
+/// start with a moment before an animation or a jump.
 namespace game
 
 @derive(keep.Keep)
@@ -18,33 +19,140 @@ pub struct Path {
     pub held: f32 = 0.0
     /// Whether it is a charge, which nothing turns aside.
     pub rushes: bool = false
-    /// Yards from the start to each point.
+    /// What else it is: `AIRBORNE`, `BENDS`, `GOES_ROUND` and the others below.
+    pub form: u32 = 0
+    /// Which way one looked at the start, from where the first bend begins.
+    pub from_o: f32 = 0.0
+    /// Yards from the start to each point, along the curve if it is one. One that goes round has one more, for the
+    /// way back to the first.
     priv at: Vec<f32>
 }
 
+/// Through the air: its points are bent into a curve, and nothing pulls it down.
+pub const AIRBORNE: u32 = 0x2000
+/// Bent into a curve all the same.
+pub const BENDS: u32 = 0x4_0000
+/// From the last point back to the first and on, for good.
+pub const GOES_ROUND: u32 = 0x8_0000
+/// Straight down, as fast as things fall.
+pub const FALLS: u32 = 0x200
+/// What clients aren't told: each point of it is a stop on a round or an escort.
+pub const PASSES_STOPS: u32 = 0x1
+/// It takes off as it sets out, or lands; clients are told how it holds itself then.
+pub const TAKES_OFF: u32 = 0x2
+pub const GOES_DOWN: u32 = 0x4
+priv const OURS: u32 = 0xFF
+/// With `GOES_ROUND`, for those that fly: clients leave the first point out once they have been round.
+priv const ENTERS_ROUND: u32 = 0x10_0000
+priv const BY_TARGET: u32 = 0x1_0000
+priv const BACKWARDS: u32 = 0x800_0000
+/// A change of stance on the way, to the one in the lowest byte: on the ground (0), or hovering (2).
+priv const CHANGES_STANCE: u32 = 0x20_0000
+/// Nobody is sent along a curve faster than this; clients wouldn't do it either.
+priv const SWIFTEST_BEND: f32 = 50.0
+
 /// The way through `points`, two or more, at `speed` yards a second.
-pub fn Path.new(move points: Vec<engine.Vec3>, speed: f32, now_ms: u64, id: u32) -> Path {
-    let at: Vec<f32> = [0.0]
-    for i in 1..points.len() { at.push(at[i - 1] + ground.apart(points[i - 1], points[i])) }
+pub fn Path.new(move points: Vec<engine.Vec3>, speed: f32, now_ms: u64, id: u32, form: u32 = 0, from_o: f32 = 0.0) -> Path {
+    let p = Path { points: move points, start_ms: now_ms, took_ms: 1, id: id, form: form, from_o: from_o, at: [0.0] }
+    let bent = p.is_bent()
+    for i in 1..p.points.len() + if form & GOES_ROUND != 0 { 1 } else { 0 } {
+        let far = p.at[i - 1]
+        if bent {
+            // A curve is as long as three straight pieces along it, as the client measures it.
+            let c = p.around(i - 1)
+            let last = c.1
+            for n in 1..4u32 { let q = curve(c.0, c.1, c.2, c.3, n.to_f32() / 3.0); far += ground.apart(last, q); last = q }
+        } else { far += ground.apart(p.points[i - 1], p.points[i % p.points.len()]) }
+        p.at.push(far)
+    }
+    let pace = if bent { std.num.min(speed, SWIFTEST_BEND) } else { speed }
     // Who can hardly move at all gets there in a day, not at the end of time.
-    let took = std.num.max(std.num.min(at[at.len() - 1] / speed * 1000.0, 86_400_000.0).to_u64(), 1)
-    Path { points: move points, start_ms: now_ms, took_ms: took, id: id, at: move at }
+    p.took_ms = std.num.max(std.num.min(if form & FALLS != 0 { fall_s(p.points[0].z - p.end().z) } else { p.length() / pace } * 1000.0, 86_400_000.0).to_u64(), if form & GOES_ROUND != 0 && p.length() < 0.01 { 1000 } else { 1 })
+    p
 }
+
+priv const GRAVITY: f32 = 19.29110527
+/// Nothing falls faster.
+priv const TOP_FALL: f32 = 60.148003
+/// How many seconds a fall takes.
+fn fall_s(deep: f32) -> f32 {
+    let full = TOP_FALL * TOP_FALL / (2.0 * GRAVITY)
+    if deep <= 0.0 { 0.0 } else if deep >= full { (deep - full) / TOP_FALL + TOP_FALL / GRAVITY } else { std.f32.sqrt(2.0 * deep / GRAVITY) }
+}
+/// How deep one has fallen after so many seconds.
+fn fallen(s: f32) -> f32 {
+    let t = TOP_FALL / GRAVITY
+    if s > t { TOP_FALL * (s - t) + GRAVITY * t * t * 0.5 } else { s * s * GRAVITY * 0.5 }
+}
+
+// ---- Curves
+
+/// A point of a Catmull-Rom curve between `b` and `c`.
+fn curve(a: engine.Vec3, b: engine.Vec3, c: engine.Vec3, d: engine.Vec3, t: f32) -> engine.Vec3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    mixed(a, b, c, d, (-0.5 * t3 + t2 - 0.5 * t, 1.5 * t3 - 2.5 * t2 + 1.0, -1.5 * t3 + 2.0 * t2 + 0.5 * t, 0.5 * t3 - 0.5 * t2))
+}
+/// Which way it goes there.
+fn curve_on(a: engine.Vec3, b: engine.Vec3, c: engine.Vec3, d: engine.Vec3, t: f32) -> engine.Vec3 {
+    let t2 = 3.0 * t * t
+    mixed(a, b, c, d, (-0.5 * t2 + 2.0 * t - 0.5, 1.5 * t2 - 5.0 * t, -1.5 * t2 + 4.0 * t + 0.5, 0.5 * t2 - t))
+}
+priv fn mixed(a: engine.Vec3, b: engine.Vec3, c: engine.Vec3, d: engine.Vec3, w: (f32, f32, f32, f32)) -> engine.Vec3 {
+    engine.Vec3 { x: a.x * w.0 + b.x * w.1 + c.x * w.2 + d.x * w.3, y: a.y * w.0 + b.y * w.1 + c.y * w.2 + d.y * w.3, z: a.z * w.0 + b.z * w.1 + c.z * w.2 + d.z * w.3 }
+}
+priv fn Path.is_bent(p: Path) -> bool { p.form & (AIRBORNE | BENDS) != 0 }
+
+/// The curve's four points around the part that begins at point `i`.
+priv fn Path.around(p: Path, i: u64) -> (engine.Vec3, engine.Vec3, engine.Vec3, engine.Vec3) {
+    let n = p.points.len()
+    if p.form & GOES_ROUND != 0 { return (p.points[(i + n - 1) % n], p.points[i % n], p.points[(i + 1) % n], p.points[(i + 2) % n]) }
+    (if i == 0 { p.before() } else { p.points[i - 1] }, p.points[i], p.points[i + 1], p.points[std.num.min(i + 2, n - 1)])
+}
+/// Nothing lies before the first point but where one came from: a step behind.
+priv fn Path.before(p: Path) -> engine.Vec3 { let a = p.points[0]; engine.Vec3 { x: a.x - std.f32.cos(p.from_o), y: a.y - std.f32.sin(p.from_o), z: a.z } }
 
 pub fn Path.length(p: Path) -> f32 { p.at[p.at.len() - 1] }
 pub fn Path.end(p: Path) -> engine.Vec3 { p.points[p.points.len() - 1] }
-pub fn Path.is_over(p: Path, now_ms: u64) -> bool { now_ms >= p.start_ms + p.took_ms }
+pub fn Path.is_over(p: Path, now_ms: u64) -> bool { p.form & GOES_ROUND == 0 && now_ms >= p.start_ms + p.took_ms }
+
+/// How long the walker has been on it, or how far into this round.
+priv fn Path.passed_ms(p: Path, now_ms: u64) -> u64 {
+    let ms = if now_ms > p.start_ms { now_ms - p.start_ms } else { 0 }
+    if p.form & GOES_ROUND != 0 { ms % p.took_ms } else { std.num.min(ms, p.took_ms) }
+}
+/// How many yards of it lie behind the walker.
+priv fn Path.gone(p: Path, now_ms: u64) -> f32 { let ms = p.passed_ms(now_ms); if ms == p.took_ms { p.length() } else { ms.to_f32() / p.took_ms.to_f32() * p.length() } }
+/// How many of its points after the first lie behind the walker.
+pub fn Path.behind(p: Path, now_ms: u64) -> u64 {
+    let gone = p.gone(now_ms)
+    let i: u64 = 0
+    while i + 1 < p.at.len() && p.at[i + 1] <= gone { i += 1 }
+    i
+}
 
 /// Where the walker is, and which way it faces.
 pub fn Path.place(p: Path, now_ms: u64) -> (engine.Vec3, f32) {
-    let n = p.points.len()
-    let gone = if p.is_over(now_ms) { p.length() } else { (now_ms - p.start_ms).to_f32() / p.took_ms.to_f32() * p.length() }
+    let gone = p.gone(now_ms)
     let i: u64 = 1
-    while i + 1 < n && p.at[i] < gone { i += 1 }
+    while i + 1 < p.at.len() && p.at[i] < gone { i += 1 }
     let a = p.points[i - 1]
-    let b = p.points[i]
+    let b = p.points[i % p.points.len()]
     let leg = p.at[i] - p.at[i - 1]
     let f = if leg > 0.0 { std.num.clamp((gone - p.at[i - 1]) / leg, 0.0, 1.0) } else { 1.0 }
+    if p.form & FALLS != 0 {
+        let s = p.passed_ms(now_ms).to_f32() / 1000.0
+        let t = s * 1000.0 / p.took_ms.to_f32()
+        return (engine.Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: std.num.max(a.z - fallen(s), b.z) }, p.from_o)
+    }
+    if p.is_bent() {
+        let c = p.around(i - 1)
+        let at = if f >= 1.0 { b } else { curve(c.0, c.1, c.2, c.3, f) }
+        let on = curve_on(c.0, c.1, c.2, c.3, f)
+        // Straight up or down one keeps looking where one did.
+        let o = if p.bow > 0.0 { p.held } else if std.f32.abs(on.x) + std.f32.abs(on.y) < 0.0001 { p.from_o } else if p.back { facing(on.x, on.y, 0.0, 0.0) } else { facing(0.0, 0.0, on.x, on.y) }
+        return (at, o)
+    }
     (engine.Vec3 { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f }, if p.bow > 0.0 { p.held } else if p.back { facing(b.x, b.y, a.x, a.y) } else { facing(a.x, a.y, b.x, b.y) })
 }
 
@@ -92,14 +200,28 @@ pub fn Path.packet(p: Path, guid: u64, on: u64 = 0) -> wire.Packet {
     point(mut o, p.points[0])
     o.u32(p.id)
     if p.eyes_on != 0 { o.u8(3); o.u64(p.eyes_on) } else { o.u8(0) }
-    o.u32(if p.eyes_on != 0 { 0x1_0000 } else { 0 } | if p.back { 0x800_0000 } else { 0 } | if p.bow > 0.0 { THROWN_WAY } else { 0 }); o.u32(p.took_ms.to_u32())
+    let round = p.form & GOES_ROUND != 0
+    // On the ground the client wouldn't go back to the first point with this, but be there at once.
+    o.u32(p.flags() | if round && p.form & AIRBORNE != 0 { ENTERS_ROUND } else { 0 })
+    if p.changes_stance() { o.u8(p.stance().to_u8()); o.u32(0) }
+    o.u32(p.took_ms.to_u32())
     if p.bow > 0.0 { o.f32(p.bow); o.u32(0) }
-    let last = p.points.len() - 1
+    // One that goes round ends where it began.
+    let n = p.points.len()
+    let last = if round { n } else { n - 1 }
+    if p.is_bent() {
+        // A curve's points are sent as they are. One that goes round has one more, that isn't a point of it.
+        o.u32(last.to_u32() + if round { 1 } else { 0 })
+        if round && p.form & AIRBORNE != 0 { point(mut o, p.points[0]) }
+        for i in 1..last + 1 { point(mut o, p.points[i % n]) }
+        if round && p.form & AIRBORNE == 0 { point(mut o, engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 }) }
+        return o
+    }
     o.u32(last.to_u32())
-    point(mut o, p.points[last])
+    point(mut o, p.points[last % n])
     // The points between are packed as quarter yards from the middle of the way.
     let a = p.points[0]
-    let b = p.points[last]
+    let b = p.points[last % n]
     let mid = engine.Vec3 { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, z: (a.z + b.z) / 2.0 }
     for i in 1..last {
         let v = p.points[i]
@@ -108,8 +230,12 @@ pub fn Path.packet(p: Path, guid: u64, on: u64 = 0) -> wire.Packet {
     o
 }
 
-/// A way that spans more than this can't be packed; it is walked in parts.
+/// A way that spans more than this can't be packed; it is walked in parts. Curves aren't packed.
 pub const LONGEST: f32 = 200.0
+priv fn Path.changes_stance(p: Path) -> bool { p.form & (TAKES_OFF | GOES_DOWN) != 0 && p.bow <= 0.0 && p.form & FALLS == 0 }
+priv fn Path.stance(p: Path) -> u32 { if p.form & TAKES_OFF != 0 { 2 } else { 0 } }
+/// What both messages say a way is.
+priv fn Path.flags(p: Path) -> u32 { p.form & ~OURS | if p.eyes_on != 0 { BY_TARGET } else { 0 } | if p.back { BACKWARDS } else { 0 } | if p.bow > 0.0 { THROWN_WAY } else { 0 } | if p.changes_stance() { CHANGES_STANCE } else { 0 } }
 
 pub fn stop_packet(guid: u64, at: engine.Vec3, id: u32, on: u64 = 0) -> wire.Packet {
     let o = moves(guid, on)
@@ -129,16 +255,17 @@ pub fn face_packet(guid: u64, at: engine.Vec3, id: u32, o: f32, on: u64 = 0) -> 
 
 /// The part of a create update that says how far along the way the walker is.
 pub fn Path.push_create(p: Path, now_ms: u64, mut b: std.bytes.Bytes) {
-    b.push_u32_le(if p.bow > 0.0 { THROWN_WAY } else { 0 }); b.push_u32_le(std.num.min(now_ms - p.start_ms, p.took_ms).to_u32()); b.push_u32_le(p.took_ms.to_u32()); b.push_u32_le(p.id)
+    b.push_u32_le(p.flags() | if p.changes_stance() { p.stance() } else { 0 })
+    if p.eyes_on != 0 { b.push_u64_le(p.eyes_on) }
+    b.push_u32_le(p.passed_ms(now_ms).to_u32()); b.push_u32_le(p.took_ms.to_u32()); b.push_u32_le(p.id)
     b.push_u32_le((1.0f32).to_bits()); b.push_u32_le((1.0f32).to_bits()); b.push_u32_le(p.bow.to_bits()); b.push_u32_le(0)
     let n = p.points.len()
-    b.push_u32_le(n.to_u32() + 2)
-    // The first and last points come twice.
-    for i in 0..n + 2 {
-        let v = p.points[if i == 0 { 0 } else if i > n { n - 1 } else { i - 1 }]
-        b.push_u32_le(v.x.to_bits()); b.push_u32_le(v.y.to_bits()); b.push_u32_le(v.z.to_bits())
-    }
-    b.push_byte(0)
-    let v = p.end()
-    b.push_u32_le(v.x.to_bits()); b.push_u32_le(v.y.to_bits()); b.push_u32_le(v.z.to_bits())
+    // One more before the first, and after the last; one that goes round comes to two of its own again.
+    let round = p.form & GOES_ROUND != 0
+    let all = n + if round { 3 } else { 2 }
+    b.push_u32_le(all.to_u32())
+    for i in 0..all { push_point(mut b, if round { p.points[(i + n - 1) % n] } else if i == 0 { if p.is_bent() { p.before() } else { p.points[0] } } else { p.points[std.num.min(i, n) - 1] }) }
+    b.push_byte(if p.is_bent() { 1 } else { 0 })
+    push_point(mut b, if round { engine.Vec3 { x: 0.0, y: 0.0, z: 0.0 } } else { p.end() })
 }
+priv fn push_point(mut b: std.bytes.Bytes, v: engine.Vec3) { b.push_u32_le(v.x.to_bits()); b.push_u32_le(v.y.to_bits()); b.push_u32_le(v.z.to_bits()) }

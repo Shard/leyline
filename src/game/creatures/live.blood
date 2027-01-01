@@ -83,18 +83,24 @@ pub fn World.put(mut w: World, k: u64, at: engine.Vec3, o: f32) {
     w.creatures[k].cell = new
 }
 
-/// Sends a creature along a way, or leaves it standing when there is none.
-pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32, eyes_on: u64 = 0, back: bool = false) -> bool {
+/// Sends a creature along a way, or leaves it standing when there is none. `form` says what kind of way it is; one
+/// that is in the air always flies it.
+pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32, eyes_on: u64 = 0, back: bool = false, form: u32 = 0) -> bool {
     let deck = w.deck_of(k)
     if points.len() < 2 || w.creatures[k].is_thrown(w.now_ms) || w.creatures[k].on != 0 && deck.is_none() || w.creatures[k].driver != 0 && w.creatures[k].mind.walk.is_none() || w.creatures[k].magic.auras.has(content.AURA_MOD_ROOT) { return false }
-    // The client is told each way in one piece, and a piece has a longest length.
-    let far: f32 = 0.0
-    let n: u64 = 1
-    while n < points.len() { far += ground.apart(points[n - 1], points[n]); n += 1; if far > LONGEST { break } }
-    points.truncate(n)
-    if deck is .Some(d) { for n in 0..points.len() { points[n] = on_deck(points[n], d) } }
+    let as = if form & FALLS == 0 && w.creatures[k].is_borne() { form & ~BENDS | AIRBORNE } else { form }
+    // The client is told each way in one piece, and a piece has a longest length, unless it is a curve.
+    if as & (AIRBORNE | BENDS) == 0 {
+        let far: f32 = 0.0
+        let n: u64 = 1
+        while n < points.len() { far += ground.apart(points[n - 1], points[n]); n += 1; if far > LONGEST { break } }
+        points.truncate(n)
+    }
+    let o = w.creatures[k].o
+    if deck is .Some(d) { o -= d.o; for n in 0..points.len() { points[n] = on_deck(points[n], d) } }
     w.next_path += 1
-    let p = Path.new(move points, speed * w.creatures[k].magic.speed, w.now_ms, w.next_path)
+    let p = Path.new(move points, speed * w.creatures[k].magic.speed, w.now_ms, w.next_path, as, o)
+    w.creatures[k].passed = 0
     p.eyes_on = eyes_on
     p.back = back
     let guid = w.creatures[k].guid
@@ -106,8 +112,16 @@ pub fn World.go(mut w: World, k: u64, move points: Vec<engine.Vec3>, speed: f32,
 /// Where a creature is now; ends its way when it has arrived. True while it walks.
 pub fn World.follow(mut w: World, k: u64) -> bool {
     let at: Option<(engine.Vec3, f32, bool)> = .None
-    if w.creatures[k].path is .Some(p) { let q = p.place(w.now_ms); at = .Some((q.0, q.1, p.is_over(w.now_ms))) }
+    let passed: u64 = 0
+    if w.creatures[k].path is .Some(p) {
+        let q = p.place(w.now_ms)
+        at = .Some((q.0, q.1, p.is_over(w.now_ms)))
+        // Its last point it comes to like any other.
+        if p.form & PASSES_STOPS != 0 { passed = std.num.min(p.behind(w.now_ms), p.points.len() - 2) }
+    }
     let .Some(a) = at else { return false }
+    let n = passed.to_u32()
+    if n > w.creatures[k].passed { w.creatures[k].stops_due += n - w.creatures[k].passed; w.creatures[k].passed = n }
     if w.deck_of(k) is .Some(d) { w.creatures[k].off = [a.0.x, a.0.y, a.0.z, a.1]; w.put(k, off_deck(a.0, d), d.o + a.1) } else { w.put(k, a.0, a.1) }
     if a.2 { w.creatures[k].path = .None }
     !a.2
@@ -243,6 +257,7 @@ pub fn World.stroll(mut w: World, k: u64, data: content.Content) needs { nav.Way
     if w.creatures[k].is_spirit() { return }
     w.heal_creature(k)
     let walks = w.follow(k)
+    if w.creatures[k].stops_due > 0 && w.creatures[k].mind.walk.is_none() { w.passes_stops(k, data); if w.creatures[k].mode != .Rest { return } }
     if w.creatures[k].mind.wary { w.watch(k, data); if w.creatures[k].mode != .Rest { return } }
     if w.creatures[k].magic.cast.is_some() { return }
     if w.creatures[k].magic.flags != 0 { if !walks { w.reel(k, data) }; return }
@@ -292,11 +307,15 @@ pub fn World.stroll(mut w: World, k: u64, data: content.Content) needs { nav.Way
         if w.rng.next() % 100 < (n * 25 + 10).to_u64() { w.creatures[k].strolls = 0; w.creatures[k].next_ms += 4000 + w.rng.next() % 4001 }
     } else if s.movement == 2 && w.creatures[k].mind.roams.is_none() && data.routes.get_view(s.route) is .Some(r) {
         let i = step % r.len()
+        let point = (if i == 0 { r.len() } else { i }).to_u32()
+        // Something else stopped it on its way there: it sets out again. Now and then a point can't be reached at all.
+        let was = r[point.to_u64() - 1]
+        let again = w.creatures[k].strolls != 0 && w.creatures[k].strolls < 8 && w.creatures[k].on == 0 && flat(w.creatures[k].x, w.creatures[k].y, was.x, was.y) > 3.0
+        if again { i = point.to_u64() - 1 }
         // It has come to the point before this one, where it may wait, and a script may care.
-        if w.creatures[k].strolls != 0 {
+        if w.creatures[k].strolls != 0 && !again {
             w.creatures[k].strolls = 0
-            let point = (if i == 0 { r.len() } else { i }).to_u32()
-            w.creatures[k].next_ms = w.now_ms + r[point.to_u64() - 1].delay_ms.to_u64()
+            w.creatures[k].next_ms = w.now_ms + was.delay_ms.to_u64()
             w.reaches_stop(k, s.route, point.to_u64() - 1, data)
             w.hear(k, WAY_REACHED, 0, point, s.route, 0, data)
             w.hear(k, MOVED, 0, 2, point, 0, data)
@@ -305,18 +324,70 @@ pub fn World.stroll(mut w: World, k: u64, data: content.Content) needs { nav.Way
         let to = engine.Vec3 { x: r[i].x, y: r[i].y, z: r[i].z }
         if w.deck_of(k) is .Some(d) { to = off_deck(to, d) }
         let from = w.creatures[k].at()
-        w.creatures[k].step = ((i + 1) % r.len()).to_u32()
-        w.creatures[k].strolls = 1
-        if ground.apart(from, to) < 0.5 { w.creatures[k].next_ms = w.now_ms + 100; return }
+        let next = ((i + 1) % r.len()).to_u32()
+        if ground.apart(from, to) < 0.5 { w.creatures[k].step = next; w.creatures[k].strolls = 1; w.creatures[k].next_ms = w.now_ms + 100; return }
+        let pace = if r[i].runs { 7.0 * kind.run } else { 2.5 * kind.walk }
+        let form = lifts_of(r[i])
+        // Some rounds are bent: it goes past as many points as lie before the next stop, and looks no further.
+        let bend = bend_from(r, i, true)
+        if bend.len() > 0 && w.creatures[k].on == 0 {
+            let way: Vec<engine.Vec3> = [from]
+            for n in bend { way.push(n) }
+            let goes = w.go(k, move way, pace, 0, false, form | BENDS | PASSES_STOPS)
+            w.heads_for(k, next, goes)
+            return
+        }
         w.ground.ask(map, to.x, to.y, 0.0)
         let way = w.way_of(k, from, to)
         // Routes were walked once by hand, so where the mesh has a gap the straight line will do.
         if way.len() < 2 { way = [from, to] }
         let own = if data.plots.stops.lookup(content.stop_key(s.route, i)) is .Some(x) { x.speed } else { 0.0 }
-        let _ = w.go(k, move way, if own > 0.0 { own } else if r[i].runs { 7.0 * kind.run } else { 2.5 * kind.walk })
-        let took = if w.creatures[k].path is .Some(p) { p.took_ms } else { 0 }
-        w.creatures[k].next_ms = w.now_ms + took
+        let goes = w.go(k, move way, if own > 0.0 { own } else { pace }, 0, false, form)
+        w.heads_for(k, next, goes)
     } else { w.creatures[k].next_ms = w.now_ms + 60000 }
+}
+
+/// Notes that it is on its way to the point before `next` on its round, or that it couldn't set out and tries again.
+priv fn World.heads_for(mut w: World, k: u64, next: u32, goes: bool) {
+    w.creatures[k].next_ms = if goes { w.now_ms } else { w.now_ms + 1000 }
+    if goes { w.creatures[k].step = next; w.creatures[k].strolls += 1 }
+}
+/// What a point of a round says of how one sets out for it.
+pub fn lifts_of(p: content.Waypoint) -> u32 { match p.lifts { 1 => GOES_DOWN, 2 => TAKES_OFF, _ => 0 } }
+/// The points from `i` on that one takes in one bend, if `i` is such a point: as far as the next where one stops, or
+/// all of them, and the first three again on a round that starts over. Nothing when that is too few for a bend.
+pub fn bend_from(r: Vec<content.Waypoint>, i: u64, again: bool) -> Vec<engine.Vec3> {
+    let v: Vec<engine.Vec3> = []
+    if !r[i].bends || r.len() < 3 { return v }
+    let stops = false
+    for n in 0..r.len() {
+        // One that doesn't start over ends with its last point.
+        if !again && i + n >= r.len() { break }
+        let p = r[(i + n) % r.len()]
+        v.push(engine.Vec3 { x: p.x, y: p.y, z: p.z })
+        if p.delay_ms > 0 { stops = true; break }
+    }
+    if v.len() < 3 { v.clear(); return v }
+    if !stops && again { for n in 0..3u64 { let p = r[(i + n) % r.len()]; v.push(engine.Vec3 { x: p.x, y: p.y, z: p.z }) } }
+    v
+}
+
+/// On a bent way: it went past some points of its round, and whoever waits for that is told. It heads for the next.
+priv fn World.passes_stops(mut w: World, k: u64, data: content.Content) {
+    let n = w.creatures[k].stops_due
+    w.creatures[k].stops_due = 0
+    let s = data.spawns[w.creatures[k].spawn.to_u64()]
+    let .Some(r) = data.routes.get_view(s.route) else { return }
+    if s.movement != 2 { return }
+    for _x in 0..n {
+        let i = w.creatures[k].step.to_u64() % r.len()
+        let point = (if i == 0 { r.len() } else { i }).to_u32()
+        w.creatures[k].step = ((i + 1) % r.len()).to_u32()
+        w.reaches_stop(k, s.route, point.to_u64() - 1, data)
+        w.hear(k, WAY_REACHED, 0, point, s.route, 0, data)
+        w.hear(k, MOVED, 0, 2, point, 0, data)
+        if w.creatures[k].mode != .Rest { return }
+    }
 }
 
 // ---- Fights, the creature's side
