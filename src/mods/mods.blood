@@ -28,6 +28,8 @@ pub struct Host {
     priv menus: Map<u64, (str, Vec<script.Value>)>
     /// Code that clients have yet to be sent.
     priv fresh: Vec<str>
+    /// The mods that say they take clients at their word.
+    priv trusting: Vec<str>
     /// The files that clients can fetch: see `wares.blood`.
     priv offer: Offer
 }
@@ -43,10 +45,13 @@ priv const MOST_HEARD: u64 = 16_384
 pub fn Host.new() -> Host needs { script.Lua } {
     let m = script.Mods.new([x.name() for x in deeds()], [x.name() for x in questions()], script.Limits {})
     m.only_events([x.name() for x in events()])
-    Host { mods: move m, said: [], second: 0, changed: [], rates: [], sent: Map.new(), clients: Map.new(), coming: Map.new(), menus: Map.new(), fresh: [], offer: Offer {} }
+    Host { mods: move m, said: [], second: 0, changed: [], rates: [], sent: Map.new(), clients: Map.new(), coming: Map.new(), menus: Map.new(), fresh: [], trusting: [], offer: Offer {} }
 }
 
 pub fn Host.close(move h: Host) needs { script.Lua } { let Host { mods, .. } = move h; script.Mods.close(move mods) }
+
+/// Whether a mod may take clients at their word, as its `mod.json` has it. To be said before its code runs.
+pub fn Host.trusts(mut h: Host, name: str, on: bool) { h.trusting.retain { n => n != name }; if on { h.trusting.push(name.clone()) } }
 
 /// Runs new code for a mod, over the old if there is any. Says how it went.
 pub fn Host.put(mut h: Host, name: str, files: [(str, str)], state: str) -> str needs { script.Lua } {
@@ -206,6 +211,11 @@ priv fn Host.hear_client(mut h: Host, mut w: game.World, data: content.Content, 
         return
     }
     if text == "w" { h.hear_want(guid); return }
+    if text.starts_with("q") {
+        let said = if text.starts_with("q\u{1}") { text[2..text.len()] } else { text[1..text.len()] }
+        if w.player(guid) is .Some(i) { w.hears_motion(i, said) }
+        return
+    }
     if text.starts_with("u") {
         let had = h.coming.remove(guid)
         let whole = gather(mut had, text[1..text.len()], MOST_HEARD)
@@ -504,6 +514,7 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
         "world.rule" => {
             let what = text(args, 1)
             let .Some(r) = game.RULES.find_index({ x => x.0 == what }) else { return false }
+            if game.RULES[r].1 == game.RULE_OWN_MOVES && flag(args, 2) && !h.trusting.contains(c.mod_name) { h.wrong("mod ${c.mod_name}: world.rule: \"own_moves\" takes a client at its word, so its mod.json must say \"trusts_clients\": true"); return true }
             let g = w.guid_of(u)
             w.holds_to(g, game.RULES[r].1, flag(args, 2), c.mod_name)
             return true
@@ -546,9 +557,13 @@ priv fn act(mut h: Host, mut w: game.World, data: content.Content, c: script.Com
         "world.play" => {
             if !has(args, 1) { let g = w.guid_of(u); w.stops_play(g); return true }
             let .Str(name) = args[1] else { return false }
-            if name.is_empty() || name.len() > MOST_NAME || !std.text.contains(name, "/") || std.bytes.of_str(name).any({ b => b < 32 }) { return false }
+            if name.is_empty() || name.len() > MOST_NAME || std.bytes.of_str(name).any({ b => b < 32 }) { return false }
             let .Some(p) = play_of(w, if has(args, 2) { args[2].clone() } else { .Nil }, u) else { return false }
-            if w.lives(u) { w.plays(u, game.Play { by: c.mod_name.clone(), name: std.text.ascii_lower_str(name), ..p }) }
+            // The game's own have no "/" in them, and their names are as AnimationData.dbc writes them.
+            let own = !std.text.contains(name, "/")
+            if own && p.pose is .None { p.pose = .Some(game.Motion { name: "", nums: plain_motion(p) }) }
+            if p.pose is .Some(_) && p.with != 0 { return false }
+            if w.lives(u) { w.plays(u, game.Play { by: c.mod_name.clone(), name: if own { name.clone() } else { std.text.ascii_lower_str(name) }, ..p }) }
             return true
         }
         "world.move" => {
@@ -631,6 +646,7 @@ priv fn play_of(w: game.World, how: script.Value, u: game.Who) -> Option<game.Pl
     let p = game.Play { by: "", name: "" }
     if how is .Nil { return .Some(p) }
     let .Table(all) = how else { return .None }
+    let (lean, spin, middle, blend) = ([0.0f32; 3], [0.0f32; 3], 1.0f32, 100.0f32)
     for (key, v) in all {
         let .Str(key) = key else { return .None }
         let one = [v.clone()]
@@ -641,9 +657,20 @@ priv fn play_of(w: game.World, how: script.Value, u: game.Who) -> Option<game.Pl
             "emote" => { let e = whole(one, 0)?; if e > 0xFFFF { return .None }; p.emote = e }
             "through" => { let .Bool(b) = v else { return .None }; p.through = b }
             "with" => { let g = id_of(one, 0)?; if g == w.guid_of(u) { return .None }; p.with = g }
+            "lean" => lean = three(v)?
+            "spin" => spin = three(v)?
+            "middle" => { let x = num(one, 0)?; if x < -5.0 || x > 5.0 { return .None }; middle = x.to_f32() }
+            "blend" => { let ms = span(one, 0)?; if ms > 1000 { return .None }; blend = ms.to_f32() }
             "ahead" | "left" | "up" | "turn" => ()
             _ => return .None
         }
+    }
+    if ["lean", "spin", "middle", "blend"].any({ k => how.field(k) is .Some(_) }) {
+        let n = plain_motion(p)
+        for k in 0u64..3 { n[2 + k] = lean[k]; n[5 + k] = spin[k] }
+        n[8] = middle
+        n[9] = blend
+        p.pose = .Some(game.Motion { name: "", nums: move n })
     }
     if p.with == 0 { return .Some(p) }
     for key in ["ahead", "left", "up", "turn"] {
@@ -652,6 +679,21 @@ priv fn play_of(w: game.World, how: script.Value, u: game.Who) -> Option<game.Pl
         p.off.push(x.to_f32())
     }
     .Some(p)
+}
+
+/// How a body that stays upright goes through an animation: see `Motion.nums`.
+priv fn plain_motion(p: game.Play) -> Vec<f32> { [p.from_ms.to_f32(), p.speed * 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 100.0] }
+/// Three numbers of a list: forward, to the right, and round to the left.
+priv fn three(v: script.Value) -> Option<[f32; 3]> {
+    let .Table(all) = v else { return .None }
+    let out = [0.0f32; 3]
+    for (key, x) in all {
+        let .Num(k) = key else { return .None }
+        let .Num(n) = x else { return .None }
+        if !(k >= 1.0 && k <= 3.0) || !(n >= -100.0 && n <= 100.0) { return .None }
+        out[k.to_u64() - 1] = n.to_f32()
+    }
+    .Some(out)
 }
 
 /// Yards a second over the ground and upwards, if anyone can fly so.

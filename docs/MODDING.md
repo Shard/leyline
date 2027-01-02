@@ -92,6 +92,17 @@ world.play(friend, "spin/dance", { emote = 10, with = player, ahead = 1.4, turn 
 
 All see the same moment, also those who come later. Here `friend` is seen 1.4 yards in front of the player and turned to them. Only the picture moves: they still stand where they stood. That's how to make scenes with two or more. Blizzard's client can't show such animations, so give an `emote` for its players.
 
+`world.play` also has the game's own animations, by their names in `AnimationData.dbc`, and can lean the body or turn it over:
+
+```lua
+world.play(boss, "Attack2H", { through = true, speed = 1.5 })
+world.play(player, "Jump", { through = true, seconds = 0.6, spin = { 10.5 } })  -- a somersault
+```
+
+`lean` and `spin` are lists of three: forward, to the right, and round to the left, in radians and in radians a second.
+
+If a mod's code in wrathblood moves a player's body itself, others see that once you let them: `world.rule(player, "own_moves", true)`, and [your mod must say that it trusts clients](#whom-the-server-believes). It is only the picture. Where they are and whom they hit is decided as ever.
+
 Walking or a fight ends it, and your mod hears `play_over`. The server doesn't know how long an animation is, so say `seconds` when it should end by itself. For the next part of a scene, play the next animation.
 
 ### Moving, carrying and steering
@@ -353,8 +364,17 @@ This file and all its fields are optional.
 
 - `api`: the version of the [reference](#reference) the mod was made for. The server skips mods made for a version it doesn't know. The number only goes up when something is removed or changes meaning.
 - `needs`: folder names of other mods that must load first.
+- `trusts_clients`: `true` if your mod takes a player's game at its word: see [below](#whom-the-server-believes).
 
 Otherwise mods load in the order of their folder names. If two mods change the same field, the last one wins.
+
+## Whom the server believes
+
+The server decides who hits whom, how hard, and who dodges. What a player's game says reaches only your mod, as the event `client`, and nothing comes of it unless your mod acts on it. Check it as if somebody had typed it by hand.
+
+Some mods can't work that way. If a fight goes by reflexes, the player's own game has to say that they dodged, and somebody with a changed game can always say so. Such a mod says `"trusts_clients": true` in its `mod.json`. It runs only on realms whose owner has set `LEYLINE_TRUST_CLIENTS=1`; elsewhere the server leaves it out and says why.
+
+Be honest there: the server can't tell by itself whether your Lua believes a client. It only refuses `world.rule(player, "own_moves", true)` to mods that don't say so.
 
 ## Reference
 
