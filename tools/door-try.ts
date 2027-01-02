@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, crafts, timers, shop, death, ways, rubbish, obstacles, road, riding, shed, again, auction, arena, held, back, limits
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, crafts, timers, shop, death, ways, rubbish, obstacles, steps, road, riding, shed, again, auction, arena, held, back, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -708,6 +708,27 @@ async function obstacles() {
   await c.logout();
 }
 
+/** Steps of a few yards to every side, from places all over floors that the mesh has in pieces: each gets an answer. */
+async function steps() {
+  const c = await made("stepper", 1, 1, 80);
+  let n = 7, sent = 0;
+  const roll = () => (n = (n * 1103515245 + 12345) % 2147483648) / 2147483648;
+  // Onyxia's floor, the pirates' ship, Ironforge's forge, a shore.
+  const floors: [number, number, number, number, number, number][] = [[-35, -215, -86, 249, 65, 45], [-70, -820, 40, 36, 45, 40], [-4800, -1110, 499, 0, 60, 60], [-9440, -1900, 62, 0, 60, 60]];
+  for (const [x, y, z, map, w, h] of floors) for (let k = 0; k < 8; k++) {
+    const at = [x + (roll() * 2 - 1) * w, y + (roll() * 2 - 1) * h];
+    await c.order(`.go ${at[0]} ${at[1]} ${z} ${map}`, k ? 250 : 1500);
+    const p = c.state.self.position.value ?? { x: at[0]!, y: at[1]!, z };
+    for (let j = 0; j < 5; j++) await Promise.all(Array.from({ length: 30 }, async () => {
+      const far = roll() * 5, way = roll() * 6.2832; sent++;
+      const r = await post("/action", { token: c.tag, action: "move_to", x: p.x + Math.cos(way) * far, y: p.y + Math.sin(way) * far, z: p.z + roll() * 12 - 6, ...(roll() < 0.3 ? { force: true } : {}) });
+      if (r.status >= 500) throw new Error(`${r.status} for a step`);
+    }));
+  }
+  check("steps to every side are answered", (await health()).ok, sent);
+  await c.logout();
+}
+
 /** The road up to Ironforge's gate, between the hills it runs through. */
 async function road() {
   const c = await made("roader", 1, 1, 30);
@@ -888,7 +909,7 @@ else if (what === "up") {
   await up(false, { LEYLINE_SAVE: "none" });
   // Side by side, each on an account of its own.
   // Each run begins with nobody: an account holds ten characters.
-  const all = [entrance, firstQuests, spells, crafts, timers, shop, death, ways, rubbish, obstacles, road, riding, shed, again, auction];
+  const all = [entrance, firstQuests, spells, crafts, timers, shop, death, ways, rubbish, obstacles, steps, road, riding, shed, again, auction];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   // An arena to itself. The SDK takes it to begin after a minute, as it does everywhere.
   if (what === "all" || process.argv.includes("arena")) { await up(false, { LEYLINE_SAVE: "none", LEYLINE_ARENAS: "11" }); try { await arena(); } catch (e) { failed++; console.log("FAIL arena", e); } }
