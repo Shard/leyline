@@ -1,0 +1,153 @@
+namespace game
+
+/// One player in a world that minds how fast they are.
+priv fn minded() -> (World, content.Content) needs { nav.Ways } fails { std.sys.IoError, content.BadContent } {
+    let c = arena([], [])?
+    let w = begun(c)
+    joined(mut w, c)
+    w.minds_pace = true
+    w.pass(c, 200)
+    w.out.clear()
+    (w, c)
+}
+/// Their client says that it is somewhere.
+priv fn says_at(mut w: World, c: content.Content, x: f32, y: f32, z: f32, flags: u32 = 0) {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1); b.push_byte(1)
+    Movement { x, y, z, flags, ..w.players[0].move_ }.write(mut b)
+    w.receive(c, 1, 0x0EE, b.into_vec())
+}
+/// Their client has heard where it is put.
+priv fn obeys(mut w: World, c: content.Content) {
+    let .Some(n) = w.players[0].put_asked else { return }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1); b.push_byte(1); b.push_u32_le(n); b.push_u32_le(0)
+    w.receive(c, 1, MSG_MOVE_TELEPORT_ACK.to_u32(), b.into_vec())
+}
+/// Runs along x at so many yards a second for so many seconds, obeying as it goes, and gives the yards that came of it and how
+/// often it was put back. `held` is for how many steps their line keeps everything back.
+priv fn runs(mut w: World, c: content.Content, speed: f32, seconds: u64, held: u64 = 1) -> (f32, u32) needs { nav.Ways } {
+    let from = w.players[0].at()
+    let (x, backs, kept): (f32, u32, Vec<f32>) = (from.x, 0, [])
+    for n in 1u64..seconds * 4 + 1 {
+        w.pass(c, 250)
+        x += speed / 4.0
+        kept.push(x)
+        if n % held != 0 { continue }
+        for to in std.mem.take(mut kept) { says_at(mut w, c, to, from.y, from.z, FORWARD) }
+        if w.players[0].put_asked.is_some() { backs += 1; obeys(mut w, c); x = w.players[0].at().x }
+    }
+    (w.players[0].at().x - from.x, backs)
+}
+
+test "whoever runs as fast as they can is never put back, however late their steps come" {
+    provide { nav.Ways.None } {
+        for held in [1u64, 2, 8, 12] {
+            let (w, c) = minded()?
+            let (far, backs) = runs(mut w, c, SPEEDS[1], 60, held)
+            assert backs == 0 && std.f32.abs(far - 420.0) < 1.0
+            assert w.hasty.is_empty()
+        }
+    }
+}
+
+test "whoever is twice as fast gets no farther than they could, and the log has it once a minute" {
+    provide { nav.Ways.None } {
+        let (w, c) = minded()?
+        let (far, backs) = runs(mut w, c, SPEEDS[1] * 2.0, 100)
+        assert backs > 3 && far < 7.0 * 1.15 * 100.0 + 45.0
+        assert w.hasty.len() == 2 && w.hasty[0].speed == SPEEDS[1] && w.hasty[1].times > 1
+    }
+}
+
+test "nobody is elsewhere at once, and what they say before they have obeyed doesn't count" {
+    provide { nav.Ways.None } {
+        let (w, c) = minded()?
+        w.pass(c, 10_000)
+        let from = w.players[0].at()
+        w.out.clear()
+        says_at(mut w, c, from.x + 200.0, from.y, from.z)
+        assert w.players[0].at().x == from.x && w.players[0].put_asked.is_some()
+        assert w.out.any({ o => o.packet.op == MSG_MOVE_TELEPORT_ACK && o.sid == 1 })
+        says_at(mut w, c, from.x + 1.0, from.y, from.z)
+        assert w.players[0].at().x == from.x
+        obeys(mut w, c)
+        says_at(mut w, c, from.x + 1.0, from.y, from.z)
+        assert w.players[0].at().x == from.x + 1.0
+    }
+}
+
+test "up a wall is no way, a slope, a jump and a fall are, and wings go anywhere" {
+    provide { nav.Ways.None } {
+        let (w, c) = minded()?
+        let a = w.players[0].at()
+        for n in 1u64..41 { w.pass(c, 250); says_at(mut w, c, a.x + 1.7 * n.to_f32(), a.y, a.z + 2.0 * n.to_f32(), FORWARD) }
+        assert w.players[0].put_asked is .None
+        for _n in 0u64..20 { let b = w.players[0].at(); w.pass(c, 300); says_at(mut w, c, b.x, b.y, b.z + 1.6, FALLING); w.pass(c, 500); says_at(mut w, c, b.x, b.y, b.z) }
+        assert w.players[0].put_asked is .None
+        let b = w.players[0].at()
+        says_at(mut w, c, b.x, b.y, b.z - 70.0, FALLING)
+        assert w.players[0].at().z == b.z - 70.0
+        for n in 1u64..41 { w.pass(c, 250); says_at(mut w, c, b.x, b.y, b.z - 70.0 + 5.0 * n.to_f32()) }
+        assert w.players[0].put_asked is .Some(_)
+        let (w, c) = minded()?
+        w.players[0].wings = 1.0
+        for n in 1u64..41 { w.pass(c, 250); says_at(mut w, c, a.x, a.y, a.z + 1.7 * n.to_f32()) }
+        assert w.players[0].put_asked is .None
+    }
+}
+
+test "who is thrown, or has just lost their steed, is as fast as that for a while and no longer" {
+    provide { nav.Ways.None } {
+        let (w, c) = minded()?
+        w.push(0, 0.0, 30.0, 12.0)
+        let (far, backs) = runs(mut w, c, 30.0, 8)
+        assert backs == 0 && far > 239.0
+        w.pass(c, 15_000)
+        assert runs(mut w, c, 30.0, 20).1 > 0
+        let (w, c) = minded()?
+        w.players[0].magic.speed = 2.0
+        assert runs(mut w, c, SPEEDS[1] * 2.0, 20).1 == 0
+        w.players[0].magic.speed = 1.0
+        assert runs(mut w, c, SPEEDS[1] * 2.0, 2).1 == 0
+        assert runs(mut w, c, SPEEDS[1] * 2.0, 30).1 > 0
+    }
+}
+
+test "a mod that trusts its clients can let somebody be as fast as they say, and a realm can leave it all be" {
+    provide { nav.Ways.None } {
+        let (w, c) = minded()?
+        w.holds_to(w.players[0].guid, RULE_ANY_PACE, true, "m")
+        assert runs(mut w, c, 90.0, 10).1 == 0
+        let (w, c) = minded()?
+        w.minds_pace = false
+        assert runs(mut w, c, 90.0, 10).1 == 0
+    }
+}
+
+test "whoever is at the pier boards a ship, and nobody does from the other end of the land" {
+    provide { nav.Ways.None } {
+        let c = harbour()
+        let b = c.boats[0]
+        let w = entered(c, 5)
+        w.minds_pace = true
+        while b.berth(w.now_ms).place.map != 0 || std.f32.abs(b.berth(w.now_ms).place.x) > 0.01 { run(mut w, c, 100); if w.now_ms > b.period_ms * 2 { break } }
+        let id = SHIP_ID | 3
+        w.players[0].move_.y = 900.0
+        w.receive(c, 1, MSG_MOVE_HEARTBEAT.to_u32(), aboard(id, [3.0, 0.0, 5.0, 0.0]))
+        assert w.players[0].move_.on == 0 && w.players[0].put_asked.is_some()
+        obeys(mut w, c)
+        w.players[0].move_.y = 12.0
+        w.receive(c, 1, MSG_MOVE_HEARTBEAT.to_u32(), aboard(id, [3.0, 0.0, 5.0, 0.0]))
+        assert w.players[0].move_.on == id
+        // It sails off with them, and that isn't their own doing. Nor do they run about on deck like the wind.
+        run(mut w, c, 12_000)
+        assert w.players[0].put_asked is .None && w.players[0].move_.on == id
+        w.receive(c, 1, MSG_MOVE_HEARTBEAT.to_u32(), aboard(id, [9.0, 2.0, 5.0, 0.0]))
+        assert w.players[0].move_.off[0] == 9.0
+        // Overboard, from where the ship is by now.
+        let at = w.players[0].at()
+        says_at(mut w, c, at.x + 14.0, at.y + 8.0, at.z - 4.0)
+        assert w.players[0].put_asked is .None && w.hasty.len() == 1
+    }
+}

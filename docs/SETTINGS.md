@@ -37,6 +37,7 @@ Characters, guilds and auctions are saved in `state/world.db`, a normal SQLite f
 | `LEYLINE_NOTICES` | none | A text file of notices, one a line, that are read out in everyone's chat in turn. Lines that begin with `#` are left out |
 | `LEYLINE_NOTICE_MINUTES` | `10` | Minutes between two notices |
 | `LEYLINE_PVP` | off | `1` makes it a PvP realm |
+| `LEYLINE_SPEED_CHECK` | on | Players who get on faster than they can are put back where they were, and the log says who. A slow line is no reason: what comes up to four seconds late still counts. `0` believes whatever players' games say |
 | `LEYLINE_COMMANDS` | off | `1` lets **everyone** use admin commands, but for those on accounts, bans and the server itself. Type `.help` in chat for the list |
 | `LEYLINE_OWNERS` | nobody | Accounts that see mod errors in chat, separated by commas |
 | `LEYLINE_SEASONS` | on | `0` turns off holidays and other calendar events |
