@@ -1,0 +1,182 @@
+namespace game
+
+/// Two who play and one who would watch: a warrior and another at levels of their own, and some spells.
+priv fn watched_field(c: content.Content) -> World {
+    let w = rivals(c)
+    w.connect(3, "C")
+    let b = std.bytes.Bytes.new()
+    b.push_str("third"); b.push_byte(0)
+    for v in [1u8, 1, 0, 0, 0, 0, 0, 0, 0] { b.push_byte(v) }
+    w.receive(c, 3, CMSG_CHAR_CREATE.to_u32(), b.into_vec())
+    w.receive(c, 3, CMSG_PLAYER_LOGIN.to_u32(), body([3, 0]))
+    w.players[2].move_.x = 21.0
+    for k in 0..3u64 { w.players[k].c.skills.push(Known { id: 98, value: 300, max: 300, step: 0 }) }
+    w
+}
+priv fn arena_spells() -> content.Content fails { std.sys.IoError, content.BadContent } {
+    let c = fields()
+    let marked = but(badge(901, 4, 0, 0), [(133, 7)])
+    c.spells = content.made_spells([badge(WATCHERS_PACE, 31, 20, 0), but(badge(THROUGH_THEIR_EYES, 1, 0, 0), [(86, 25)]), marked, but(badge(903, 4, 0, 0), [(133, 1)]), made(904, 4, [1, 0, 0], 2), badge(905, content.AURA_MOD_STEALTH, 5, 0)], "", "")?
+    c
+}
+priv fn calls_for(mut w: World, c: content.Content, sid: u64, text: str) { w.out.clear(); typed(mut w, c, sid, text) }
+/// Whether one connection got a line of chat with this in it.
+priv fn got_line(w: World, sid: u64, text: str) -> bool { w.out.any { o => o.packet.op == SMSG_MESSAGECHAT && (o.sid == sid && o.to.is_empty() || o.to.contains(sid)) && o.packet.body.clone().into_str_lossy().contains(text) } }
+/// The third comes to watch the two fight.
+priv fn comes_to_watch(mut w: World, c: content.Content) needs { nav.Ways } {
+    both_in(mut w, c, 2, 6)
+    run(mut w, c, 11_000)
+    calls_for(mut w, c, 3, ".spect spectate hero")
+    w.receive(c, 3, 0xDC, [])
+}
+
+// HandleSpectatorSpectateCommand
+test "who may watch an arena, and what they are told if they may not" {
+    provide { nav.Ways.None } {
+        let c = arena_spells()?
+        let w = watched_field(c)
+        for x in [("nobody", "Requested player not found."), ("hero", "Requested player is not in arena.")] { calls_for(mut w, c, 3, ".spect spectate ${x.0}"); assert got_line(w, 3, x.1) }
+        calls_for(mut w, c, 3, ".spect"); assert got_line(w, 3, "   leave")
+        calls_for(mut w, c, 3, ".spect leave"); assert got_line(w, 3, "You are not a spectator.")
+        calls_for(mut w, c, 3, ".spect version 26"); assert got_line(w, 3, "ASSUN\tOUTDATED")
+        calls_for(mut w, c, 3, ".spect version 27"); assert !got_line(w, 3, "ASSUN")
+        both_in(mut w, c, 2, 6)
+        // Before it starts one is told to wait, and what is in the way all the same.
+        w.players[2].set(U_FLAGS, w.players[2].fields[U_FLAGS] | IN_COMBAT)
+        calls_for(mut w, c, 3, ".spect spectate hero")
+        assert got_line(w, 3, "You will be invited") && got_line(w, 3, "- Can't be in combat.") && w.war.matches[0].asked_in.len() == 1
+        w.players[2].set(U_FLAGS, w.players[2].fields[U_FLAGS] & ~IN_COMBAT)
+        calls_for(mut w, c, 3, ".spect spectate other")
+        assert w.war.matches[0].asked_in.len() == 1 && !got_line(w, 3, "- ") && w.players[2].c.map == 0
+        w.out.clear()
+        run(mut w, c, 11_000)
+        assert times_sent(w, 0x2AB) == 1 && w.war.matches[0].asked_in.is_empty() && w.players[2].calls_to_watch
+        let yes = std.bytes.Bytes.new()
+        yes.push_u64_le(w.players[1].guid); yes.push_byte(1)
+        w.receive(c, 3, 0x2AC, yes.into_vec())
+        w.receive(c, 3, 0xDC, [])
+        assert w.players[2].watches && w.war.matches[0].watchers.len() == 1 && w.war.matches[0].mates.len() == 2
+        calls_for(mut w, c, 2, ".spect spectate third"); assert got_line(w, 2, "Requested player is a spectator.")
+        // One who plays can't watch.
+        calls_for(mut w, c, 2, ".spect spectate hero"); assert got_line(w, 2, "- Can't use while in instance, bg or arena.")
+    }
+}
+
+test "whoever watches is seen by nobody, does nothing, isn't touched, and goes back to where they were" {
+    provide { nav.Ways.None } {
+        let c = arena_spells()?
+        let w = watched_field(c)
+        comes_to_watch(mut w, c)
+        run(mut w, c, 1000)
+        let me = w.players[2].guid
+        assert w.players[2].watches && w.war.watched && w.players[2].c.map == w.war.matches[0].map && w.players[2].has_on_flags()
+        assert w.players[2].seen.contains(1) && w.players[2].seen.contains(2) && !w.players[0].seen.contains(me) && !w.players[1].seen.contains(me)
+        assert !w.foes(0, 2, c) && !w.foes(2, 1, c) && w.foes(0, 1, c) && w.feelings(.One(0), .One(2), c) == (false, false)
+        assert !w.nearby(w.players[2].c.map, w.players[2].at(), 50.0).any({ u => u == Who.One(2) })
+        assert !w.begin_cast(.One(2), Cast.of(901, 1, Targets.unit(me)), c) && !w.has_on(.One(2), 901)
+        calls_for(mut w, c, 3, "hello"); assert !got_line(w, 1, "hello") && !got_line(w, 3, "hello")
+        // Nobody joins them, nor trades with them.
+        w.out.clear()
+        w.receive(c, 3, CMSG_TEXT_EMOTE.to_u32(), body([101, 0, 0, 0]))
+        let n = std.bytes.Bytes.new(); n.push_str("third"); n.push_byte(0); n.push_u32_le(0)
+        w.receive(c, 1, 0x6E, n.into_vec())
+        assert times_sent(w, 0x6F) == 0 && times_sent(w, 0x7F) == 1
+        // Who hides isn't there for them.
+        let _ = w.set_off(.One(1), 905, 2, .None, c)
+        w.players[2].look_at_ms = 0
+        run(mut w, c, 300)
+        assert !w.players[2].seen.contains(2)
+        calls_for(mut w, c, 3, ".spect leave")
+        w.receive(c, 3, 0xDC, [])
+        assert w.players[2].c.map == 0 && w.players[2].move_.x == 21.0 && !w.players[2].watches && w.players[2].guise == 0 && !w.players[2].has_on_flags() && !w.has_on(.One(2), WATCHERS_PACE)
+        run(mut w, c, 300)
+        assert !w.war.watched && w.war.matches[0].watchers.is_empty() && w.war.matches[0].shown.is_empty() && w.war.matches[0].phase == .On
+    }
+}
+priv fn Player.has_on_flags(p: Player) -> bool { p.fields[U_FLAGS] & NOT_TO_BE_ATTACKED != 0 }
+
+// HandleResetCommand, and the SendCommand_ calls of Player.cpp, Unit.cpp, Spell.cpp and SpellAuras.cpp
+test "the addon of whoever watches is told of everyone once, and then of what changes" {
+    provide { nav.Ways.None } {
+        let c = arena_spells()?
+        let w = watched_field(c)
+        both_in(mut w, c, 2, 6)
+        run(mut w, c, 11_000)
+        // Nobody watches, and nothing is kept for them.
+        assert w.war.matches[0].shown.is_empty() && !w.war.watched
+        calls_for(mut w, c, 3, ".spect spectate hero")
+        w.out.clear()
+        w.receive(c, 3, 0xDC, [])
+        let a = "ASSUN\t0x0000000000000001;"
+        let b = "ASSUN\t0x0000000000000002;"
+        assert got_line(w, 3, "ASSUN\tENABLE") && got_line(w, 3, "${a}NME=Hero;") && got_line(w, 3, "${a}TEM=469;") && got_line(w, 3, "${b}TEM=67;") && got_line(w, 3, "${a}CLA=1;")
+        assert got_line(w, 3, "${a}PWT=1;") && got_line(w, 3, "${a}MPW=100;") && got_line(w, 3, "${b}STA=1;") && got_line(w, 3, "${a}TRG=0x0000000000000000;") && got_line(w, 3, "${a}TIM=27")
+        calls_for(mut w, c, 3, ".spect reset"); assert !got_line(w, 3, "ASSUN")
+        run(mut w, c, 500)
+        assert !got_line(w, 3, "ASSUN")
+        w.players[0].set(U_HEALTH, w.players[0].fields[U_HEALTH] - 3)
+        w.players[0].target = 2
+        for s in [901u32, 903] { let _ = w.set_off(.One(0), s, 1, .None, c) }
+        w.players[0].c.spells.push(904)
+        for x in [(904u32, 30_000u64), (906, 30_000), (901, 5000)] { w.players[0].magic.waits.list.push(Wait { spell: x.0, category: 0, family: 0, ends_ms: w.now_ms + x.1 }) }
+        run(mut w, c, 150)
+        assert got_line(w, 3, "${a}CHP=${w.players[0].fields[U_HEALTH]};") && got_line(w, 3, "${a}TRG=0x0000000000000002;") && got_line(w, 3, "${a}ACD=904,30,30;") && !got_line(w, 3, "ACD=906") && !got_line(w, 3, "ACD=901")
+        assert got_line(w, 3, "${a}AUR=0,") && got_line(w, 3, ",901,0,1,0x0000000000000001;") && !got_line(w, 3, ",903,0,")
+        assert !got_line(w, 1, "ASSUN") && !got_line(w, 2, "ASSUN")
+        w.out.clear()
+        w.take_aura(.One(0), 901, 1, c)
+        w.players[0].magic.waits.list.clear()
+        run(mut w, c, 150)
+        assert got_line(w, 3, "${a}AUR=1,") && got_line(w, 3, "${a}RCD=904;")
+        w.out.clear()
+        w.shows_cast(.One(0), 904, 1500)
+        w.shows_cast(.One(2), 904, 1500)
+        assert got_line(w, 3, "${a}SPE=904,1500;") && w.out.len() == 1
+    }
+}
+
+// HandleSpectatorWatchCommand
+test "one looks through the eyes of those who play, one at a time, and through nobody's when asked twice" {
+    provide { nav.Ways.None } {
+        let c = arena_spells()?
+        let w = watched_field(c)
+        comes_to_watch(mut w, c)
+        run(mut w, c, 1000)
+        calls_for(mut w, c, 3, ".spect watch hero"); assert w.players[2].sees_by() == 1
+        calls_for(mut w, c, 3, ".spect watch third"); assert w.players[2].sees_by() == 1
+        calls_for(mut w, c, 3, ".spect spectate other"); assert w.players[2].sees_by() == 2 && !w.has_on(.One(0), THROUGH_THEIR_EYES)
+        calls_for(mut w, c, 3, ".spect watch other"); assert w.players[2].sees_by() == 0 && !w.has_on(.One(1), THROUGH_THEIR_EYES)
+        calls_for(mut w, c, 1, ".spect watch other"); assert w.players[0].sees_by() == 0
+    }
+}
+
+test "those who watch don't hold a match up, and go home when nobody plays, or when they log out" {
+    provide { nav.Ways.None } {
+        let c = arena_spells()?
+        let w = watched_field(c)
+        comes_to_watch(mut w, c)
+        run(mut w, c, 300)
+        // Gone one way or the other, they come back where they were.
+        w.leave(3)
+        w.receive(c, 3, CMSG_PLAYER_LOGIN.to_u32(), body([3, 0]))
+        assert w.players[2].c.map == 0 && w.players[2].move_.x == 21.0 && !w.players[2].watches
+        run(mut w, c, 300)
+        assert w.war.matches[0].watchers.is_empty()
+        calls_for(mut w, c, 3, ".spect spectate hero")
+        w.receive(c, 3, 0xDC, [])
+        // Nobody goes into a dungeon from there.
+        c.halls.insert(33, content.Hall { raid: false, door: .None, parent: 0, mounts: false, rigors: [] })
+        w.move_to(2, content.Place { map: 33, x: 0.0, y: 0.0, z: 0.0, o: 0.0 }, c)
+        assert w.players[2].watches && !w.players[2].away
+        w.hurt_player_by(1, 1, 5000, c)
+        run(mut w, c, 200)
+        assert w.war.matches[0].phase == .Over && w.war.matches[0].winner == GOLD
+        calls_for(mut w, c, 2, ".spect spectate hero"); assert got_line(w, 2, "This arena battle has finished.")
+        for s in [1u64, 2] { w.receive(c, s, 0x2E1, [0, 0, 0, 0, 0, 0, 0, 0]); w.receive(c, s, 0xDC, []) }
+        run(mut w, c, 200)
+        assert w.players[2].away && w.players[2].c.map == 0
+        w.receive(c, 3, 0xDC, [])
+        run(mut w, c, 1000)
+        assert w.players[2].move_.x == 21.0 && !w.players[2].watches && w.war.matches.is_empty() && !w.war.watched
+    }
+}

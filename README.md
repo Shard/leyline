@@ -88,9 +88,10 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 
 ## Features
 
-- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas, all six battlegrounds, Wintergrasp, PvP objectives in the open world, the dungeon finder and the raid browser.
+- **Playing:** all ten classes to level 80, quests, dungeons, professions, guilds, mail, the auction house, talents, glyphs, pets, arenas that others can watch (`.spect`), all six battlegrounds, Wintergrasp, PvP objectives in the open world, the dungeon finder and the raid browser.
 - **Events:** holidays start and stop by date, with their quests, vendors and bosses. There is weather, a fishing contest and fireworks. Operators can start the Scourge invasion and set how far the Isle of Quel'Danas has been won back.
 - **Running a realm:** game master commands with AzerothCore's names and four levels of rights, bans, mutes, tickets, repeating notices, and [settings](docs/SETTINGS.md) for rates, levels and more.
+- **Remote console:** telnet and SOAP as AzerothCore has them, so websites and scripts made for it can register accounts, send items or restart the server. Both are [off until you set a port](docs/SETTINGS.md#remote-console).
 - **Mods:** write them in Lua, JSON or Blood. Save a file and the running server picks it up, without a restart. See [docs/MODDING.md](docs/MODDING.md).
 - **AI agents:** programs can play over HTTP and WebSocket, using the same API as [wrath-mcp](https://github.com/Shard/wrath-mcp). See [docs/AGENT-API.md](docs/AGENT-API.md).
 - **Training:** small, fast environments for reinforcement learning, with a Python package. See [training/python](training/python/README.md).
@@ -99,9 +100,7 @@ The rest is the same as above, starting with `./setup`. The numbers under [Perfo
 
 Not there at all:
 
-- A remote console (telnet or SOAP)
 - Warden, the check for cheating clients
-- Watching arenas as a spectator
 
 Good to know:
 
@@ -109,7 +108,6 @@ Good to know:
 - **Clients:** it has only been tested with WrathPlus so far, not with Blizzard's own client.
 - **Memory:** ground that nobody has been near for 15 minutes is unloaded, but buildings stay loaded once visited.
 - **Agents:** programs that play through the agent API can walk, swim, fly on their own mount, take flight paths and ride boats, zeppelins, lifts and the tram. Knockbacks throw them, but not while they fly or ride.
-- **Argent Tournament:** jousting works, but pennants, duels in the saddle and summoning your own tournament mount don't.
 - **Raids:** every raid is in, and scripted fights test them. No real raid group has played them, so expect bugs, and expect some damage and timing to be off.
 - **Holidays:** a few small things are left out. The comment at the top of each file in `src/game/feasts` says which.
 

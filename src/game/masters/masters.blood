@@ -2,8 +2,12 @@
 ///
 /// Names, rights and how short a name may be cut follow AzerothCore's `ChatCommand.cpp`, `Chat.cpp`,
 /// `cs_gm.cpp`, `cs_cheat.cpp` and its table `command` (GPL-2.0-or-later). Rights are one level for each account:
-/// 0 plays, 1 moderates, 2 is a game master, 3 runs the realm. Not ported: rights one by one (RBAC), commands from a
-/// console, and what is there to try the server's own insides.
+/// 0 plays, 1 moderates, 2 is a game master, 3 runs the realm. Not ported: rights one by one (RBAC), and what is there to
+/// try the server's own insides.
+///
+/// A command may also come from a console (`console.blood` in the server), where there is no player. What a command does
+/// says by its kind whether it can do without one: an `.Anywhere` is told whom it is for only as `Given.by`, and a `.Player`
+/// is never run from a console.
 ///
 /// Commands are carried out in the world like anything else a player does. What only the server around it can do,
 /// such as making an account, is left in `World.errands`.
@@ -34,20 +38,37 @@ pub enum Errand {
 }
 
 /// What came after a command's name, and who typed it.
-pub struct Typed { pub i: u64, pub sid: u64, pub name: str, pub words: Vec<str>, pub rest: str, pub quoted: bool = false }
+pub struct Typed { pub i: u64, pub sid: u64, pub who: str, pub own: u8, pub name: str, pub words: Vec<str>, pub rest: str, pub quoted: bool = false }
+/// The same for a command that needs no player: `by` is who typed it, or nobody when it came from a console. `own` is the
+/// level they have by their own account.
+pub struct Given { pub by: Option<u64>, pub sid: u64, pub who: str, pub own: u8, pub name: str, pub words: Vec<str>, pub rest: str, pub quoted: bool = false }
+pub fn Typed.given(t: Typed) -> Given { Given { by: .Some(t.i), sid: t.sid, who: t.who.clone(), own: t.own, name: t.name.clone(), words: t.words.clone(), rest: t.rest.clone(), quoted: t.quoted } }
 /// A word, or nothing.
-pub fn Typed.at(t: Typed, n: u64) -> str { if n < t.words.len() { t.words[n].clone() } else { "" } }
+priv fn word_at(words: Vec<str>, n: u64) -> str { if n < words.len() { words[n].clone() } else { "" } }
+priv fn words_from(words: Vec<str>, n: u64) -> str { if n < words.len() { std.text.join(words[n..words.len()].to_vec(), " ") } else { "" } }
+priv fn short_number(s: str) -> u32 { ((std.num.parse_u64(s) ?? 0) & 0xFFFF_FFFF).to_u32() }
+priv fn turned(s: str, now: bool) -> bool { match s { "on" => true, "off" => false, _ => !now } }
+pub fn whole_number(s: str) -> Option<i64> { let n: Option<i64> = try std.num.parse_i64(s); n }
+pub fn Typed.at(t: Typed, n: u64) -> str { word_at(t.words, n) }
 pub fn Typed.has(t: Typed, n: u64) -> bool { n < t.words.len() }
 /// A word as a number, at most 32 bits of it.
-pub fn Typed.num(t: Typed, n: u64) -> u32 { ((std.num.parse_u64(t.at(n)) ?? 0) & 0xFFFF_FFFF).to_u32() }
+pub fn Typed.num(t: Typed, n: u64) -> u32 { short_number(t.at(n)) }
 pub fn Typed.real(t: Typed, n: u64) -> f32 { (std.num.parse_f64(t.at(n)) ?? 0.0).to_f32() }
 /// A word as a whole number, which may be below zero.
 pub fn Typed.signed(t: Typed, n: u64, other: i64 = 0) -> i64 { whole_number(t.at(n)) ?? other }
-pub fn whole_number(s: str) -> Option<i64> { let n: Option<i64> = try std.num.parse_i64(s); n }
 /// The words from one on, as one text.
-pub fn Typed.from(t: Typed, n: u64) -> str { if n < t.words.len() { std.text.join(t.words[n..t.words.len()].to_vec(), " ") } else { "" } }
+pub fn Typed.from(t: Typed, n: u64) -> str { words_from(t.words, n) }
 /// `on` or `off`, or the other of what it is now.
-pub fn Typed.turn(t: Typed, n: u64, now: bool) -> bool { match t.at(n) { "on" => true, "off" => false, _ => !now } }
+pub fn Typed.turn(t: Typed, n: u64, now: bool) -> bool { turned(t.at(n), now) }
+pub fn Given.at(t: Given, n: u64) -> str { word_at(t.words, n) }
+pub fn Given.has(t: Given, n: u64) -> bool { n < t.words.len() }
+pub fn Given.num(t: Given, n: u64) -> u32 { short_number(t.at(n)) }
+pub fn Given.signed(t: Given, n: u64, other: i64 = 0) -> i64 { whole_number(t.at(n)) ?? other }
+pub fn Given.from(t: Given, n: u64) -> str { words_from(t.words, n) }
+pub fn Given.turn(t: Given, n: u64, now: bool) -> bool { turned(t.at(n), now) }
+
+/// What a command does, for a player or for whoever it came from.
+pub enum Act { Player(fn(mut World, Typed, content.Content) -> ()), Anywhere(fn(mut World, Given, content.Content) -> ()) }
 
 pub struct Command {
     pub name: str
@@ -55,15 +76,18 @@ pub struct Command {
     /// It reaches past the world, to accounts and the server, so a realm where all may use commands isn't enough.
     pub own: bool = false
     pub help: str
-    pub act: fn(mut World, Typed, content.Content) -> ()
+    pub act: Act
 }
-pub fn order_of(rank: u8, name: str, help: str, act: fn(mut World, Typed, content.Content) -> ()) -> Command { Command { name: name.clone(), rank: rank, help: help.clone(), act: act } }
+pub fn order_of(rank: u8, name: str, help: str, act: fn(mut World, Typed, content.Content) -> ()) -> Command { Command { name: name.clone(), rank: rank, help: help.clone(), act: .Player(act) } }
 /// One for which the account itself must have the right.
-pub fn realm_order(rank: u8, name: str, help: str, act: fn(mut World, Typed, content.Content) -> ()) -> Command { Command { name: name.clone(), rank: rank, own: true, help: help.clone(), act: act } }
+pub fn realm_order(rank: u8, name: str, help: str, act: fn(mut World, Typed, content.Content) -> ()) -> Command { Command { name: name.clone(), rank: rank, own: true, help: help.clone(), act: .Player(act) } }
+/// And those that a console can give as well.
+pub fn anywhere(rank: u8, name: str, help: str, act: fn(mut World, Given, content.Content) -> ()) -> Command { Command { name: name.clone(), rank: rank, help: help.clone(), act: .Anywhere(act) } }
+pub fn realm_anywhere(rank: u8, name: str, help: str, act: fn(mut World, Given, content.Content) -> ()) -> Command { Command { name: name.clone(), rank: rank, own: true, help: help.clone(), act: .Anywhere(act) } }
 
-priv const FAMILIES: u64 = 9
+priv const FAMILIES: u64 = 10
 priv fn orders_of(family: u64) -> Vec<Command> {
-    match family { 0 => master_orders(), 1 => people_orders(), 2 => land_orders(), 3 => lookup_orders(), 4 => realm_orders(), 5 => trial_orders(), 6 => sun_orders(), 7 => scourge_orders(), _ => sky_orders() }
+    match family { 0 => master_orders(), 1 => people_orders(), 2 => land_orders(), 3 => lookup_orders(), 4 => realm_orders(), 5 => trial_orders(), 6 => sun_orders(), 7 => scourge_orders(), 8 => spect_orders(), _ => sky_orders() }
 }
 /// All there are.
 pub fn all_commands() -> Vec<Command> {
@@ -82,9 +106,9 @@ pub fn World.own_rank(w: World, i: u64) -> u8 { if w.session(w.players[i].sid) i
 pub fn World.rank(w: World, i: u64) -> u8 { if w.commands { OPERATOR } else { w.own_rank(i) } }
 
 /// Whether whoever typed something may do it to an account: not to one that stands higher. Says so if not.
-pub fn World.may_touch(mut w: World, t: Typed, account: str) -> bool {
-    if w.level_of_account(account) <= w.own_rank(t.i) { return true }
-    w.tell(t.sid, "$account stands above you.")
+pub fn World.may_touch(mut w: World, t: Given, account: str) -> bool {
+    if w.level_of_account(account) <= t.own { return true }
+    w.says_no(t.sid, "$account stands above you.")
     false
 }
 
@@ -97,7 +121,7 @@ priv fn unlinked(text: str) -> str {
     while at < text.len() {
         let .Ok(from) = try text.find_from("|c", at) else { break }
         let link: Option<(str, u64)> = .None
-        if from + 12 < text.len() && text[from + 10..from + 12] == "|H" {
+        if from + 12 < text.len() && text.byte(from + 10) == '|' && text.byte(from + 11) == 'H' {
             let end = text.find_from("|h|r", from) ?? text.len()
             let colon = text.find_from(":", from) ?? text.len()
             if end < text.len() && colon < end {
@@ -111,18 +135,31 @@ priv fn unlinked(text: str) -> str {
     if at < text.len() { o.push(text[at..text.len()]) }
     o
 }
-/// Words between spaces; those between quotes are one.
+/// Words between spaces; those between quotes are one, and in those `\"` is a quote.
 priv fn words_of(text: str) -> Vec<str> {
     let v: Vec<str> = []
     let from = 0u64
     let quoted = false
+    let escapes = false
     for k in 0..text.len() {
         let c = text.byte(k)
-        if c == '"' { if quoted || k > from { v.push(text[from..k].clone()) }; quoted = !quoted; from = k + 1; continue }
+        if escapes { escapes = false; continue }
+        if quoted && c == '\\' && k + 1 < text.len() && (text.byte(k + 1) == '"' || text.byte(k + 1) == '\\') { escapes = true; continue }
+        if c == '"' { if quoted { v.push(unescaped(text[from..k])) } else if k > from { v.push(text[from..k].clone()) }; quoted = !quoted; from = k + 1; continue }
         if c == ' ' && !quoted { if k > from { v.push(text[from..k].clone()) }; from = k + 1 }
     }
     if from < text.len() { v.push(text[from..text.len()].clone()) }
     v
+}
+priv fn unescaped(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let k = 0u64
+    while k < text.len() {
+        if text.byte(k) == '\\' && k + 1 < text.len() && (text.byte(k + 1) == '"' || text.byte(k + 1) == '\\') { k += 1 }
+        b.push_byte(text.byte(k))
+        k += 1
+    }
+    b.into_str_lossy()
 }
 
 pub enum Found { Row(u64, u64), Many(Vec<str>), Unknown }
@@ -158,10 +195,10 @@ priv fn named_by(all: Vec<Naming>, left: Vec<u64>, depth: u64) -> Vec<str> {
 }
 
 /// What it takes to find a command: its words, and who may use it. Which family it is in, and where there.
-pub struct Naming { pub parts: Vec<str>, pub rank: u8, pub own: bool, family: u8, at: u32 }
+pub struct Naming { pub parts: Vec<str>, pub rank: u8, pub own: bool, pub anywhere: bool, family: u8, at: u32 }
 pub fn all_names() -> Vec<Naming> {
     let v: Vec<Naming> = []
-    for f in 0..FAMILIES { let list = orders_of(f); for n in 0..list.len() { v.push(Naming { parts: list[n].name.split(" "), rank: list[n].rank, own: list[n].own, family: f.to_u8(), at: n.to_u32() }) } }
+    for f in 0..FAMILIES { let list = orders_of(f); for n in 0..list.len() { v.push(Naming { parts: list[n].name.split(" "), rank: list[n].rank, own: list[n].own, anywhere: list[n].act is .Anywhere(_), family: f.to_u8(), at: n.to_u32() }) } }
     v
 }
 /// The names of all commands, once somebody has used one. A server that takes over makes its own.
@@ -185,20 +222,63 @@ pub fn World.command(mut w: World, i: u64, text: str, data: content.Content) -> 
     if w.orders.all.is_empty() { w.orders.all = all_names() }
     match find_command(w.orders.all, words, { c => (if c.own { own } else { rank }) >= c.rank }) {
         .Row(n, used) => {
-            let one = orders_of(w.orders.all[n].family.to_u64())[w.orders.all[n].at.to_u64()].clone()
-            // What a game master does is written down; what everyone may do is nobody's business.
-            if one.rank > 0 && own > 0 { let who = w.players[i].c.name.clone(); w.errands.push(.Log("command of $who: ${hushed_words(one.name, plain)}")) }
-            let t = Typed { i: i, sid: sid, name: one.name.clone(), words: words[used..words.len()].to_vec(), rest: std.text.join(words[used..words.len()].to_vec(), " "), quoted: plain.contains("\"") }
-            let act = one.act
-            act(mut w, t, data)
+            let who = w.players[i].c.name.clone()
+            w.carries_out(.Some(i), sid, who, who, own, n, used, plain, words, data)
             true
         }
         .Many(names) => { if !heard { w.tell_list(sid, "Which one:", names) }; true }
         .Unknown => { if rank > 0 && !heard { w.tell(sid, "There is no such command. .commands lists them.") }; rank > 0 || heard }
     }
 }
-/// Nobody's password goes into a log.
-priv fn hushed_words(name: str, plain: str) -> str { if name.contains("password") || name == "account create" { name.clone() } else { plain.clone() } }
+/// Does what was typed, with the words after the `used` that name the command. The log knows them as `as_`.
+priv fn World.carries_out(mut w: World, by: Option<u64>, sid: u64, who: str, as_: str, own: u8, n: u64, used: u64, plain: str, words: Vec<str>, data: content.Content) {
+    let one = orders_of(w.orders.all[n].family.to_u64())[w.orders.all[n].at.to_u64()].clone()
+    // What a game master does is written down; what everyone may do is nobody's business.
+    if (one.rank > 0 || by.is_none()) && own > 0 { w.errands.push(.Log("command of $as_: ${hushed_words(one.name, plain)}")) }
+    let after = words[used..words.len()].to_vec()
+    let rest = std.text.join(after.clone(), " ")
+    let quoted = plain.contains("\"")
+    match one.act {
+        .Anywhere(act) => act(mut w, Given { by: by, sid: sid, who: who.clone(), own: own, name: one.name.clone(), words: after, rest: rest, quoted: quoted }, data)
+        .Player(act) => if by is .Some(i) { act(mut w, Typed { i: i, sid: sid, who: who.clone(), own: own, name: one.name.clone(), words: after, rest: rest, quoted: quoted }, data) } else { w.says_no(sid, ".${one.name} needs a player in the game.") }
+    }
+}
+/// Nobody's password goes into a log, and a letter of many lines is one there.
+priv fn hushed_words(name: str, plain: str) -> str { if name.contains("password") || name == "account create" { name.clone() } else { plain.replace("\r", " ").replace("\n", " ") } }
+
+// ---- From a console
+
+/// Sessions of consoles have numbers from here on. They are in no list of the world's: what it tells them is kept in
+/// `uttered`, where the server takes it from.
+pub const CONSOLE: u64 = 1 << 60
+/// What a console was told, and whether it says that something didn't work.
+@derive(keep.Keep)
+pub struct Uttered { pub sid: u64, pub text: str, pub wrong: bool }
+/// Above all accounts there are, as AzerothCore has it for whoever is at a console.
+priv const ABOVE_ALL: u8 = 4
+
+/// Says what didn't work. Only a console is told apart from other words: programs there go by it.
+pub fn World.says_no(mut w: World, sid: u64, text: str) { if sid >= CONSOLE { w.uttered.push(Uttered { sid: sid, text: text.clone(), wrong: true }) } else { w.tell(sid, text) } }
+
+/// A command from a console, that an account opened which has this level of its own. The dot before it may be left out. All
+/// it has to say is in `uttered` afterwards, but for what an errand answers.
+pub fn World.console(mut w: World, sid: u64, account: str, level: u8, text: str, data: content.Content) {
+    let bare = text.trim()
+    let plain = unlinked(bare[(if bare.starts_with(".") || bare.starts_with("!") { 1u64 } else { 0 })..bare.len()])
+    let words = words_of(plain)
+    if words.is_empty() { w.says_no(sid, "Give a command. commands lists them."); return }
+    if w.orders.all.is_empty() { w.orders.all = all_names() }
+    let own = if level >= OPERATOR { ABOVE_ALL } else { level }
+    let (said, errands) = (w.uttered.len(), w.errands.len())
+    match find_command(w.orders.all, words, { c => c.anywhere && own >= c.rank }) {
+        // Players who hear of it needn't know whose account it was.
+        .Row(n, used) => w.carries_out(.None, sid, "Console", "console $account", own, n, used, plain, words, data)
+        .Many(names) => w.says_no(sid, "Which one: ${std.text.join(names, ", ")}")
+        .Unknown => w.says_no(sid, if find_command(w.orders.all, words, { c => own >= c.rank }) is .Unknown { "There is no such command. commands lists them." } else { "That command needs a player in the game." })
+    }
+    let answers = w.uttered.len() > said || w.errands[errands..w.errands.len()].any({ e => e is .Account(_, _, _, _) | .Strike(_, _) | .Rank(_, _, _) | .Reload(_) })
+    if !answers { w.tell(sid, "Done.") }
+}
 
 /// Names in as few lines as they fit.
 pub fn World.tell_list(mut w: World, sid: u64, head: str, names: Vec<str>) {
@@ -223,26 +303,32 @@ pub fn World.chosen_beast(mut w: World, t: Typed) -> Option<u64> {
     if k.is_none() { w.tell(t.sid, "Choose a creature first.") }
     k
 }
+/// The same for one that may have come from a console, where nobody is chosen; says so.
+pub fn World.chosen_by(mut w: World, t: Given) -> Option<u64> {
+    if t.by is .Some(i) { return .Some(w.chosen_one(i)) }
+    w.says_no(t.sid, "Say who: nobody is chosen at a console. .help ${t.name} says how.")
+    .None
+}
 /// A player in the world by the word at `n`, else the chosen one, else oneself. Says so when there is nobody of that name.
-pub fn World.player_meant(mut w: World, t: Typed, n: u64) -> Option<u64> {
-    if !t.has(n) { return .Some(w.chosen_one(t.i)) }
+pub fn World.player_meant(mut w: World, t: Given, n: u64) -> Option<u64> {
+    if !t.has(n) { return w.chosen_by(t) }
     let name = proper(t.at(n)) ?? ""
     let k = w.players.find_index { q => q.c.name == name }
     if k is .Some(q) { return if w.may_touch(t, w.players[q].c.account.clone()) { k } else { .None } }
-    w.tell(t.sid, "${t.at(n)} isn't in the world.")
+    w.says_no(t.sid, "${t.at(n)} isn't in the world.")
     .None
 }
 /// A player by name before the other words, if the first of them isn't a number, and where those begin.
-pub fn World.player_first(mut w: World, t: Typed) -> Option<(u64, u64)> {
-    if !t.has(0) || whole_number(t.at(0)).is_some() { return .Some((w.chosen_one(t.i), 0)) }
+pub fn World.player_first(mut w: World, t: Given) -> Option<(u64, u64)> {
+    if !t.has(0) || whole_number(t.at(0)).is_some() { return if w.chosen_by(t) is .Some(k) { .Some((k, 0)) } else { .None } }
     if w.player_meant(t, 0) is .Some(k) { .Some((k, 1)) } else { .None }
 }
 /// The same for any character there is, by its number.
-pub fn World.character_meant(mut w: World, t: Typed, n: u64) -> Option<u32> {
-    if !t.has(n) { return .Some(w.players[w.chosen_one(t.i)].c.id) }
+pub fn World.character_meant(mut w: World, t: Given, n: u64) -> Option<u32> {
+    if !t.has(n) { return if w.chosen_by(t) is .Some(k) { .Some(w.players[k].c.id) } else { .None } }
     let id = w.named(proper(t.at(n)) ?? "")
     if id is .Some(c) { return if w.may_touch(t, w.account_of(c)) { id } else { .None } }
-    w.tell(t.sid, "There is no character called ${t.at(n)}.")
+    w.says_no(t.sid, "There is no character called ${t.at(n)}.")
     .None
 }
 /// Changes a character, whether it is in the world or not.
@@ -345,13 +431,13 @@ priv fn gm_fly(mut w: World, t: Typed, _data: content.Content) {
     w.show_wings(k)
     w.says_state(t, "Flying", on)
 }
-priv fn gm_here(mut w: World, t: Typed, _data: content.Content) {
+priv fn gm_here(mut w: World, t: Given, _data: content.Content) {
     let names: Vec<str> = []
-    let me = w.rank(t.i)
+    let me = if t.by is .Some(i) { w.rank(i) } else { t.own }
     for k in 0..w.players.len() { let r = w.own_rank(k); if r > 0 && (me > 0 || w.players[k].is_master() && w.players[k].c.gm & GM_UNSEEN == 0) { names.push("${w.players[k].c.name} ($r)") } }
     if names.is_empty() { w.tell(t.sid, "No game master is in the world.") } else { w.tell_list(t.sid, "Game masters:", names) }
 }
-priv fn gm_all(mut w: World, t: Typed, _data: content.Content) {
+priv fn gm_all(mut w: World, t: Given, _data: content.Content) {
     let v: Vec<str> = []
     for n in w.accounts.keys_view() { let r = w.level_of_account(n); if r > 0 { v.push("$n ($r)") } }
     v.sort()
@@ -392,41 +478,43 @@ priv fn cheat_state(mut w: World, t: Typed, _data: content.Content) {
 
 // ---- Help
 
-priv fn command_help(mut w: World, t: Typed, _data: content.Content) {
+/// What whoever asks may do with any command, and with one that takes a right of the account's own.
+priv fn World.rights_of(w: World, t: Given) -> (u8, u8) { if t.by is .Some(i) { (w.rank(i), t.own) } else { (t.own, t.own) } }
+priv fn command_help(mut w: World, t: Given, _data: content.Content) {
     if t.words.is_empty() { w.tell(t.sid, ".help COMMAND says how one is used, .commands lists those you may use."); return }
-    let rank = w.rank(t.i)
-    let own = w.own_rank(t.i)
+    let (rank, own) = w.rights_of(t)
+    let here = t.by.is_some()
     let all = all_commands()
-    let may: Vec<u64> = [k for k in 0..all.len() if (if all[k].own { own } else { rank }) >= all[k].rank]
-    match find_command(all_names(), t.words, { c => (if c.own { own } else { rank }) >= c.rank }) {
+    let names = all_names()
+    let may: Vec<u64> = [k for k in 0..all.len() if (here || names[k].anywhere) && (if all[k].own { own } else { rank }) >= all[k].rank]
+    match find_command(names, t.words, { c => (here || c.anywhere) && (if c.own { own } else { rank }) >= c.rank }) {
         .Row(n, _) => {
             w.tell(t.sid, ".${all[n].name} ${all[n].help}")
             let more = [all[k].name.clone() for k in may if all[k].name.starts_with("${all[n].name} ")]
             if !more.is_empty() { w.tell_list(t.sid, "Also:", more) }
         }
         .Many(names) => w.tell_list(t.sid, "Which one:", names)
-        .Unknown => w.tell(t.sid, "There is no such command.")
+        .Unknown => w.says_no(t.sid, "There is no such command.")
     }
 }
-priv fn command_list(mut w: World, t: Typed, _data: content.Content) {
-    let rank = w.rank(t.i)
-    let own = w.own_rank(t.i)
+priv fn command_list(mut w: World, t: Given, _data: content.Content) {
+    let (rank, own) = w.rights_of(t)
     let v: Vec<str> = []
-    for c in all_commands() { if (if c.own { own } else { rank }) >= c.rank { let n = c.name.split(" ")[0].clone(); if !v.contains(n) { v.push(n) } } }
+    for c in all_names() { if (t.by.is_some() || c.anywhere) && (if c.own { own } else { rank }) >= c.rank && !v.contains(c.parts[0]) { v.push(c.parts[0].clone()) } }
     v.sort()
     w.tell_list(t.sid, "Commands:", v)
 }
 
 priv fn master_orders() -> Vec<Command> {
     [
-        order_of(ANYONE, "help", "[COMMAND]: how a command is used", command_help)
-        order_of(ANYONE, "commands", ": those you may use", command_list)
-        order_of(ANYONE, "gm ingame", ": game masters in the world", gm_here)
+        anywhere(ANYONE, "help", "[COMMAND]: how a command is used", command_help)
+        anywhere(ANYONE, "commands", ": those you may use", command_list)
+        anywhere(ANYONE, "gm ingame", ": game masters in the world", gm_here)
         order_of(MODERATOR, "gm", "[on|off]: creatures and players leave you alone, and you see every phase", gm_order)
         order_of(GAME_MASTER, "gm visible", "on|off: whether players see you", gm_visible)
         order_of(GAME_MASTER, "gm chat", "on|off: the mark of a game master before what you say", gm_chat)
         order_of(GAME_MASTER, "gm fly", "on|off: the chosen player, or you, can fly", gm_fly)
-        order_of(OPERATOR, "gm list", ": accounts with rights", gm_all)
+        anywhere(OPERATOR, "gm list", ": accounts with rights", gm_all)
         order_of(MODERATOR, "whispers", "on|off: whether players may whisper to you", gm_whispers)
         order_of(GAME_MASTER, "cheat god", "on|off: nothing hurts you", cheat_god)
         order_of(GAME_MASTER, "cheat casttime", "on|off: your spells take no time", cheat_cast)

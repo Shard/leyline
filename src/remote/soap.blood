@@ -1,0 +1,330 @@
+/// Commands by HTTP, as AzerothCore's `ACSoap.cpp` (GPL-2.0-or-later) takes them by way of gSOAP: `executeCommand` of
+/// `urn:AC` with one `command`, and its answer or a fault. Only as much of HTTP/1.1, XML 1.0 with its namespaces and SOAP
+/// 1.1 and 1.2 as that needs. What a request is missing is answered as gSOAP does.
+namespace remote
+
+priv const HEAD_MOST: u64 = 8192
+pub const BODY_MOST: u64 = 65536
+priv const DEEP_MOST: u64 = 32
+priv const ENVELOPE: str = "http://schemas.xmlsoap.org/soap/envelope/"
+priv const ENVELOPE_2: str = "http://www.w3.org/2003/05/soap-envelope"
+priv const OURS: str = "urn:AC"
+
+// ---- The request
+
+pub struct Post { pub method: str, pub user: Option<(str, str)>, pub body: str }
+pub enum Came {
+    /// Not all of it is there. `go_on` when the client waits for a word before it sends the rest.
+    Part { go_on: bool }
+    /// An HTTP status.
+    Bad(u32)
+    All(Post)
+}
+/// How much of a request has to be there before it is worth a look, so one that comes byte by byte isn't read as often.
+pub struct Reading { need: u64, chunked: bool }
+pub fn Reading.new() -> Reading { Reading { need: 0, chunked: false } }
+
+priv fn field(lines: Vec<str>, name: str) -> str {
+    for l in lines {
+        let at = l.find(":") ?? continue
+        if std.text.eq_ignore_ascii_case(l[0..at].clone(), name) { return l[at + 1..l.len()].trim().clone() }
+    }
+    ""
+}
+priv fn ends_head(b: std.bytes.Bytes, i: u64) -> bool { i + 3 < b.len() && b.byte(i) == 13 && b.byte(i + 1) == 10 && b.byte(i + 2) == 13 && b.byte(i + 3) == 10 }
+
+/// Looks at what has come of a request.
+pub fn Reading.look(mut r: Reading, inbox: std.bytes.Bytes) -> Came {
+    let n = inbox.len()
+    if n < r.need || r.chunked && !ends_head(inbox, n - 4) { return .Part { go_on: false } }
+    let head = n
+    for i in 0..std.num.min(n, HEAD_MOST) { if ends_head(inbox, i) { head = i; break } }
+    if head == n { return if n >= HEAD_MOST { .Bad(431) } else { .Part { go_on: false } } }
+    let lines = std.text.from_utf8_lossy(inbox.view_range(0, head)).split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") { return .Bad(400) }
+    let body = std.bytes.Bytes.new()
+    let from = head + 4
+    if field(lines, "transfer-encoding").ascii_lower_str() == "chunked" {
+        let whole = unchunk(inbox, from, mut body)
+        if whole is .None { return .Bad(400) }
+        if whole == .Some(false) {
+            if n > from + 2 * BODY_MOST || body.len() > BODY_MOST { return .Bad(413) }
+            r.chunked = true
+            return .Part { go_on: waits(lines) }
+        }
+    } else {
+        if !field(lines, "transfer-encoding").is_empty() { return .Bad(501) }
+        let length = field(lines, "content-length")
+        let size: u64 = 0
+        if !length.is_empty() {
+            let v: Option<u64> = try std.num.parse_u64(length)
+            let .Some(x) = v else { return .Bad(400) }
+            size = x
+        }
+        if size > BODY_MOST { return .Bad(413) }
+        r.need = from + size
+        if n < r.need { return .Part { go_on: waits(lines) } }
+        body.push_bytes(inbox.view_range(from, from + size))
+    }
+    .All(Post { method: first[0].clone(), user: who(field(lines, "authorization")), body: body.into_str_lossy() })
+}
+priv fn waits(lines: Vec<str>) -> bool { field(lines, "expect").ascii_lower_str() == "100-continue" }
+
+/// The body out of its pieces; whether that is all of it, or nothing when it is none.
+priv fn unchunk(b: std.bytes.Bytes, from: u64, mut body: std.bytes.Bytes) -> Option<bool> {
+    let at = from
+    loop {
+        let size = 0u64
+        let digits = 0u64
+        while at < b.len() && hex_digit(b.byte(at)) is .Some(d) { size = size * 16 + d.to_u64(); digits += 1; at += 1; if digits > 6 { return .None } }
+        if at >= b.len() { return .Some(false) }
+        if digits == 0 { return .None }
+        // What may stand after the size means nothing here.
+        while at < b.len() && b.byte(at) != 10 { at += 1 }
+        if at >= b.len() { return .Some(false) }
+        at += 1
+        if size == 0 { return .Some(true) }
+        if at + size + 2 > b.len() { return .Some(false) }
+        body.push_bytes(b.view_range(at, at + size))
+        if body.len() > BODY_MOST { return .Some(false) }
+        at += size
+        if b.byte(at) != 13 || b.byte(at + 1) != 10 { return .None }
+        at += 2
+    }
+}
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) } else if c >= 'a' && c <= 'f' { .Some((c - 'a').to_u32() + 10) } else if c >= 'A' && c <= 'F' { .Some((c - 'A').to_u32() + 10) } else { .None }
+}
+/// Name and password of `Basic` login.
+priv fn who(line: str) -> Option<(str, str)> {
+    if line.len() < 7 || !std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(std.bytes.of_str(line).view_of()[0..6]), "basic ") { return .None }
+    let .Ok(raw) = try std.enc.base64_decode_vec(std.bytes.of_str(line[6..line.len()].trim()), .Standard) else { return .None }
+    let text = std.text.from_utf8_lossy(raw)
+    let at = text.find(":") ?? return .None
+    .Some((text[0..at].clone(), text[at + 1..text.len()].clone()))
+}
+
+// ---- What it asks
+
+/// `second` when it came as SOAP 1.2, and wants its answer so.
+pub struct Ask { pub what: Want, pub second: bool }
+pub enum Want { Command(str), Broken, NoMethod(str) }
+
+priv struct Mark { name: str, attributes: Vec<(str, str)>, ends: bool }
+
+/// The command in an envelope.
+pub fn read_envelope(text: str) -> Ask {
+    let a = Ask { what: .Broken, second: false }
+    let b = std.bytes.of_str(text)
+    let at = 0u64
+    // What is open: each one's name as written and how many of `spaces` there were before it.
+    let open: Vec<(str, u64)> = []
+    let spaces: Vec<(str, str)> = []
+    let said = std.bytes.Bytes.new()
+    // Inside the body, the method, and its `command`, at these depths.
+    let in_body = false
+    let in_method = false
+    let in_command = false
+    let has_method = false
+    loop {
+        let from = at
+        while at < b.len() && b[at] != '<' { at += 1 }
+        if from < at {
+            if in_command && open.len() == 4 { if !unescape(b, from, at, mut said) { return a } } else if open.is_empty() && !is_blank(b, from, at) { return a }
+        }
+        if at >= b.len() { return a }
+        if starts(b, at, "<!--") { let .Some(end) = after(b, at + 4, "-->") else { return a }; at = end; continue }
+        if starts(b, at, "<![CDATA[") {
+            let .Some(end) = after(b, at + 9, "]]>") else { return a }
+            if open.is_empty() { return a }
+            if in_command && open.len() == 4 { for k in at + 9..end - 3 { said.push_byte(b[k]) } }
+            at = end
+            continue
+        }
+        if starts(b, at, "<?") { let .Some(end) = after(b, at + 2, "?>") else { return a }; at = end; continue }
+        // A document type could define words of its own, which SOAP forbids.
+        if starts(b, at, "<!") { return a }
+        if starts(b, at, "</") {
+            let .Some(end) = after(b, at + 2, ">") else { return a }
+            let name = std.text.from_utf8_lossy(b.view_of()[at + 2..end - 1]).trim().clone()
+            at = end
+            let .Ok(o) = try open.pop() else { return a }
+            if o.0 != name { return a }
+            spaces.truncate(o.1)
+            match open.len() {
+                3 => in_command = false
+                2 => in_method = false
+                1 => in_body = false
+                0 => {
+                    if !is_blank(b, at, b.len()) { return a }
+                    if has_method { a.what = .Command(said.into_str_lossy()) } else if a.what is .Broken { a.what = .NoMethod("") }
+                    return a
+                }
+                _ => ()
+            }
+            continue
+        }
+        let .Some(m) = tag(b, mut at) else { return a }
+        if open.len() >= DEEP_MOST { return a }
+        let before = spaces.len()
+        for x in m.attributes { if x.0 == "xmlns" { spaces.push(("", x.1.clone())) } else if x.0.starts_with("xmlns:") { spaces.push((x.0[6..x.0.len()].clone(), x.1.clone())) } }
+        let (space, name) = resolve(m.name, spaces)
+        match open.len() {
+            0 => { if name != "Envelope" || space != ENVELOPE && space != ENVELOPE_2 { return a }; a.second = space == ENVELOPE_2 }
+            1 => in_body = name == "Body" && (space == ENVELOPE || space == ENVELOPE_2)
+            2 => if in_body && !has_method {
+                // gSOAP goes by the namespace; one who names none can mean nothing else.
+                if name != "executeCommand" || space != OURS && !space.is_empty() { a.what = .NoMethod(m.name.clone()); return a }
+                has_method = true
+                in_method = true
+            }
+            3 => if in_method && name == "command" { in_command = true; said.clear() }
+            _ => ()
+        }
+        if m.ends {
+            spaces.truncate(before)
+            match open.len() { 0 => return a, 1 => in_body = false, 2 => in_method = false, 3 => in_command = false, _ => () }
+        } else { open.push((m.name.clone(), before)) }
+    }
+}
+priv fn resolve(name: str, spaces: Vec<(str, str)>) -> (str, str) {
+    let cut: Option<u64> = try name.find(":")
+    let prefix = if cut is .Some(k) { name[0..k].clone() } else { "" }
+    let local = if cut is .Some(k) { name[k + 1..name.len()].clone() } else { name.clone() }
+    let n = spaces.len()
+    while n > 0 { n -= 1; if spaces[n].0 == prefix { return (spaces[n].1.clone(), local) } }
+    // A beginning that stands for nothing is not the same as none.
+    (if prefix.is_empty() { "" } else { "?" }, local)
+}
+priv fn is_space(c: u8) -> bool { c == ' ' || c == 9 || c == 10 || c == 13 }
+priv fn is_blank(b: Vec<u8>, from: u64, to: u64) -> bool {
+    // A mark of the byte order may come first.
+    let at = if from == 0 && to >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { from }
+    while at < to { if !is_space(b[at]) { return false }; at += 1 }
+    true
+}
+priv fn starts(b: Vec<u8>, at: u64, what: str) -> bool { if at + what.len() > b.len() { return false }; for k in 0..what.len() { if b[at + k] != what.byte(k) { return false } }; true }
+priv fn after(b: Vec<u8>, from: u64, what: str) -> Option<u64> { let at = from; while at + what.len() <= b.len() { if starts(b, at, what) { return .Some(at + what.len()) }; at += 1 }; .None }
+
+/// An opening tag, which begins at `at`; that is after it then.
+priv fn tag(b: Vec<u8>, mut at: u64) -> Option<Mark> {
+    at += 1
+    let name = word(b, mut at)
+    if name.is_empty() { return .None }
+    let attributes: Vec<(str, str)> = []
+    loop {
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        if at >= b.len() { return .None }
+        if b[at] == '>' { at += 1; return .Some(Mark { name: name, attributes: attributes, ends: false }) }
+        if starts(b, at, "/>") { at += 2; return .Some(Mark { name: name, attributes: attributes, ends: true }) }
+        let key = word(b, mut at)
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        if key.is_empty() || at >= b.len() || b[at] != '=' { return .None }
+        at += 1
+        while at < b.len() && is_space(b[at]) { at += 1 }
+        if at >= b.len() || b[at] != '"' && b[at] != '\'' { return .None }
+        let quote = b[at]
+        at += 1
+        let from = at
+        while at < b.len() && b[at] != quote && b[at] != '<' { at += 1 }
+        if at >= b.len() || b[at] != quote { return .None }
+        let value = std.bytes.Bytes.new()
+        if !unescape(b, from, at, mut value) { return .None }
+        at += 1
+        attributes.push((key, value.into_str_lossy()))
+    }
+}
+priv fn word(b: Vec<u8>, mut at: u64) -> str {
+    let from = at
+    while at < b.len() && !is_space(b[at]) && b[at] != '>' && b[at] != '/' && b[at] != '=' && b[at] != '<' && b[at] != '"' && b[at] != '\'' { at += 1 }
+    std.text.from_utf8_lossy(b.view_of()[from..at])
+}
+/// The text between two places as it is meant. False when it has an `&` that stands for nothing.
+priv fn unescape(b: Vec<u8>, from: u64, to: u64, mut out: std.bytes.Bytes) -> bool {
+    let at = from
+    while at < to {
+        if b[at] != '&' { out.push_byte(b[at]); at += 1; continue }
+        let end = at + 1
+        while end < to && end < at + 12 && b[end] != ';' { end += 1 }
+        if end >= to || b[end] != ';' { return false }
+        let name = std.text.from_utf8_lossy(b.view_of()[at + 1..end])
+        at = end + 1
+        match name {
+            "lt" => out.push_byte('<')
+            "gt" => out.push_byte('>')
+            "amp" => out.push_byte('&')
+            "quot" => out.push_byte('"')
+            "apos" => out.push_byte('\'')
+            _ => { let .Some(n) = numbered(name) else { return false }; push_point(mut out, n) }
+        }
+    }
+    true
+}
+/// `#65` or `#x41`, if XML allows that one.
+priv fn numbered(name: str) -> Option<u32> {
+    if !name.starts_with("#") || name.len() < 2 { return .None }
+    let n = 0u32
+    let hex = name.starts_with("#x")
+    if hex && name.len() < 3 { return .None }
+    for k in (if hex { 2u64 } else { 1 })..name.len() {
+        let .Some(d) = hex_digit(name.byte(k)) else { return .None }
+        if !hex && d > 9 { return .None }
+        n = n * if hex { 16 } else { 10 } + d
+        if n > 0x10_FFFF { return .None }
+    }
+    if n < 32 && n != 9 && n != 10 && n != 13 || n >= 0xD800 && n < 0xE000 || n == 0xFFFE || n == 0xFFFF { .None } else { .Some(n) }
+}
+priv fn push_point(mut out: std.bytes.Bytes, n: u32) {
+    if n < 0x80 { out.push_byte(n.to_u8()) } else if n < 0x800 { out.push_byte((0xC0 | n >> 6).to_u8()); out.push_byte((0x80 | n & 63).to_u8()) } else if n < 0x1_0000 { out.push_byte((0xE0 | n >> 12).to_u8()); out.push_byte((0x80 | n >> 6 & 63).to_u8()); out.push_byte((0x80 | n & 63).to_u8()) } else { out.push_byte((0xF0 | n >> 18).to_u8()); out.push_byte((0x80 | n >> 12 & 63).to_u8()); out.push_byte((0x80 | n >> 6 & 63).to_u8()); out.push_byte((0x80 | n & 63).to_u8()) }
+}
+
+// ---- The answer
+
+priv fn escaped(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 16)
+    for i in 0..text.len() {
+        match text.byte(i) {
+            '<' => b.push_str("&lt;")
+            '>' => b.push_str("&gt;")
+            '&' => b.push_str("&amp;")
+            // A reader makes one line end of CR LF unless told.
+            13 => b.push_str("&#xD;")
+            c => b.push_byte(if c < 32 && c != 9 && c != 10 { ' ' } else { c })
+        }
+    }
+    b.into_str_lossy()
+}
+priv fn envelope(second: bool, inner: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<SOAP-ENV:Envelope xmlns:SOAP-ENV=\"${if second { ENVELOPE_2 } else { ENVELOPE }}\" xmlns:SOAP-ENC=\"${if second { "http://www.w3.org/2003/05/soap-encoding" } else { "http://schemas.xmlsoap.org/soap/encoding/" }}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:ns1=\"$OURS\"><SOAP-ENV:Body>$inner</SOAP-ENV:Body></SOAP-ENV:Envelope>"
+}
+priv fn page(status: u32, second: bool, body: str) -> std.bytes.Bytes {
+    let reason = match status { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 405 => "Method Not Allowed", 413 => "Payload Too Large", 429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 501 => "Not Implemented", _ => "Internal Server Error" }
+    let b = std.bytes.Bytes.with_capacity(body.len() + 256)
+    b.push_str("HTTP/1.1 $status $reason\r\nServer: Leyline\r\n")
+    if status == 401 { b.push_str("WWW-Authenticate: Basic realm=\"Leyline\"\r\n") }
+    if status == 405 { b.push_str("Allow: POST\r\n") }
+    b.push_str("Content-Type: ${if second { "application/soap+xml" } else { "text/xml" }}; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    b.push_str(body)
+    b
+}
+/// What a command had to say, when it worked.
+pub fn result(text: str, second: bool) -> std.bytes.Bytes { page(200, second, envelope(second, "<ns1:executeCommandResponse><result>${escaped(text)}</result></ns1:executeCommandResponse>")) }
+/// What was wrong with a command, or with the request for it.
+pub fn fault(why: str, detail: str, second: bool) -> std.bytes.Bytes { faulty(if second { 400 } else { 500 }, why, detail, second) }
+/// The same for a request that HTTP has a number for.
+pub fn refusal(status: u32) -> std.bytes.Bytes {
+    faulty(status, match status {
+        401 => "Error 401: HTTP 401 Unauthorized"
+        403 => "Error 403: HTTP 403 Forbidden"
+        405 => "HTTP GET method not implemented"
+        429 => "Too many wrong passwords from this address. Try again in a few minutes"
+        _ => "Error $status: HTTP $status"
+    }, "", false)
+}
+priv fn faulty(status: u32, why: str, detail: str, second: bool) -> std.bytes.Bytes {
+    let (w, d) = (escaped(why), escaped(detail))
+    page(status, second, envelope(second, if second {
+        "<SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Sender</SOAP-ENV:Value></SOAP-ENV:Code><SOAP-ENV:Reason><SOAP-ENV:Text xml:lang=\"en\">$w</SOAP-ENV:Text></SOAP-ENV:Reason>${if d.is_empty() { "" } else { "<SOAP-ENV:Detail>$d</SOAP-ENV:Detail>" }}</SOAP-ENV:Fault>"
+    } else { "<SOAP-ENV:Fault><faultcode>SOAP-ENV:Client</faultcode><faultstring>$w</faultstring>${if d.is_empty() { "" } else { "<detail>$d</detail>" }}</SOAP-ENV:Fault>" }))
+}
