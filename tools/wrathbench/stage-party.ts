@@ -5,6 +5,7 @@ import { connect, type WrathClient } from "@wrathbench/sdk";
 import { readFileSync } from "node:fs";
 import { MODULE_SECRET } from "../smoke/lib/auth";
 import { moduleBase } from "../smoke/lib/module";
+import { itemEnchantments } from "./raid-loadouts";
 import { partyScenario, soloLoadout, stagedLoadout, type Loadout } from "./loadouts";
 import { SCENARIOS, type Scenario } from "./scenarios";
 import type { StageOptions, StageOutcome, StageRequest, StagedMember } from "./stage-party-ac";
@@ -28,7 +29,8 @@ export async function stageParty(req: StageRequest, opts: StageOptions = {}): Pr
       await c.createSession({ account: m.account, character: m.character, race: l.race, class: l.class }); await c.logout(); c.close();
       const items = [
         ...l.bags.map((b, n) => ({ entry: b.item, slot: 19 + n })),
-        ...l.gear.map((g) => ({ entry: g.item, slot: g.slot })),
+        // "id duration charges" for each place.
+        ...l.gear.map((g) => ({ entry: g.item, slot: g.slot, works: (itemEnchantments(g) ?? "").split(" ").filter((_, n, all) => n % 3 === 0 && n < all.length - 1).map(Number) })),
         { entry: 6948, count: 1 },
         ...l.supplies.map((s) => ({ entry: s.item, count: s.count })),
         ...(i === 0 ? scenario.items ?? [] : []),
