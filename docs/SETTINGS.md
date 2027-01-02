@@ -93,36 +93,23 @@ Give someone a level with `tools/play rights NAME 3`, which counts from their ne
 
 ### Remote console
 
-Commands can also come over telnet or SOAP, as in AzerothCore. Both are off until they have a port. AzerothCore's own ports are 3443 and 7878.
+Websites and scripts can send commands over SOAP, as with AzerothCore. It is off until it has a port; AzerothCore's own is 7878.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `LEYLINE_TELNET_PORT` | off | Port for telnet |
-| `LEYLINE_TELNET_LISTEN` | `127.0.0.1` | Address that telnet listens on |
 | `LEYLINE_SOAP_PORT` | off | Port for SOAP |
 | `LEYLINE_SOAP_LISTEN` | `127.0.0.1` | Address that SOAP listens on |
 | `LEYLINE_CONSOLE_LEVEL` | `3` | Level an account needs to log in there, from 1 to 3. Only its own level counts: `LEYLINE_COMMANDS=1` lets nobody in |
 
-**Neither is encrypted.** Passwords and commands can be read by anyone on the way. Leave them on `127.0.0.1` and run the website on the same machine, or reach them through SSH or a VPN. Don't open these ports to the internet.
+**It isn't encrypted.** Passwords and commands can be read by anyone on the way. Leave it on `127.0.0.1` and run the website on the same machine, or reach it through SSH or a VPN. Don't open this port to the internet.
 
-After five wrong passwords in a row, an address can't log in for five minutes, not even with the right one. At most 32 connections may be open that haven't logged in. Telnet closes after a minute without a login, and a SOAP request has 10 seconds to arrive.
+After five wrong passwords in a row, an address can't log in for five minutes, not even with the right one. At most 32 requests are taken at once, and each has 10 seconds to arrive.
 
 An account with level 3 may do anything there, also give others level 3, which can't be done in the game. Lower ones may do what they may in the game. Every command is written to the server's log, without passwords.
 
 Nobody is chosen at a console, so commands about a player need a name: `character level Anna 20`. Those that need you to be in the world, such as `.gm` or `.npc add`, aren't there. `commands` lists the rest, and the dot before a command can be left out.
 
-With telnet, log in with an account's name and password, and leave with `quit`:
-
-```
-$ telnet 127.0.0.1 3443
-Authentication Required
-Username: admin
-Password: secret
-Welcome to Leyline.
-AC>server info
-```
-
-With SOAP, a command that failed comes back as a fault with the reason. In PHP:
+A command that failed comes back as a fault with the reason. In PHP:
 
 ```php
 $console = new SoapClient(null, [

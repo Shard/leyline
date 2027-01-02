@@ -1,83 +1,70 @@
-/// The remote console: telnet and SOAP, for the websites and scripts that people use with AzerothCore.
+/// The remote console: SOAP, for the websites and scripts that people use with AzerothCore.
 ///
-/// What they say and when follows AzerothCore's `RASession.cpp` and `ACSoap.cpp` (GPL-2.0-or-later). Lines and requests
-/// are read in `remote`, and commands carried out by `World.console`. Both are for accounts that may run the realm, and
-/// neither hides anything from whoever listens on the way.
+/// What it says and when follows AzerothCore's `ACSoap.cpp` (GPL-2.0-or-later). Requests are read in `remote`, and
+/// commands carried out by `World.console`. It is for accounts that may run the realm, and hides nothing from whoever
+/// listens on the way. Not ported: telnet, which would do the same for people who type.
 ///
-/// A console is one more socket of the server's only loop, and does no more than one login or command each time round:
-/// whatever it is sent, the world goes on. What it says is bounded in the same way: no more is read from one that has
-/// enough waiting, and nothing done for one that doesn't take its answers.
+/// Each request is one more socket of the server's only loop, with one command, and its size and time are bounded:
+/// whatever is sent, the world goes on.
 namespace server
 
-priv const TELNET_DOOR: u64 = 1 << 44
 priv const SOAP_DOOR: u64 = 1 << 45
 
-/// So many connections that haven't logged in, and as many that have.
+/// So many requests at once.
 priv const CONSOLES_MOST: u64 = 32
-/// More isn't read before what is there was dealt with, and nothing done while so much still has to be sent.
+/// More isn't read before what is there was dealt with.
 priv const UNREAD_MOST: u64 = 2 * remote.BODY_MOST + 16384
-priv const UNSENT_MOST: u64 = 262_144
-/// How long one may take over its name and password, over a whole request, and over the last answer.
-priv const LOGIN_MS: u64 = 60_000
+/// How long one may take over its request, and over the answer.
 priv const REQUEST_MS: u64 = 10_000
 priv const LAST_MS: u64 = 5_000
 
-/// What a console waits for: a name, a password, a command, a whole request; the answer to one; or the other end to go.
-priv enum Stage { Name, Password, Ready, Request, Busy, Over }
-/// `name` is what it said who it is, and `account` who it has proven to be.
+/// What is waited for: the whole request, the answer to it, or the other end to go.
+priv enum Stage { Request, Busy, Over }
 priv struct Console {
-    sid: u64, soap: bool, address: u32, stage: Stage
+    sid: u64, address: u32, stage: Stage
     inbox: std.bytes.Bytes, outbox: std.bytes.Bytes
-    sieve: remote.Sieve, reading: remote.Reading, told_to_go_on: bool, second: bool
-    name: str, account: str
-    /// What it was told since its last command, and whether any of it was that something didn't work.
+    reading: remote.Reading, told_to_go_on: bool, second: bool
+    /// Who it has proven to be.
+    account: str
+    /// What it was told, and whether any of it was that something didn't work.
     said: str, wrong: bool
-    until_ms: u64, heard_ms: u64
+    until_ms: u64
     /// The other end has said all it will, and ours has.
     ended: bool, shut: bool
     /// What the poller watches for.
     reads: bool, writes: bool
 }
 
-/// Opens the sockets that are asked for; -1 is none.
-fn console_doors(set: Settings) -> Vec<i32> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    [if set.telnet_port != 0 { listen(set.telnet_listen, set.telnet_port)? } else { -1 }, if set.soap_port != 0 { listen(set.soap_listen, set.soap_port)? } else { -1 }]
-}
-/// The same after another build took over. That one had them open already, unless it knew of no consoles; and then a port
+/// Opens the socket if it is asked for; -1 is none.
+fn console_door(set: Settings) -> i32 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } { if set.soap_port != 0 { listen(set.soap_listen, set.soap_port)? } else { -1 } }
+/// The same after another build took over. That one had it open already, unless it knew of no consoles; and then a port
 /// that is taken must not end a server that people play on.
-fn console_doors_again(set: Settings, before: Vec<i32>) -> Vec<i32> needs { std.sys.Net, std.sys.Stdio } {
-    if before.len() == 2 { return before.clone() }
-    let v: Option<Vec<i32>> = try { .Some(console_doors(set)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
-    v ?? { say("leyline: the console's ports can't be had; it stays shut"); [-1, -1] }
+fn console_door_again(set: Settings, before: i32) -> i32 needs { std.sys.Net, std.sys.Stdio } {
+    if before >= 0 { return before }
+    let d: Option<i32> = try { .Some(console_door(set)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+    d ?? { say("leyline: the console's port can't be had; it stays shut"); -1 }
 }
-fn Host.watch_consoles(mut h: Host, mut poll: std.sys.Poller, doors: Vec<i32>) needs { std.sys.Poll, std.sys.Stdio } {
-    h.console_doors = doors.clone()
-    if doors[0] >= 0 { let _ = watch(mut poll, doors[0], TELNET_DOOR, true, false); say("leyline: telnet console on ${h.set.telnet_listen}:${h.set.telnet_port}") }
-    if doors[1] >= 0 { let _ = watch(mut poll, doors[1], SOAP_DOOR, true, false); say("leyline: SOAP console on http://${h.set.soap_listen}:${h.set.soap_port}") }
+fn Host.watch_consoles(mut h: Host, mut poll: std.sys.Poller, door: i32) needs { std.sys.Poll, std.sys.Stdio } {
+    h.console_door = door
+    if door >= 0 { let _ = watch(mut poll, door, SOAP_DOOR, true, false); say("leyline: SOAP console on http://${h.set.soap_listen}:${h.set.soap_port}") }
 }
 
-fn Host.accept_consoles(mut h: Host, mut poll: std.sys.Poller, soap: bool) needs { Exec, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+fn Host.accept_consoles(mut h: Host, mut poll: std.sys.Poller) needs { Exec, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
     let now = Host.now_ms(h)
     loop {
-        let l = std.os.from_raw(h.console_doors[if soap { 1 } else { 0 }])
+        let l = std.os.from_raw(h.console_door)
         let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { std.sys.IoError { .. } => .None }
         let _ = std.os.into_raw(move l)
         let .Some(f) = next else { break }
         let fd = std.os.into_raw(move f)
         let address = Exec.peer(fd)
-        let strangers = 0u64
-        for c in h.consoles.values_view() { if c.account.is_empty() { strangers += 1 } }
-        if strangers >= CONSOLES_MOST || h.world.is_barred_from(address) { close(fd); continue }
+        if h.consoles.len() >= CONSOLES_MOST || h.world.is_barred_from(address) { close(fd); continue }
         h.next_console += 1
-        let c = Console {
-            sid: game.CONSOLE + h.next_console, soap: soap, address: address, stage: if soap { .Request } else { .Name }, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new()
-            sieve: remote.Sieve.new(), reading: remote.Reading.new(), told_to_go_on: false, second: false, name: "", account: "", said: "", wrong: false
-            until_ms: now + if soap { REQUEST_MS } else { LOGIN_MS }, heard_ms: now, ended: false, shut: false, reads: false, writes: false
-        }
-        if !soap {
-            if h.guard.is_shut(address, now / 1000) { c.outbox.push_str("Too many wrong passwords from this address. Try again in a few minutes.\r\n"); c.ends(now) } else { c.outbox.push_str("Authentication Required\r\nUsername: ") }
-        }
-        Host.keep_console(mut h, mut poll, fd, move c)
+        Host.keep_console(mut h, mut poll, fd, Console {
+            sid: game.CONSOLE + h.next_console, address: address, stage: .Request, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new()
+            reading: remote.Reading.new(), told_to_go_on: false, second: false, account: "", said: "", wrong: false
+            until_ms: now + REQUEST_MS, ended: false, shut: false, reads: false, writes: false
+        })
     }
 }
 
@@ -111,7 +98,7 @@ priv fn watch_console(mut poll: std.sys.Poller, fd: i32, mut c: Console) -> bool
 }
 
 /// Something happened at a socket that is none of a player's.
-fn Host.hear_console(mut h: Host, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+fn Host.hear_console(mut h: Host, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net } {
     let .Some(c) = h.consoles.remove(fd) else { return }
     if ev.error { std.sys.Poll.deregister(mut poll, fd) ?? (); close(fd); return }
     if c.reads && (ev.readable || ev.hangup) {
@@ -122,22 +109,15 @@ fn Host.hear_console(mut h: Host, mut poll: std.sys.Poller, fd: i32, ev: std.sys
         if got == .Some(0) { c.ended = true }
         // What comes after the end is for nobody.
         if c.stage is .Over { raw.clear() }
-        if c.soap { c.inbox.push_bytes(raw.view_of()) } else { c.sieve.sift(raw.view_of(), mut c.inbox, mut c.outbox) }
-        c.heard_ms = Host.now_ms(h)
+        c.inbox.push_bytes(raw.view_of())
     }
     Host.keep_console(mut h, mut poll, fd, move c)
 }
 
-/// Whether there is something to do for a console that no event will tell of.
-priv fn Console.is_due(c: Console) -> bool {
-    if c.outbox.len() > UNSENT_MOST { return false }
-    match c.stage { .Busy | .Over => false, .Request => !c.inbox.is_empty() || c.ended, _ => c.ended || remote.has_line(c.inbox) }
-}
+/// Whether there is something to do for one that no event will tell of.
+priv fn Console.is_due(c: Console) -> bool { c.stage is .Request && (!c.inbox.is_empty() || c.ended) }
 /// How long the loop may sleep for the consoles' sake, in nanoseconds.
-fn Host.consoles_wait(h: Host) -> Option<u64> {
-    if h.consoles.is_empty() { return .None }
-    .Some(if h.consoles.values_view().any({ c => !c.soap && c.is_due() }) { 0 } else { 1_000_000_000 })
-}
+fn Host.consoles_wait(h: Host) -> Option<u64> { if h.consoles.is_empty() { .None } else { .Some(1_000_000_000) } }
 
 /// Takes one step with each console that has something to say.
 fn Host.serve_consoles(mut h: Host, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
@@ -147,42 +127,11 @@ fn Host.serve_consoles(mut h: Host, mut poll: std.sys.Poller) needs { std.sys.Po
         let .Some(c) = h.consoles.remove(fd) else { continue }
         if c.until_ms != 0 && now >= c.until_ms { if c.reads || c.writes { std.sys.Poll.deregister(mut poll, fd) ?? () }; close(fd); continue }
         if c.is_due() {
-            if c.soap { Host.takes_request(mut h, mut c, now) } else { Host.takes_line(mut h, mut c, now) }
+            Host.takes_request(mut h, mut c, now)
             Host.keep_console(mut h, mut poll, fd, move c)
         } else { h.consoles.insert(fd, move c) }
     }
 }
-
-priv fn Host.takes_line(mut h: Host, mut c: Console, now: u64) needs { std.sys.Stdio, std.sys.Fs } {
-    let line = match remote.next_line(mut c.inbox) {
-        .Wait => { c.ends(now); return }
-        .TooLong => { c.outbox.push_str("That line is too long.\r\n"); c.ends(now); return }
-        .Line(l) => l
-    }
-    // As in AzerothCore, whoever has nothing to say wants to go.
-    if line.is_empty() { c.ends(now); return }
-    match c.stage {
-        .Name => { c.name = line; c.outbox.push_str("Password: "); c.stage = .Password }
-        .Password => {
-            let name = c.name.clone()
-            let status = Host.lets_in(mut h, mut c, name, line, now)
-            if status != 200 { c.outbox.push_str("Authentication failed\r\n"); c.ends(now); return }
-            say("leyline: ${c.account} opened a console from ${game.address_text(c.address)}")
-            Host.makes_room(mut h)
-            c.until_ms = 0
-            c.stage = .Ready
-            c.outbox.push_str("${h.world.motd}\r\nAC>")
-        }
-        _ => {
-            if line == "quit" || line == "exit" || line == "logout" { c.outbox.push_str("Bye\r\n"); c.ends(now); return }
-            // They may have lost the right since.
-            if !Host.still_may(h, c.account) { c.outbox.push_str("Authentication failed\r\n"); c.ends(now); return }
-            h.world.console(c.sid, c.account, h.world.level_of_account(c.account), line, h.data)
-            c.stage = .Busy
-        }
-    }
-}
-priv fn Host.still_may(h: Host, account: str) -> bool { h.world.level_of_account(account).to_u64() >= h.set.console_level && !h.accounts.barred.contains(account) }
 
 priv fn Host.takes_request(mut h: Host, mut c: Console, now: u64) needs { std.sys.Stdio, std.sys.Fs } {
     match c.reading.look(c.inbox) {
@@ -225,20 +174,11 @@ priv fn Host.lets_in(mut h: Host, mut c: Console, name: str, password: str, now:
         return 401
     }
     let account = name.ascii_upper_str()
-    if !Host.still_may(h, account) { say("leyline: an account that may not use the console, $who"); return 403 }
+    if h.world.level_of_account(account).to_u64() < h.set.console_level || h.accounts.barred.contains(account) { say("leyline: an account that may not use the console, $who"); return 403 }
     h.guard.was_right(c.address)
     c.account = account
     200
 }
-/// One more comes in: if there are too many, the one that was silent for longest goes.
-priv fn Host.makes_room(mut h: Host) {
-    let first: Option<(u64, i32)> = .None
-    let n = 0u64
-    for fd in h.consoles.keys_view() { if h.consoles.get_view(fd) is .Some(x) && !x.account.is_empty() && !x.soap { n += 1; if first is .Some(f) && f.0 <= x.heard_ms { continue }; first = .Some((x.heard_ms, fd)) } }
-    // Gone with the next look at how long each may stay.
-    if n >= CONSOLES_MOST && first is .Some(f) && h.consoles.index_of_opt(f.1) is .Some(i) { h.consoles.with_value_mut(i) { x => x.stage = .Over; x.until_ms = 1 } }
-}
-
 /// Gives consoles the answers to what they asked. One whose command left something to do waits until that is done.
 fn Host.answer_consoles(mut h: Host, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     if h.consoles.is_empty() { if !h.world.uttered.is_empty() { h.world.uttered.clear() }; return }
@@ -250,10 +190,8 @@ fn Host.answer_consoles(mut h: Host, mut poll: std.sys.Poller) needs { std.sys.P
         for x in all { if x.sid == c.sid { c.said.push(x.text); c.said.push("\r\n"); if x.wrong { c.wrong = true } } }
         if h.mixing && h.asked == c.sid { h.consoles.insert(fd, move c); continue }
         let said = std.mem.take(mut c.said)
-        if c.soap {
-            c.outbox.push_bytes((if c.wrong { remote.fault(said, said, c.second) } else { remote.result(said, c.second) }).view_of())
-            c.ends(now)
-        } else { c.outbox.push_str("${said}AC>"); c.wrong = false; c.stage = .Ready }
+        c.outbox.push_bytes((if c.wrong { remote.fault(said, said, c.second) } else { remote.result(said, c.second) }).view_of())
+        c.ends(now)
         Host.keep_console(mut h, mut poll, fd, move c)
     }
 }
