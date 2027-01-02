@@ -241,7 +241,7 @@ async function shop() {
   const worn = await c.equipItem("Battleworn Hammer").catch((e: any) => ({ status: String(e) }));
   check("wears", worn.ok, worn.status ?? "");
   const teacher = c.state.units().find((u: any) => u.name?.includes?.("Llane") );
-  if (teacher) { const t = await c.trainerList(teacher).catch((e: any) => ({ status: String(e) })); check("a trainer's list", t.ok ?? t.spells?.length > 0, t.status ?? t.spells?.length); }
+  if (teacher) { await c.moveTo(teacher, { timeout: 30_000 }); const t = await c.trainerList(teacher).catch((e: any) => ({ status: String(e) })); check("a trainer's list", t.ok ?? t.spells?.length > 0, t.status ?? t.spells?.length); }
   const mine = c.state.self.guid;
   const said = heard(c, "SMSG_MESSAGECHAT", (d) => d.message === "hello there" && d.senderGuid === mine);
   await c.say("hello there");
