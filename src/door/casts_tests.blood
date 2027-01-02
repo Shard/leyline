@@ -1,0 +1,128 @@
+/// What a client knows of spells by its own table, and the messages about casts and waits.
+namespace door
+
+priv fn row_of(id: u32, cells: [(u64, u32)]) -> Vec<u32> {
+    let r: Vec<u32> = Vec.filled(234, 0)
+    r[0] = id
+    for c in cells { r[c.0] = c.1 }
+    r
+}
+/// The client's table of spells, with a name for each.
+priv fn spell_dbc(rows: [Vec<u32>]) -> content.Dbc fails { content.BadContent } {
+    let b = std.bytes.Bytes.new()
+    for v in [0x43424457u32, rows.len().to_u32(), 234, 936, 9] { b.push_u32_le(v) }
+    for r in rows { for i in 0..234u64 { b.push_u32_le(if i == 136 { 1 } else { r[i] }) } }
+    b.push_byte(0); b.push_str("Thing"); for _i in 0..3u64 { b.push_byte(0) }
+    content.Dbc.new(b.into_vec())?
+}
+/// A frost spell with both sorts of wait, a recipe with all a recipe can have, one that says nothing of either, and one of
+/// whose numbers only the family is there, which is no timer.
+priv fn known() -> Lore fails { content.BadContent } {
+    let t: Map<str, content.Dbc> = Map.new()
+    t.insert("Spell", spell_dbc([
+        row_of(122, [(1, 35), (4, 0x1_0000), (7, 0x2000_0000), (10, 0x8000_0000), (29, 25_000), (30, 1000), (205, 133), (206, 1500), (208, 3), (209, 64), (211, 8), (213, 1)])
+        row_of(200, [(208, 3), (4, 16)])
+        row_of(2331, [(52, 785), (53, 765), (60, 2), (61, 1), (50, 5956), (222, 3), (223, 14), (18, 4), (71, 6), (72, 24), (75, 3), (81, 1), (108, 2455)])
+        row_of(2332, [(52, 785), (60, 1), (71, 24), (74, 1), (107, 2456)])
+    ])?)
+    Lore.new(mut t)
+}
+priv fn worded(f: (mut std.json.Writer) -> ()) -> str { let j = std.json.Writer.new(); j.begin_object(); f(mut j); j.end_object(); j.finish() }
+
+test "what a client times a spell by comes from its own table, without what is zero" {
+    let l = known()?
+    let c = content.Content.blank()
+    c.spells.categories.insert(35, 4)
+    assert worded({ j => l.timers(mut j, 122, c) }) == "{\"clientCooldown\":{\"recoveryMs\":25000,\"category\":35,\"categoryRecoveryMs\":1000,\"startRecoveryMs\":1500,\"startRecoveryCategory\":133,\"family\":3,\"dmgClass\":1,\"attributes\":65536,\"attributesEx3\":536870912,\"attributesEx6\":2147483648,\"categoryFlags\":4,\"familyFlags\":[64,0,8]}}"
+    for id in [200u32, 2331, 7] { assert worded({ j => l.timers(mut j, id, c) }) == "{}" }
+}
+
+test "a recipe says what it takes, what it makes and where its colours change" {
+    let l = known()?
+    let c = content.Content.blank()
+    c.trades.skill_kinds.insert(171, 11); c.trades.skill_kinds.insert(26, 7)
+    // The skill of a class is none of its own.
+    c.trades.abilities.insert(2331, [content.Ability { spell: 2331, skill: 26, races: 0, classes: 0, least: 1, how: 0, gray: 9, yellow: 8 }, content.Ability { spell: 2331, skill: 171, races: 0, classes: 0, least: 1, how: 0, gray: 95, yellow: 55 }])
+    c.trades.abilities.insert(122, [content.Ability { spell: 122, skill: 171, races: 0, classes: 0, least: 1, how: 0, gray: 0, yellow: 0 }])
+    assert worded({ j => l.craft(mut j, 2331, c) }) == "{\"reagents\":[{\"itemId\":785,\"count\":2},{\"itemId\":765,\"count\":1}],\"toolItems\":[5956],\"toolCategories\":[3,14],\"spellFocus\":4,\"creates\":{\"itemId\":2455,\"count\":2,\"maxCount\":4},\"skillId\":171,\"yellowAt\":55,\"grayAt\":95}"
+    assert worded({ j => l.craft(mut j, 2332, c) }) == "{\"reagents\":[{\"itemId\":785,\"count\":1}],\"creates\":{\"itemId\":2456,\"count\":1}}"
+    assert worded({ j => l.craft(mut j, 122, c) }).starts_with("{\"skillId\":171,\"clientCooldown\":{")
+}
+
+/// A message as an agent hears it, and what it is made to ask about.
+priv fn as_heard(op: u32, p: wire.Packet, l: Lore, c: content.Content) -> str {
+    let t = Told { me: 1, race: 1, class: 1 }
+    let r = wire.Reader.new(p.body.view_of().to_vec())
+    let j = std.json.Writer.new()
+    j.begin_object()
+    let all = shapes()
+    if all.get_view(op) is .Some(s) { try { s.write(mut r, mut j, l, c, mut t.items)? } catch { wire.Short {} => return "short" } } else { try { t.odd(op, mut r, mut j, l, c)? } catch { wire.Short {} => return "short" } }
+    j.end_object()
+    "${j.finish()} ${t.items}"
+}
+
+test "a cast tells the item it came from, what set it off and the runes it took" {
+    let l = Lore.new(mut Map.new())
+    let c = content.Content.blank()
+    let thing = 0x4000_0000_0000_0009u64
+    let p = wire.Packet.new(0x131)
+    p.packed(thing); p.packed(1); p.u8(0); p.u32(55); p.u32(0x2); p.u32(1500); p.u32(2); p.packed(77)
+    assert as_heard(0x131, p, l, c) == "{\"casterGuid\":\"1\",\"spellId\":55,\"castTimeMs\":1500,\"castItemGuid\":\"$thing\",\"targetGuid\":\"77\"} []"
+    let g = wire.Packet.new(0x132)
+    g.packed(1); g.packed(1); g.u8(0); g.u32(55); g.u32(0x20_0901); g.u32(7); g.u8(1); g.u64(77); g.u8(1); g.u64(78); g.u8(11); g.u8(2)
+    g.u32(0x2042); g.packed(77); g.packed(0); g.f32(1.0); g.f32(2.0); g.f32(3.0); g.text("x"); g.u32(40); g.u8(0x3F); g.u8(0x35); g.u8(10); g.u8(255)
+    assert as_heard(0x132, g, l, c) == "{\"casterGuid\":\"1\",\"spellId\":55,\"triggered\":true,\"hitGuids\":[\"77\"],\"misses\":[{\"guid\":\"78\",\"reason\":11}],\"runesBefore\":63,\"runesAfter\":53,\"runesSpent\":[{\"index\":1,\"passed\":10},{\"index\":3,\"passed\":255}]} []"
+}
+
+test "a cast that may not be names what is missing" {
+    let l = Lore.new(mut Map.new())
+    let c = content.Content.blank()
+    for x in [(100u8, [785u32, 0], "\"missingItem\":785", "[785]"), (102, [4, 0], "\"spellFocus\":4", "[]"), (131, [5956, 6], "\"toolItems\":[5956,6]", "[5956, 6]"), (130, [3, 0], "\"toolCategories\":[3]", "[]"), (67, [3, 0], "", "[]")] {
+        let p = wire.Packet.new(0x130)
+        p.u8(1); p.u32(2331); p.u8(x.0); for v in x.1 { if v != 0 { p.u32(v) } }
+        assert as_heard(0x130, p, l, c) == "{\"spellId\":2331,\"result\":${x.0}${if x.2.is_empty() { "" } else { "," }}${x.2}} ${x.3}"
+    }
+}
+
+test "waits that move, begin and change" {
+    let l = known()?
+    let c = content.Content.blank()
+    let p = wire.Packet.new(0x491)
+    p.u32(122); p.u64(1); p.u32(0xFFFF_FC18)
+    assert as_heard(0x491, p, l, c) == "{\"spellId\":122,\"guid\":\"1\",\"deltaMs\":-1000} []"
+    let s = wire.Packet.new(0x134)
+    s.u64(1); s.u8(1); s.u32(122); s.u32(5000); s.u32(122); s.u32(0)
+    assert as_heard(0x134, s, l, c).starts_with("{\"guid\":\"1\",\"flags\":1,\"cooldowns\":[{\"spellId\":122,\"cooldownMs\":5000},{\"spellId\":122,\"cooldownMs\":0,\"clientCooldown\":{\"recoveryMs\":25000,")
+    let m = wire.Packet.new(0x266)
+    m.u8(38); m.u8(11); m.u32(0xFFFF_F830)
+    assert as_heard(0x266, m, l, c) == "{\"bit\":38,\"op\":11,\"total\":-2000} []"
+    // Agents hear of the two sorts that timers go by, and of no other.
+    assert is_told(0x266, [38, 11]) && is_told(0x267, [38, 21]) && !is_told(0x267, [38, 0]) && is_told(0x130, [38, 0])
+}
+
+test "a lock's skills are named, and an item's use says how long it waits" {
+    let l = known()?
+    let c = content.Content.blank()
+    let none = content.LockWay { kind: 0, with: 0, skill: 0 }
+    c.trades.locks.insert(29, [content.LockWay { kind: 2, with: 2, skill: 15 }, content.LockWay { kind: 2, with: 5, skill: 0 }, none, none, none, none, none, none])
+    assert worded({ j => l.lock_skills(mut j, 29, c) }) == "{\"lockSkills\":[{\"skillId\":182,\"value\":15}]}" && worded({ j => l.lock_skills(mut j, 30, c) }) == "{}"
+    let words: [u32; 24] = [0u32; 24]
+    words[0] = 29; words[1] = 30; words[4] = 31
+    assert lock_id(3, words) == 29 && lock_id(1, words) == 30 && lock_id(25, words) == 31 && lock_id(5, words) == 0
+}
+
+test "one's own haste is told to oneself alone" {
+    let l = Lore.new(mut Map.new())
+    for x in [(1u64, "{\"blocks\":1,\"objects\":[{\"update\":\"values\",\"guid\":\"1\",\"fields\":{\"castSpeed\":0.5}}]}"), (2, "{\"blocks\":1,\"objects\":[{\"update\":\"values\",\"guid\":\"1\",\"fields\":{}}]}")] {
+        let p = wire.Packet.new(0x0A9)
+        p.u32(1); p.u8(0); p.packed(1); p.u8(3); p.u32(0); p.u32(0); p.u32(1 << 16); p.f32(0.5)
+        let s = Seen {}
+        s.known.insert(1, 4)
+        let r = wire.Reader.new(p.body.view_of().to_vec())
+        let j = std.json.Writer.new()
+        j.begin_object()
+        try { let _ = s.update(x.0, mut r, mut j, fields(), l)? } catch { wire.Short {} => assert false }
+        j.end_object()
+        assert j.finish() == x.1
+    }
+}

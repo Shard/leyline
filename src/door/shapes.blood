@@ -7,7 +7,7 @@ namespace door
 /// One line for each message: number, name, then its fields in the order of the wire as `name:type`.
 /// Types: u1 u2 u4 i1 i2 i4 f4; b1 and b4 are yes or no; g is an id of eight bytes and p a packed one;
 /// t is text, l is text after its length; s is a spell, with rank and name, and k one with its forms
-/// as well; i is an item, asked about when it is new; a is an area, with its name; d is a packed date.
+/// as well, n one with its name alone; w is a spell and how long it waits; i is an item, asked about when it is new; a is an area, with its name; d is a packed date.
 /// `-4` passes over four bytes, `-t` over a text; `name:*1{ ... }` is a list with its count in one byte
 /// (or 2 or 4), `*r` one up to the end, `*n8` one of eight; after `|` nothing need follow, and `~`
 /// passes over four bytes that only some senders write before the last one.
@@ -28,7 +28,8 @@ priv const LAYOUTS: str = r"
 144 SMSG_ATTACKSTOP attackerGuid:p victimGuid:p attackerDead:b4
 145 SMSG_ATTACKSWING_NOTINRANGE
 146 SMSG_ATTACKSWING_BADFACING
-130 SMSG_CAST_FAILED -1 spellId:u4 result:u1
+1C8 SMSG_FISH_NOT_HOOKED
+1C9 SMSG_FISH_ESCAPED
 133 SMSG_SPELL_FAILURE casterGuid:p -1 spellId:u4 result:u1
 1E2 SMSG_SPELL_DELAYED casterGuid:p delayMs:u4
 150 SMSG_SPELLHEALLOG targetGuid:p casterGuid:p spellId:s amount:u4 overheal:u4 absorb:u4 crit:b1 -1
@@ -53,9 +54,13 @@ priv const LAYOUTS: str = r"
 12B SMSG_LEARNED_SPELL spellId:k -2
 203 SMSG_REMOVED_SPELL spellId:u4
 12C SMSG_SUPERCEDED_SPELL supersededSpellId:u4 spellId:k
-134 SMSG_SPELL_COOLDOWN guid:g flags:u1 cooldowns:*r{ spellId:u4 cooldownMs:u4 }
+134 SMSG_SPELL_COOLDOWN guid:g flags:u1 cooldowns:*r{ _:w }
 135 SMSG_COOLDOWN_EVENT spellId:u4 guid:g
 1DE SMSG_CLEAR_COOLDOWN spellId:u4 guid:g
+491 SMSG_MODIFY_COOLDOWN spellId:u4 guid:g deltaMs:i4
+0B0 SMSG_ITEM_COOLDOWN itemGuid:g spellId:u4
+266 SMSG_SET_FLAT_SPELL_MODIFIER bit:u1 op:u1 total:i4
+267 SMSG_SET_PCT_SPELL_MODIFIER bit:u1 op:u1 total:i4
 1AB SMSG_TAXINODE_STATUS guid:g known:b1
 1AF SMSG_NEW_TAXI_PATH
 2C6 SMSG_PET_ACTION_FEEDBACK feedback:u1
@@ -112,7 +117,7 @@ priv const LAYOUTS: str = r"
 1A4 SMSG_BUY_ITEM vendorGuid:g slot:u4 -4 count:u4
 1A5 SMSG_BUY_FAILED vendorGuid:g itemId:u4 ~ result:u1
 1A1 SMSG_SELL_ITEM vendorGuid:g itemGuid:g ~ result:u1
-1B1 SMSG_TRAINER_LIST guid:g trainerType:i4 spells:*4{ spellId:u4 state:u1 cost:u4 -8 reqLevel:u1 reqSkill:u4 reqSkillValue:u4 -12 } | greeting:t
+1B1 SMSG_TRAINER_LIST guid:g trainerType:i4 spells:*4{ spellId:n state:u1 cost:u4 -8 reqLevel:u1 reqSkill:u4 reqSkillValue:u4 -12 } | greeting:t
 1B3 SMSG_TRAINER_BUY_SUCCEEDED guid:g spellId:u4
 1B4 SMSG_TRAINER_BUY_FAILED guid:g spellId:u4 reason:i4
 50B SMSG_SOCKET_GEMS_RESULT itemGuid:g socket0:u4 socket1:u4 socket2:u4 bonus:u4
@@ -153,7 +158,7 @@ priv const LAYOUTS: str = r"
 
 /// How one field is read and written.
 @derive(Copy, Eq)
-priv enum Read { U1, U2, U4, I1, I2, I4, F4, Yes1, Yes4, Id, Packed, Text, Long, Spell, Book, Item, Area, Date, Pass { bytes: u64 }, PassText, Many { size: u64, fixed: u64 }, End, Maybe, Odd }
+priv enum Read { U1, U2, U4, I1, I2, I4, F4, Yes1, Yes4, Id, Packed, Text, Long, Spell, Book, Named, Wait, Item, Area, Date, Pass { bytes: u64 }, PassText, Many { size: u64, fixed: u64 }, End, Maybe, Odd }
 
 priv struct Step { name: str, read: Read }
 
@@ -163,7 +168,7 @@ pub struct Shape { pub name: str, priv steps: Vec<Step> }
 priv fn read_of(t: str) -> Read {
     match t {
         "u1" => .U1, "u2" => .U2, "u4" => .U4, "i1" => .I1, "i2" => .I2, "i4" => .I4, "f4" => .F4, "b1" => .Yes1, "b4" => .Yes4
-        "g" => .Id, "p" => .Packed, "t" => .Text, "l" => .Long, "s" => .Spell, "k" => .Book, "i" => .Item, "a" => .Area, "d" => .Date
+        "g" => .Id, "p" => .Packed, "t" => .Text, "l" => .Long, "s" => .Spell, "k" => .Book, "n" => .Named, "w" => .Wait, "i" => .Item, "a" => .Area, "d" => .Date
         "*1{" => .Many { size: 1, fixed: 0 }, "*2{" => .Many { size: 2, fixed: 0 }, "*4{" => .Many { size: 4, fixed: 0 }, "*r{" => .Many { size: 0, fixed: 0 }
         _ => .End
     }
@@ -236,6 +241,9 @@ priv fn run(steps: [Step], at: u64, mut r: wire.Reader, mut w: std.json.Writer, 
             .Long => w.field_str(name, long(mut r)?)
             .Spell => { let n = r.u32()?; w.field_u64(name, n.to_u64()); lore.spell(mut w, n, data) }
             .Book => { let n = r.u32()?; w.field_u64(name, n.to_u64()); lore.page(mut w, n, data) }
+            .Named => { let n = r.u32()?; w.field_u64(name, n.to_u64()); let t = lore.spell_name(n); if !t.is_empty() { w.field_str("name", t) } }
+            // No time at all is the global cooldown alone, of a spell that is in nobody's book.
+            .Wait => { let n = r.u32()?; let ms = r.u32()?; w.field_u64("spellId", n.to_u64()); w.field_u64("cooldownMs", ms.to_u64()); if ms == 0 { lore.timers(mut w, n, data) } }
             .Item => { let n = r.u32()?; w.field_u64(name, n.to_u64()); items.push(n) }
             .Area => { let n = r.u32()?; w.field_u64(name, n.to_u64()); w.field_str("areaName", lore.area(n)) }
             .Date => { let n = r.u32()?; w.field_u64(name, n.to_u64()); w.field_str("time", when(n)) }

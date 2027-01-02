@@ -1,0 +1,192 @@
+/// What a client's own table says of a spell that its timers and its recipe window go by, and the messages about casts
+/// and waits that have more to them than a list of fields.
+///
+/// Ported from wrath-mcp's `WbManager.cpp` (MIT, `AddClientCooldown`, `AddRecipeFields`, `LockSkillsJson`,
+/// `AddCastFailedDetail`); column places follow AzerothCore's `DBCStructure.h` (GPL-2.0-or-later).
+namespace door
+
+/// What a client times a spell by: the column, and what agents are told it as. One with none of the first five has no
+/// timer, and then the rest say nothing either.
+priv const TIMED: [(u64, str); 13] = [(29, "recoveryMs"), (1, "category"), (30, "categoryRecoveryMs"), (206, "startRecoveryMs"), (205, "startRecoveryCategory"), (208, "family"), (209, ""), (210, ""), (211, ""), (213, "dmgClass"), (4, "attributes"), (7, "attributesEx3"), (10, "attributesEx6")]
+/// What a recipe needs at hand: two tools, two sorts of tool, and what it is made beside.
+priv const AT_HAND: [u64; 5] = [50, 51, 222, 223, 18]
+priv const MAKES: u32 = 1 << 18
+
+/// Those columns of every spell that has any, packed: a word that says which are there, those that are, what it makes,
+/// then the reagents, whose number stands in that word's top byte. The client's rows, not AzerothCore's corrected ones,
+/// which a client never sees.
+priv struct Facts { ids: Vec<u32> = [], starts: Vec<u32> = [], words: Vec<u32> = [] }
+
+priv struct Card { timed: [u32; 13], at_hand: [u32; 5], makes: Option<(u32, i32, i32)>, reagents: Vec<(u32, u32)> }
+
+priv fn facts_of(d: content.Dbc) -> Facts {
+    let f = Facts {}
+    for i in 0..d.rows {
+        let head: u32 = 0
+        let body: Vec<u32> = []
+        let runs = false
+        for k in 0..5u64 { if d.u32(i, TIMED[k].0) != 0 { runs = true } }
+        if runs { for k in 0..13u64 { let v = d.u32(i, TIMED[k].0); if v != 0 { head |= 1u32 << k.to_u32(); body.push(v) } } }
+        for k in 0..5u64 { let v = d.u32(i, AT_HAND[k]); if v != 0 { head |= 1u32 << (13 + k.to_u32()); body.push(v) } }
+        for e in 0..3u64 {
+            if d.u32(i, 71 + e) != 24 && d.u32(i, 71 + e) != 157 || d.u32(i, 107 + e) == 0 { continue }
+            head |= MAKES
+            for c in [107u64, 80, 74] { body.push(d.u32(i, c + e)) }
+            break
+        }
+        for k in 0..8u64 { let (item, n) = (d.u32(i, 52 + k), d.u32(i, 60 + k)); if item != 0 && item < 0x8000_0000 && n != 0 { head += 1u32 << 24; body.push(item); body.push(n) } }
+        if head == 0 { continue }
+        f.ids.push(d.u32(i, 0)); f.starts.push(f.words.len().to_u32()); f.words.push(head)
+        for v in body { f.words.push(v) }
+    }
+    // Without the room it grew with.
+    Facts { ids: f.ids.clone(), starts: f.starts.clone(), words: f.words.clone() }
+}
+
+/// The table's rows are in the order of their numbers.
+priv fn Facts.of(f: Facts, id: u32) -> Option<Card> {
+    let low: u64 = 0
+    let high = f.ids.len()
+    while low < high { let m = (low + high) / 2; if f.ids[m] < id { low = m + 1 } else { high = m } }
+    if low >= f.ids.len() || f.ids[low] != id { return .None }
+    let at = f.starts[low].to_u64()
+    let head = f.words[at]
+    let c = Card { timed: [0u32; 13], at_hand: [0u32; 5], makes: .None, reagents: [] }
+    for k in 0..13u64 { if head >> k.to_u32() & 1 != 0 { at += 1; c.timed[k] = f.words[at] } }
+    for k in 0..5u64 { if head >> (13 + k.to_u32()) & 1 != 0 { at += 1; c.at_hand[k] = f.words[at] } }
+    if head & MAKES != 0 { c.makes = .Some((f.words[at + 1], f.words[at + 2].to_i32(), f.words[at + 3].to_i32())); at += 3 }
+    for _k in 0..head >> 24 { c.reagents.push((f.words[at + 1], f.words[at + 2])); at += 2 }
+    .Some(move c)
+}
+
+/// What a client runs a spell's timers by, as `clientCooldown`; nothing for one without any. What is zero is left out.
+pub fn Lore.timers(l: Lore, mut w: std.json.Writer, id: u32, data: content.Content) { if l.facts.of(id) is .Some(c) { timers(mut w, c, data) } }
+priv fn timers(mut w: std.json.Writer, c: Card, data: content.Content) {
+    if c.timed[0] | c.timed[1] | c.timed[2] | c.timed[3] | c.timed[4] == 0 { return }
+    w.key("clientCooldown"); w.begin_object()
+    for k in 0..13u64 { if c.timed[k] != 0 && !TIMED[k].1.is_empty() { w.field_u64(TIMED[k].1, c.timed[k].to_u64()) } }
+    let marks = data.spells.categories.lookup(c.timed[1]) ?? 0
+    if marks != 0 { w.field_u64("categoryFlags", marks.to_u64()) }
+    if c.timed[6] | c.timed[7] | c.timed[8] != 0 { w.key("familyFlags"); w.begin_array(); for k in 6..9u64 { w.u64(c.timed[k].to_u64()) }; w.end_array() }
+    w.end_object()
+}
+
+priv const CRAFT: u32 = 9
+priv const PROFESSION: u32 = 11
+
+priv fn listed(mut w: std.json.Writer, name: str, ids: [u32]) {
+    if !ids.any({ x => x != 0 }) { return }
+    w.key(name); w.begin_array(); for x in ids { if x != 0 { w.u64(x.to_u64()) } }; w.end_array()
+}
+
+/// What a row of the spellbook says of a recipe and of its timers.
+pub fn Lore.craft(l: Lore, mut w: std.json.Writer, id: u32, data: content.Content) {
+    let card = l.facts.of(id)
+    if card is .Some(c) {
+        if !c.reagents.is_empty() { w.key("reagents"); w.begin_array(); for r in c.reagents { w.begin_object(); w.field_u64("itemId", r.0.to_u64()); w.field_u64("count", r.1.to_u64()); w.end_object() }; w.end_array() }
+        listed(mut w, "toolItems", [c.at_hand[0], c.at_hand[1]]); listed(mut w, "toolCategories", [c.at_hand[2], c.at_hand[3]])
+        if c.at_hand[4] != 0 { w.field_u64("spellFocus", c.at_hand[4].to_u64()) }
+        if c.makes is .Some(m) {
+            // A base, and a roll of one to so many sides on top.
+            let least = std.num.max(m.1.to_i64() + if m.2 > 0 { 1 } else { 0 }, 1)
+            let most = m.1.to_i64() + m.2.to_i64()
+            w.key("creates"); w.begin_object(); w.field_u64("itemId", m.0.to_u64()); w.field_i64("count", least); if most > least { w.field_i64("maxCount", most) }; w.end_object()
+        }
+    }
+    if data.trades.abilities.get_view(id) is .Some(all) {
+        for a in all {
+            let sort: u32 = data.trades.skill_kinds.lookup(a.skill) ?? 0
+            if sort != CRAFT && sort != PROFESSION { continue }
+            w.field_u64("skillId", a.skill.to_u64())
+            if a.gray != 0 { w.field_u64("yellowAt", a.yellow.to_u64()); w.field_u64("grayAt", a.gray.to_u64()) }
+            break
+        }
+    }
+    if card is .Some(c) { timers(mut w, c, data) }
+}
+
+/// Which of a thing's numbers is its lock.
+pub fn lock_id(kind: u32, words: [u32]) -> u32 { match kind { 0 | 1 => words[1], 2 | 3 | 6 | 10 | 12 | 13 | 24 | 26 => words[0], 25 => words[4], _ => 0 } }
+
+/// The skills that a thing's lock asks for, as "Requires Herbalism" under its name.
+pub fn Lore.lock_skills(l: Lore, mut w: std.json.Writer, lock: u32, data: content.Content) {
+    let .Some(ways) = data.trades.locks.lookup(lock) else { return }
+    let some: Vec<(u32, u32)> = []
+    for x in ways { if x.kind == 2 { let s = match x.with { 1 => 633u32, 2 => 182, 3 => 186, 19 => 356, 20 => 773, _ => 0 }; if s != 0 { some.push((s, x.skill)) } } }
+    if some.is_empty() { return }
+    w.key("lockSkills"); w.begin_array()
+    for x in some { w.begin_object(); w.field_u64("skillId", x.0.to_u64()); let n = l.skill(x.0); if !n.is_empty() { w.field_str("name", n) }; w.field_u64("value", x.1.to_u64()); w.end_object() }
+    w.end_array()
+}
+
+/// Whether agents are told of a change that talents and the like make to spells: of waits alone, for the rest come by
+/// the dozen and no timer reads them.
+pub fn is_told(op: u32, body: [u8]) -> bool { op != 0x266 && op != 0x267 || body.len() > 1 && (body[1] == 11 || body[1] == 21) }
+
+/// The item a cast was used from, and whether another spell set it off, for which a client starts no wait.
+priv fn origin(mut w: std.json.Writer, from: u64, caster: u64, flags: u32) {
+    if from != caster && from >> 48 == 0x4000 { id(mut w, "castItemGuid", from) }
+    if flags & 1 != 0 { w.field_bool("triggered", true) }
+}
+
+/// Casts that begin, go off and fail.
+pub fn Told.cast(mut t: Told, op: u32, mut r: wire.Reader, mut w: std.json.Writer) fails { wire.Short } {
+    if op == 0x130 { return t.cast_failed(mut r, mut w)? }
+    let from = r.packed()?
+    let caster = r.packed()?
+    id(mut w, "casterGuid", caster); let _ = r.u8()?
+    w.field_u64("spellId", r.u32()?.to_u64())
+    let flags = r.u32()?
+    if op == 0x131 {
+        w.field_u64("castTimeMs", r.u32()?.to_u64())
+        origin(mut w, from, caster, flags)
+        if r.u32()? & POINTS != 0 { id(mut w, "targetGuid", r.packed()?) }
+        return
+    }
+    let _ = r.u32()?
+    origin(mut w, from, caster, flags)
+    w.key("hitGuids"); w.begin_array()
+    for _i in 0..r.u8()? { w.str("${r.u64()?}") }
+    w.end_array(); w.key("misses"); w.begin_array()
+    for _i in 0..r.u8()? {
+        w.begin_object()
+        id(mut w, "guid", r.u64()?)
+        let why = r.u8()?
+        if why == 11 { let _ = r.u8()? }
+        w.field_u64("reason", why.to_u64()); w.end_object()
+    }
+    w.end_array()
+    // The runes a death knight's cast took stand behind what it was aimed at.
+    if flags & 0x20_0000 == 0 || caster >> 48 != 0 { return }
+    let aimed = r.u32()?
+    if aimed & POINTS != 0 { let _ = r.packed()? }
+    if aimed & 0x1010 != 0 { let _ = r.packed()? }
+    for place in [0x20u32, 0x40] { if aimed & place != 0 { let _ = r.packed()?; let _ = r.bytes(12)? } }
+    if aimed & 0x2000 != 0 { let _ = r.text()? }
+    if flags & 0x800 != 0 { let _ = r.u32()? }
+    let before = r.u8()?.to_u32()
+    let after = r.u8()?.to_u32()
+    w.field_u64("runesBefore", before.to_u64()); w.field_u64("runesAfter", after.to_u64()); w.key("runesSpent"); w.begin_array()
+    for k in 0..6u32 { if before >> k & 1 != 0 && after >> k & 1 == 0 { w.begin_object(); w.field_u64("index", k.to_u64()); w.field_u64("passed", r.u8()?.to_u64()); w.end_object() } }
+    w.end_array()
+}
+/// A unit, either sort of corpse, an object or a companion.
+priv const POINTS: u32 = 0x1_8A02
+
+/// Why a cast may not be, and what is missing when the client's own words for it name something: a reagent, a place,
+/// tools or a sort of tool.
+priv fn Told.cast_failed(mut t: Told, mut r: wire.Reader, mut w: std.json.Writer) fails { wire.Short } {
+    let _ = r.u8()?
+    w.field_u64("spellId", r.u32()?.to_u64())
+    let why = r.u8()?
+    w.field_u64("result", why.to_u64())
+    if why == content.FAIL_TOTEMS || why == content.FAIL_TOTEM_CATEGORY {
+        w.key(if why == content.FAIL_TOTEMS { "toolItems" } else { "toolCategories" }); w.begin_array()
+        while r.left() >= 4 { let x = r.u32()?; w.u64(x.to_u64()); if why == content.FAIL_TOTEMS { t.items.push(x) } }
+        w.end_array()
+    } else if (why == content.FAIL_REAGENTS || why == content.FAIL_REQUIRES_SPELL_FOCUS) && r.left() >= 4 {
+        let x = r.u32()?
+        if why == content.FAIL_REAGENTS { t.items.push(x) }
+        if x != 0 { w.field_u64(if why == content.FAIL_REAGENTS { "missingItem" } else { "spellFocus" }, x.to_u64()) }
+    }
+}
