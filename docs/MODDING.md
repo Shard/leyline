@@ -374,7 +374,7 @@ The server decides who hits whom, how hard, and who dodges. What a player's game
 
 Some mods can't work that way. If a fight goes by reflexes, the player's own game has to say that they dodged, and somebody with a changed game can always say so. Such a mod says `"trusts_clients": true` in its `mod.json`. It runs only on realms whose owner has set `LEYLINE_TRUST_CLIENTS=1`; elsewhere the server leaves it out and says why.
 
-Be honest there: the server can't tell by itself whether your Lua believes a client. It only refuses `world.rule(player, "own_moves", true)` to mods that don't say so.
+Be honest there: the server can't tell by itself whether your Lua believes a client. It only refuses two rules to mods that don't say so: `world.rule(player, "own_moves", true)`, and `"any_pace"`, for players whose own game moves them faster than they can run.
 
 ## Reference
 

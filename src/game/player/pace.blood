@@ -1,0 +1,118 @@
+/// Nobody gets on faster than they can.
+///
+/// Clients say where they are, and until now that was believed. Here everyone has room to go so many yards: it grows as fast
+/// as they could run, swim or fly, and a little faster, and each step takes from it. What a slow line holds back and then
+/// brings all at once still fits, since the room of a few seconds is kept. Who takes more than there is stays where they
+/// were, and their client is told so. Steps count from where the server itself had them last, so charges, teleports, ships
+/// and flights need nothing here.
+///
+/// New here: AzerothCore only has hooks for a module that does such a thing. Not minded: how somebody steers a vehicle or
+/// another player, walking through walls, and standing in the air.
+namespace game
+
+@derive(Copy, keep.Keep)
+pub struct Gait {
+    /// How many yards they may go at once, and when that was counted.
+    pub room: f32 = 0.0
+    pub at_ms: u64 = 0
+    /// The fastest they were or were thrown lately, in yards a second, and until when that counts.
+    pub had: f32 = 0.0
+    pub had_ms: u64 = 0
+    /// Since when they fall, or 0.
+    pub falls_ms: u64 = 0
+    /// How often they were put back since the log had a line of it, and when that was.
+    pub times: u32 = 0
+    pub told_ms: u64 = 0
+}
+
+/// Somebody who was put back, for the log.
+@derive(keep.Keep)
+pub struct Hasty { pub name: str, pub yards: f32, pub speed: f32, pub times: u32 }
+
+/// So much faster than they should be is still fine: clocks and roundings differ.
+priv const SLACK: f32 = 1.15
+/// So many seconds of silence may be made up for, and so many yards go without saying.
+priv const LATE_S: f32 = 4.0
+priv const A_FEW: f32 = 6.0
+/// For so long a speed counts that they have lost: their client hears of it later.
+priv const LINGERS_MS: u64 = 3000
+/// A fall goes on as fast as it began, but not for ever.
+priv const LONGEST_FALL_MS: u64 = 15_000
+/// Whoever boards a ship or leaves it may be so far from where the server has it: ships are fast, and clocks differ.
+priv const BOARDS: f32 = 60.0
+/// The steepest way that can be walked goes up so many yards for each yard ahead.
+priv const STEEPEST: f32 = 1.3
+/// The log has one line of somebody in so long.
+priv const LOGGED_MS: u64 = 60_000
+
+/// Someone is thrown, and may be this fast until they are down.
+pub fn Player.may_fly_off(mut p: Player, speed: f32, now_ms: u64) {
+    p.gait.had = p.gait.had.max(speed)
+    p.gait.had_ms = std.num.max(p.gait.had_ms, now_ms + 10_000)
+}
+
+/// How many yards of room a step takes. Falling is free.
+priv fn takes(was: Movement, m: Movement, flies: bool) -> f32 {
+    let over = std.f32.hypot(m.x - was.x, m.y - was.y)
+    let up = m.z - was.z
+    if flies || m.flags & was.flags & SWIMMING != 0 { return std.f32.hypot(over, if m.flags & FALLING != 0 && up < 0.0 { 0.0 } else { up }) }
+    over + (up - STEEPEST * over).max(0.0)
+}
+
+/// Whether a player can have come to where their client says they are. If not they are put back, and nobody hears of the step.
+pub fn World.can_be_there(mut w: World, i: u64, m: Movement, data: content.Content) -> bool {
+    if !w.minds_pace { return true }
+    let p = w.players[i]
+    if w.is_held_to(p.guid, RULE_ANY_PACE) { return true }
+    let was = p.move_
+    let s = p.speeds()
+    let flies = p.wings > 0.0
+    let speed = s[1].max(s[3]).max(if flies { s[5] } else { 0.0 })
+    let c = p.gait
+    c.falls_ms = if m.flags & FALLING == 0 { 0 } else if c.falls_ms == 0 { w.now_ms } else { c.falls_ms }
+    if speed >= c.had || w.now_ms >= c.had_ms { c.had = speed; c.had_ms = w.now_ms + LINGERS_MS }
+    else if c.falls_ms != 0 && w.now_ms < c.falls_ms + LONGEST_FALL_MS { c.had_ms = std.num.max(c.had_ms, w.now_ms + 1000) }
+    let rate = speed.max(c.had) * SLACK
+    c.room = (c.room + rate * (w.now_ms - std.num.min(c.at_ms, w.now_ms)).to_f32() / 1000.0).min(rate * LATE_S + A_FEW)
+    c.at_ms = w.now_ms
+    let on = m.flags & ON_TRANSPORT != 0
+    let far: f32 = if on && was.on == m.on {
+        std.f32.hypot(std.f32.hypot(m.off[0] - was.off[0], m.off[1] - was.off[1]), m.off[2] - was.off[2])
+    } else if on {
+        // Aboard is where the ship is, whatever else they say.
+        if w.carrier(p.c.map, m.on, data) is .Some(q) {
+            let at = quarter_turn((m.off[0], m.off[1], m.off[2]), q)
+            std.f32.hypot(at.x - was.x, at.y - was.y) - BOARDS
+        } else { 0.0 }
+    } else if was.on != 0 { takes(was, m, flies) - BOARDS } else { takes(was, m, flies) }
+    let fits = far <= c.room
+    if fits { c.room -= far.max(0.0) }
+    w.players[i].gait = c
+    if !fits { w.puts_back(i, far, speed) }
+    fits
+}
+
+/// Has a client be where the server knows its player to be.
+priv fn World.puts_back(mut w: World, i: u64, far: f32, speed: f32) {
+    let guid = w.players[i].guid
+    let m = Movement { on: 0, flags: w.players[i].moves_as(), time: (w.now_ms & 0xFFFF_FFFF).to_u32(), ..w.players[i].move_ }
+    w.players[i].move_ = m
+    w.players[i].fall_z = m.z
+    let p = wire.Packet.new(MSG_MOVE_TELEPORT_ACK)
+    p.packed(guid); p.u32(w.players[i].orders)
+    m.write(mut p.body)
+    w.players[i].put_asked = .Some(w.players[i].orders)
+    w.players[i].orders += 1
+    let sid = w.players[i].sid
+    w.send(sid, p)
+    let q = wire.Packet.new(MSG_MOVE_TELEPORT)
+    q.packed(guid)
+    m.write(mut q.body)
+    w.around(guid, q, false)
+    w.players[i].gait.times += 1
+    let c = w.players[i].gait
+    if c.told_ms != 0 && w.now_ms < c.told_ms + LOGGED_MS || w.hasty.len() >= 100 { return }
+    w.hasty.push(Hasty { name: w.players[i].c.name.clone(), yards: far, speed, times: c.times })
+    w.players[i].gait.times = 0
+    w.players[i].gait.told_ms = std.num.max(w.now_ms, 1)
+}
