@@ -1,0 +1,191 @@
+/// Waits that begin late, and those that a client can't work out by itself: for a spell whose wait runs from the end of
+/// its aura or its companion, for what was just put on, after another weapon in a fight, and those an aura lengthens.
+///
+/// A client times its own spells from its own table as it casts them, so most waits are never told.
+///
+/// Ported from AzerothCore's `Player.cpp` (`AddSpellAndCategoryCooldowns`, `RemoveSpellCooldown`, `SendCooldownEvent`,
+/// `ApplyEquipCooldown`, `SendInitialSpells`), `PlayerStorage.cpp` (`EquipItem`), `SpellAuras.cpp` and `Unit.cpp` (GPL-2.0-or-later). Otherwise
+/// than there, a short wait that a spell shares with its kind doesn't cut another's longer one short.
+namespace game
+
+priv const SMSG_ITEM_COOLDOWN: u16 = 0x0B0
+/// What is put on can't be used for so long.
+priv const WORN_WAIT_MS: u32 = 30_000
+/// Nor does that hold for what waits no longer than this by itself.
+priv const TRIFLE_MS: u32 = 3000
+priv const NO_WORN_WAIT: u32 = 0x80
+/// The spells whose global cooldown another weapon costs, the second for rogues.
+priv const OTHER_WEAPON: [u32; 2] = [6119, 6123]
+priv const ROGUE: u32 = 4
+priv const WEAPON: u8 = 2
+priv const RELIC: u8 = 28
+priv const WITH_GLOBAL: u8 = 1
+/// Shots that share their wait, of which the server tells though the client has it from its table.
+priv const AIMED_SHOT: u32 = 0x2_0000
+/// As the client writes that a wait hasn't begun.
+priv const UNBEGUN: (u32, u32) = (1, 0x8000_0000)
+
+priv fn is_kin(a: content.Spell, b: content.Spell) -> bool { a.id == b.id || a.category != 0 && a.category == b.category && a.family == b.family && a.category_cooldown_ms > 0 }
+priv fn is_unbegun(spell: u32, data: content.Content) -> bool { spell != 0 && data.spells.get(spell) is .Some(sp) && sp.cools_after() && sp.cooldown_ms + sp.category_cooldown_ms > 0 }
+
+/// What someone did that isn't over, and whose wait begins when it is: their own auras, and who came at their call.
+priv fn World.unbegun(w: World, me: u64, auras: Auras, data: content.Content) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for x in auras.list { if x.caster == me && x.item == 0 && is_unbegun(x.spell, data) { v.push(x.spell) } }
+    for k in w.kept { let c = w.creatures[k.to_u64()]; if c.master() == me && is_unbegun(c.keep.spell, data) { v.push(c.keep.spell) } }
+    v
+}
+/// Whether a spell has to wait for something of the same kind to be over.
+pub fn World.holds_up(w: World, u: Who, sp: content.Spell, data: content.Content) -> bool {
+    if !sp.cools_after() { return false }
+    w.unbegun(w.guid_of(u), w.auras_of(u), data).any({ s => data.spells.get(s) is .Some(x) && is_kin(x, sp) })
+}
+/// That is over: now its wait begins, and the client, which held it back, is told.
+pub fn World.wait_begins(mut w: World, u: Who, sp: content.Spell, data: content.Content) {
+    let a = w.auras_of(u)
+    let me = w.guid_of(u)
+    match u {
+        .One(i) => if !w.players[i].cheats_by(CHEAT_WAIT) { w.players[i].magic.waits.start(sp, a, 0, w.now_ms) }
+        .Beast(k) => { if w.creatures[k].keep.sort == 0 && w.creatures[k].driver == 0 { return }; w.creatures[k].magic.waits.start(sp, a, 0, w.now_ms) }
+    }
+    if w.master_of(u) is .One(i) { let sid = w.players[i].sid; w.send(sid, cooldown_event(sp.id, me)) }
+}
+/// The same for companions that have gone since the last step.
+pub fn World.called_off(mut w: World, i: u64, data: content.Content) {
+    for s in std.mem.take(mut w.players[i].let_go) { if data.spells.get(s) is .Some(sp) && sp.cools_after() { w.wait_begins(.One(i), sp, data) } }
+}
+
+/// Of a wait, the spells in a player's book that have it: one that only its category names may be several.
+pub fn Player.waiting_by(p: Player, category: u32, family: u32, data: content.Content) -> Vec<u32> {
+    [s for s in p.c.spells if data.spells.get(s) is .Some(sp) && sp.category == category && sp.family == family]
+}
+
+/// Spells may be cast again at once: those of a player's that `which` picks. Others that share their wait go on waiting.
+pub fn World.refresh(mut w: World, i: u64, which: content.Spell -> bool, data: content.Content) {
+    let me = w.players[i].guid
+    let sid = w.players[i].sid
+    let still: Vec<Wait> = []
+    let free: Vec<u32> = []
+    for x in w.players[i].magic.waits.list.clone() {
+        if x.ends_ms <= w.now_ms { continue }
+        let some: Vec<u32> = if x.spell != 0 { [x.spell] } else { w.players[i].waiting_by(x.category, x.family, data) }
+        let mine = [s for s in some if data.spells.get(s) is .Some(sp) && which(sp)]
+        if mine.is_empty() { still.push(x); continue }
+        for s in some { if !mine.contains(s) { let y = x; y.spell = s; y.category = 0; y.family = 0; still.push(y) } else if !free.contains(s) { free.push(s) } }
+    }
+    if free.is_empty() { return }
+    w.players[i].magic.waits.list = still
+    for s in free { w.send(sid, clear_cooldown(s, me)) }
+}
+
+/// The waits of a cast that its caster's client has otherwise by its own table.
+pub fn World.tells_waits(mut w: World, i: u64, sp: content.Spell, ca: Auras, data: content.Content) {
+    let longer = ca.total(content.AURA_MOD_COOLDOWN) != 0 && w.players[i].c.spells.contains(sp.id)
+    let shots = sp.family == content.FAMILY_HUNTER && sp.family_flags[0] & AIMED_SHOT != 0 && sp.category != 0
+    if !longer && !shots { return }
+    let sid = w.players[i].sid
+    let me = w.players[i].guid
+    let now = w.now_ms
+    let own: Option<u64> = .None
+    let all: Option<u64> = .None
+    for x in w.players[i].magic.waits.list { if x.ends_ms > now { if x.spell == sp.id { own = .Some(x.ends_ms - now) } else if x.spell == 0 && x.category == sp.category && x.family == sp.family { all = .Some(x.ends_ms - now) } } }
+    if longer { if own is .Some(ms) { w.send(sid, spell_cooldowns(me, 0, [(sp.id, ms.to_u32())])) } }
+    if shots { if all is .Some(ms) {
+        let kin = [(s, ms.to_u32()) for s in w.players[i].waiting_by(sp.category, sp.family, data) if s != sp.id]
+        if !kin.is_empty() { w.send(sid, spell_cooldowns(me, 0, kin)) }
+    } }
+}
+
+/// Someone has put a thing on: what it does when used has to wait, and in a fight another weapon costs a global cooldown.
+pub fn World.newly_worn(mut w: World, i: u64, item: u64, entry: u32, data: content.Content) {
+    let .Some(it) = data.items.lookup(entry) else { return }
+    let sid = w.players[i].sid
+    let me = w.players[i].guid
+    let now = w.now_ms
+    if (it.class == WEAPON || it.slot == RELIC) && w.players[i].is_alive() && w.players[i].fields[U_FLAGS] & IN_COMBAT != 0 && now >= w.players[i].rearmed_ms {
+        let spell = OTHER_WEAPON[if w.players[i].c.class == ROGUE { 1 } else { 0 }]
+        if data.spells.get(spell) is .Some(sp) {
+            w.players[i].rearmed_ms = now + sp.global_ms.to_u64()
+            w.players[i].magic.waits.global_category = sp.global_category
+            w.players[i].magic.waits.global_ms = w.players[i].rearmed_ms
+            // No time of its own: the global cooldown alone, which the client knows.
+            w.send(sid, spell_cooldowns(me, WITH_GLOBAL, [(spell, 0)]))
+        }
+    }
+    if it.flags & NO_WORN_WAIT != 0 || w.players[i].cheats_by(CHEAT_WAIT) { return }
+    for u in data.uses(it) {
+        if u.trigger != 0 { continue }
+        let sp = data.spells.get(u.spell)
+        let most = std.num.max(u.wait_ms, u.shared_ms)
+        if sp is .Some(x) { if x.has(content.ATTR0_NOT_IN_COMBAT_ONLY_PEACEFUL) { continue }; most = std.num.max(most, std.num.max(x.cooldown_ms, x.category_cooldown_ms)) }
+        let until = now + WORN_WAIT_MS.to_u64()
+        if most <= TRIFLE_MS || w.players[i].magic.waits.list.any({ x => x.spell == u.spell && x.item == entry && x.ends_ms > until }) { continue }
+        w.players[i].magic.waits.list.retain { x => x.spell != u.spell }
+        w.players[i].magic.waits.list.push(Wait { spell: u.spell, category: 0, family: 0, ends_ms: until, item: entry })
+        let p = wire.Packet.new(SMSG_ITEM_COOLDOWN)
+        p.u64(item); p.u32(content.shown_spell(u.spell))
+        w.send(sid, p)
+    }
+}
+
+/// A wait as the client is told of it on coming in: the spell, the item that began it, its category, and how long.
+priv struct ToldWait { spell: u32, item: u32, category: u32, left: (u32, u32) }
+
+/// The waits that a client is told of with its spells: those kept from before, and those that run now. One that other
+/// spells share is told for each in the book, unless it is as long as that of the spell that was cast, which says enough.
+/// One that other items share is told for each that is carried under the same rule.
+pub fn World.put_waits(w: World, mut p: wire.Packet, q: Player, away_s: u64, data: content.Content) {
+    let away = std.num.min(away_s, 2_000_000) * 1000
+    let now = w.now_ms
+    let all = [Resting { spell: r.spell, category: r.category, family: r.family, left_ms: (r.left_ms.to_u64() - away).to_u32(), item: r.item, of_items: r.of_items } for r in q.c.waits if r.left_ms.to_u64() > away]
+    for r in q.waits_kept(now) { all.push(r) }
+    let list: Vec<ToldWait> = []
+    // First what isn't over, which stands over any older wait.
+    let mine = w.unbegun(q.guid, q.magic.auras, data)
+    for r in q.c.auras { if r.from_high.to_u64() << 32 | r.from.to_u64() == q.guid && is_unbegun(r.spell, data) && !mine.contains(r.spell) { mine.push(r.spell) } }
+    for s in mine { list.push(ToldWait { spell: s, item: 0, category: 0, left: UNBEGUN }) }
+    for r in all {
+        if r.spell == 0 || list.any({ x => x.spell == r.spell }) { continue }
+        // Another of its kind may have been cast since, and holds it up for longer.
+        let left = r.left_ms
+        if r.item == 0 && data.spells.get(r.spell) is .Some(sp) && sp.category != 0 { for y in all { if y.spell == 0 && !y.of_items && y.category == sp.category && y.family == sp.family { left = std.num.max(left, y.left_ms) } } }
+        list.push(ToldWait { spell: r.spell, item: r.item, category: 0, left: (left, 0) })
+    }
+    for r in all {
+        if r.spell != 0 { continue }
+        let some: Vec<u32> = []
+        let by: u32 = 0
+        if !r.of_items {
+            some = q.waiting_by(r.category, r.family, data)
+            if all.any({ x => x.spell != 0 && x.left_ms == r.left_ms && some.contains(x.spell) }) { continue }
+            let book = q.shown_book(data)
+            some.retain { s => book.contains(s) }
+        } else {
+            // The one that was used, if it has another wait besides.
+            for x in list { if x.item != 0 && data.items.lookup(x.item) is .Some(it) && data.uses(it).any({ u => u.spell == x.spell && u.shared == r.category && u.wait_ms > 0 && u.wait_ms != u.shared_ms }) { by = x.item } }
+            if by == 0 { continue }
+            for h in q.c.items { if data.items.lookup(h.entry) is .Some(it) { for u in data.uses(it) { if u.trigger == 0 && u.shared == r.category { some.push(u.spell) } } } }
+        }
+        for s in some { if !list.any({ x => x.spell == s }) { list.push(ToldWait { spell: s, item: by, category: r.category, left: (0, r.left_ms) }) } }
+    }
+    let n = std.num.min(list.len(), 1000)
+    p.u16(n.to_u16())
+    for k in 0..n { let x = list[k]; p.u32(content.shown_spell(x.spell)); p.u16((x.item & 0xFFFF).to_u16()); p.u16((x.category & 0xFFFF).to_u16()); p.u32(x.left.0); p.u32(x.left.1) }
+}
+
+/// The waits of a companion's spells, as its bar shows them.
+pub fn World.put_pet_waits(w: World, mut p: wire.Packet, k: u64, data: content.Content) {
+    let a = w.creatures[k].magic.waits
+    let mine = w.unbegun(w.creatures[k].guid, w.creatures[k].magic.auras, data)
+    let list: Vec<(u32, (u32, u32))> = []
+    for s in w.creatures[k].keep.book {
+        let .Some(sp) = data.spells.get(s) else { continue }
+        if mine.contains(s) { list.push((s, UNBEGUN)); continue }
+        let until: u64 = 0
+        for x in a.list { if x.spell == s || x.category != 0 && x.category == sp.category && x.family == sp.family { until = std.num.max(until, x.ends_ms) } }
+        if until > w.now_ms { list.push((s, (std.num.min(until - w.now_ms, 0x7FFF_FFFF).to_u32(), 0))) }
+    }
+    let n = std.num.min(list.len(), 255)
+    p.u8(n.to_u8())
+    for i in 0..n { p.u32(content.shown_spell(list[i].0)); p.u16(0); p.u32(list[i].1.0); p.u32(list[i].1.1) }
+}

@@ -1,0 +1,178 @@
+namespace game
+
+/// How many of a message went out, and the last one's first number.
+priv fn counted(w: World, op: u16) -> (u64, u32) fails { wire.Short } { let n = sent_of(w, op); if n == 0 { return (0, 0) }; let r = last_of(w, op); (n, r.u32()?) }
+/// The waits that a client coming in would be told of: spell, item, category and both times.
+priv fn waits_told(w: World, c: content.Content) -> Vec<[u32; 5]> fails { wire.Short } {
+    let p = wire.Packet.new(0)
+    w.put_waits(mut p, w.players[0], 0, c)
+    let r = wire.Reader.new(p.body.clone().into_vec())
+    let v: Vec<[u32; 5]> = []
+    for _n in 0..r.u16()? { v.push([r.u32()?, r.u16()?.to_u32(), r.u16()?.to_u32(), r.u32()?, r.u32()?]) }
+    v
+}
+
+// `Aura::Remove`, `Spell::finish`, `Player::SendInitialSpells`.
+test "a spell whose wait runs from its end can't be cast while it lasts, nor for its wait after that" {
+    provide { nav.Ways.None } {
+        // Two of a kind that wait ten seconds from their aura's end, and one of a kind of its own.
+        let late: Vec<(u64, u32)> = [(4, 0x200_0000), (1, 19), (30, 10_000), (208, 8)]
+        let c = arena([but(echo_own(900), late), but(echo_own(901), late), echo_own(902), badge(903, 12, 1, 0)], [900, 901, 902])?
+        let w = begun(c)
+        w.out.clear()
+        assert w.does(c, 900, false) && w.has_on(.One(0), 900) && sent_of(w, SMSG_COOLDOWN_EVENT) == 0
+        w.pass(c, 2000)
+        assert waits_told(w, c)? == [[900u32, 0, 0, 1, 0x8000_0000]]
+        w.out.clear()
+        // The client is told at once, for it held both back.
+        assert !w.does(c, 901, false) && sent_of(w, SMSG_CAST_FAILED) == 1 && counted(w, SMSG_COOLDOWN_EVENT)? == (1, 901)
+        // So it is for one who is stunned: the wait is what is looked at first.
+        w.apply_own(0, 903, c)
+        w.out.clear()
+        assert !w.does(c, 901, false)
+        let r = last_of(w, SMSG_CAST_FAILED)
+        assert r.u8()? == 1 && r.u32()? == 901 && r.u8()? == content.FAIL_NOT_READY
+        w.take_aura(.One(0), 903, 0, c)
+        assert w.does(c, 902, false)
+        w.pass(c, 2000)
+        w.out.clear()
+        w.take_aura(.One(0), 900, 0, c)
+        assert counted(w, SMSG_COOLDOWN_EVENT)? == (1, 900)
+        assert waits_told(w, c)? == [[900u32, 0, 0, 10_000, 0]]
+        w.pass(c, 9000)
+        assert !w.does(c, 901, false)
+        w.pass(c, 1100)
+        assert w.does(c, 901, false)
+    }
+}
+
+// `Player::ApplyEquipCooldown`, `Player::EquipItem`.
+test "what is put on waits half a minute, and another weapon in a fight costs a global cooldown" {
+    provide { nav.Ways.None } {
+        let c = arena([but(echo_own(900), [(29, 60_000)]), (6119, [(28, 1), (46, 1), (71, 3), (86, 1), (205, 133), (206, 1500)])], [])?
+        c.put_items("entry\tclass\tsubclass\tInventoryType\tQuality\tdisplayid\tstackable\tBuyCount\tarmor\tdmg_min1\tdmg_max1\tdelay\tMaxDurability\tSellPrice\tRequiredLevel\tContainerSlots\tAllowableClass\tAllowableRace\tBuyPrice\tmaxcount\tblock\tbonding\tFlags\tspellid_1\tspelltrigger_1\tspellcharges_1\tspellcooldown_1\tspellcategory_1\tspellcategorycooldown_1\n60\t4\t0\t12\t0\t0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t-1\t-1\t0\t0\t0\t0\t0\t900\t0\t0\t-1\t0\t-1\n61\t4\t0\t12\t0\t0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t-1\t-1\t0\t0\t0\t0\t128\t900\t0\t0\t-1\t0\t-1\n62\t2\t7\t13\t0\t0\t1\t1\t0\t1\t2\t2000\t0\t0\t0\t0\t-1\t-1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\n")?
+        for kind in [60u32, 61] {
+            let w = begun(c)
+            assert w.give_item(0, kind, 1, .Made, c)
+            let from = w.players[0].c.items[w.players[0].c.items.len() - 1].slot
+            w.out.clear()
+            w.swap(0, from, 12, c)
+            assert sent_of(w, SMSG_ITEM_COOLDOWN) == (if kind == 60 { 1 } else { 0 })
+            if kind == 61 { continue }
+            let r = last_of(w, SMSG_ITEM_COOLDOWN)
+            assert r.u64()? >> 48 == 0x4000 && r.u32()? == 900
+            assert waits_told(w, c)? == [[900u32, 60, 0, 30_000, 0]]
+            // Taken off and put on again it waits as long once more.
+            w.pass(c, 5000)
+            w.swap(0, 12, from, c)
+            w.swap(0, from, 12, c)
+            assert waits_told(w, c)? == [[900u32, 60, 0, 30_000, 0]]
+        }
+        let w = begun(c)
+        w.players[0].c.skills.push(Known { id: 43, value: 1, max: 5, step: 0 })
+        assert w.give_item(0, 62, 1, .Made, c)
+        let from = w.players[0].c.items[w.players[0].c.items.len() - 1].slot
+        w.out.clear()
+        w.swap(0, from, 15, c)
+        assert sent_of(w, SMSG_SPELL_COOLDOWN) == 0
+        w.swap(0, 15, from, c)
+        w.players[0].set(U_FLAGS, w.players[0].fields[U_FLAGS] | IN_COMBAT)
+        w.swap(0, from, 15, c)
+        let r = last_of(w, SMSG_SPELL_COOLDOWN)
+        assert r.u64()? == w.players[0].guid && r.u8()? == 1 && r.u32()? == 6119 && r.u32()? == 0
+        // Once more before that is over costs nothing.
+        w.out.clear()
+        w.swap(0, 15, from, c)
+        w.swap(0, from, 15, c)
+        assert sent_of(w, SMSG_SPELL_COOLDOWN) == 0
+    }
+}
+
+// `Player::AddSpellAndCategoryCooldowns`, `Player::RemoveSpellCooldown`.
+test "a wait that spells share is told of each in the book, and only those asked for are freed of it" {
+    provide { nav.Ways.None } {
+        let c = arena([but(echo_own(900), [(1, 5), (29, 300_000), (30, 12_000)]), but(echo_own(901), [(1, 5), (29, 300_000), (30, 12_000)]), but(echo_own(902), [(1, 5), (30, 12_000), (208, 4)])], [900, 901, 902])?
+        let w = begun(c)
+        assert w.does(c, 900, false)
+        // The third is of another family.
+        assert waits_told(w, c)? == [[900u32, 0, 0, 300_000, 0], [901, 0, 5, 0, 12_000]]
+        w.out.clear()
+        w.refresh(0, { s => s.id == 901 }, c)
+        assert counted(w, SMSG_CLEAR_COOLDOWN)? == (1, 901) && waits_told(w, c)? == [[900u32, 0, 0, 300_000, 0]]
+        w.pass(c, 2000)
+        assert w.does(c, 901, false)
+        // What is left of an older wait gives way to a longer one from another of the kind.
+        w.players[0].magic.waits.list.retain { x => x.spell != 900 }
+        w.players[0].magic.waits.list.push(Wait { spell: 900, category: 0, family: 0, ends_ms: w.now_ms + 3000 })
+        assert waits_told(w, c)?.contains([900u32, 0, 0, 12_000, 0])
+        w.out.clear()
+        w.refresh(0, { _ => true }, c)
+        assert sent_of(w, SMSG_CLEAR_COOLDOWN) == 2 && waits_told(w, c)?.is_empty()
+    }
+}
+
+// `Spell::SendSpellCooldown`.
+test "an aura that lengthens waits has them told" {
+    provide { nav.Ways.None } {
+        let c = arena([but(echo_own(900), [(29, 8000)]), badge(901, content.AURA_MOD_COOLDOWN, 10, 0)], [900])?
+        let w = begun(c)
+        w.out.clear()
+        assert w.does(c, 900, false) && sent_of(w, SMSG_SPELL_COOLDOWN) == 0
+        w.refresh(0, { _ => true }, c)
+        w.pass(c, 2000)
+        w.apply_own(0, 901, c)
+        assert w.does(c, 900, false)
+        let r = last_of(w, SMSG_SPELL_COOLDOWN)
+        assert r.u64()? == w.players[0].guid && r.u8()? == 0 && r.u32()? == 900 && r.u32()? == 18_000
+    }
+}
+
+// `Pet::SendSpellCooldown`, `Player::PetSpellInitialize`, `Unit::SetMinion`.
+test "a companion's bar shows its waits, and the wait for calling another begins when it goes" {
+    provide { nav.Ways.None } {
+        let c = arena([but(echo_own(900), [(29, 8000)]), but(echo_own(901), [(4, 0x200_0000), (1, 12), (30, 180_000)])], [901])?
+        let w = begun(c)
+        let .Some(k) = w.recruit(7, content.Place { map: 0, x: 2.0, y: 0.0, z: 0.0, o: 0.0 }, 0, GUARD, 901, 0, c) else { assert false; return }
+        w.creatures[k].keep.book = [900]
+        let .Some(sp) = c.spells.get(900) else { assert false; return }
+        let a = w.creatures[k].magic.auras.clone()
+        w.creatures[k].magic.waits.start(sp, a, 0, w.now_ms)
+        let p = wire.Packet.new(0)
+        w.put_pet_waits(mut p, k, c)
+        let r = wire.Reader.new(p.body.clone().into_vec())
+        assert r.u8()? == 1 && r.u32()? == 900 && r.u16()? == 0 && r.u32()? == 8000 && r.u32()? == 0
+        assert waits_told(w, c)? == [[901u32, 0, 0, 1, 0x8000_0000]] && !w.does(c, 901, false)
+        w.out.clear()
+        w.send_off(k)
+        w.pass(c, 50)
+        assert counted(w, SMSG_COOLDOWN_EVENT)? == (1, 901) && waits_told(w, c)? == [[901u32, 0, 0, 180_000, 0]]
+    }
+}
+
+test "coming back, a client is told once more what talents make of its spells" {
+    provide { nav.Ways.None } {
+        let c = arena([but(echo_own(900), [(208, 3), (209, 1)]), but(badge(901, content.AURA_ADD_FLAT_MODIFIER, 0 - 2000, 11), [(208, 3), (122, 1)])], [900])?
+        let w = begun(c)
+        w.apply_own(0, 901, c)
+        w.pass(c, 100)
+        w.out.clear()
+        w.retell(1, c)
+        assert sent_of(w, 0x266) == 1
+    }
+}
+
+// `Player::SendInitialSpells`.
+test "a rank that a higher one took the place of is in no client's book" {
+    provide { nav.Ways.None } {
+        // The tables made here have 200 to 202 as three ranks of one.
+        for mana in [false, true] {
+            let cost: Vec<(u64, u32)> = if mana { [(41, 0), (42, 10)] } else { [(41, 3), (42, 10)] }
+            let c = arena([but(echo_own(200), cost), but(echo_own(201), cost), but(echo_own(202), cost), echo_own(902)], [])?
+            let w = begun(c)
+            for s in [200u32, 902, 201] { w.teach(0, s, c) }
+            // Ranks that cost mana stand side by side.
+            let want: Vec<u32> = if mana { [200, 902, 201] } else { [902, 201] }
+            assert w.players[0].c.spells == [200u32, 902, 201] && w.players[0].shown_book(c) == want
+        }
+    }
+}

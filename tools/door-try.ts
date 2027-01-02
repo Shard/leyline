@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, riding, shed, again, auction, arena, held, back, limits
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, crafts, timers, shop, death, ways, rubbish, obstacles, road, riding, shed, again, auction, arena, held, back, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -214,6 +214,124 @@ async function spells() {
   const tree = await c.queryTalentTree();
   check("the talent window", tree.tabs?.length === 3, tree.tabs?.map((t: any) => t.name));
   await c.logout();
+}
+
+/** What recipes take and make, and what a craft that fails says it lacked. */
+async function crafts() {
+  const c = await made("crafter", 1, 1, 10);
+  for (const t of [".learn 2018", ".setskill 164 50 75", ".learn 2660", ".learn 2663", ".go -8901 -119 82"]) await c.order(t, 500);
+  // Reading a recipe asks for the names of its items.
+  c.state.spell(2663); c.state.spell(2660);
+  await Bun.sleep(800);
+  const r = c.state.spell(2663)?.recipe;
+  check("a recipe", r?.reagents?.[0]?.name === "Copper Bar" && r.reagents[0].count === 2 && r.near === "anvil" && r.tools?.length === 1 && r.creates?.itemId === 2853 && r.skillId === 164 && r.grayAt > r.yellowAt, r);
+  const tries = async (spellId: number) => { const no = heard(c, "SMSG_CAST_FAILED", (d) => d.spellId === spellId, 3000); await post("/action", { token: c.tag, action: "cast_spell", spellId }); return no; };
+  const lacks = await tries(2660);
+  check("a craft says which reagent is missing", lacks?.missingItem === 2835, lacks);
+  await c.order(".additem 2840 2", 500);
+  const tool = await tries(2663);
+  check("or which tool, or where it is made", tool?.toolCategories?.[0] === 162 || tool?.spellFocus === 1, tool);
+  await c.order(".additem 5956 1", 500);
+  const place = await tries(2663);
+  check("with the tool, only where", place?.spellFocus === 1, place);
+  await c.order(".additem 2835 1", 500);
+  const makes = heard(c, "SMSG_ITEM_PUSH_RESULT", (d) => d.itemId === 2862, 8000);
+  await post("/action", { token: c.tag, action: "cast_spell", spellId: 2660 });
+  check("and with everything it is made", await makes);
+  const stone = c.state.inventory.find((x: any) => x.name === "Hearthstone");
+  const begins = heard(c, "SMSG_SPELL_START", (d) => d.casterGuid === c.state.self.guid && d.castItemGuid !== undefined);
+  const used = await c.useItem("Hearthstone").catch((e: any) => String(e));
+  check("a cast from an item names it", (await begins)?.castItemGuid === stone.guid, used);
+  await c.cancelCast(8690).catch(() => {});
+  const teacher = c.state.units().find((u: any) => u.name?.includes?.("Llane"));
+  await c.moveTo(teacher, { timeout: 30_000 });
+  const list = heard(c, "SMSG_TRAINER_LIST");
+  await c.trainerList(teacher).catch(() => {});
+  const rows = (await list)?.spells ?? [];
+  check("what a trainer teaches has names", rows.length > 0 && rows.every((x: any) => x.name), rows.length);
+  check("nothing it was told failed to read", c.state.anomalies.length === 0, c.state.anomalies.slice(0, 3));
+  await c.logout();
+}
+
+/** Whether what the SDK works out of cooldowns is what the server holds to, for three classes that cast what they will. */
+async function timers() {
+  const secs = Number(process.env.TIMERS_SECS ?? 20);
+  const AWAY = /^(Shoot$|Teleport|Portal|Hearthstone|Stuck|Ritual|Vanish|Mind Control|Mind Vision|Levitate|Invisibility|Divine Intervention)/;
+  const NOT_READY = 67;
+  const plays = async (name: string, klass: number, learns: number[], sure: number) => {
+    const c = await made(name, 1, klass, 80);
+    for (const s of learns) await c.order(`.learn ${s}`, 150);
+    const me = c.state.self.guid;
+    const left = (id: number, now = Date.now()) => { const r = c.state.cooldowns(now).find((x: any) => x.spellId === id); return r === undefined ? 0 : (r.readyAt ?? Infinity) - now; };
+    /** What the server's first word on a cast is, and how long the state thought that it had to wait. */
+    const cast = async (spellId: number) => {
+      const from = Date.now(), seen = c.state.lastSeq, wait = left(spellId), ended = wait === 0 && left(spellId, Date.now() - 60) > 0;
+      await post("/action", { token: c.tag, action: "cast_spell", spellId });
+      for (const end = Date.now() + 700; Date.now() < end; await Bun.sleep(15)) for (const e of c.events.recent(60)) {
+        const d = e.data as any;
+        if (e.seq <= seen || d?.spellId !== spellId) continue;
+        if (e.opcode === "SMSG_CAST_FAILED") return { late: e.ts - from, wait, ended, word: d.result === NOT_READY ? "not_ready" : d.result };
+        if (e.opcode === "SMSG_SPELL_START" && d.casterGuid === me) return { late: e.ts - from, wait, ended, word: "went" };
+      }
+      return { late: 0, wait, ended, word: undefined };
+    };
+    check(`${name}: its haste is known`, c.state.self.fields.get("castSpeed")?.value > 0, c.state.self.fields.get("castSpeed")?.value);
+    const book = c.state.spells().filter((s: any) => s.recipe === undefined && s.name !== undefined && !AWAY.test(s.name));
+    const ran = new Set<number>(), wrong: string[] = [], n = { casts: 0, refused: 0, went: 0, close: 0, silent: 0 };
+    const any = <T,>(v: T[]) => v[Math.floor(Math.random() * v.length)];
+    for (const end = Date.now() + secs * 1000; Date.now() < end; await Bun.sleep(40 + Math.random() * 400)) {
+      const held = c.state.cooldowns().filter((r: any) => book.some((s: any) => s.spellId === r.spellId));
+      for (const r of held) if (r.gcd !== true) ran.add(r.spellId);
+      const roll = Math.random();
+      const id = (roll < 0.25 ? any(held.filter((r: any) => r.gcd !== true)) as any : roll < 0.45 ? any(held) as any : undefined)?.spellId ?? (roll < 0.65 ? any([...ran]) : undefined) ?? (any(book) as any).spellId;
+      const r = await cast(id);
+      n.casts++;
+      // While something is being cast nothing else is looked at. Another ran out before the server came to it.
+      if (r.word === undefined || r.word === 105) n.silent++;
+      else if (r.ended || r.wait > 0 && r.wait <= Math.max(r.late, 0) + 60) n.close++;
+      else if (r.wait > 0 && r.word === "not_ready") n.refused++;
+      else if (r.wait === 0 && r.word !== "not_ready") n.went++;
+      else wrong.push(`${c.state.spell(id)?.name} ${id}: ${Math.round(r.wait)}ms left to the state, the server said ${r.word}`);
+    }
+    check(`${name}: what may be cast and what not is known`, wrong.length === 0 && n.refused > 3 && n.went > 3, { ...n, timed: ran.size, wrong });
+    // Another program that comes in late works out the same.
+    for (let i = 0; i < 20 && left(sure) < 3000; i++) { await cast(sure); await Bun.sleep(500); }
+    const late = await sdk.connect({ baseUrl: BASE, token: c.tag, secret: SECRET, subscribeEvents: false });
+    await late.events.connect({ replay: true });
+    await Bun.sleep(700);
+    const now = Date.now();
+    const times = (k: any) => new Map<number, number>(k.state.cooldowns(now).filter((r: any) => r.gcd !== true).map((r: any) => [r.spellId, r.readyAt]));
+    const [a, b] = [times(c), times(late)];
+    // That a trinket and the like hold each other up is a wait of a spell that nobody casts.
+    const off = [...new Set([...a.keys(), ...b.keys()])].filter((id) => id !== 72752 && a.get(id) !== b.get(id) && !(Math.abs((a.get(id) ?? 0) - (b.get(id) ?? 0)) <= 250)).map((id) => `${c.state.spell(id)?.name ?? id}: ${Math.round((a.get(id) ?? now) - now)} and ${Math.round((b.get(id) ?? now) - now)}`);
+    check(`${name}: told all again, another program knows the same`, a.size > 0 && off.length === 0, { timed: a.size, off });
+    late.close?.();
+    // What is put on has to wait.
+    await c.order(".cool", 300);
+    await c.order(".additem 37864", 600);
+    const waits = heard(c, "SMSG_ITEM_COOLDOWN", () => true, 3000);
+    await c.equipItem("Medallion of the Alliance").catch((e: any) => String(e));
+    const w = await waits;
+    check(`${name}: a trinket just put on waits half a minute`, w?.spellId === 42292 && Math.abs((c.state.cooldowns().find((r: any) => r.itemId === 37864)?.readyAt ?? 0) - Date.now() - 30_000) < 1500, w);
+    check(`${name}: nothing it was told failed to read`, c.state.anomalies.length === 0, c.state.anomalies.slice(0, 3));
+    return Object.assign(c, { cast, left });
+  };
+  // Frost Nova, Hand of Protection and Evasion wait longest of what anyone can do alone.
+  const [mage, , rogue] = await Promise.all([plays("mage", 8, [11958, 12043, 12472], 42917), plays("paladin", 2, [31884], 10278), plays("sneak", 4, [14185, 14177], 26669)]);
+  for (let i = 0; i < 20 && mage.left(42917) < 2000; i++) { await mage.cast(42917); await Bun.sleep(600); }
+  const nova = mage.left(42917);
+  for (let i = 0; i < 20 && mage.left(11958) < 2000; i++) { await mage.cast(11958); await Bun.sleep(600); }
+  await Bun.sleep(1600);
+  check("a mage's Cold Snap ends the wait of Frost Nova", nova > 2000 && mage.left(42917) === 0, [nova, mage.left(42917), mage.left(11958)].map(Math.round));
+  // A stealth's wait runs from its end, and a refusal meanwhile doesn't begin it.
+  const STEALTH = 1784;
+  for (let i = 0; i < 20 && rogue.left(STEALTH) !== Infinity; i++) { await rogue.cast(STEALTH); await Bun.sleep(1100); }
+  const on = rogue.left(STEALTH), again = (await rogue.cast(STEALTH)).word, still = rogue.left(STEALTH);
+  await rogue.raw("CMSG_CANCEL_AURA", [{ u32: STEALTH }]);
+  await Bun.sleep(600);
+  const then = rogue.left(STEALTH);
+  check("a rogue's Stealth waits from its end", on === Infinity && again === "not_ready" && still === Infinity && then > 0 && then < 11_000, { on: String(on), again, still: String(still), then: Math.round(then) });
+  for (const c of [mage, rogue]) await c.logout();
 }
 
 /** Buying, wearing, selling, learning and speaking. */
@@ -770,7 +888,7 @@ else if (what === "up") {
   await up(false, { LEYLINE_SAVE: "none" });
   // Side by side, each on an account of its own.
   // Each run begins with nobody: an account holds ten characters.
-  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, riding, shed, again, auction];
+  const all = [entrance, firstQuests, spells, crafts, timers, shop, death, ways, rubbish, obstacles, road, riding, shed, again, auction];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
   // An arena to itself. The SDK takes it to begin after a minute, as it does everywhere.
   if (what === "all" || process.argv.includes("arena")) { await up(false, { LEYLINE_SAVE: "none", LEYLINE_ARENAS: "11" }); try { await arena(); } catch (e) { failed++; console.log("FAIL arena", e); } }
