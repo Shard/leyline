@@ -12,6 +12,11 @@
 
 extern char **environ;
 
+// Blood keeps objects of up to 64 bytes in pages of its own, and there loses those that one thread makes and another frees,
+// as every packet is here, if they share a page with any that stay: some megabytes an hour (0.0.28 to 0.0.30). Without
+// those pages nothing is lost. This is read when the program begins, before any of its own code; what is set outside counts.
+__attribute__((constructor(101))) static void ley_early(void) { setenv("BLOOD_RT_NOCACHE", "1", 0); }
+
 // `fds` stay open across it; everything else closes. Returns an error number, or not at all.
 int ley_become(const char *path, const char *carry, const int *fds, size_t n) {
     for (size_t i = 0; i < n; i++) fcntl(fds[i], F_SETFD, 0);
