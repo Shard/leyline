@@ -1,0 +1,104 @@
+/// What auctioneers and the arenas say, as the JSON an agent gets.
+///
+/// Ported from wrath-mcp's `WbManager.cpp` (MIT, `DecodeAuctionList` and `DecodeEvent`), by its `PROTOCOL.md`. As
+/// there, agents hear nothing of a battleground's scores.
+namespace door
+
+const DEALS: [(u32, str); 6] = [
+    (0x255, "MSG_AUCTION_HELLO"), (0x25C, "SMSG_AUCTION_LIST_RESULT"), (0x25D, "SMSG_AUCTION_OWNER_LIST_RESULT"), (0x265, "SMSG_AUCTION_BIDDER_LIST_RESULT")
+    (0x2D4, "SMSG_BATTLEFIELD_STATUS"), (0x2E0, "MSG_PVP_LOG_DATA")
+]
+
+/// Auctions in one answer: a full scan has tens of thousands, which nobody who reads text wants.
+priv const ROWS_MOST: u32 = 200
+/// What one of them takes on the wire.
+priv const ROW_BYTES: u64 = 148
+
+fn is_field_score(p: wire.Packet) -> bool { p.op == 0x2E0 && !p.body.is_empty() && p.body.view_of()[0] == 0 }
+
+fn Told.deal(mut t: Told, op: u32, mut r: wire.Reader, mut w: std.json.Writer, lore: Lore, data: content.Content) fails { wire.Short } {
+    match op {
+        0x255 => {
+            id(mut w, "guid", r.u64()?)
+            let house = r.u32()?
+            n32(mut w, "houseId", house); w.field_bool("enabled", r.u8()? != 0)
+            if data.trades.houses.lookup(house) is .Some(h) { n32(mut w, "depositPercent", h.deposit); n32(mut w, "cutPercent", h.cut) }
+        }
+        0x2D4 => status(mut r, mut w, lore)?
+        0x2E0 => {
+            let _ = r.u8()?
+            let sides: Vec<[u32; 3]> = []
+            for _i in 0..2u64 { let lost = r.u32()?; let gained = r.u32()?; sides.push([lost, gained, r.u32()?]) }
+            let names = [r.text()?, r.text()?]
+            let over = r.u8()? != 0
+            w.field_bool("ended", over)
+            if over { w.field_u64("winner", r.u8()?.to_u64()) }
+            w.key("teams"); w.begin_array()
+            for i in 0..2u64 {
+                w.begin_object(); w.field_u64("arenaFaction", i); w.field_str("name", names[i])
+                n32(mut w, "ratingLost", sides[i][0]); n32(mut w, "ratingGained", sides[i][1]); n32(mut w, "matchmakerRating", sides[i][2]); w.end_object()
+            }
+            w.end_array(); w.key("players"); w.begin_array()
+            for _i in 0..r.u32()? {
+                w.begin_object(); id(mut w, "guid", r.u64()?)
+                let kills = r.u32()?
+                w.field_u64("arenaFaction", r.u8()?.to_u64())
+                n32(mut w, "killingBlows", kills); n32(mut w, "damage", r.u32()?); n32(mut w, "healing", r.u32()?); let _ = r.u32()?; w.end_object()
+            }
+            w.end_array()
+        }
+        _ => t.auctions(mut r, mut w, lore)?
+    }
+}
+
+priv fn Told.auctions(mut t: Told, mut r: wire.Reader, mut w: std.json.Writer, lore: Lore) fails { wire.Short } {
+    let n = r.u32()?
+    // How many there are in all comes last, and is told first.
+    if r.left() < 8 || (r.left() - 8) / ROW_BYTES < n.to_u64() { fail wire.Short {} }
+    let all = r.whole()
+    let end = wire.Reader.new(all.slice(4 + n.to_u64() * ROW_BYTES, all.len()))
+    n32(mut w, "count", n); n32(mut w, "total", end.u32()?); n32(mut w, "searchDelayMs", end.u32()?); w.field_bool("truncated", n > ROWS_MOST)
+    w.key("auctions"); w.begin_array()
+    for _i in 0..std.num.min(n, ROWS_MOST) {
+        w.begin_object(); n32(mut w, "auctionId", r.u32()?)
+        let item = r.u32()?
+        t.items.push(item)
+        let works: Vec<(u64, u32)> = []
+        for slot in 0..7u64 { let e = r.u32()?; let _ = r.bytes(8)?; if e != 0 { works.push((slot, e)) } }
+        let property = signed(r.u32()?.to_u64(), 0x8000_0000)
+        let factor = r.u32()?
+        n32(mut w, "itemId", item); n32(mut w, "count", r.u32()?); let _ = r.bytes(8)?
+        if property != 0 { lore.property(mut w, property); n32(mut w, "suffixFactor", factor) }
+        if !works.is_empty() {
+            w.key("enchants"); w.begin_array()
+            for e in works { w.begin_object(); w.field_u64("slot", e.0); n32(mut w, "enchantId", e.1); lore.work_text(mut w, "text", e.1); w.end_object() }
+            w.end_array()
+        }
+        id(mut w, "ownerGuid", r.u64()?); n32(mut w, "startBid", r.u32()?); n32(mut w, "minIncrement", r.u32()?); n32(mut w, "buyout", r.u32()?)
+        n32(mut w, "timeLeftMs", r.u32()?); id(mut w, "bidderGuid", r.u64()?); n32(mut w, "bid", r.u32()?); w.end_object()
+    }
+    w.end_array()
+}
+
+/// How it stands with a queue, a call to a match, or the match one is in.
+priv fn status(mut r: wire.Reader, mut w: std.json.Writer, lore: Lore) fails { wire.Short } {
+    n32(mut w, "slot", r.u32()?)
+    let size = r.u8()?
+    let arena = r.u8()? == 0x0E
+    let kind = r.u32()?
+    let _ = r.u16()?
+    if r.left() == 0 { w.field_u64("status", 0); return }
+    let least = r.u8()?
+    let most = r.u8()?
+    let copy = r.u32()?
+    let rated = r.u8()? != 0
+    let s = r.u32()?
+    n32(mut w, "status", s); w.field_u64("arenaType", size.to_u64()); w.field_bool("arena", arena); n32(mut w, "bgTypeId", kind)
+    w.field_u64("minLevel", least.to_u64()); w.field_u64("maxLevel", most.to_u64()); n32(mut w, "instanceId", copy); w.field_bool("rated", rated)
+    if s == 1 { n32(mut w, "averageWaitMs", r.u32()?); n32(mut w, "waitedMs", r.u32()?) }
+    if s != 2 && s != 3 { return }
+    let map = r.u32()?
+    n32(mut w, "map", map); let _ = r.u64()?
+    if s == 2 { n32(mut w, "inviteLeftMs", r.u32()?) } else { n32(mut w, "closesInMs", r.u32()?); n32(mut w, "elapsedMs", r.u32()?); w.field_u64("arenaFaction", r.u8()?.to_u64()) }
+    lore.map_name(mut w, map, "mapName")
+}
