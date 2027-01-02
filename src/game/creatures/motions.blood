@@ -1,0 +1,128 @@
+/// Moves that a mod's code in a player's own client makes, shown to everyone else who sees them.
+///
+/// That client decides what its player does, since a fight by hand can't wait for the server, and says so here: which
+/// animation, where in it, how fast it goes on, and how the body leans and turns over. It says so when a move begins, and
+/// again only when it goes on otherwise than it said. The server checks it, passes it on, and tells those who come later
+/// where the move is by then. It changes nothing but the picture: where somebody is and whom they hit is decided as ever.
+///
+/// The server believes nothing of this by itself: only a mod on it can let a player do so, with the rule "own_moves", and the
+/// client is told `Q+` then, and `Q-` when that is over. Before the first it says nothing.
+///
+/// After `LEY` and a tab, `q` from the client and `Q` and the unit's id to the others. Nothing more: it is over. Else, each
+/// after a `\1`: the names, several with "|" between them; `m`, `p` or `b`, whether the place is in milliseconds, a part of
+/// the whole, or 1 at the blow; the place; how much of that goes by in a second; the lean forward, to the right and round, in
+/// radians; how much of each in a second; how high the middle of the turn is; the milliseconds to blend in; and the number of
+/// the take. What comes after these is for later versions, and is passed over.
+namespace game
+
+/// A move as it was at `since_ms`.
+@derive(Eq, keep.Keep)
+pub struct Motion {
+    pub name: str
+    pub beat: str = "m"
+    /// The place, its pace, the lean, the pace of that, the middle, and the blend.
+    pub nums: Vec<f32> = []
+    pub take: u32 = 0
+    pub since_ms: u64 = 0
+}
+/// What a player's client has said of its moves.
+@derive(keep.Keep)
+pub struct Moving {
+    pub now: Option<Motion> = .None
+    pub told: Vec<u64> = []
+    pub heard_ms: u64 = 0
+    /// How many more words of it are taken now.
+    pub room: f32 = MOTIONS_AT_ONCE
+}
+
+/// A client may say so much at once, and so much in a second after that.
+priv const MOTIONS_AT_ONCE: f32 = 30.0
+priv const MOTIONS_A_SECOND: f32 = 20.0
+/// The longest names, all together.
+priv const LONGEST_MOTION: u64 = 200
+/// The least and the most of each number, in the order of `Motion.nums`.
+priv const MOTION_BOUNDS: [(f32, f32); 10] = [
+    (-10.0, 600_000.0), (-20_000.0, 20_000.0), (-100.0, 100.0), (-100.0, 100.0), (-100.0, 100.0),
+    (-100.0, 100.0), (-100.0, 100.0), (-100.0, 100.0), (-5.0, 5.0), (0.0, 1000.0),
+]
+
+/// Reads a move, or `.None` when something in it can't be.
+pub fn motion_of(text: str) -> Option<Motion> {
+    let p = text.split("\u{1}")
+    if p.len() < 13 { return .None }
+    if p[0].is_empty() || p[0].len() > LONGEST_MOTION || std.bytes.of_str(p[0]).any({ b => b < 32 }) { return .None }
+    if !(p[1] is "m" | "p" | "b") { return .None }
+    let m = Motion { name: p[0].clone(), beat: p[1].clone() }
+    for k in 0u64..10 {
+        let x: Option<f64> = try std.num.parse_f64(p[k + 2])
+        let n = (x?).to_f32()
+        if !(n >= MOTION_BOUNDS[k].0 && n <= MOTION_BOUNDS[k].1) { return .None }
+        m.nums.push(n)
+    }
+    let take: Option<u32> = try std.num.parse_u32(p[12])
+    m.take = take?
+    .Some(m)
+}
+/// The words for one who hears of it now.
+fn Motion.words(m: Motion, guid: u64, now_ms: u64) -> str {
+    let s = (now_ms - std.num.min(m.since_ms, now_ms)).to_f32() / 1000.0
+    let t = "Q${hex_of(guid)}\u{1}${m.name}\u{1}${m.beat}"
+    for k in 0u64..10 {
+        let x = match k { 0 => m.nums[0] + m.nums[1] * s, 2 | 3 | 4 => m.nums[k] + m.nums[k + 3] * s, _ => m.nums[k] }
+        t.push("\u{1}$x")
+    }
+    t.push("\u{1}${m.take}")
+    t
+}
+
+/// A player's client says what it does now, or with an empty text that it does nothing any more.
+pub fn World.hears_motion(mut w: World, i: u64, text: str) {
+    let guid = w.players[i].guid
+    if !w.is_held_to(guid, RULE_OWN_MOVES) { return }
+    let m = w.moving.remove(guid) ?? Moving { heard_ms: w.now_ms }
+    m.room = (m.room + (w.now_ms - std.num.min(m.heard_ms, w.now_ms)).to_f32() * MOTIONS_A_SECOND / 1000.0).min(MOTIONS_AT_ONCE)
+    m.heard_ms = w.now_ms
+    if text.is_empty() { w.ends_motion(guid, mut m) }
+    else if m.room >= 1.0 && w.lives(.One(i)) {
+        m.room -= 1.0
+        if motion_of(text) is .Some(x) {
+            x.since_ms = w.now_ms
+            m.now = .Some(x)
+            m.told = []
+        }
+    }
+    w.moving.insert(guid, move m)
+    w.tells_motion(guid)
+}
+/// A player's client may speak of its moves from now on, or not any more.
+fn World.lets_move(mut w: World, guid: u64, on: bool) { if w.player(guid) is .Some(i) { w.tell_addon(i, MODS_PREFIX, if on { "Q+" } else { "Q-" }) } }
+/// Once a step: who came to see somebody in a move is told of it, and the dead make none.
+pub fn World.tend_motions(mut w: World) {
+    if w.moving.is_empty() { return }
+    for g in in_order(w.moving.keys_view()) {
+        let goes = if w.who(g) is .Some(u) { w.lives(u) && w.is_held_to(g, RULE_OWN_MOVES) } else { false }
+        if goes { w.tells_motion(g); continue }
+        if w.moving.remove(g) is .Some(m) { let m = m; w.ends_motion(g, mut m); if w.who(g) is .Some(_) { w.moving.insert(g, move m) } }
+    }
+}
+priv fn World.ends_motion(mut w: World, guid: u64, mut m: Moving) {
+    if m.now is .None { return }
+    m.now = .None
+    for g in std.mem.take(mut m.told) { if w.player(g) is .Some(i) { w.tell_addon(i, MODS_PREFIX, "Q${hex_of(guid)}") } }
+}
+/// Tells those who see them and haven't heard. Their own client knows already.
+priv fn World.tells_motion(mut w: World, guid: u64) {
+    let .Some(m) = w.moving.remove(guid) else { return }
+    // What the server has them play goes first, and then theirs is told anew.
+    let served = if w.playing.get_view(guid) is .Some(p) { p.pose is .Some(_) } else { false }
+    if served { m.told = [] } else if m.now is .Some(x) {
+        let now = [w.players[i].guid for i in w.watching(guid, w.player(guid), false)]
+        let new = [g for g in now if !m.told.contains(g)]
+        if !new.is_empty() {
+            let words = x.words(guid, w.now_ms)
+            for g in new { if w.player(g) is .Some(i) { w.tell_addon(i, MODS_PREFIX, words) } }
+        }
+        m.told = now
+    }
+    w.moving.insert(guid, move m)
+}

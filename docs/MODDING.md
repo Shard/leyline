@@ -92,6 +92,17 @@ world.play(friend, "spin/dance", { emote = 10, with = player, ahead = 1.4, turn 
 
 All see the same moment, also those who come later. Here `friend` is seen 1.4 yards in front of the player and turned to them. Only the picture moves: they still stand where they stood. That's how to make scenes with two or more. Blizzard's client can't show such animations, so give an `emote` for its players.
 
+`world.play` also has the game's own animations, by their names in `AnimationData.dbc`, and can lean the body or turn it over:
+
+```lua
+world.play(boss, "Attack2H", { through = true, speed = 1.5 })
+world.play(player, "Jump", { through = true, seconds = 0.6, spin = { 10.5 } })  -- a somersault
+```
+
+`lean` and `spin` are lists of three: forward, to the right, and round to the left, in radians and in radians a second.
+
+If a mod's code in wrathblood moves a player's body itself, others see that once you let them: `world.rule(player, "own_moves", true)`, and [your mod must say that it trusts clients](#whom-the-server-believes). It is only the picture. Where they are and whom they hit is decided as ever.
+
 Walking or a fight ends it, and your mod hears `play_over`. The server doesn't know how long an animation is, so say `seconds` when it should end by itself. For the next part of a scene, play the next animation.
 
 ### Moving, carrying and steering
@@ -353,8 +364,17 @@ This file and all its fields are optional.
 
 - `api`: the version of the [reference](#reference) the mod was made for. The server skips mods made for a version it doesn't know. The number only goes up when something is removed or changes meaning.
 - `needs`: folder names of other mods that must load first.
+- `trusts_clients`: `true` if your mod takes a player's game at its word: see [below](#whom-the-server-believes).
 
 Otherwise mods load in the order of their folder names. If two mods change the same field, the last one wins.
+
+## Whom the server believes
+
+The server decides who hits whom, how hard, and who dodges. What a player's game says reaches only your mod, as the event `client`, and nothing comes of it unless your mod acts on it. Check it as if somebody had typed it by hand.
+
+Some mods can't work that way. If a fight goes by reflexes, the player's own game has to say that they dodged, and somebody with a changed game can always say so. Such a mod says `"trusts_clients": true` in its `mod.json`. It runs only on realms whose owner has set `LEYLINE_TRUST_CLIENTS=1`; elsewhere the server leaves it out and says why.
+
+Be honest there: the server can't tell by itself whether your Lua believes a client. It only refuses `world.rule(player, "own_moves", true)` to mods that don't say so.
 
 ## Reference
 
@@ -487,10 +507,10 @@ Done when the handler is, in their order. They give nothing back, but for `world
 - `world.hurt(unit, amount, [by])`: Takes health, past armor and shields. `by`, a unit, gets the kill and the enmity.
 - `world.spare(unit, seconds)`: Nothing hurts them for so long.
 - `world.peace(unit, seconds)`: Nobody can attack them for so long, and those who do leave off. A player who attacks someone ends it. 0 ends it now.
-- `world.rule(unit, rule, on)`: Holds them to a rule, or lets them off. "undying": what would kill them leaves them with 1 health, and this mod hears "brink"; a few ends that a raid's script brings kill all the same. "no_regen": they don't get health back by resting. "no_falls": no fall hurts a player. "casts_moving": walking neither ends nor forbids what a player casts. A rule lasts until `on` is false, they log out or this mod's code changes, so set it in "login" and "start".
+- `world.rule(unit, rule, on)`: Holds them to a rule, or lets them off. "undying": what would kill them leaves them with 1 health, and this mod hears "brink"; a few ends that a raid's script brings kill all the same. "no_regen": they don't get health back by resting. "no_falls": no fall hurts a player. "casts_moving": walking neither ends nor forbids what a player casts. A rule lasts until `on` is false, they log out or this mod's code changes, so set it in "login" and "start". "own_moves": others see the moves that a mod in the player's own client makes; only for mods whose `mod.json` says `trusts_clients`.
 - `world.kill(unit, [by])`: They die, whatever `world.rule` and `world.spare` say. `by`, a unit, gets the kill.
 - `world.emote(unit, emote, [seconds])`: A gesture, or with `seconds` how they hold themselves for so long; 0 as the emote ends that, and so does walking for a player who sits, sleeps, kneels or lies there. By the numbers of the client's Emotes.dbc: 1 talks, 4 cheers, 10 dances, 12 sleeps, 13 sits, 65 lies dead, 68 kneels.
-- `world.play(unit, [animation], [how])`: Has them play an animation that a mod brings to clients, such as "spin/dance", for everyone who sees them, at the same moment for all. `how` is a table with any of `seconds`, how long, or until you end it; `from`, how many seconds in; `speed`; `emote`, what they hold meanwhile for clients that don't have it; `through = true`, so that neither walking nor a fight ends it; and `with`, a unit beside whom they are seen, `ahead`, `left` and `up` in yards from where that one looks and `turn` in radians. Without an animation it ends.
+- `world.play(unit, [animation], [how])`: Has them play an animation that a mod brings to clients, such as "spin/dance", for everyone who sees them, at the same moment for all. `how` is a table with any of `seconds`, how long, or until you end it; `from`, how many seconds in; `speed`; `emote`, what they hold meanwhile for clients that don't have it; `through = true`, so that neither walking nor a fight ends it; and `with`, a unit beside whom they are seen, `ahead`, `left` and `up` in yards from where that one looks and `turn` in radians. It can be one of the game's own animations too, such as "Attack1H". `lean` and `spin` turn the body over: lists of how far forward, to the right and round to the left, in radians and in radians a second, about a `middle` so many yards up, 1 unless you say. `blend` is how many seconds it takes to come in. Those four and the game's own animations don't go together with `with`. Without an animation it ends.
 - `world.push(unit, way, speed, up)`: Sends them flying: "forward", "back", "left", "right" or an angle from where they face, yards a second over the ground, and upwards. A creature flies in an arc, at most 60 yards, and comes down on the ground before a wall or the edge of a drop; that breaks off its cast. Bosses fly as well. Not one that is carried, steered, aboard a ship or on its way back from a fight.
 - `world.strike(unit, target, [how])`: `unit` hits `target` as with the weapon they hold, and never misses: with their strength and auras, critical hits, the target's armor, and all that follows from a hit. Distance and facing don't matter, and their own next swing comes when it would have. Nothing happens when `unit` may not attack `target`. `how` is a table with any of `times`, so many times the damage, up to 1000; `amount`, so much instead of what the weapon does, before armor; `spell`, what the log calls it; `off = true`, with the other hand; `stun`, in seconds; and `throw = { speed = 10, up = 5 }`, which sends them flying away from `unit`. A stun or a throw that they are immune to is left out, and the rest of the hit lands; see `world.immune`.
 - `world.move(unit, place, [run])`: Sends them to a place on their map, on foot unless `run` is true; "move_over" when they are there or it ends otherwise. A creature stays there from then on. A player's keys do nothing until they arrive, for 300 seconds at most; they take the ways of the ground, and go through no wall and no shut door.
