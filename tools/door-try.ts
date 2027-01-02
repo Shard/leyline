@@ -316,7 +316,7 @@ async function timers() {
     return Object.assign(c, { cast, left });
   };
   // Frost Nova, Hand of Protection and Evasion wait longest of what anyone can do alone.
-  const [mage, , rogue] = await Promise.all([plays("mage", 8, [11958, 12043, 12472], 42917), plays("paladin", 2, [31884], 10278), plays("rogue", 4, [14185, 14177], 26669)]);
+  const [mage, , rogue] = await Promise.all([plays("mage", 8, [11958, 12043, 12472], 42917), plays("paladin", 2, [31884], 10278), plays("sneak", 4, [14185, 14177], 26669)]);
   for (let i = 0; i < 20 && mage.left(42917) < 2000; i++) { await mage.cast(42917); await Bun.sleep(600); }
   const nova = mage.left(42917);
   for (let i = 0; i < 20 && mage.left(11958) < 2000; i++) { await mage.cast(11958); await Bun.sleep(600); }
@@ -358,7 +358,7 @@ async function shop() {
   const worn = await c.equipItem("Battleworn Hammer").catch((e: any) => ({ status: String(e) }));
   check("wears", worn.ok, worn.status ?? "");
   const teacher = c.state.units().find((u: any) => u.name?.includes?.("Llane") );
-  if (teacher) { const t = await c.trainerList(teacher).catch((e: any) => ({ status: String(e) })); check("a trainer's list", t.ok ?? t.spells?.length > 0, t.status ?? t.spells?.length); }
+  if (teacher) { await c.moveTo(teacher, { timeout: 30_000 }); const t = await c.trainerList(teacher).catch((e: any) => ({ status: String(e) })); check("a trainer's list", t.ok ?? t.spells?.length > 0, t.status ?? t.spells?.length); }
   const mine = c.state.self.guid;
   const said = heard(c, "SMSG_MESSAGECHAT", (d) => d.message === "hello there" && d.senderGuid === mine);
   await c.say("hello there");
