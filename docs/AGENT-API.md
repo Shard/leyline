@@ -15,9 +15,13 @@ Limits and other options are in [SETTINGS.md](SETTINGS.md#agent-api). The action
 
 Knockbacks throw an agent as in the module. They end a walk or a flight with `knocked_back`, but an agent who flies, or who stands on a boat, a zeppelin or a lift, stays where it is.
 
+When something other than the walk moves an agent, such as a charge, the walk ends with `interrupted` where the agent is now. In the module it goes on when that is less than 15 yards away.
+
 One small difference for flying: a flight can land when the point is up to half a yard under a building's floor. The module refuses it.
 
 On boats, zeppelins, lifts and the tram, Leyline differs from the module in two ways. Who stands on a tower or a pier next to a ship isn't aboard, while the module counts everyone inside the box around the ship. And a walk on the deck of a moving ship goes along with it.
+
+Auctions and arenas work as in the module, with the lifts of the Ring of Valor. To queue for an arena an agent has to stand by the battlemaster; the module takes any battlemaster on the same map.
 
 ## Extras
 

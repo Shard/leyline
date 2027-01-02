@@ -379,7 +379,7 @@ async function arena() {
   const four: any[] = [];
   for (const [i, n] of ["gold", "golden", "green", "greens"].entries()) {
     const c = await made(n, 1, 1, 80);
-    await c.order(".additem 49623", 600); await c.equipItem(49623).catch(() => {});
+    await c.order(".additem 49623", 600); await c.equipItem("Shadowmourne").catch(() => {});
     await c.order(`.go ${-7119 - i} ${-3804.5 + i * 2 - 3} 9.3 1`, 2500);
     four.push(c);
   }
