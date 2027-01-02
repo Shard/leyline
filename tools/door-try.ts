@@ -5,7 +5,7 @@
  *   tools/door-try.ts               starts a server, plays a first quest and a few checks, says what passed
  *   tools/door-try.ts up [held]     only starts the server, and says how to reach it
  *   tools/door-try.ts down          stops that one
- *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, riding, shed, again, held, back, limits
+ *   tools/door-try.ts only NAME...  some of the checks: entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, riding, shed, again, auction, arena, held, back, limits
  *   tools/door-try.ts pace [secs]   how fast one scripted character plays on a held clock, and where the time goes
  *
  * WRATH_MCP is a checkout of wrath-mcp with its packages installed (../wrathbench/wrath-mcp by default).
@@ -175,10 +175,11 @@ async function firstQuests() {
 /** A character made for one check, with the owner's commands in reach (`.levelup`, `.go`). */
 async function made(name: string, race: number, klass: number, level = 1) {
   const c = await connect(name, { allowGm: true });
-  await c.createSession({ character: fresh(name.slice(0, 2)[0]!.toUpperCase() + name[1]), race, class: klass });
+  const called = fresh(name.slice(0, 2)[0]!.toUpperCase() + name[1]);
+  await c.createSession({ character: called, race, class: klass });
   const say = async (t: string, ms = 300) => { await c.say(t); await Bun.sleep(ms); };
   if (level > 1) { await say(`.levelup ${level - 1}`); await say(".learnall", 600); }
-  return Object.assign(c, { order: say });
+  return Object.assign(c, { order: say, called });
 }
 const heard = (c: any, opcode: string, test: (d: any) => boolean = () => true, timeout = 8000) =>
   c.events.waitFor((e: any) => e.opcode === opcode && test(e.data), { timeout, includeBuffered: false }).then((e: any) => e.data, () => undefined);
@@ -339,6 +340,93 @@ async function held() {
   await Bun.sleep(200);
   check("whose people are there already", c.state.nearbyUnits().length > 5, c.state.nearbyUnits().length);
   await c.logout();
+}
+
+/** One puts something up for auction, another bids and then buys it, and both find what is theirs in the post. */
+async function auction() {
+  const [a, b] = await Promise.all([made("seller", 1, 1), made("bidder", 1, 1)]);
+  const box = (c: any) => c.state.units({ type: "gameObject" }).find((u: any) => u.goType === "mailbox");
+  for (const c of [a, b]) { await c.order(".money 10000"); await c.order(".go -8817.6 658.6 95.8", 1500); }
+  await a.order(".additem 2840 5", 500);
+  const open = await Promise.all([a, b].map((c) => c.openAuctionHouse(c.state.units({ role: "auctioneer" })[0])));
+  check("the house is open", open.every((h: any) => h.house === "alliance" && h.depositPercent === 5 && h.cutPercent === 5), open[0]);
+  const up: any = await a.postAuction("Copper Bar", { count: 5, bid: 100, buyout: 500, hours: 12 });
+  check("posts an auction", up.ok, up);
+  const found = async (c: any) => { const r = await c.searchAuctions({ name: "copper bar" }); return r.ok ? r.auctions.find((x: any) => x.auctionId === up.auctionId) : undefined; };
+  const row = await found(b);
+  check("another finds it", row?.count === 5 && row.minBid === 100 && row.buyout === 500 && row.sellerName === a.called, row);
+  const had = b.state.money!.value, bid = await b.bidAuction(up.auctionId, 150);
+  await Bun.sleep(300);
+  check("bids", bid.ok && bid.status === "bid" && b.state.money!.value === had - 150, bid);
+  check("leads with it", (await b.myBids()).auctions?.some((x: any) => x.auctionId === up.auctionId && x.winning && x.bid === 150));
+  const sold = heard(a, "SMSG_AUCTION_OWNER_NOTIFICATION", (d) => d.auctionId === up.auctionId);
+  const buy = await b.buyoutAuction(up.auctionId);
+  await Bun.sleep(300);
+  check("buys it out, for the rest of the price", buy.ok && buy.status === "bought" && b.state.money!.value === had - 500, { ...buy, paid: had - b.state.money!.value });
+  check("the seller hears of it", (await sold)?.bid === 500);
+  const mail = async (c: any, kind: string) => (await c.openMailbox(box(c))).mails.find((m: any) => m.auction?.kind === kind && m.auction.auctionId === up.auctionId);
+  const won = await mail(b, "won"), due = await mail(a, "sale_pending");
+  check("what was bought is in the post", won?.items?.[0]?.itemId === 2840 && won.items[0].count === 5, won?.subject);
+  check("and the seller is told what will come", due?.auction?.bid === 500 && due.money === 0, due?.body);
+  const took = won && await b.takeMailItem(won.mailId, won.items[0].itemGuidLow);
+  await Bun.sleep(300);
+  check("and taken out of it", took?.ok && b.state.bag().items.some((i: any) => i.itemId === 2840 && i.count === 5));
+  for (const c of [a, b]) { check("nothing it was told failed to read", c.state.anomalies.length === 0, c.state.anomalies.slice(0, 3)); await c.logout(); }
+}
+
+/** Two against two in the Ring of Valor: queueing, the lifts, a fight, and back. */
+async function arena() {
+  const four: any[] = [];
+  for (const [i, n] of ["gold", "golden", "green", "greens"].entries()) {
+    const c = await made(n, 1, 1, 80);
+    await c.order(".additem 49623", 600); await c.equipItem(49623).catch(() => {});
+    await c.order(`.go ${-7119 - i} ${-3804.5 + i * 2 - 3} 9.3 1`, 2500);
+    four.push(c);
+  }
+  const phase = async (v: any[], want: string, ms: number) => { for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(100)) if (v.every((c) => (c.state.arena()?.phase ?? "none") === want)) return true; return false; };
+  for (const [x, y] of [[four[0], four[1]], [four[2], four[3]]]) { const asked = heard(y, "SMSG_GROUP_INVITE"); await x.inviteToGroup(y.called); await asked; await y.acceptGroupInvite(); }
+  await Bun.sleep(500);
+  const master = (c: any) => c.state.units({ role: "battlemaster" }).find((u: any) => u.entry === 19859)?.guid;
+  const joined = await Promise.all([four[0], four[2]].map((c) => c.joinArena(master(c), { size: 2, group: true })));
+  check("two groups queue for an arena", joined.every((r: any) => r.ok), joined.map((r: any) => r.status));
+  check("and are called", await phase(four, "invited", 10_000), four[0].state.arena());
+  const into = await Promise.all(four.map((c) => c.acceptArena()));
+  check("enter", into.every((r: any) => r.ok) && await phase(four, "preparing", 20_000), four[0].state.arena()?.map);
+  await Bun.sleep(3000);
+  const at = (c: any) => c.state.self.position.value;
+  check("fall onto their lifts", four.every((c) => Math.abs(at(c).z - 2.78) < 0.3), four.map((c) => point(at(c))));
+  const edge = await walker(four[0])({ x: 763.5, y: -284, z: 28.3, force: true });
+  check("nobody gets off a deck", edge.end.status === "path_incomplete" && (await four[0].jump()).status === "on_transport", edge.end.reachedPos);
+  // One that comes in anew is told of the match.
+  const again = await sdk.connect({ baseUrl: BASE, token: four[1].tag, secret: SECRET, subscribeEvents: false });
+  await again.events.connect({ replay: true }); await Bun.sleep(500);
+  check("a second listener knows of the match", again.state.arena()?.phase === "preparing", again.state.arena()?.phase);
+  again.close?.();
+  check("the gates open", await phase(four, "in_progress", 75_000));
+  await Bun.sleep(21_500);
+  check("are carried up", four.every((c) => Math.abs(at(c).z - 28.2) < 0.4), four.map((c) => point(at(c))));
+  const gold = four.filter((c) => c.state.arena().side === "gold"), green = four.filter((c) => c.state.arena().side === "green");
+  const foes = gold[0].state.units({ type: "player" }).filter((u: any) => u.reaction === "hostile").length;
+  check("the other side is hostile", gold.length === 2 && foes === 2, foes);
+  let over = false;
+  const fights = gold.map(async (c) => { while (!over) {
+    const foe = c.state.units({ type: "player", alive: true }).filter((u: any) => u.reaction === "hostile").sort((x: any, y: any) => x.distance - y.distance)[0];
+    if (!foe) { await Bun.sleep(300); continue; }
+    if (foe.distance > 4) await c.moveTo(foe.guid, { timeout: 5000 }).catch(() => {});
+    await c.face({ x: foe.x, y: foe.y }).catch(() => {}); await c.attackStart(foe.guid).catch(() => {}); await Bun.sleep(1500);
+  } });
+  check("fight to the end", await phase(four, "ended", 120_000)); over = true; await Promise.all(fights);
+  const r = gold[0].state.arena().result;
+  check("and who did better is told", r?.winner === "gold" && r.scoreboard?.length === 4 && r.scoreboard.some((s: any) => s.killingBlows > 0 && s.damage > 1000), r?.scoreboard);
+  const still = await walker(gold[0])({ x: at(gold[0]).x + 3, y: at(gold[0]).y, z: at(gold[0]).z });
+  check("nobody steers once it is over", still.end.status === "no_control" && (await gold[0].face(1).then(() => "", (e: any) => e.code ?? String(e))).includes("no_control"), still.end.status);
+  const out = await Promise.all(four.map((c) => c.leaveArena()));
+  await Bun.sleep(1500);
+  check("leave, and are where they were", out.every((x: any) => x.ok) && four.every((c) => at(c).map === 1 && Math.abs(at(c).x + 7120) < 6), out.map((x: any) => x.status));
+  const on = await walker(gold[0])({ x: -7116, y: -3804, z: 9.3 });
+  check("and walk again", on.end.status === "arrived", on.end);
+  for (const c of [gold[0], green[0]]) check("nothing it was told failed to read", c.state.anomalies.length === 0, c.state.anomalies.slice(0, 3));
+  await Promise.all(four.map((c) => c.logout()));
 }
 
 /** Walks as the door itself takes them, each to its own verdict. */
@@ -682,8 +770,10 @@ else if (what === "up") {
   await up(false, { LEYLINE_SAVE: "none" });
   // Side by side, each on an account of its own.
   // Each run begins with nobody: an account holds ten characters.
-  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, riding, shed, again];
+  const all = [entrance, firstQuests, spells, shop, death, ways, rubbish, obstacles, road, riding, shed, again, auction];
   await Promise.all(all.filter((f) => what === "all" || process.argv.includes(f.name)).map((f) => f().catch((e) => { failed++; console.log(`FAIL ${f.name}`, e); })));
+  // An arena to itself. The SDK takes it to begin after a minute, as it does everywhere.
+  if (what === "all" || process.argv.includes("arena")) { await up(false, { LEYLINE_SAVE: "none", LEYLINE_ARENAS: "11" }); try { await arena(); } catch (e) { failed++; console.log("FAIL arena", e); } }
   if (what === "all" || process.argv.includes("held")) { await up(true, { LEYLINE_SAVE: "none" }); try { await held(); } catch (e) { failed++; console.log("FAIL held", e); } }
   if (what === "all" || process.argv.includes("back")) { await up(true, { LEYLINE_SAVE: "none" }); try { await back(); } catch (e) { failed++; console.log("FAIL back", e); } }
   if (what === "all" || process.argv.includes("limits")) {
