@@ -1,0 +1,113 @@
+namespace remote
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
+priv fn text_of(b: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()) }
+
+/// What PHP's SoapClient sends without a WSDL, with `uri` urn:AC and the style rpc.
+priv fn php(command: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<SOAP-ENV:Envelope xmlns:SOAP-ENV=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:ns1=\"urn:AC\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:SOAP-ENC=\"http://schemas.xmlsoap.org/soap/encoding/\" SOAP-ENV:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><SOAP-ENV:Body><ns1:executeCommand><command xsi:type=\"xsd:string\">$command</command></ns1:executeCommand></SOAP-ENV:Body></SOAP-ENV:Envelope>\n"
+}
+priv fn post(body: str) -> str { "POST / HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nConnection: Keep-Alive\r\nUser-Agent: PHP-SOAP/8.3.1\r\nContent-Type: text/xml; charset=utf-8\r\nSOAPAction: \"urn:AC#executeCommand\"\r\nContent-Length: ${body.len()}\r\nAuthorization: Basic QURNSU46c2U6Y3JldA==\r\n\r\n$body" }
+priv fn asked_for(text: str) -> str { match read_envelope(text).what { .Command(c) => c.clone(), .Broken => "(broken)", .NoMethod(n) => "(no $n)" } }
+
+/// What a new request comes to: 0 is all of it, 1 a part, and else the status.
+priv fn outcome(b: std.bytes.Bytes) -> u32 { let r = Reading.new(); match r.look(b) { .Bad(n) => n, .Part { .. } => 1, .All(_) => 0 } }
+
+test "lines end as they like, and telnet's own bytes are no part of them" {
+    let s = Sieve.new()
+    let (text, answer) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    // Offers and questions, cut anywhere, and something settled between them.
+    let raw: Vec<u8> = [255, 251, 31, 'a', 255, 253, 1, 'd', 'm', 255, 250, 31, 0, 80, 255, 255, 0, 24, 255, 240, 13, 10, 'b', 10, 'c', 13, 0, 255, 254, 3, 255, 241, 'd', 13]
+    for c in raw { s.sift([c], mut text, mut answer) }
+    assert answer.view_of().to_vec() == [255u8, 254, 31, 255, 252, 1]
+    assert next_line(mut text) is .Line(a) && a == "adm"
+    assert next_line(mut text) is .Line(b) && b == "b"
+    assert next_line(mut text) is .Line(c) && c.starts_with("c")
+    assert !has_line(text) && next_line(mut text) is .Wait
+    s.sift([10], mut text, mut answer)
+    assert has_line(text) && next_line(mut text) is .Line(d) && d == "d"
+    let long = std.bytes.Bytes.from_vec(Vec.filled(LINE_MOST + 1, 65u8))
+    assert next_line(mut long) is .TooLong && has_line(long)
+    // Whatever isn't text becomes some.
+    let odd = std.bytes.Bytes.from_vec([0xFFu8, 0xC3, 10])
+    assert next_line(mut odd) is .Line(_)
+}
+
+test "five wrong passwords shut an address out for a while, and only that one" {
+    let g = Guard.new()
+    for n in 0..4u64 { g.was_wrong(7, 1000 + n); assert !g.is_shut(7, 1000 + n) }
+    g.was_right(7)
+    for n in 0..4u64 { g.was_wrong(7, 1010 + n) }
+    assert !g.is_shut(7, 1020)
+    g.was_wrong(7, 1020)
+    assert g.is_shut(7, 1020) && g.is_shut(7, 1020 + SHUT_S - 1) && !g.is_shut(7, 1020 + SHUT_S) && !g.is_shut(8, 1020)
+    // Old ones don't count.
+    for n in 0..20u64 { g.was_wrong(9, 5000 + n * 1000) }
+    assert !g.is_shut(9, 24_000)
+    for a in 0..20_000u32 { g.was_wrong(a, 30_000) }
+    assert g.all.len() <= ADDRESSES
+}
+
+test "a request is read whole, in pieces, and in chunks" {
+    let whole = post(php("server info"))
+    let r = Reading.new()
+    assert r.look(bytes_of(whole)) is .All(p) && p.method == "POST" && p.user == .Some(("ADMIN", "se:cret")) && asked_for(p.body) == "server info"
+    // Byte by byte it is there with the last one.
+    let q = Reading.new()
+    let some = std.bytes.Bytes.new()
+    for k in 0..whole.len() { some.push_byte(whole.byte(k)); assert (q.look(some) is .All(_)) == (k + 1 == whole.len()) }
+    let body = php("server info")
+    let chunks = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n"
+    let c = Reading.new()
+    assert c.look(bytes_of(chunks)) is .Part { go_on: true }
+    chunks.push("A;x=1\r\n${body[0..10]}\r\n")
+    assert c.look(bytes_of(chunks)) is .Part { .. }
+    let rest = body.len() - 10
+    let digits = "0123456789abcdef"
+    chunks.push("${digits[rest / 256..rest / 256 + 1]}${digits[rest / 16 % 16..rest / 16 % 16 + 1]}${digits[rest % 16..rest % 16 + 1]}\r\n${body[10..body.len()]}\r\n0\r\n\r\n")
+    assert c.look(bytes_of(chunks)) is .All(p) && p.body == body && p.user.is_none()
+    for x in [("nonsense\r\n\r\n", 400u32), ("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", 400), ("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n", 400), ("POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n", 413), ("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n", 501), ("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 400), ("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffff\r\n", 400), ("GET / HTTP/1.1\r\n\r\n", 0), ("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nab", 1)] {
+        assert outcome(bytes_of(x.0)) == x.1
+    }
+    assert outcome(std.bytes.Bytes.from_vec(Vec.filled(HEAD_MOST, 65u8))) == 431
+    for bad in ["Basic", "Basic ", "Basic !!!", "Basic QURNSU4=", "Bearer QURNSU46c2VjcmV0", "B\u{e9}sic QQ"] { assert who(bad).is_none() }
+}
+
+test "a command is found in an envelope, whoever wrote it" {
+    assert asked_for(php("send mail Bo &quot;a &amp; b&quot; &quot;1 &lt; 2 &#233;&#x20AC;&#10;&apos;&quot;")) == "send mail Bo \"a & b\" \"1 < 2 \u{e9}\u{20ac}\n'\""
+    assert asked_for(php("<![CDATA[announce <b>&amp;]]>!")) == "announce <b>&amp;!"
+    assert asked_for(php("")) == ""
+    // By hand, with other names for the spaces, a header, remarks, and SOAP 1.2.
+    let by_hand = "<e:Envelope xmlns:e='http://www.w3.org/2003/05/soap-envelope'><!-- > --><e:Header><x><command>no</command></x></e:Header><e:Body><executeCommand xmlns = \"urn:AC\"><other/><command >server <i>not this</i>info</command></executeCommand></e:Body></e:Envelope>"
+    assert asked_for(by_hand) == "server info" && read_envelope(by_hand).second && !read_envelope(php("")).second
+    assert asked_for(php("x").replace("urn:AC", "urn:TC")) == "(no ns1:executeCommand)" && asked_for(php("x").replace("ns1:executeCommand", "ns1:other")) == "(no ns1:other)"
+    assert asked_for(php("x").replace("xmlns:ns1=\"urn:AC\"", "")) == "(no ns1:executeCommand)"
+    // One who leaves out the command's name gives none, as with gSOAP.
+    assert asked_for(php("x").replace("command xsi", "param0 xsi").replace("</command>", "</param0>")) == ""
+    for bad in ["", "x", "<", "<a", "<a>", "<a/>", "</a>", "<!DOCTYPE a [<!ENTITY b 'c'>]><a/>", php("&b;"), php("&#0;"), php("&#xD800;"), php("&#99999999999;"), php("&"), php("a").replace("</command>", ""), php("a").replace("</ns1:executeCommand>", "</b>"), "${php("a")}<b/>", "<a b=c/>", "<a b='<'/>", "<![CDATA[x]]>"] { assert asked_for(bad) == "(broken)" }
+    let deep = ""
+    for _n in 0..5000u64 { deep.push("<a>") }
+    assert asked_for(php(deep)) == "(broken)"
+    // Cut short anywhere it is no command, and nothing falls over.
+    let all = php("a &amp; b")
+    for k in 0..all.len() - 1 { assert k + 1 >= all.trim().len() || asked_for(all[0..k]) == "(broken)" }
+    let dice = 12345u64
+    for _n in 0..3000u64 {
+        let b = std.bytes.of_str(all)
+        for _m in 0..3u64 { dice = (dice * 1_103_515_245 + 12345) % 2_147_483_648; b[dice / 7 % b.len()] = (dice >> 8 & 255).to_u8() }
+        let _ = read_envelope(std.text.from_utf8_lossy(b))
+        let _ = outcome(bytes_of(post(std.text.from_utf8_lossy(b))))
+    }
+}
+
+test "answers are what gSOAP gives" {
+    let a = text_of(result("1 < 2 & 3\r\n", false))
+    assert a.starts_with("HTTP/1.1 200 OK\r\n") && a.contains("<SOAP-ENV:Body><ns1:executeCommandResponse><result>1 &lt; 2 &amp; 3&#xD;\n</result></ns1:executeCommandResponse></SOAP-ENV:Body>")
+    let at = a.find("\r\n\r\n") ?? 0
+    assert a.contains("Content-Length: ${a.len() - at - 4}\r\n")
+    let f = text_of(fault("no <such>\u{1}", "x", false))
+    assert f.starts_with("HTTP/1.1 500 Internal Server Error\r\n") && f.contains("<SOAP-ENV:Fault><faultcode>SOAP-ENV:Client</faultcode><faultstring>no &lt;such&gt; </faultstring><detail>x</detail></SOAP-ENV:Fault>")
+    assert text_of(fault("no", "", true)).starts_with("HTTP/1.1 400 Bad Request\r\n") && text_of(fault("no", "", true)).contains("application/soap+xml")
+    assert text_of(refusal(401)).contains("WWW-Authenticate: Basic realm=") && text_of(refusal(403)).starts_with("HTTP/1.1 403 Forbidden\r\n")
+    assert plainly("a\nb\u{1b}[31m", 4) == "a b "
+}

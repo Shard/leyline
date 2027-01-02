@@ -89,7 +89,54 @@ Each account has a level. It decides which commands it may use, and nobody can t
 | 2 | Game masters | `.ticket`, `.mute`, `.kick`, `.announce`, `.summon`, `.modify`, `.additem`, `.learn`, `.quest`, `.send`, `.event`, `.instance unbind` and others for players |
 | 3 | Operators | `.ban`, `.account set`, `.server restart`, `.npc add` and `.gobject add` for good, `.reset`, `.reload` and the test commands |
 
-Give someone a level with `tools/play rights NAME 3`, which counts from their next login, or with `.account set gmlevel NAME 3` in the game. The names and words are AzerothCore's, and each word can be shortened: `.mod mon 5g`. Commands of accounts above level 0 are written to the server's log.
+Give someone a level with `tools/play rights NAME 3`, which counts from their next login, or up to one below your own with `.account set gmlevel NAME 2` in the game. The names and words are AzerothCore's, and each word can be shortened: `.mod mon 5g`. Commands of accounts above level 0 are written to the server's log.
+
+### Remote console
+
+Commands can also come over telnet or SOAP, as in AzerothCore. Both are off until they have a port. AzerothCore's own ports are 3443 and 7878.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `LEYLINE_TELNET_PORT` | off | Port for telnet |
+| `LEYLINE_TELNET_LISTEN` | `127.0.0.1` | Address that telnet listens on |
+| `LEYLINE_SOAP_PORT` | off | Port for SOAP |
+| `LEYLINE_SOAP_LISTEN` | `127.0.0.1` | Address that SOAP listens on |
+| `LEYLINE_CONSOLE_LEVEL` | `3` | Level an account needs to log in there, from 1 to 3. Only its own level counts: `LEYLINE_COMMANDS=1` lets nobody in |
+
+**Neither is encrypted.** Passwords and commands can be read by anyone on the way. Leave them on `127.0.0.1` and run the website on the same machine, or reach them through SSH or a VPN. Don't open these ports to the internet.
+
+After five wrong passwords in a row, an address can't log in for five minutes, not even with the right one. At most 32 connections may be open that haven't logged in. Telnet closes after a minute without a login, and a SOAP request has 10 seconds to arrive.
+
+An account with level 3 may do anything there, also give others level 3, which can't be done in the game. Lower ones may do what they may in the game. Every command is written to the server's log, without passwords.
+
+Nobody is chosen at a console, so commands about a player need a name: `character level Anna 20`. Those that need you to be in the world, such as `.gm` or `.npc add`, aren't there. `commands` lists the rest, and the dot before a command can be left out.
+
+With telnet, log in with an account's name and password, and leave with `quit`:
+
+```
+$ telnet 127.0.0.1 3443
+Authentication Required
+Username: admin
+Password: secret
+Welcome to Leyline.
+AC>server info
+```
+
+With SOAP, a command that failed comes back as a fault with the reason. In PHP:
+
+```php
+$console = new SoapClient(null, [
+    'location' => 'http://127.0.0.1:7878/', 'uri' => 'urn:AC', 'style' => SOAP_RPC,
+    'login' => 'admin', 'password' => 'secret',
+]);
+try {
+    echo $console->executeCommand(new SoapParam('account create anna apple', 'command'));
+} catch (SoapFault $e) {
+    echo 'That failed: ', $e->getMessage();
+}
+```
+
+What commands say isn't worded as in AzerothCore. A program that looks for AzerothCore's own sentences in the answers has to be changed; one that only looks for a fault doesn't.
 
 ## Battlegrounds, arenas and dungeons
 
