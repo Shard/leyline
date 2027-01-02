@@ -19,7 +19,7 @@ priv const AGENT_DOOR: u64 = 1 << 43
 /// The most that one request may move a held clock.
 priv const ADVANCE_MOST: u64 = 3_600_000
 
-priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, threads: u64, name: str, motd: str, notices: str, notice_minutes: u64, commands: bool, owners: Vec<str>, pvp: bool, mods: str, mod_files: bool, mod_speed: u64, seasons: bool, grasp: bool, fronts: bool, field_min: u64, field_ready: u64, finder_min: u64, finder_again: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32, rates: game.Rates, loot: f32, last_level: u32, rules: content.Rules, sight: game.Distances, wrong: Vec<str> }
+priv struct Settings { content: str, data: str, state: str, listen: str, address: str, login_port: u16, world_port: u16, threads: u64, name: str, motd: str, notices: str, notice_minutes: u64, commands: bool, owners: Vec<str>, pvp: bool, mods: str, mod_files: bool, mod_speed: u64, seasons: bool, grasp: bool, fronts: bool, field_min: u64, field_ready: u64, finder_min: u64, finder_again: u64, arenas: str, keeps: bool, seed: Option<u64>, agent_port: u16, agent_secret: str, agent_rules: door.Rules, held: bool, epoch: Option<u64>, signatures: u32, rates: game.Rates, loot: f32, last_level: u32, rules: content.Rules, sight: game.Distances, telnet_port: u16, telnet_listen: str, soap_port: u16, soap_listen: str, console_level: u64, wrong: Vec<str> }
 
 priv fn setting(name: str, other: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? other.clone() }
 priv fn number(name: str) -> Option<u64> needs { std.sys.Env } {
@@ -47,6 +47,14 @@ priv fn yards(name: str, said: str, other: f32, mut wrong: Vec<str>) -> f32 {
     if n >= game.LEAST_SIGHT && n <= game.HORIZON { return n }
     wrong.push("$name is \"$said\", but it has to be a number of yards from ${game.LEAST_SIGHT.to_u32()} to ${game.HORIZON.to_u32()}")
     other
+}
+
+/// The level of an account that may open the console. Players may not, and a mistake doesn't let them.
+priv fn level_needed(said: str, mut wrong: Vec<str>) -> u64 {
+    let n = std.num.parse_u64(said) ?? 0
+    if n >= 1 && n <= 3 { return n }
+    wrong.push("LEYLINE_CONSOLE_LEVEL is \"$said\", but it has to be 1, 2 or 3")
+    3
 }
 
 priv fn Settings.read() -> Settings needs { std.sys.Env } {
@@ -118,6 +126,10 @@ priv fn Settings.read() -> Settings needs { std.sys.Env } {
             mail_s: std.num.min(number("LEYLINE_MAIL_DELAY") ?? 3600, 2_592_000).to_u32()
             arena_days: std.num.min(number("LEYLINE_ARENA_DAYS") ?? 7, 365).to_u32()
         }
+        // The remote console, shut without a port, and the level an account needs for it.
+        telnet_port: port("LEYLINE_TELNET_PORT", 0), telnet_listen: setting("LEYLINE_TELNET_LISTEN", "127.0.0.1")
+        soap_port: port("LEYLINE_SOAP_PORT", 0), soap_listen: setting("LEYLINE_SOAP_LISTEN", "127.0.0.1")
+        console_level: level_needed(setting("LEYLINE_CONSOLE_LEVEL", "3"), mut wrong)
         wrong: wrong
     }
 }
@@ -172,12 +184,17 @@ priv struct Host {
     /// When the ground is next looked over for what nobody needs any more, in seconds of the world's time.
     forgets_s: u32 = 0
     door: door.Door
+    /// Who is at a remote console, by socket, and where they come in; see `consoles.blood`.
+    consoles: Map<i32, Console> = Map.new()
+    console_doors: Vec<i32> = []
+    next_console: u64 = 0
+    guard: remote.Guard
     /// Where a held clock's time went, in nanoseconds: the world, the door, the sockets.
     spent: [u64; 3]
 }
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
-priv fn Host.now_ms(h: Host) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - h.started_ns) / 1_000_000 }
+fn Host.now_ms(h: Host) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - h.started_ns) / 1_000_000 }
 priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
     let v = std.sys.Random.bytes(32)?
     let a: [u8; 32] = [0u8; 32]
@@ -186,7 +203,7 @@ priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
 }
 
 /// Reads accounts again, so one made while the server runs can log in.
-priv fn Host.read_accounts(mut h: Host) needs { std.sys.Fs, std.sys.Stdio } {
+fn Host.read_accounts(mut h: Host) needs { std.sys.Fs, std.sys.Stdio } {
     let text = std.sys.Fs.read_text("${h.set.state}/accounts.tsv") ?? ""
     let bad = h.accounts.load(text)
     if bad > 0 { say("accounts.tsv: $bad lines could not be read") }
@@ -207,6 +224,7 @@ priv fn change_accounts(state: str, how: (mut auth.Accounts) -> bool) -> bool ne
 }
 /// Whether the server goes on, and if not, how it ends: 2 has whoever runs it start it again.
 priv enum Goes { On, Ends(u8) }
+priv const NOT_DONE: str = "That didn't work; the server's log may say why."
 /// What commands left for the server to do.
 priv fn Host.run_errands(mut h: Host, orders: std.sync.Channel<Order>) -> Goes needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     if h.world.errands.is_empty() { return .On }
@@ -225,20 +243,20 @@ priv fn Host.run_errands(mut h: Host, orders: std.sync.Channel<Order>) -> Goes n
                     })
                 } else { false }
                 h.read_accounts()
-                h.world.tell(sid, if ok { "The account $name is ready." } else { "That didn't work; the server's log may say why." })
+                if ok { h.world.tell(sid, "The account $name is ready.") } else { h.world.says_no(sid, NOT_DONE) }
             }
             .Strike(sid, name) => {
                 let ok = change_accounts(h.set.state, { all => all.all.remove(name).is_some() })
                 if ok { let _ = h.accounts.all.remove(name) }
                 h.read_accounts()
-                h.world.tell(sid, if ok { "The account $name is gone." } else { "That didn't work; the server's log may say why." })
+                if ok { h.world.tell(sid, "The account $name is gone.") } else { h.world.says_no(sid, NOT_DONE) }
             }
             .Rank(sid, name, rank) => {
                 let ok = change_accounts(h.set.state, { all => if all.all.get_cloned_str(name) is .Some(a) { all.all.insert(name.clone(), auth.Account { rank: rank, ..a }); true } else { false } })
                 h.read_accounts()
-                h.world.tell(sid, if ok { "The account $name has level $rank." } else { "That didn't work; the server's log may say why." })
+                if ok { h.world.tell(sid, "The account $name has level $rank.") } else { h.world.says_no(sid, NOT_DONE) }
             }
-            .Reload(sid) => if h.mixing { h.world.tell(sid, "They are being read already.") } else { h.asked = sid; h.mixing = orders.try_send(.Again(h.made_seen.clone())).is_ok() }
+            .Reload(sid) => if h.mixing { h.world.says_no(sid, "They are being read already.") } else { h.asked = sid; h.mixing = orders.try_send(.Again(h.made_seen.clone())).is_ok() }
         }
     }
     goes
@@ -331,7 +349,7 @@ priv fn Host.change_over(mut h: Host, orders: std.sync.Channel<Order>, done: std
     let .Ok(m) = done.try_recv() else { return }
     h.mixing = false
     for line in m.said { h.note(line) }
-    if h.asked != 0 { let sid = h.asked; h.asked = 0; h.world.tell(sid, if m.data.is_some() { "The tables are as their files are now." } else { "The tables can't be read; all is as before." }) }
+    if h.asked != 0 { let sid = h.asked; h.asked = 0; if m.data.is_some() { h.world.tell(sid, "The tables are as their files are now.") } else { h.world.says_no(sid, "The tables can't be read; all is as before.") } }
     let .Some(data) = move m.data else { return }
     let began = std.sys.Clock.now()
     let old = std.mem.replace(mut h.data, move data)
@@ -530,9 +548,9 @@ priv fn Host.settle(mut h: Host, mut poll: std.sys.Poller, fd: i32) needs { scri
     if flush(mut poll, fd, mut c) { h.conns.insert(fd, c) } else { h.hang_up(mut poll, fd, move c) }
 }
 
-priv fn Host.event(mut h: Host, mut poll: std.sys.Poller, ev: std.sys.PollEvent) needs { script.Lua, nav.Ways, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+priv fn Host.event(mut h: Host, mut poll: std.sys.Poller, ev: std.sys.PollEvent) needs { script.Lua, nav.Ways, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let fd = (ev.token.raw - 1).to_i32()
-    let .Some(c) = h.conns.remove(fd) else { return }
+    let .Some(c) = h.conns.remove(fd) else { h.hear_console(mut poll, fd, ev); return }
     let open = !ev.error
     if open && (ev.readable || ev.hangup) {
         open = fill(fd, mut c)
@@ -698,7 +716,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     let h = Host {
         set: set.clone(), binary: std.sys.Process.self_path()?, data: move data, accounts: auth.Accounts.new(), world: game.World.new(seed, wall, set.motd), conns: Map.new(), sockets: Map.new()
         next_sid: 0, started_ns: std.sys.Clock.now(), save_at_ms: SAVE_MS, mods: mods.Host.new(), mod_files: Map.new(), mod_states: Map.new(), mods_at_ms: 0, made_seen: move made, folders: move folders, amiss: amiss.clone()
-        door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) }), spent: [0u64; 3]
+        door: door.Door.new(if agents { set.agent_secret } else { "" }, set.held, if agents { lore("${set.data}/dbc")? } else { door.Lore.new(mut Map.new()) }), spent: [0u64; 3], guard: remote.Guard.new()
     }
     h.world.commands = set.commands
     h.world.pvp = set.pvp
@@ -743,6 +761,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     let before = carried()
     let doors = if before is .Some(b) { b.doors } else { [listen(set.listen, set.login_port)?, listen(set.listen, set.world_port)?, if agents { listen(set.listen, set.agent_port)? } else { -1 }] }
     let (login, world, agent) = (doors[0], doors[1], doors[2])
+    let hatches = if before is .Some(b) { console_doors_again(set, b.console_doors) } else { console_doors(set)? }
     let poll = std.sys.Poll.open()?
     if move before is .Some(b) { Host.take_over(mut h, move b, mut poll); Host.lend_all(mut h) }
     h.world.notices = game.Notices {
@@ -755,6 +774,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     let _ = watch(mut poll, login, LOGIN_DOOR, true, false)
     let _ = watch(mut poll, world, WORLD_DOOR, true, false)
     if agent >= 0 { let _ = watch(mut poll, agent, AGENT_DOOR, true, false) }
+    h.watch_consoles(mut poll, hatches)
     if std.sys.Signals.poll_fd(stop) is .Some(fd) { let _ = std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: STOP }, std.sys.Interest.of(.Readable)) ?? () }
     let took = (std.sys.Clock.now() - began) / 1_000_000
     say("leyline: ${h.data.spawns.len()} spawns, ${h.accounts.all.len()} accounts, ${h.world.characters.len()} characters, ready in $took ms")
@@ -779,6 +799,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
         if !h.door.ending.is_empty() { wait = .Some(0) }
         // Mods are looked at with nobody there too, so that mistakes are told; a held clock is left alone.
         if !set.held && !(wait is .Some(ns) && ns < 1_000_000_000) { wait = .Some(if h.mixing { 50_000_000 } else { 1_000_000_000 }) }
+        if h.consoles_wait() is .Some(ns) { wait = .Some(std.num.min(wait ?? ns, ns)) }
         let _ = std.sys.Poll.wait(mut poll, mut ready, wait)?
         h.door.real_ms = h.now_ms()
         for i in 0..ready.len() {
@@ -798,8 +819,9 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
     for x in odd { say("leyline: clients sent message ${x.0} ${x.1} times, which nothing here answers") }
     if set.held { say("leyline: held for ${h.world.now_ms / 1000} s of game: ${h.spent[0] / 1_000_000} ms in the world, ${h.spent[1] / 1_000_000} ms at the door, ${h.spent[2] / 1_000_000} ms on sockets") }
     say("leyline: stopped"); return 0 }
-            if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, LOGIN_DOOR) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, WORLD_DOOR) } else if ev.token.raw == AGENT_DOOR { h.accept(mut poll, agent, AGENT_DOOR) } else { h.event(mut poll, ev) }
+            if ev.token.raw == LOGIN_DOOR { h.accept(mut poll, login, LOGIN_DOOR) } else if ev.token.raw == WORLD_DOOR { h.accept(mut poll, world, WORLD_DOOR) } else if ev.token.raw == AGENT_DOOR { h.accept(mut poll, agent, AGENT_DOOR) } else if ev.token.raw == TELNET_DOOR || ev.token.raw == SOAP_DOOR { h.accept_consoles(mut poll, ev.token.raw == SOAP_DOOR) } else { h.event(mut poll, ev) }
         }
+        h.serve_consoles(mut poll)
         let t = h.now_ms()
         if t >= h.mods_at_ms {
             h.mods_at_ms = t + 1000
@@ -823,6 +845,7 @@ priv fn serve_with(set: Settings, orders: std.sync.Channel<Order>, done: std.syn
         for x in h.mods.said() { if x.wrong { h.note_again(x.text) } else { say(x.text) } }
         h.tend_files(stocks)
         let goes = h.run_errands(orders)
+        h.answer_consoles(mut poll)
         // With nobody in the world there may be no next step soon.
         h.deliver(mut poll, steps || set.held || h.world.sessions.is_empty() || goes is .Ends(_))
         Host.ship(mut h, loads)
